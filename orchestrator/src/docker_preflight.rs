@@ -84,17 +84,64 @@ pub enum DockerPreflightError {
 pub struct DockerContainerState {
     id: String,
     running: bool,
+    #[cfg(target_os = "linux")]
+    status: DockerContainerStatus,
+}
+
+/// Docker's reported state category. It remains an observation and grants no
+/// authority to start, stop, remove, or replay a container.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum DockerContainerStatus {
+    Created,
+    Restarting,
+    Running,
+    Paused,
+    Exited,
+    Dead,
+    Removing,
+}
+
+#[cfg(target_os = "linux")]
+impl DockerContainerStatus {
+    fn matches_running_flag(self, running: bool) -> bool {
+        match self {
+            Self::Running | Self::Paused | Self::Restarting => running,
+            Self::Created | Self::Exited | Self::Dead | Self::Removing => !running,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Created => "created",
+            Self::Restarting => "restarting",
+            Self::Running => "running",
+            Self::Paused => "paused",
+            Self::Exited => "exited",
+            Self::Dead => "dead",
+            Self::Removing => "removing",
+        }
+    }
 }
 
 impl DockerContainerState {
     /// Full container ID returned by inspect after the requested ID matched.
+    #[cfg(target_os = "linux")]
     pub(crate) fn id(&self) -> &str {
         &self.id
     }
 
     /// Docker's `State.Running` observation. This is not descendant-stop proof.
+    #[cfg(target_os = "linux")]
     pub(crate) fn running(&self) -> bool {
         self.running
+    }
+
+    /// Docker's reported state category; this is not stop proof or authority.
+    #[cfg(target_os = "linux")]
+    pub fn status(&self) -> DockerContainerStatus {
+        self.status
     }
 }
 
@@ -300,6 +347,7 @@ async fn observe_docker_intent_linux(
             Some(DockerContainerState {
                 id: inspected.id,
                 running: inspected.running,
+                status: inspected.status,
             })
         }
         _ => return Err(DockerPreflightError::AmbiguousIntentContainers),
@@ -320,7 +368,7 @@ struct IntentContainer {
     #[serde(rename = "Labels", deserialize_with = "deserialize_unique_labels")]
     labels: BTreeMap<String, String>,
     #[serde(rename = "State")]
-    status: String,
+    status: DockerContainerStatus,
 }
 
 #[cfg(target_os = "linux")]
@@ -450,7 +498,10 @@ async fn inspect_intent_container(
     if !valid_container_id(&inspect.id)
         || inspect.id != container_id
         || !contains_intent_labels(&inspect.config.labels, &expected)
-        || inspect.state.status.is_empty()
+        || !inspect
+            .state
+            .status
+            .matches_running_flag(inspect.state.running)
     {
         return Err(DockerPreflightError::ContainerMismatch);
     }
@@ -486,7 +537,7 @@ struct IntentContainerInspectState {
     #[serde(rename = "Running")]
     running: bool,
     #[serde(rename = "Status")]
-    status: String,
+    status: DockerContainerStatus,
 }
 
 #[cfg(target_os = "linux")]
@@ -495,7 +546,7 @@ struct InspectedIntentContainer {
     id: String,
     labels: BTreeMap<String, String>,
     running: bool,
-    status: String,
+    status: DockerContainerStatus,
 }
 
 #[cfg(target_os = "linux")]
@@ -534,12 +585,18 @@ async fn inspect_docker_container_linux(
     }
     let inspect: ContainerInspect =
         serde_json::from_slice(&body).map_err(|_| DockerPreflightError::InvalidInfo)?;
-    if inspect.id != container_id {
+    if inspect.id != container_id
+        || !inspect
+            .state
+            .status
+            .matches_running_flag(inspect.state.running)
+    {
         return Err(DockerPreflightError::ContainerMismatch);
     }
     Ok(DockerContainerState {
         id: inspect.id,
         running: inspect.state.running,
+        status: inspect.state.status,
     })
 }
 
@@ -557,6 +614,8 @@ struct ContainerInspect {
 struct ContainerInspectState {
     #[serde(rename = "Running")]
     running: bool,
+    #[serde(rename = "Status")]
+    status: DockerContainerStatus,
 }
 
 #[cfg(target_os = "linux")]
@@ -939,14 +998,16 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn socket_http_fixture(
-        response: Vec<u8>,
-        response_delay: Duration,
-    ) -> (
+    type CapturedHttpRequest = (String, Vec<String>, usize);
+    #[cfg(target_os = "linux")]
+    type SocketHttpFixture = (
         PathBuf,
         Arc<AtomicBool>,
-        thread::JoinHandle<(String, Vec<String>, usize)>,
-    ) {
+        thread::JoinHandle<CapturedHttpRequest>,
+    );
+
+    #[cfg(target_os = "linux")]
+    fn socket_http_fixture(response: Vec<u8>, response_delay: Duration) -> SocketHttpFixture {
         let socket = temp_path("http-fixture");
         let listener = UnixListener::bind(&socket).unwrap();
         let received = Arc::new(AtomicBool::new(false));
@@ -1364,7 +1425,12 @@ mod tests {
     fn container_inspect_reads_only_matching_id_and_running_state() {
         run_isolated_child("socket-inspect-running");
         run_isolated_child("socket-inspect-stopped");
+        run_isolated_child("socket-inspect-created");
+        run_isolated_child("socket-inspect-restarting");
+        run_isolated_child("socket-inspect-exited");
         run_isolated_child("socket-inspect-mismatch");
+        run_isolated_child("socket-inspect-state-mismatch");
+        run_isolated_child("socket-inspect-removing-state-mismatch");
         run_isolated_child("socket-inspect-invalid");
     }
 
@@ -1378,8 +1444,130 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn container_stop_verification_requires_exited_or_dead_and_checks_cgroup() {
+        run_isolated_child("socket-stop-verification");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_stop_verification_case() {
+        use super::{DockerContainerStatus, inspect_docker_container};
+        use crate::supervisor_lock::{
+            SupervisorBinding, SupervisorContainerBinding, SupervisorIntent, SupervisorLockError,
+            acquire,
+        };
+        use std::os::unix::fs::PermissionsExt;
+        use uuid::Uuid;
+
+        let cases = [
+            (
+                DockerContainerStatus::Created,
+                false,
+                SupervisorLockError::InvalidIntentRecord,
+            ),
+            (
+                DockerContainerStatus::Removing,
+                false,
+                SupervisorLockError::InvalidIntentRecord,
+            ),
+            (
+                DockerContainerStatus::Running,
+                true,
+                SupervisorLockError::InvalidIntentRecord,
+            ),
+            (
+                DockerContainerStatus::Paused,
+                true,
+                SupervisorLockError::InvalidIntentRecord,
+            ),
+            (
+                DockerContainerStatus::Restarting,
+                true,
+                SupervisorLockError::InvalidIntentRecord,
+            ),
+            (
+                DockerContainerStatus::Exited,
+                false,
+                SupervisorLockError::Io,
+            ),
+            (DockerContainerStatus::Dead, false, SupervisorLockError::Io),
+        ];
+
+        for (status, running, expected) in cases {
+            let container_id = format!("{:064x}", Uuid::new_v4().as_u128());
+            let intent = SupervisorIntent {
+                task_id: Uuid::new_v4(),
+                operation_id: Uuid::new_v4(),
+                attempt: 0,
+                fencing_token: 1,
+            };
+            let lock_dir = temp_path("stop-verification-lock");
+            fs::create_dir(&lock_dir).unwrap();
+            fs::set_permissions(&lock_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let lock = acquire(&lock_dir).unwrap();
+            lock.persist_intent(intent).unwrap();
+            lock.persist_container_binding(&SupervisorContainerBinding {
+                intent,
+                container_id: container_id.clone(),
+            })
+            .unwrap();
+            let binding = SupervisorBinding {
+                intent,
+                container_id: container_id.clone(),
+                cgroup_path: format!("/mipsorcu-{container_id}"),
+                cgroup_device: 1,
+                cgroup_inode: 1,
+                memory_bytes: 1,
+                cpu_quota_micros: 1,
+                cpu_period_micros: 1,
+                pids_limit: 1,
+            };
+            lock.persist_cgroup_binding(&binding).unwrap();
+
+            let body = format!(
+                r#"{{"Id":"{container_id}","State":{{"Running":{running},"Status":"{}"}}}}"#,
+                status.as_str()
+            );
+            let headers = format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                body.len()
+            );
+            let (socket, _, server) = socket_http_fixture(
+                http_response("200 OK", &headers, body.as_bytes()),
+                Duration::ZERO,
+            );
+            let docker_state = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(inspect_docker_container(&socket, &container_id))
+                .unwrap();
+            let (request_line, _, extra_requests) = server.join().unwrap();
+            fs::remove_file(socket).unwrap();
+
+            match lock.verify_container_stopped(intent, &binding, &docker_state) {
+                Err(error) => assert_eq!(error, expected, "Docker status {}", status.as_str()),
+                Ok(_) => panic!(
+                    "Docker status {} unexpectedly proved a stopped container",
+                    status.as_str()
+                ),
+            }
+            assert_eq!(
+                request_line,
+                format!("GET /containers/{container_id}/json HTTP/1.1\r\n")
+            );
+            assert_eq!(extra_requests, 0);
+
+            drop(lock);
+            fs::remove_dir_all(lock_dir).unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn intent_observation_requires_one_stable_matching_container() {
         run_isolated_child("socket-intent-one");
+        run_isolated_child("socket-intent-created");
+        run_isolated_child("socket-intent-restarting");
         run_isolated_child("socket-intent-zero");
         run_isolated_child("socket-intent-race");
         run_isolated_child("socket-intent-multiple");
@@ -1440,7 +1628,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     fn run_socket_inspect_case(case: &str) {
-        use super::{DockerContainerState, inspect_docker_container};
+        use super::{DockerContainerState, DockerContainerStatus, inspect_docker_container};
 
         const ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let (status, body, expected) = match case {
@@ -1450,6 +1638,7 @@ mod tests {
                 Ok(DockerContainerState {
                     id: ID.to_owned(),
                     running: true,
+                    status: DockerContainerStatus::Paused,
                 }),
             ),
             "socket-inspect-stopped" => (
@@ -1458,14 +1647,52 @@ mod tests {
                 Ok(DockerContainerState {
                     id: ID.to_owned(),
                     running: false,
+                    status: DockerContainerStatus::Exited,
+                }),
+            ),
+            "socket-inspect-created" => (
+                "200 OK",
+                format!(r#"{{"Id":"{ID}","State":{{"Running":false,"Status":"created"}}}}"#),
+                Ok(DockerContainerState {
+                    id: ID.to_owned(),
+                    running: false,
+                    status: DockerContainerStatus::Created,
+                }),
+            ),
+            "socket-inspect-restarting" => (
+                "200 OK",
+                format!(r#"{{"Id":"{ID}","State":{{"Running":true,"Status":"restarting"}}}}"#),
+                Ok(DockerContainerState {
+                    id: ID.to_owned(),
+                    running: true,
+                    status: DockerContainerStatus::Restarting,
+                }),
+            ),
+            "socket-inspect-exited" => (
+                "200 OK",
+                format!(r#"{{"Id":"{ID}","State":{{"Running":false,"Status":"exited"}}}}"#),
+                Ok(DockerContainerState {
+                    id: ID.to_owned(),
+                    running: false,
+                    status: DockerContainerStatus::Exited,
                 }),
             ),
             "socket-inspect-mismatch" => (
                 "200 OK",
                 format!(
-                    r#"{{"Id":"{}","State":{{"Running":false}}}}"#,
+                    r#"{{"Id":"{}","State":{{"Running":false,"Status":"exited"}}}}"#,
                     "b".repeat(64)
                 ),
+                Err(DockerPreflightError::ContainerMismatch),
+            ),
+            "socket-inspect-state-mismatch" => (
+                "200 OK",
+                format!(r#"{{"Id":"{ID}","State":{{"Running":true,"Status":"exited"}}}}"#),
+                Err(DockerPreflightError::ContainerMismatch),
+            ),
+            "socket-inspect-removing-state-mismatch" => (
+                "200 OK",
+                format!(r#"{{"Id":"{ID}","State":{{"Running":true,"Status":"removing"}}}}"#),
                 Err(DockerPreflightError::ContainerMismatch),
             ),
             "socket-inspect-invalid" => (
@@ -1532,22 +1759,26 @@ mod tests {
             fencing_token: 3,
         };
         let labels = serde_json::to_value(super::docker_intent_labels(&intent).unwrap()).unwrap();
-        let list_entry = |id: &str, labels: &serde_json::Value| {
+        let list_entry_with_state = |id: &str, labels: &serde_json::Value, state: &str| {
             serde_json::json!({
                 "Id": id,
                 "Labels": labels,
-                "State": "exited",
+                "State": state,
             })
         };
+        let list_entry =
+            |id: &str, labels: &serde_json::Value| list_entry_with_state(id, labels, "exited");
         let list = |entries: Vec<serde_json::Value>| serde_json::to_string(&entries).unwrap();
-        let inspect = |id: &str, labels: &serde_json::Value| {
+        let inspect_with_state = |id: &str, labels: &serde_json::Value, state: &str| {
             serde_json::json!({
                 "Id": id,
                 "Config": { "Labels": labels },
-                "State": { "Running": false, "Status": "exited" },
+                "State": { "Running": state == "restarting", "Status": state },
             })
             .to_string()
         };
+        let inspect =
+            |id: &str, labels: &serde_json::Value| inspect_with_state(id, labels, "exited");
         let ok = "200 OK".to_owned();
         let responses = match case {
             "socket-intent-one" => {
@@ -1557,6 +1788,24 @@ mod tests {
                     (ok.clone(), list(vec![list_entry(ID, &labels_with_image)])),
                     (ok.clone(), inspect(ID, &labels_with_image)),
                     (ok.clone(), list(vec![list_entry(ID, &labels_with_image)])),
+                ]
+            }
+            "socket-intent-created" | "socket-intent-restarting" => {
+                let state = if case == "socket-intent-created" {
+                    "created"
+                } else {
+                    "restarting"
+                };
+                vec![
+                    (
+                        ok.clone(),
+                        list(vec![list_entry_with_state(ID, &labels, state)]),
+                    ),
+                    (ok.clone(), inspect_with_state(ID, &labels, state)),
+                    (
+                        ok.clone(),
+                        list(vec![list_entry_with_state(ID, &labels, state)]),
+                    ),
                 ]
             }
             "socket-intent-zero" => vec![
@@ -1605,6 +1854,17 @@ mod tests {
             "socket-intent-one" => Ok(Some(super::DockerContainerState {
                 id: ID.to_owned(),
                 running: false,
+                status: super::DockerContainerStatus::Exited,
+            })),
+            "socket-intent-created" => Ok(Some(super::DockerContainerState {
+                id: ID.to_owned(),
+                running: false,
+                status: super::DockerContainerStatus::Created,
+            })),
+            "socket-intent-restarting" => Ok(Some(super::DockerContainerState {
+                id: ID.to_owned(),
+                running: true,
+                status: super::DockerContainerStatus::Restarting,
             })),
             "socket-intent-zero" => Ok(None),
             "socket-intent-race" => Err(DockerPreflightError::ContainerMismatch),
@@ -1630,7 +1890,7 @@ mod tests {
         assert_eq!(
             requests.len(),
             match case {
-                "socket-intent-one" => 3,
+                "socket-intent-one" | "socket-intent-created" | "socket-intent-restarting" => 3,
                 "socket-intent-zero" | "socket-intent-race" => 2,
                 _ => 1,
             }
@@ -1736,6 +1996,10 @@ mod tests {
         let Ok(case) = std::env::var(CHILD_CASE_ENV) else {
             return;
         };
+        if case == "socket-stop-verification" {
+            run_stop_verification_case();
+            return;
+        }
         if case.starts_with("socket-inspect-") {
             run_socket_inspect_case(&case);
             return;

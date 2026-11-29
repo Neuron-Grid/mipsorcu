@@ -1360,6 +1360,9 @@ mod tests {
         process::Command,
     };
 
+    type MalformedTreeRecord = (u8, &'static str, u32, &'static [u8]);
+    type MalformedTreeCase = (&'static str, &'static [MalformedTreeRecord]);
+
     struct Fixture {
         parent: PathBuf,
         snapshot: SourceSnapshot,
@@ -1960,7 +1963,7 @@ mod tests {
     fn malformed_tree_records_are_rejected_before_staging() {
         let fixture = Fixture::new();
         let staging = fixture.staging_parent();
-        let cases: [(&str, &[(u8, &str, u32, &[u8])]); 5] = [
+        let cases: [MalformedTreeCase; 5] = [
             (
                 "duplicate path",
                 &[(1, "same", 0o644, b"a"), (1, "same", 0o644, b"b")],

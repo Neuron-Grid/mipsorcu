@@ -15,6 +15,10 @@ pub mod mock_github;
 pub mod policy;
 pub mod postgres;
 pub mod source_snapshot;
+// Compile the unfinished supervisor in Linux tests without exposing an execution path.
+#[cfg(all(test, target_os = "linux"))]
+#[allow(dead_code)]
+mod supervisor;
 #[cfg(unix)]
 pub mod supervisor_lock;
 pub mod workspace;

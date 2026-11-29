@@ -22,6 +22,7 @@ const MAX_ACTION_STEPS: usize = 512;
 const MAX_JOB_LOG_BYTES: usize = 1024 * 1024;
 const MAX_LOG_ADDRESSES: usize = 16;
 const MAX_BRANCH_REF_BYTES: usize = 255;
+const MAX_GITHUB_METADATA_VALUE_BYTES: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GitHubPolicy {
@@ -85,6 +86,295 @@ pub struct RequiredCheck {
     pub app_id: u64,
 }
 
+/// Read-only description of the rules GitHub reports for the configured `develop`
+/// branch. This is an observation only and never grants permission to merge.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DevelopBranchRulesObservation {
+    pub branch: String,
+    pub effective_rules: Vec<EffectiveBranchRuleObservation>,
+    pub rulesets: Vec<BranchRulesetObservation>,
+    pub classic_protection: ClassicBranchProtectionObservation,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct EffectiveBranchRuleObservation {
+    pub rule_type: String,
+    pub ruleset_id: u64,
+    pub ruleset_source_type: String,
+    pub ruleset_source: String,
+    pub parameters: RuleParametersObservation,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct BranchRulesetObservation {
+    pub id: u64,
+    pub source_type: String,
+    pub source: String,
+    pub target: String,
+    pub enforcement: String,
+    pub rule_types: Vec<String>,
+    pub rules: Vec<BranchRuleObservation>,
+    pub bypass_actors: BypassActorsObservation,
+}
+
+/// A bounded, typed projection of the two ruleset rule kinds relevant to CI and
+/// review policy. Unsupported rule kinds are represented without retaining their
+/// raw parameter JSON.
+#[derive(Clone, PartialEq, Eq)]
+pub enum RuleParametersObservation {
+    NotProjected,
+    Unknown,
+    RequiredStatusChecks(RequiredStatusChecksObservation),
+    PullRequest(PullRequestRuleObservation),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct RequiredStatusChecksObservation {
+    pub strict_required_status_checks_policy: bool,
+    pub do_not_enforce_on_create: ObservedField<bool>,
+    pub checks: Vec<RequiredStatusCheckObservation>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct RequiredStatusCheckObservation {
+    pub context: String,
+    pub integration_id: IntegrationIdObservation,
+}
+
+/// Ruleset `integration_id` has no documented wildcard value. Missing, null,
+/// negative, and malformed values therefore remain non-authoritative.
+#[derive(Clone, PartialEq, Eq)]
+pub enum IntegrationIdObservation {
+    Missing,
+    Null,
+    Specific(u64),
+    Unknown,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct PullRequestRuleObservation {
+    pub allowed_merge_methods: ObservedField<Vec<MergeMethodObservation>>,
+    pub dismiss_stale_reviews_on_push: bool,
+    pub dismissal_restriction: ObservedField<DismissalRestrictionObservation>,
+    pub require_code_owner_review: bool,
+    pub require_extra_approval_for_unattributed_changes: ObservedField<bool>,
+    pub require_last_push_approval: bool,
+    pub required_approving_review_count: u64,
+    pub required_review_thread_resolution: bool,
+    pub required_reviewers: ObservedField<Vec<RequiredReviewerObservation>>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum ObservedField<T> {
+    Missing,
+    Null,
+    Known(T),
+    Unknown,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum MergeMethodObservation {
+    Merge,
+    Squash,
+    Rebase,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct DismissalRestrictionObservation {
+    pub enabled: bool,
+    pub allowed_actor_count: ObservedField<usize>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct RequiredReviewerObservation {
+    pub reviewer_id: u64,
+    pub file_patterns: Vec<String>,
+    pub minimum_approvals: u64,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct BranchRuleObservation {
+    pub rule_type: String,
+    pub parameters: RuleParametersObservation,
+}
+
+/// GitHub omits this field for callers without ruleset write visibility. Actor
+/// identities are deliberately discarded; only whether the list was observable
+/// and its size are retained.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BypassActorsObservation {
+    Unknown,
+    KnownEmpty,
+    KnownNonEmpty { count: usize },
+}
+
+/// Classic protection is observed separately from repository rulesets. `NotFound`
+/// records only the endpoint's 404 response; GitHub may also use 404 when the
+/// caller cannot see a protected branch, so it does not mean protection is absent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClassicBranchProtectionObservation {
+    Present { fields: Vec<&'static str> },
+    NotFound,
+    Unknown,
+}
+
+impl fmt::Debug for DevelopBranchRulesObservation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DevelopBranchRulesObservation")
+            .field("branch", &"[REDACTED]")
+            .field("effective_rules", &self.effective_rules)
+            .field("rulesets", &self.rulesets)
+            .field("classic_protection", &self.classic_protection)
+            .finish()
+    }
+}
+
+impl fmt::Debug for EffectiveBranchRuleObservation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EffectiveBranchRuleObservation")
+            .field("rule_type", &"[REDACTED]")
+            .field("ruleset_id", &self.ruleset_id)
+            .field("ruleset_source_type", &"[REDACTED]")
+            .field("ruleset_source", &"[REDACTED]")
+            .field("parameters", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl fmt::Debug for BranchRulesetObservation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BranchRulesetObservation")
+            .field("id", &self.id)
+            .field("source_type", &"[REDACTED]")
+            .field("source", &"[REDACTED]")
+            .field("target", &"[REDACTED]")
+            .field("enforcement", &"[REDACTED]")
+            .field("rule_types", &"[REDACTED]")
+            .field("rules", &"[REDACTED]")
+            .field("bypass_actors", &self.bypass_actors)
+            .finish()
+    }
+}
+
+impl fmt::Debug for RuleParametersObservation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match self {
+            Self::NotProjected => "NotProjected",
+            Self::Unknown => "Unknown",
+            Self::RequiredStatusChecks(_) => "RequiredStatusChecks",
+            Self::PullRequest(_) => "PullRequest",
+        };
+        f.debug_tuple("RuleParametersObservation")
+            .field(&kind)
+            .field(&"[REDACTED]")
+            .finish()
+    }
+}
+
+impl fmt::Debug for RequiredStatusChecksObservation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RequiredStatusChecksObservation")
+            .field(
+                "strict_required_status_checks_policy",
+                &self.strict_required_status_checks_policy,
+            )
+            .field("do_not_enforce_on_create", &self.do_not_enforce_on_create)
+            .field("checks", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl fmt::Debug for RequiredStatusCheckObservation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RequiredStatusCheckObservation")
+            .field("context", &"[REDACTED]")
+            .field("integration_id", &self.integration_id)
+            .finish()
+    }
+}
+
+impl fmt::Debug for PullRequestRuleObservation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PullRequestRuleObservation")
+            .field("allowed_merge_methods", &self.allowed_merge_methods)
+            .field(
+                "dismiss_stale_reviews_on_push",
+                &self.dismiss_stale_reviews_on_push,
+            )
+            .field("dismissal_restriction", &self.dismissal_restriction)
+            .field("require_code_owner_review", &self.require_code_owner_review)
+            .field(
+                "require_extra_approval_for_unattributed_changes",
+                &self.require_extra_approval_for_unattributed_changes,
+            )
+            .field(
+                "require_last_push_approval",
+                &self.require_last_push_approval,
+            )
+            .field(
+                "required_approving_review_count",
+                &self.required_approving_review_count,
+            )
+            .field(
+                "required_review_thread_resolution",
+                &self.required_review_thread_resolution,
+            )
+            .field("required_reviewers", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl<T> fmt::Debug for ObservedField<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let state = match self {
+            Self::Missing => "Missing",
+            Self::Null => "Null",
+            Self::Known(_) => "Known",
+            Self::Unknown => "Unknown",
+        };
+        f.write_str(state)
+    }
+}
+
+impl fmt::Debug for IntegrationIdObservation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing => f.write_str("Missing"),
+            Self::Null => f.write_str("Null"),
+            Self::Specific(_) => f.write_str("Specific([REDACTED])"),
+            Self::Unknown => f.write_str("Unknown"),
+        }
+    }
+}
+
+impl fmt::Debug for BranchRuleObservation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BranchRuleObservation")
+            .field("rule_type", &"[REDACTED]")
+            .field("parameters", &self.parameters)
+            .finish()
+    }
+}
+
+impl fmt::Debug for DismissalRestrictionObservation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DismissalRestrictionObservation")
+            .field("enabled", &self.enabled)
+            .field("allowed_actor_count", &self.allowed_actor_count)
+            .finish()
+    }
+}
+
+impl fmt::Debug for RequiredReviewerObservation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RequiredReviewerObservation")
+            .field("reviewer_id", &"[REDACTED]")
+            .field("file_patterns", &"[REDACTED]")
+            .field("minimum_approvals", &self.minimum_approvals)
+            .finish()
+    }
+}
+
 /// One-shot input for branch creation. Production construction stays disabled until
 /// durable unused-intent and live-fence proofs exist; fields are private by design.
 pub struct BranchWritePermit {
@@ -144,6 +434,19 @@ pub struct CloseIssuePermit {
     pinned_base_sha: String,
     trusted_head_sha: String,
     merge_commit_sha: String,
+}
+
+/// One-shot transport input for merging a fully verified task PR.
+/// Production construction stays disabled until durable intent, current policy,
+/// and live fencing can be proven by a trusted control plane.
+pub struct MergePullRequestPermit {
+    task_id: uuid::Uuid,
+    operation_id: uuid::Uuid,
+    issue_number: u64,
+    pull_number: u64,
+    fencing_token: u64,
+    pinned_base_sha: String,
+    trusted_head_sha: String,
 }
 
 #[cfg(test)]
@@ -215,6 +518,21 @@ impl CloseIssuePermit {
             pinned_base_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
             trusted_head_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
             merge_commit_sha: "dddddddddddddddddddddddddddddddddddddddd".to_owned(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl MergePullRequestPermit {
+    fn synthetic() -> Self {
+        Self {
+            task_id: uuid::Uuid::from_u128(1),
+            operation_id: uuid::Uuid::from_u128(2),
+            issue_number: 5,
+            pull_number: 7,
+            fencing_token: 8,
+            pinned_base_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+            trusted_head_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
         }
     }
 }
@@ -690,6 +1008,130 @@ impl GitHubAdapter {
         }
     }
 
+    /// Request one synchronous conditional merge after fresh CI, review, identity,
+    /// and SHA checks. This transport stays unreachable from production until a
+    /// durable one-shot merge intent and non-bypass policy are independently proven.
+    /// GitHub compares the supplied head SHA atomically; it does not pin the base SHA.
+    /// The ancestry check after merge detects observed divergence but cannot prove
+    /// which base was current at the server's merge instant.
+    /// Every uncertain result after the PUT is ambiguous and must not be replayed.
+    /// Dropping this future after the PUT can also leave an unknown remote outcome;
+    /// a production caller must retain a durable intent across that cancellation.
+    pub async fn merge_pull_request(
+        &self,
+        permit: MergePullRequestPermit,
+    ) -> Result<String, GitHubError> {
+        if permit.task_id.is_nil()
+            || permit.operation_id.is_nil()
+            || permit.issue_number == 0
+            || permit.pull_number == 0
+            || permit.fencing_token == 0
+            || !valid_sha(&permit.pinned_base_sha)
+            || !valid_sha(&permit.trusted_head_sha)
+        {
+            return Err(GitHubError::InvalidTaskReference);
+        }
+        let branch = format!("orchestrator/{}", permit.task_id);
+        if !valid_branch(&branch) || branch.len() > MAX_BRANCH_REF_BYTES {
+            return Err(GitHubError::InvalidTaskReference);
+        }
+
+        let before = self
+            .observe_task_inner(VerificationRequest {
+                issue_number: permit.issue_number,
+                pull_number: permit.pull_number,
+                expected_base_sha: &permit.pinned_base_sha,
+                expected_head_sha: &permit.trusted_head_sha,
+                expected_head_ref: Some(&branch),
+                expected_operation_id: Some(permit.operation_id),
+                expected_issue: IssueExpectation::Open,
+                expected_pull: PullExpectation::Open,
+                require_successful_checks: true,
+            })
+            .await?;
+        if before.ci_status != CiStatus::Passed {
+            return Err(GitHubError::ChecksNotSuccessful);
+        }
+        if !before.approvals_satisfied {
+            return Err(GitHubError::ReviewsInsufficient);
+        }
+
+        let root = format!("{}/repos/{}", self.api_root, self.policy.repository);
+        let repository: RepositoryDefaultBranch = self
+            .get_json(&root)
+            .await
+            .map_err(|_| GitHubError::DefaultBranchMismatch)?;
+        if repository.default_branch != self.policy.base_branch {
+            return Err(GitHubError::DefaultBranchMismatch);
+        }
+        let response = self
+            .branch_write_client
+            .put(format!("{root}/pulls/{}/merge", permit.pull_number))
+            .json(&MergePullRequestRequest {
+                sha: permit.trusted_head_sha.clone(),
+            })
+            .send()
+            .await
+            .map_err(|_| GitHubError::AmbiguousMerge)?;
+        if response.status() != StatusCode::OK {
+            return Err(GitHubError::AmbiguousMerge);
+        }
+        let merged: MergePullRequestResponse = read_bounded_json(response)
+            .await
+            .map_err(|_| GitHubError::AmbiguousMerge)?;
+        if !merged.merged || !valid_sha(&merged.sha) {
+            return Err(GitHubError::AmbiguousMerge);
+        }
+        let pinned_base_ancestry: CompareResponse = self
+            .get_json(&format!(
+                "{root}/compare/{}...{}",
+                permit.pinned_base_sha, merged.sha
+            ))
+            .await
+            .map_err(|_| GitHubError::AmbiguousMerge)?;
+        if !matches!(pinned_base_ancestry.status.as_str(), "ahead" | "identical") {
+            return Err(GitHubError::AmbiguousMerge);
+        }
+
+        // A PR's closing keyword may already have closed its Issue. An open Issue
+        // after merge does not mean close is finished; callers must await that
+        // separate post-merge condition before marking the task complete.
+        let issue: IssueResponse = self
+            .get_json(&format!("{root}/issues/{}", permit.issue_number))
+            .await
+            .map_err(|_| GitHubError::AmbiguousMerge)?;
+        if issue.number != permit.issue_number {
+            return Err(GitHubError::AmbiguousMerge);
+        }
+        let expected_issue = match issue.state.as_str() {
+            "open" => IssueExpectation::Open,
+            "closed" => IssueExpectation::Closed,
+            _ => return Err(GitHubError::AmbiguousMerge),
+        };
+        let after = self
+            .observe_task_inner(VerificationRequest {
+                issue_number: permit.issue_number,
+                pull_number: permit.pull_number,
+                expected_base_sha: &permit.pinned_base_sha,
+                expected_head_sha: &permit.trusted_head_sha,
+                expected_head_ref: Some(&branch),
+                expected_operation_id: Some(permit.operation_id),
+                expected_issue,
+                expected_pull: PullExpectation::Merged,
+                require_successful_checks: true,
+            })
+            .await
+            .map_err(|_| GitHubError::AmbiguousMerge)?;
+        if after.merge_commit_sha.as_deref() != Some(merged.sha.as_str())
+            || after.head_sha != before.head_sha
+            || after.ci_status != CiStatus::Passed
+            || !after.approvals_satisfied
+        {
+            return Err(GitHubError::AmbiguousMerge);
+        }
+        Ok(merged.sha)
+    }
+
     async fn observe_issue_close_target(
         &self,
         permit: &CloseIssuePermit,
@@ -803,6 +1245,156 @@ impl GitHubAdapter {
             require_successful_checks: false,
         })
         .await
+    }
+
+    /// Reads the configured repository's effective rules for `develop`, resolves
+    /// every referenced ruleset with parent inclusion, and records classic branch
+    /// protection separately. It re-reads the effective rules list and rejects
+    /// changes observed during the call. GitHub does not provide an atomic snapshot,
+    /// so these observations can still race with later policy changes. The result
+    /// is descriptive evidence only and cannot authorize or prove a merge is permitted.
+    pub async fn observe_develop_branch_rules(
+        &self,
+    ) -> Result<DevelopBranchRulesObservation, GitHubError> {
+        let root = format!("{}/repos/{}", self.api_root, self.policy.repository);
+        let effective: Vec<EffectiveBranchRuleResponse> = self
+            .get_json(&format!("{root}/rules/branches/develop?per_page=100"))
+            .await?;
+        let projected = project_effective_rules(effective)?;
+        let effective_rules = projected.observations.clone();
+
+        let mut rulesets = Vec::with_capacity(projected.sources.len());
+        for (id, expected_source) in &projected.sources {
+            let detail: BranchRulesetResponse = self
+                .get_json(&format!("{root}/rulesets/{id}?includes_parents=true"))
+                .await?;
+            if detail.id != *id
+                || detail.source_type != expected_source.0
+                || detail.source != expected_source.1
+                || detail.target != "branch"
+                || detail.enforcement != "active"
+                || detail.rules.len() >= 100
+            {
+                return Err(GitHubError::IncompleteEvidence);
+            }
+            let effective_for_ruleset = projected
+                .signatures
+                .get(id)
+                .ok_or(GitHubError::IncompleteEvidence)?;
+            if detail.rules.iter().any(|rule| {
+                !valid_github_metadata_value(&rule.rule_type)
+            }) || !effective_rules_match_detail(effective_for_ruleset, &detail.rules)
+            {
+                return Err(GitHubError::IncompleteEvidence);
+            }
+            let rule_types = detail
+                .rules
+                .iter()
+                .map(|rule| rule.rule_type.clone())
+                .collect();
+            let rules = detail
+                .rules
+                .iter()
+                .map(|rule| BranchRuleObservation {
+                    rule_type: rule.rule_type.clone(),
+                    parameters: project_rule_parameters(&rule.rule_type, &rule.parameters),
+                })
+                .collect();
+            let bypass_actors = match detail.bypass_actors {
+                None | Some(None) => BypassActorsObservation::Unknown,
+                Some(Some(actors)) if actors.len() >= 100 => {
+                    return Err(GitHubError::IncompleteEvidence);
+                }
+                Some(Some(actors)) if actors.iter().any(|actor| !valid_bypass_actor(actor)) => {
+                    return Err(GitHubError::InvalidResponse);
+                }
+                Some(Some(actors)) if actors.is_empty() => BypassActorsObservation::KnownEmpty,
+                Some(Some(actors)) => BypassActorsObservation::KnownNonEmpty {
+                    count: actors.len(),
+                },
+            };
+            rulesets.push(BranchRulesetObservation {
+                id: detail.id,
+                source_type: detail.source_type,
+                source: detail.source,
+                target: detail.target,
+                enforcement: detail.enforcement,
+                rule_types,
+                rules,
+                bypass_actors,
+            });
+        }
+
+        let effective_after: Vec<EffectiveBranchRuleResponse> = self
+            .get_json(&format!("{root}/rules/branches/develop?per_page=100"))
+            .await?;
+        let effective_after = project_effective_rules(effective_after)?;
+        if effective_after.observations != effective_rules
+            || effective_after.sources != projected.sources
+            || !same_effective_signatures(&effective_after.signatures, &projected.signatures)
+        {
+            return Err(GitHubError::IncompleteEvidence);
+        }
+
+        let classic_protection = self.observe_classic_branch_protection(&root).await;
+        Ok(DevelopBranchRulesObservation {
+            branch: self.policy.base_branch.clone(),
+            effective_rules,
+            rulesets,
+            classic_protection,
+        })
+    }
+
+    async fn observe_classic_branch_protection(
+        &self,
+        root: &str,
+    ) -> ClassicBranchProtectionObservation {
+        let response = match self
+            .client
+            .get(format!("{root}/branches/develop/protection"))
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(_) => return ClassicBranchProtectionObservation::Unknown,
+        };
+        if response.status() == StatusCode::NOT_FOUND {
+            return ClassicBranchProtectionObservation::NotFound;
+        }
+        if response.status() != StatusCode::OK {
+            return ClassicBranchProtectionObservation::Unknown;
+        }
+        let value: serde_json::Value = match self.decode_response(response).await {
+            Ok(value) => value,
+            Err(_) => return ClassicBranchProtectionObservation::Unknown,
+        };
+        let Some(fields) = value.as_object() else {
+            return ClassicBranchProtectionObservation::Unknown;
+        };
+        if fields.len() >= 100 {
+            return ClassicBranchProtectionObservation::Unknown;
+        }
+        let observed_fields: Vec<&'static str> = [
+            "required_status_checks",
+            "enforce_admins",
+            "required_pull_request_reviews",
+            "restrictions",
+            "required_linear_history",
+            "allow_force_pushes",
+            "allow_deletions",
+            "required_conversation_resolution",
+            "lock_branch",
+            "allow_fork_syncing",
+        ]
+        .into_iter()
+        .filter(|name| fields.contains_key(*name))
+        .collect();
+        if observed_fields.is_empty() {
+            return ClassicBranchProtectionObservation::Unknown;
+        }
+        ClassicBranchProtectionObservation::Present {
+            fields: observed_fields,
+        }
     }
 
     /// Finds a single open PR bearing the marker derived from an operation UUID.
@@ -1418,6 +2010,7 @@ impl GitHubAdapter {
                 .user
                 .login
                 .eq_ignore_ascii_case(&self.policy.pull_author)
+            || (expected_operation_id.is_some() && latest_pull.body != pull.body)
         {
             return Err(GitHubError::StaleRevision);
         }
@@ -2300,6 +2893,8 @@ pub enum GitHubError {
     AmbiguousIssueLink,
     /// The issue-close PATCH may have taken effect; automatic replay is forbidden.
     AmbiguousIssueClose,
+    /// The merge PUT may have taken effect; automatic replay is forbidden.
+    AmbiguousMerge,
     /// Closing keywords are only linked automatically for the repository default branch.
     DefaultBranchMismatch,
     InvalidResponse,
@@ -2327,6 +2922,19 @@ struct IssueResponse {
 #[derive(serde::Serialize)]
 struct CloseIssueRequest {
     state: &'static str,
+}
+
+#[derive(serde::Serialize)]
+struct MergePullRequestRequest {
+    sha: String,
+}
+
+#[derive(Deserialize)]
+struct MergePullRequestResponse {
+    sha: String,
+    merged: bool,
+    #[serde(rename = "message")]
+    _message: String,
 }
 
 #[derive(serde::Serialize)]
@@ -2412,6 +3020,408 @@ struct CommitResponse {
 struct RepositoryDefaultBranch {
     default_branch: String,
 }
+#[derive(Deserialize)]
+struct EffectiveBranchRuleResponse {
+    #[serde(rename = "type")]
+    rule_type: String,
+    ruleset_source_type: String,
+    ruleset_source: String,
+    ruleset_id: u64,
+    #[serde(default, deserialize_with = "deserialize_json_field")]
+    parameters: JsonField<serde_json::Value>,
+}
+#[derive(Deserialize)]
+struct BranchRulesetResponse {
+    id: u64,
+    source_type: String,
+    source: String,
+    target: String,
+    enforcement: String,
+    rules: Vec<BranchRulesetRuleResponse>,
+    #[serde(default, deserialize_with = "deserialize_bypass_actors")]
+    bypass_actors: NullableBypassActors,
+}
+#[derive(Deserialize)]
+struct BranchRulesetRuleResponse {
+    #[serde(rename = "type")]
+    rule_type: String,
+    #[serde(default, deserialize_with = "deserialize_json_field")]
+    parameters: JsonField<serde_json::Value>,
+}
+
+#[derive(Clone, PartialEq, Eq, Default)]
+enum JsonField<T> {
+    #[default]
+    Missing,
+    Null,
+    Value(T),
+}
+
+fn deserialize_json_field<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<JsonField<T>, D::Error> {
+    Option::<T>::deserialize(deserializer).map(|value| match value {
+        Some(value) => JsonField::Value(value),
+        None => JsonField::Null,
+    })
+}
+
+struct EffectiveRuleSignature {
+    rule_type: String,
+    parameters: JsonField<serde_json::Value>,
+}
+
+struct ProjectedEffectiveRules {
+    observations: Vec<EffectiveBranchRuleObservation>,
+    sources: BTreeMap<u64, (String, String)>,
+    signatures: BTreeMap<u64, Vec<EffectiveRuleSignature>>,
+}
+
+fn project_effective_rules(
+    responses: Vec<EffectiveBranchRuleResponse>,
+) -> Result<ProjectedEffectiveRules, GitHubError> {
+    if responses.len() >= 100 {
+        return Err(GitHubError::IncompleteEvidence);
+    }
+    let mut sources = BTreeMap::<u64, (String, String)>::new();
+    let mut signatures = BTreeMap::<u64, Vec<EffectiveRuleSignature>>::new();
+    let mut observations = Vec::with_capacity(responses.len());
+    for rule in responses {
+        if rule.ruleset_id == 0
+            || !valid_github_metadata_value(&rule.rule_type)
+            || !valid_github_metadata_value(&rule.ruleset_source_type)
+            || !valid_github_metadata_value(&rule.ruleset_source)
+        {
+            return Err(GitHubError::InvalidResponse);
+        }
+        let source = (
+            rule.ruleset_source_type.clone(),
+            rule.ruleset_source.clone(),
+        );
+        if sources
+            .insert(rule.ruleset_id, source.clone())
+            .is_some_and(|previous| previous != source)
+        {
+            return Err(GitHubError::InvalidResponse);
+        }
+        signatures
+            .entry(rule.ruleset_id)
+            .or_default()
+            .push(EffectiveRuleSignature {
+                rule_type: rule.rule_type.clone(),
+                parameters: rule.parameters.clone(),
+            });
+        observations.push(EffectiveBranchRuleObservation {
+            parameters: project_rule_parameters(&rule.rule_type, &rule.parameters),
+            rule_type: rule.rule_type,
+            ruleset_id: rule.ruleset_id,
+            ruleset_source_type: source.0,
+            ruleset_source: source.1,
+        });
+    }
+    observations.sort_by(|left, right| {
+        (
+            left.ruleset_id,
+            &left.rule_type,
+            &left.ruleset_source_type,
+            &left.ruleset_source,
+        )
+            .cmp(&(
+                right.ruleset_id,
+                &right.rule_type,
+                &right.ruleset_source_type,
+                &right.ruleset_source,
+            ))
+    });
+    Ok(ProjectedEffectiveRules {
+        observations,
+        sources,
+        signatures,
+    })
+}
+
+fn valid_github_metadata_value(value: &str) -> bool {
+    !value.trim().is_empty()
+        && value.len() <= MAX_GITHUB_METADATA_VALUE_BYTES
+        && !value.chars().any(char::is_control)
+}
+
+fn project_rule_parameters(
+    rule_type: &str,
+    parameters: &JsonField<serde_json::Value>,
+) -> RuleParametersObservation {
+    match rule_type {
+        "required_status_checks" => project_required_status_checks(parameters)
+            .map(RuleParametersObservation::RequiredStatusChecks)
+            .unwrap_or(RuleParametersObservation::Unknown),
+        "pull_request" => project_pull_request_rule(parameters)
+            .map(RuleParametersObservation::PullRequest)
+            .unwrap_or(RuleParametersObservation::Unknown),
+        _ => RuleParametersObservation::NotProjected,
+    }
+}
+
+fn project_required_status_checks(
+    parameters: &JsonField<serde_json::Value>,
+) -> Option<RequiredStatusChecksObservation> {
+    let object = parameters_object(parameters)?;
+    let strict_required_status_checks_policy = object
+        .get("strict_required_status_checks_policy")?
+        .as_bool()?;
+    let checks = object.get("required_status_checks")?.as_array()?;
+    if checks.len() >= 100 {
+        return None;
+    }
+    let checks = checks
+        .iter()
+        .map(|check| {
+            let check = check.as_object()?;
+            let context = check.get("context")?.as_str()?;
+            if !valid_github_metadata_value(context) {
+                return None;
+            }
+            let integration_id = match check.get("integration_id") {
+                None => IntegrationIdObservation::Missing,
+                Some(serde_json::Value::Null) => IntegrationIdObservation::Null,
+                Some(serde_json::Value::Number(value)) => value
+                    .as_u64()
+                    .filter(|id| *id > 0)
+                    .map(IntegrationIdObservation::Specific)
+                    .unwrap_or(IntegrationIdObservation::Unknown),
+                Some(_) => IntegrationIdObservation::Unknown,
+            };
+            Some(RequiredStatusCheckObservation {
+                context: context.to_owned(),
+                integration_id,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(RequiredStatusChecksObservation {
+        strict_required_status_checks_policy,
+        do_not_enforce_on_create: observed_field(object, "do_not_enforce_on_create", |value| {
+            value.as_bool()
+        }),
+        checks,
+    })
+}
+
+fn project_pull_request_rule(
+    parameters: &JsonField<serde_json::Value>,
+) -> Option<PullRequestRuleObservation> {
+    let object = parameters_object(parameters)?;
+    let dismiss_stale_reviews_on_push = object
+        .get("dismiss_stale_reviews_on_push")?
+        .as_bool()?;
+    let require_code_owner_review = object.get("require_code_owner_review")?.as_bool()?;
+    let require_last_push_approval = object.get("require_last_push_approval")?.as_bool()?;
+    let required_approving_review_count = object
+        .get("required_approving_review_count")?
+        .as_u64()?;
+    let required_review_thread_resolution = object
+        .get("required_review_thread_resolution")?
+        .as_bool()?;
+
+    Some(PullRequestRuleObservation {
+        allowed_merge_methods: observed_field(object, "allowed_merge_methods", |value| {
+            let methods = value.as_array()?;
+            if methods.is_empty() || methods.len() >= 100 {
+                return None;
+            }
+            methods
+                .iter()
+                .map(|method| match method.as_str()? {
+                    "merge" => Some(MergeMethodObservation::Merge),
+                    "squash" => Some(MergeMethodObservation::Squash),
+                    "rebase" => Some(MergeMethodObservation::Rebase),
+                    _ => None,
+                })
+                .collect()
+        }),
+        dismiss_stale_reviews_on_push,
+        dismissal_restriction: observed_field(object, "dismissal_restriction", |value| {
+            let restriction = value.as_object()?;
+            let enabled = restriction.get("enabled")?.as_bool()?;
+            let allowed_actor_count = observed_field(
+                restriction,
+                "allowed_actors",
+                |actors| {
+                    let actors = actors.as_array()?;
+                    if actors.len() >= 100
+                        || actors.iter().any(|actor| {
+                            actor.as_object().is_none_or(|actor| {
+                                actor.get("id").and_then(serde_json::Value::as_u64).is_none()
+                                    || actor
+                                        .get("type")
+                                        .and_then(serde_json::Value::as_str)
+                                        .is_none_or(|kind| !valid_github_metadata_value(kind))
+                            })
+                        })
+                    {
+                        return None;
+                    }
+                    Some(actors.len())
+                },
+            );
+            Some(DismissalRestrictionObservation {
+                enabled,
+                allowed_actor_count,
+            })
+        }),
+        require_code_owner_review,
+        require_extra_approval_for_unattributed_changes: observed_field(
+            object,
+            "require_extra_approval_for_unattributed_changes",
+            |value| value.as_bool(),
+        ),
+        require_last_push_approval,
+        required_approving_review_count,
+        required_review_thread_resolution,
+        required_reviewers: observed_field(object, "required_reviewers", |value| {
+            let reviewers = value.as_array()?;
+            if reviewers.len() >= 100 {
+                return None;
+            }
+            reviewers
+                .iter()
+                .map(|reviewer| {
+                    let reviewer = reviewer.as_object()?;
+                    let reviewer_type = reviewer
+                        .get("reviewer")?
+                        .as_object()?
+                        .get("type")?
+                        .as_str()?;
+                    if reviewer_type != "Team" {
+                        return None;
+                    }
+                    let reviewer_id = reviewer
+                        .get("reviewer")?
+                        .as_object()?
+                        .get("id")?
+                        .as_u64()?;
+                    if reviewer_id == 0 {
+                        return None;
+                    }
+                    let file_patterns = reviewer.get("file_patterns")?.as_array()?;
+                    if file_patterns.len() >= 100 {
+                        return None;
+                    }
+                    let file_patterns = file_patterns
+                        .iter()
+                        .map(|pattern| {
+                            let pattern = pattern.as_str()?;
+                            valid_github_metadata_value(pattern).then(|| pattern.to_owned())
+                        })
+                        .collect::<Option<Vec<_>>>()?;
+                    let minimum_approvals = reviewer
+                        .get("minimum_approvals")?
+                        .as_u64()?;
+                    Some(RequiredReviewerObservation {
+                        reviewer_id,
+                        file_patterns,
+                        minimum_approvals,
+                    })
+                })
+                .collect()
+        }),
+    })
+}
+
+fn parameters_object(
+    parameters: &JsonField<serde_json::Value>,
+) -> Option<&serde_json::Map<String, serde_json::Value>> {
+    match parameters {
+        JsonField::Value(value) => value.as_object(),
+        JsonField::Missing | JsonField::Null => None,
+    }
+}
+
+fn observed_field<T>(
+    object: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    parse: impl FnOnce(&serde_json::Value) -> Option<T>,
+) -> ObservedField<T> {
+    match object.get(key) {
+        None => ObservedField::Missing,
+        Some(serde_json::Value::Null) => ObservedField::Null,
+        Some(value) => parse(value)
+            .map(ObservedField::Known)
+            .unwrap_or(ObservedField::Unknown),
+    }
+}
+
+fn valid_bypass_actor(actor: &BypassActorObject) -> bool {
+    actor
+        .get("actor_type")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(valid_github_metadata_value)
+        && actor
+            .get("actor_id")
+            .is_none_or(|actor_id| actor_id.is_null() || actor_id.as_u64().is_some())
+        && actor.get("bypass_mode").is_none_or(|bypass_mode| {
+            bypass_mode
+                .as_str()
+                .is_some_and(valid_github_metadata_value)
+        })
+}
+
+fn signatures_match(left: &[EffectiveRuleSignature], right: &[EffectiveRuleSignature]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut matched = vec![false; right.len()];
+    for expected in left {
+        let Some(index) = right.iter().enumerate().position(|(index, candidate)| {
+            !matched[index]
+                && candidate.rule_type == expected.rule_type
+                && candidate.parameters == expected.parameters
+        }) else {
+            return false;
+        };
+        matched[index] = true;
+    }
+    true
+}
+
+fn effective_rules_match_detail(
+    effective: &[EffectiveRuleSignature],
+    detail: &[BranchRulesetRuleResponse],
+) -> bool {
+    let mut matched = vec![false; detail.len()];
+    for expected in effective {
+        let Some(index) = detail.iter().enumerate().position(|(index, candidate)| {
+            !matched[index]
+                && candidate.rule_type == expected.rule_type
+                && candidate.parameters == expected.parameters
+        }) else {
+            return false;
+        };
+        matched[index] = true;
+    }
+    true
+}
+
+fn same_effective_signatures(
+    left: &BTreeMap<u64, Vec<EffectiveRuleSignature>>,
+    right: &BTreeMap<u64, Vec<EffectiveRuleSignature>>,
+) -> bool {
+    left.len() == right.len()
+        && left.iter().all(|(id, signatures)| {
+            right
+                .get(id)
+                .is_some_and(|other| signatures_match(signatures, other))
+        })
+}
+
+type BypassActorObject = BTreeMap<String, serde_json::Value>;
+type BypassActorList = Vec<BypassActorObject>;
+type NullableBypassActors = Option<Option<BypassActorList>>;
+
+fn deserialize_bypass_actors<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<NullableBypassActors, D::Error> {
+    Option::<BypassActorList>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Deserialize)]
 struct CompareResponse {
     status: String,
@@ -2988,6 +3998,33 @@ mod tests {
         check_log_request: bool,
         expected_requests: Option<Vec<&'static str>>,
     ) -> (String, thread::JoinHandle<()>) {
+        mock_sequence_checked_with_exhaustion(
+            responses,
+            check_log_request,
+            expected_requests,
+            false,
+        )
+    }
+
+    fn mock_sequence_checked_exact(
+        responses: Vec<(&'static str, &'static str, &'static str)>,
+        check_log_request: bool,
+        expected_requests: Vec<&'static str>,
+    ) -> (String, thread::JoinHandle<()>) {
+        mock_sequence_checked_with_exhaustion(
+            responses,
+            check_log_request,
+            Some(expected_requests),
+            true,
+        )
+    }
+
+    fn mock_sequence_checked_with_exhaustion(
+        responses: Vec<(&'static str, &'static str, &'static str)>,
+        check_log_request: bool,
+        expected_requests: Option<Vec<&'static str>>,
+        require_all_responses: bool,
+    ) -> (String, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
@@ -3000,6 +4037,9 @@ mod tests {
                         Ok(connection) => break connection,
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             if std::time::Instant::now() >= deadline {
+                                if require_all_responses {
+                                    panic!("expected HTTP request {} was not received", index + 1);
+                                }
                                 return;
                             }
                             thread::sleep(Duration::from_millis(5));
@@ -3051,6 +4091,21 @@ mod tests {
                         let body: serde_json::Value =
                             serde_json::from_slice(&request[body_start..]).unwrap();
                         assert_eq!(body["state"], "closed");
+                    }
+                    if request_line == "PUT /repos/org/repo/pulls/7/merge HTTP/1.1" {
+                        let body_start = request
+                            .windows(4)
+                            .position(|window| window == b"\r\n\r\n")
+                            .expect("request headers should be complete")
+                            + 4;
+                        let body: serde_json::Value =
+                            serde_json::from_slice(&request[body_start..]).unwrap();
+                        assert_eq!(
+                            body,
+                            serde_json::json!({
+                                "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                            })
+                        );
                     }
                     if request_line.starts_with("POST /graphql ") {
                         assert!(request_text.contains("\"query\":\"query("));
@@ -3715,6 +4770,52 @@ mod tests {
             .into_boxed_str(),
         )
     }
+    fn open_merge_pull(task_id: uuid::Uuid, operation_id: uuid::Uuid) -> &'static str {
+        let body =
+            serde_json::to_string(&format!("<!-- mipsorcu-operation:{operation_id} -->")).unwrap();
+        Box::leak(
+            format!(
+                r#"{{"number":7,"state":"open","merged":false,"merge_commit_sha":null,"body":{body},"user":{{"login":"bot","id":10}},"base":{{"ref":"develop","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":{{"full_name":"org/repo"}}}},"head":{{"ref":"orchestrator/{task_id}","sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","repo":{{"full_name":"org/repo"}}}}}}"#
+            )
+            .into_boxed_str(),
+        )
+    }
+    fn merge_open_observation(pull: &'static str) -> Vec<&'static str> {
+        vec![
+            base(),
+            issue(),
+            pull,
+            linked_issue(),
+            checks(),
+            empty_statuses(),
+            reviews(),
+            pull,
+            issue(),
+            base(),
+            checks(),
+            empty_statuses(),
+            reviews(),
+            linked_issue(),
+        ]
+    }
+    fn merge_open_observation_requests() -> Vec<&'static str> {
+        vec![
+            "GET /repos/org/repo/commits/develop HTTP/1.1",
+            "GET /repos/org/repo/issues/5 HTTP/1.1",
+            "GET /repos/org/repo/pulls/7 HTTP/1.1",
+            "POST /graphql HTTP/1.1",
+            "GET /repos/org/repo/commits/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/check-runs?per_page=100 HTTP/1.1",
+            "GET /repos/org/repo/commits/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/status?per_page=100 HTTP/1.1",
+            "GET /repos/org/repo/pulls/7/reviews?per_page=100 HTTP/1.1",
+            "GET /repos/org/repo/pulls/7 HTTP/1.1",
+            "GET /repos/org/repo/issues/5 HTTP/1.1",
+            "GET /repos/org/repo/commits/develop HTTP/1.1",
+            "GET /repos/org/repo/commits/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/check-runs?per_page=100 HTTP/1.1",
+            "GET /repos/org/repo/commits/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/status?per_page=100 HTTP/1.1",
+            "GET /repos/org/repo/pulls/7/reviews?per_page=100 HTTP/1.1",
+            "POST /graphql HTTP/1.1",
+        ]
+    }
     fn close_observation(
         issue_response: &'static str,
         pull_response: &'static str,
@@ -3792,6 +4893,9 @@ mod tests {
     }
     fn reviews() -> &'static str {
         r#"[{"id":1,"state":"APPROVED","commit_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","submitted_at":"2026-11-16T00:00:00Z","user":{"login":"reviewer","id":20}}]"#
+    }
+    fn no_reviews() -> &'static str {
+        "[]"
     }
     fn hundred_reviews() -> &'static str {
         Box::leak(format!("[{}]", (0..100).map(|index| format!(
@@ -4021,6 +5125,435 @@ mod tests {
     }
     fn adapter(root: &str) -> GitHubAdapter {
         GitHubAdapter::build(policy(), "test-token", root).unwrap()
+    }
+
+    #[tokio::test]
+    async fn observes_develop_rulesets_and_keeps_bypass_and_classic_protection_unknowns() {
+        let responses = vec![
+            (
+                "200 OK",
+                r#"[{"type":"pull_request","ruleset_source_type":"Organization","ruleset_source":"org","ruleset_id":42},{"type":"required_status_checks","ruleset_source_type":"Organization","ruleset_source":"org","ruleset_id":42}]"#,
+                "",
+            ),
+            (
+                "200 OK",
+                r#"{"id":42,"source_type":"Organization","source":"org","target":"branch","enforcement":"active","rules":[{"type":"pull_request"},{"type":"required_status_checks"},{"type":"additional_rule"}],"bypass_actors":[]}"#,
+                "",
+            ),
+            (
+                "200 OK",
+                r#"[{"type":"pull_request","ruleset_source_type":"Organization","ruleset_source":"org","ruleset_id":42},{"type":"required_status_checks","ruleset_source_type":"Organization","ruleset_source":"org","ruleset_id":42}]"#,
+                "",
+            ),
+            ("404 Not Found", "{}", ""),
+        ];
+        let expected = vec![
+            "GET /repos/org/repo/rules/branches/develop?per_page=100 HTTP/1.1",
+            "GET /repos/org/repo/rulesets/42?includes_parents=true HTTP/1.1",
+            "GET /repos/org/repo/rules/branches/develop?per_page=100 HTTP/1.1",
+            "GET /repos/org/repo/branches/develop/protection HTTP/1.1",
+        ];
+        let (root, worker) = mock_sequence_checked_exact(responses, false, expected);
+        let observation = adapter(&root).observe_develop_branch_rules().await.unwrap();
+        worker.join().unwrap();
+
+        assert_eq!(observation.branch, "develop");
+        assert_eq!(observation.effective_rules.len(), 2);
+        assert_eq!(observation.rulesets.len(), 1);
+        assert_eq!(observation.rulesets[0].id, 42);
+        assert_eq!(observation.rulesets[0].target, "branch");
+        let debug = format!("{observation:?}");
+        assert!(!debug.contains("Organization"));
+        assert!(!debug.contains("required_status_checks"));
+        assert!(!debug.contains("org"));
+        assert_eq!(
+            observation.rulesets[0].bypass_actors,
+            BypassActorsObservation::KnownEmpty
+        );
+        assert_eq!(
+            observation.classic_protection,
+            ClassicBranchProtectionObservation::NotFound
+        );
+    }
+
+    #[tokio::test]
+    async fn projects_rule_parameters_without_exposing_raw_values_or_assuming_wildcards() {
+        let responses = vec![
+            (
+                "200 OK",
+                r#"[{"type":"pull_request","ruleset_source_type":"Repository","ruleset_source":"org/repo","ruleset_id":42,"parameters":{"allowed_merge_methods":["squash"],"dismiss_stale_reviews_on_push":true,"dismissal_restriction":{"enabled":true,"allowed_actors":[]},"require_code_owner_review":true,"require_last_push_approval":true,"required_approving_review_count":2,"required_review_thread_resolution":true,"required_reviewers":[{"file_patterns":["src/**"],"minimum_approvals":1,"reviewer":{"id":15,"type":"Team"}}]}},{"type":"required_status_checks","ruleset_source_type":"Repository","ruleset_source":"org/repo","ruleset_id":42,"parameters":{"strict_required_status_checks_policy":true,"do_not_enforce_on_create":false,"required_status_checks":[{"context":"ci / unit","integration_id":7},{"context":"any app?","integration_id":-1},{"context":"legacy"},{"context":"null id","integration_id":null},{"context":"bad id","integration_id":"unknown"}]}}]"#,
+                "",
+            ),
+            (
+                "200 OK",
+                r#"{"id":42,"source_type":"Repository","source":"org/repo","target":"branch","enforcement":"active","rules":[{"type":"pull_request","parameters":{"allowed_merge_methods":["squash"],"dismiss_stale_reviews_on_push":true,"dismissal_restriction":{"enabled":true,"allowed_actors":[]},"require_code_owner_review":true,"require_last_push_approval":true,"required_approving_review_count":2,"required_review_thread_resolution":true,"required_reviewers":[{"file_patterns":["src/**"],"minimum_approvals":1,"reviewer":{"id":15,"type":"Team"}}]}},{"type":"required_status_checks","parameters":{"strict_required_status_checks_policy":true,"do_not_enforce_on_create":false,"required_status_checks":[{"context":"ci / unit","integration_id":7},{"context":"any app?","integration_id":-1},{"context":"legacy"},{"context":"null id","integration_id":null},{"context":"bad id","integration_id":"unknown"}]}}]}"#,
+                "",
+            ),
+            (
+                "200 OK",
+                r#"[{"type":"pull_request","ruleset_source_type":"Repository","ruleset_source":"org/repo","ruleset_id":42,"parameters":{"allowed_merge_methods":["squash"],"dismiss_stale_reviews_on_push":true,"dismissal_restriction":{"enabled":true,"allowed_actors":[]},"require_code_owner_review":true,"require_last_push_approval":true,"required_approving_review_count":2,"required_review_thread_resolution":true,"required_reviewers":[{"file_patterns":["src/**"],"minimum_approvals":1,"reviewer":{"id":15,"type":"Team"}}]}},{"type":"required_status_checks","ruleset_source_type":"Repository","ruleset_source":"org/repo","ruleset_id":42,"parameters":{"strict_required_status_checks_policy":true,"do_not_enforce_on_create":false,"required_status_checks":[{"context":"ci / unit","integration_id":7},{"context":"any app?","integration_id":-1},{"context":"legacy"},{"context":"null id","integration_id":null},{"context":"bad id","integration_id":"unknown"}]}}]"#,
+                "",
+            ),
+            ("200 OK", "{}", ""),
+        ];
+        let expected = vec![
+            "GET /repos/org/repo/rules/branches/develop?per_page=100 HTTP/1.1",
+            "GET /repos/org/repo/rulesets/42?includes_parents=true HTTP/1.1",
+            "GET /repos/org/repo/rules/branches/develop?per_page=100 HTTP/1.1",
+            "GET /repos/org/repo/branches/develop/protection HTTP/1.1",
+        ];
+        let (root, worker) = mock_sequence_checked_exact(responses, false, expected);
+        let observation = adapter(&root).observe_develop_branch_rules().await.unwrap();
+        worker.join().unwrap();
+
+        let rules = &observation.rulesets[0].rules;
+        let status = rules
+            .iter()
+            .find_map(|rule| match &rule.parameters {
+                RuleParametersObservation::RequiredStatusChecks(value) => Some(value),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(status.checks[0].integration_id, IntegrationIdObservation::Specific(7));
+        assert_eq!(status.checks[1].integration_id, IntegrationIdObservation::Unknown);
+        assert_eq!(status.checks[2].integration_id, IntegrationIdObservation::Missing);
+        assert_eq!(status.checks[3].integration_id, IntegrationIdObservation::Null);
+        assert_eq!(status.checks[4].integration_id, IntegrationIdObservation::Unknown);
+        assert_eq!(status.do_not_enforce_on_create, ObservedField::Known(false));
+
+        let pull = rules
+            .iter()
+            .find_map(|rule| match &rule.parameters {
+                RuleParametersObservation::PullRequest(value) => Some(value),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(pull.required_approving_review_count, 2);
+        assert_eq!(
+            pull.require_extra_approval_for_unattributed_changes,
+            ObservedField::Missing
+        );
+        assert_eq!(
+            pull.allowed_merge_methods,
+            ObservedField::Known(vec![MergeMethodObservation::Squash])
+        );
+        assert_eq!(
+            pull.required_reviewers,
+            ObservedField::Known(vec![RequiredReviewerObservation {
+                reviewer_id: 15,
+                file_patterns: vec!["src/**".to_owned()],
+                minimum_approvals: 1,
+            }])
+        );
+
+        let debug = format!("{:?}", observation.rulesets[0].rules);
+        for private_value in ["ci / unit", "any app?", "src/**", "org/repo"] {
+            assert!(!debug.contains(private_value));
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_required_rule_parameters_are_unknown_not_empty_policy() {
+        let responses = vec![
+            (
+                "200 OK",
+                r#"[{"type":"required_status_checks","ruleset_source_type":"Repository","ruleset_source":"org/repo","ruleset_id":42,"parameters":{}}]"#,
+                "",
+            ),
+            (
+                "200 OK",
+                r#"{"id":42,"source_type":"Repository","source":"org/repo","target":"branch","enforcement":"active","rules":[{"type":"required_status_checks","parameters":{}}]}"#,
+                "",
+            ),
+            (
+                "200 OK",
+                r#"[{"type":"required_status_checks","ruleset_source_type":"Repository","ruleset_source":"org/repo","ruleset_id":42,"parameters":{}}]"#,
+                "",
+            ),
+            ("404 Not Found", "{}", ""),
+        ];
+        let (root, worker) = mock_sequence(responses, false);
+        let observation = adapter(&root).observe_develop_branch_rules().await.unwrap();
+        worker.join().unwrap();
+
+        assert_eq!(
+            observation.rulesets[0].rules[0].parameters,
+            RuleParametersObservation::Unknown
+        );
+    }
+
+    #[tokio::test]
+    async fn ruleset_null_or_missing_bypass_and_classic_failure_remain_unknown() {
+        for bypass_field in ["", ",\"bypass_actors\":null"] {
+            let detail = format!(
+                "{{\"id\":42,\"source_type\":\"Repository\",\"source\":\"org/repo\",\"target\":\"branch\",\"enforcement\":\"active\",\"rules\":[{{\"type\":\"pull_request\"}}]{} }}",
+                bypass_field
+            );
+            let detail: &'static str = Box::leak(detail.into_boxed_str());
+            let responses = vec![
+                (
+                    "200 OK",
+                    r#"[{"type":"pull_request","ruleset_source_type":"Repository","ruleset_source":"org/repo","ruleset_id":42}]"#,
+                    "",
+                ),
+                ("200 OK", detail, ""),
+                (
+                    "200 OK",
+                    r#"[{"type":"pull_request","ruleset_source_type":"Repository","ruleset_source":"org/repo","ruleset_id":42}]"#,
+                    "",
+                ),
+                ("403 Forbidden", "{}", ""),
+            ];
+            let (root, worker) = mock_sequence(responses, false);
+            let observation = adapter(&root).observe_develop_branch_rules().await.unwrap();
+            worker.join().unwrap();
+            assert_eq!(
+                observation.rulesets[0].bypass_actors,
+                BypassActorsObservation::Unknown
+            );
+            assert_eq!(
+                observation.classic_protection,
+                ClassicBranchProtectionObservation::Unknown
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn classic_protection_200_is_present_and_keeps_only_field_names() {
+        let responses = vec![
+            ("200 OK", "[]", ""),
+            ("200 OK", "[]", ""),
+            (
+                "200 OK",
+                r#"{"enforce_admins":{"enabled":true},"required_status_checks":{}}"#,
+                "",
+            ),
+        ];
+        let (root, worker) = mock_sequence(responses, false);
+        let observation = adapter(&root).observe_develop_branch_rules().await.unwrap();
+        worker.join().unwrap();
+
+        assert_eq!(
+            observation.classic_protection,
+            ClassicBranchProtectionObservation::Present {
+                fields: vec!["required_status_checks", "enforce_admins"]
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn classic_protection_empty_or_unrecognized_200_is_unknown() {
+        for body in ["{}", r#"{"unrecognized_field":true}"#] {
+            let (root, worker) = mock_sequence(
+                vec![
+                    ("200 OK", "[]", ""),
+                    ("200 OK", "[]", ""),
+                    ("200 OK", body, ""),
+                ],
+                false,
+            );
+            let observation = adapter(&root).observe_develop_branch_rules().await.unwrap();
+            worker.join().unwrap();
+            assert_eq!(
+                observation.classic_protection,
+                ClassicBranchProtectionObservation::Unknown
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn develop_rule_observation_rejects_effective_rules_changed_during_read() {
+        let responses = vec![
+            ("200 OK", "[]", ""),
+            (
+                "200 OK",
+                r#"[{"type":"pull_request","ruleset_source_type":"Repository","ruleset_source":"org/repo","ruleset_id":42}]"#,
+                "",
+            ),
+        ];
+        let (root, worker) = mock_sequence(responses, false);
+        assert_eq!(
+            adapter(&root)
+                .observe_develop_branch_rules()
+                .await
+                .unwrap_err(),
+            GitHubError::IncompleteEvidence
+        );
+        worker.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn develop_rule_observation_compares_parameters_before_after_and_with_detail() {
+        let initial = r#"[{"type":"required_status_checks","ruleset_source_type":"Repository","ruleset_source":"org/repo","ruleset_id":42,"parameters":{"required_approving_review_count":1}}]"#;
+        let detail = r#"{"id":42,"source_type":"Repository","source":"org/repo","target":"branch","enforcement":"active","rules":[{"type":"required_status_checks","parameters":{"required_approving_review_count":1}},{"type":"additional_rule"}]}"#;
+        let changed = r#"[{"type":"required_status_checks","ruleset_source_type":"Repository","ruleset_source":"org/repo","ruleset_id":42,"parameters":{"required_approving_review_count":2}}]"#;
+        let responses = vec![
+            ("200 OK", initial, ""),
+            ("200 OK", detail, ""),
+            ("200 OK", changed, ""),
+        ];
+        let (root, worker) = mock_sequence(responses, false);
+        assert_eq!(
+            adapter(&root)
+                .observe_develop_branch_rules()
+                .await
+                .unwrap_err(),
+            GitHubError::IncompleteEvidence
+        );
+        worker.join().unwrap();
+
+        for (effective_parameters, detail_parameters) in [
+            ("", ",\"parameters\":null"),
+            (",\"parameters\":null", ""),
+            (
+                ",\"parameters\":{\"required_approving_review_count\":1}",
+                ",\"parameters\":{\"required_approving_review_count\":2}",
+            ),
+        ] {
+            let effective = format!(
+                "[{{\"type\":\"required_status_checks\",\"ruleset_source_type\":\"Repository\",\"ruleset_source\":\"org/repo\",\"ruleset_id\":42{effective_parameters}}}]"
+            );
+            let detail = format!(
+                "{{\"id\":42,\"source_type\":\"Repository\",\"source\":\"org/repo\",\"target\":\"branch\",\"enforcement\":\"active\",\"rules\":[{{\"type\":\"required_status_checks\"{detail_parameters}}}]}}"
+            );
+            let effective: &'static str = Box::leak(effective.into_boxed_str());
+            let detail: &'static str = Box::leak(detail.into_boxed_str());
+            let (root, worker) = mock_sequence(
+                vec![("200 OK", effective, ""), ("200 OK", detail, "")],
+                false,
+            );
+            assert_eq!(
+                adapter(&root)
+                    .observe_develop_branch_rules()
+                    .await
+                    .unwrap_err(),
+                GitHubError::IncompleteEvidence
+            );
+            worker.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn develop_rule_observation_rejects_non_object_bypass_actors() {
+        for actor in [
+            "7",
+            "{}",
+            r#"{"actor_type":7}"#,
+            r#"{"actor_type":"Team","actor_id":"2"}"#,
+        ] {
+            let detail = Box::leak(
+                format!(
+                    r#"{{"id":42,"source_type":"Repository","source":"org/repo","target":"branch","enforcement":"active","rules":[{{"type":"pull_request"}}],"bypass_actors":[{actor}]}}"#
+                )
+                .into_boxed_str(),
+            );
+            let responses = vec![
+                (
+                    "200 OK",
+                    r#"[{"type":"pull_request","ruleset_source_type":"Repository","ruleset_source":"org/repo","ruleset_id":42}]"#,
+                    "",
+                ),
+                ("200 OK", detail, ""),
+            ];
+            let (root, worker) = mock_sequence(responses, false);
+            assert_eq!(
+                adapter(&root)
+                    .observe_develop_branch_rules()
+                    .await
+                    .unwrap_err(),
+                GitHubError::InvalidResponse
+            );
+            worker.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn develop_rule_observation_debug_never_contains_rule_parameters() {
+        let effective = r#"[{"type":"required_status_checks","ruleset_source_type":"Repository","ruleset_source":"org/repo","ruleset_id":42,"parameters":{"contexts":["private-marker"]}}]"#;
+        let detail = r#"{"id":42,"source_type":"Repository","source":"org/repo","target":"branch","enforcement":"active","rules":[{"type":"required_status_checks","parameters":{"contexts":["private-marker"]}}]}"#;
+        let responses = vec![
+            ("200 OK", effective, ""),
+            ("200 OK", detail, ""),
+            ("200 OK", effective, ""),
+            ("404 Not Found", "{}", ""),
+        ];
+        let (root, worker) = mock_sequence(responses, false);
+        let observation = adapter(&root).observe_develop_branch_rules().await.unwrap();
+        worker.join().unwrap();
+
+        let debug = format!("{observation:?}");
+        assert!(!debug.contains("private-marker"));
+        assert!(!debug.contains("contexts"));
+    }
+
+    #[tokio::test]
+    async fn develop_rule_observation_rejects_control_and_oversized_metadata() {
+        let oversized_source = "x".repeat(MAX_GITHUB_METADATA_VALUE_BYTES + 1);
+        for source in ["org\nrepo", oversized_source.as_str()] {
+            let response = Box::leak(
+                format!(
+                    "[{{\"type\":\"pull_request\",\"ruleset_source_type\":\"Repository\",\"ruleset_source\":{},\"ruleset_id\":42}}]",
+                    serde_json::to_string(source).unwrap()
+                )
+                .into_boxed_str(),
+            );
+            let (root, worker) = mock_sequence(vec![("200 OK", response, "")], false);
+            assert_eq!(
+                adapter(&root)
+                    .observe_develop_branch_rules()
+                    .await
+                    .unwrap_err(),
+                GitHubError::InvalidResponse
+            );
+            worker.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn develop_rule_observation_rejects_page_boundaries_and_invalid_ruleset_identity() {
+        let hundred_rules = Box::leak(
+            format!(
+                "[{}]",
+                (0..100)
+                    .map(|index| format!(
+                        r#"{{"type":"rule-{index}","ruleset_source_type":"Repository","ruleset_source":"org/repo","ruleset_id":42}}"#
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+            .into_boxed_str(),
+        );
+        for (body, headers, followup, expected_error) in [
+            (
+                r#"[]"#,
+                "Link: <https://api.github.com/next>; rel=\"next\"\r\n",
+                None,
+                GitHubError::IncompleteEvidence,
+            ),
+            (hundred_rules, "", None, GitHubError::IncompleteEvidence),
+            (
+                r#"[{"type":"pull_request","ruleset_source_type":"Repository","ruleset_source":"other/repo","ruleset_id":42}]"#,
+                "",
+                Some(
+                    r#"{"id":42,"source_type":"Repository","source":"org/repo","target":"branch","enforcement":"active","rules":[]}"#,
+                ),
+                GitHubError::IncompleteEvidence,
+            ),
+        ] {
+            let mut responses = vec![("200 OK", body, headers)];
+            if let Some(detail) = followup {
+                responses.push(("200 OK", detail, ""));
+            }
+            let (root, worker) = mock_sequence(responses, false);
+            assert_eq!(
+                adapter(&root)
+                    .observe_develop_branch_rules()
+                    .await
+                    .unwrap_err(),
+                expected_error
+            );
+            worker.join().unwrap();
+        }
     }
 
     fn operation_marker() -> (uuid::Uuid, String) {
@@ -5899,6 +7432,13 @@ mod tests {
     const CRASH_TEST_IDEMPOTENCY_KEY: uuid::Uuid =
         uuid::Uuid::from_u128(0x20261121000300000000000000000002);
     const CRASH_TEST_BASE_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const CRASH_TEST_HEAD_SHA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CrashWriteKind {
+        Branch,
+        PullRequest,
+    }
 
     #[derive(Clone)]
     struct CrashPolicy;
@@ -5953,6 +7493,7 @@ mod tests {
         api_root: String,
         marker: Option<std::path::PathBuf>,
         calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        write_kind: CrashWriteKind,
     }
 
     impl crate::engine::StageRunner for BranchCrashRunner {
@@ -6058,6 +7599,27 @@ mod tests {
                 .await
                 .map_err(|_| crate::engine::StageFailure::Internal)?;
 
+            if self.write_kind == CrashWriteKind::PullRequest {
+                // The synthetic test keeps the stage intent unresolved across this
+                // second external write; production PR writes are not wired here.
+                advance_fake_branch_head(&self.api_root, lease.task_id)
+                    .await
+                    .map_err(|_| crate::engine::StageFailure::Internal)?;
+                let permit = PullRequestWritePermit::synthetic(
+                    lease.task_id,
+                    operation_key,
+                    task.issue_number,
+                    u64::try_from(lease.fencing_token)
+                        .map_err(|_| crate::engine::StageFailure::InvalidOperationResult)?,
+                    CRASH_TEST_BASE_SHA,
+                    CRASH_TEST_HEAD_SHA,
+                );
+                adapter
+                    .create_pull_request(permit)
+                    .await
+                    .map_err(|_| crate::engine::StageFailure::Internal)?;
+            }
+
             if let Some(marker) = &self.marker {
                 std::fs::OpenOptions::new()
                     .write(true)
@@ -6091,6 +7653,9 @@ mod tests {
         address: String,
         posts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         remote_ref: std::sync::Arc<std::sync::Mutex<Option<(String, String)>>>,
+        branch_advances: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        pull_posts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        remote_pull: std::sync::Arc<std::sync::Mutex<Option<(u64, String)>>>,
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
         worker: Option<thread::JoinHandle<()>>,
     }
@@ -6107,9 +7672,15 @@ mod tests {
             let address = format!("http://{}", listener.local_addr().unwrap());
             let posts = Arc::new(AtomicUsize::new(0));
             let remote_ref = Arc::new(std::sync::Mutex::new(None));
+            let branch_advances = Arc::new(AtomicUsize::new(0));
+            let pull_posts = Arc::new(AtomicUsize::new(0));
+            let remote_pull = Arc::new(std::sync::Mutex::new(None));
             let stop = Arc::new(AtomicBool::new(false));
             let thread_posts = Arc::clone(&posts);
             let thread_ref = Arc::clone(&remote_ref);
+            let thread_advances = Arc::clone(&branch_advances);
+            let thread_pull_posts = Arc::clone(&pull_posts);
+            let thread_pull = Arc::clone(&remote_pull);
             let thread_stop = Arc::clone(&stop);
             let worker = thread::spawn(move || {
                 let deadline = std::time::Instant::now() + Duration::from_secs(30);
@@ -6180,6 +7751,26 @@ mod tests {
                             "200 OK",
                             r#"{"id":17,"number":17,"state":"open","updated_at":"2026-01-01T00:00:00Z","title":"test","body":null}"#.to_owned(),
                         ),
+                        "GET /repos/org/repo/git/ref/heads/orchestrator/20261121-0003-0000-0000-000000000001 HTTP/1.1" => {
+                            let stored_ref = match thread_ref.lock() {
+                                Ok(stored_ref) => stored_ref.clone(),
+                                Err(_) => return,
+                            };
+                            let Some((reference, sha)) = stored_ref else {
+                                return;
+                            };
+                            if reference != format!("refs/heads/orchestrator/{CRASH_TEST_TASK_ID}") {
+                                return;
+                            }
+                            (
+                                "200 OK",
+                                format!(r#"{{"ref":"{reference}","object":{{"sha":"{sha}","type":"commit"}}}}"#),
+                            )
+                        }
+                        "GET /repos/org/repo HTTP/1.1" => (
+                            "200 OK",
+                            r#"{"default_branch":"develop"}"#.to_owned(),
+                        ),
                         "POST /repos/org/repo/git/refs HTTP/1.1" => {
                             thread_posts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                             let Ok(json) = serde_json::from_slice::<serde_json::Value>(body) else {
@@ -6205,6 +7796,100 @@ mod tests {
                                 )
                             }
                         }
+                        "POST /__test/advance-branch-head HTTP/1.1" => {
+                            let Ok(json) = serde_json::from_slice::<serde_json::Value>(body) else {
+                                return;
+                            };
+                            let expected_ref = format!("refs/heads/orchestrator/{CRASH_TEST_TASK_ID}");
+                            if json["ref"] != expected_ref || json["sha"] != CRASH_TEST_HEAD_SHA {
+                                return;
+                            }
+                            let mut stored_ref = match thread_ref.lock() {
+                                Ok(stored_ref) => stored_ref,
+                                Err(_) => return,
+                            };
+                            if stored_ref.as_ref().is_none_or(|(reference, sha)| {
+                                reference != &expected_ref || sha != CRASH_TEST_BASE_SHA
+                            }) {
+                                return;
+                            }
+                            *stored_ref = Some((expected_ref, CRASH_TEST_HEAD_SHA.to_owned()));
+                            thread_advances.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            ("200 OK", r#"{"advanced":true}"#.to_owned())
+                        }
+                        "POST /repos/org/repo/pulls HTTP/1.1" => {
+                            thread_pull_posts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            let Ok(json) = serde_json::from_slice::<serde_json::Value>(body) else {
+                                return;
+                            };
+                            let Some(pull_body) = json["body"].as_str() else {
+                                return;
+                            };
+                            if json["head"] != format!("orchestrator/{CRASH_TEST_TASK_ID}")
+                                || json["base"] != "develop"
+                                || thread_ref
+                                    .lock()
+                                    .ok()
+                                    .and_then(|stored| stored.clone())
+                                    != Some((
+                                        format!("refs/heads/orchestrator/{CRASH_TEST_TASK_ID}"),
+                                        CRASH_TEST_HEAD_SHA.to_owned(),
+                                    ))
+                                || !pull_body.starts_with("Closes #17\n\n<!-- mipsorcu-operation:")
+                                || !pull_body.ends_with("-->")
+                            {
+                                return;
+                            }
+                            let operation_marker = pull_body
+                                .strip_prefix("Closes #17\n\n<!-- mipsorcu-operation:")
+                                .and_then(|value| value.strip_suffix(" -->"));
+                            if !operation_marker
+                                .and_then(|value| uuid::Uuid::parse_str(value).ok())
+                                .is_some()
+                            {
+                                return;
+                            }
+                            let number = 23_u64;
+                            if let Ok(mut stored) = thread_pull.lock() {
+                                *stored = Some((number, pull_body.to_owned()));
+                            } else {
+                                return;
+                            }
+                            (
+                                "201 Created",
+                                format!(r#"{{"number":{number},"state":"open","merged":false,"merge_commit_sha":null,"body":{},"user":{{"id":1,"login":"bot"}},"base":{{"ref":"develop","sha":"{CRASH_TEST_BASE_SHA}","repo":{{"full_name":"org/repo"}}}},"head":{{"ref":"orchestrator/{CRASH_TEST_TASK_ID}","sha":"{CRASH_TEST_HEAD_SHA}","repo":{{"full_name":"org/repo"}}}}}}"#, serde_json::json!(pull_body)),
+                            )
+                        }
+                        "POST /graphql HTTP/1.1" => (
+                            "200 OK",
+                            r#"{"data":{"repository":{"nameWithOwner":"org/repo","pullRequest":{"closingIssuesReferences":{"nodes":[{"number":17,"repository":{"nameWithOwner":"org/repo"}}],"pageInfo":{"hasNextPage":false}}}}}}"#.to_owned(),
+                        ),
+                        "GET /repos/org/repo/pulls?state=all&head=org%3Aorchestrator%2F20261121-0003-0000-0000-000000000001&base=develop&per_page=100 HTTP/1.1" => {
+                            let pull = match thread_pull.lock() {
+                                Ok(pull) => pull.clone(),
+                                Err(_) => return,
+                            };
+                            let Some((number, pull_body)) = pull else {
+                                return;
+                            };
+                            (
+                                "200 OK",
+                                serde_json::json!([{"number":number,"body":pull_body}]).to_string(),
+                            )
+                        }
+                        "GET /repos/org/repo/pulls/23 HTTP/1.1" => {
+                            let pull = match thread_pull.lock() {
+                                Ok(pull) => pull.clone(),
+                                Err(_) => return,
+                            };
+                            let Some((number, pull_body)) = pull else {
+                                return;
+                            };
+                            (
+                                "200 OK",
+                                format!(r#"{{"number":{number},"state":"open","merged":false,"merge_commit_sha":null,"body":{},"user":{{"id":1,"login":"bot"}},"base":{{"ref":"develop","sha":"{CRASH_TEST_BASE_SHA}","repo":{{"full_name":"org/repo"}}}},"head":{{"ref":"orchestrator/{CRASH_TEST_TASK_ID}","sha":"{CRASH_TEST_HEAD_SHA}","repo":{{"full_name":"org/repo"}}}}}}"#, serde_json::json!(pull_body)),
+                            )
+                        }
                         _ => return,
                     };
                     let response = format!(
@@ -6220,6 +7905,9 @@ mod tests {
                 address,
                 posts,
                 remote_ref,
+                branch_advances,
+                pull_posts,
+                remote_pull,
                 stop,
                 worker: Some(worker),
             }
@@ -6239,6 +7927,43 @@ mod tests {
         }
     }
 
+    async fn advance_fake_branch_head(
+        api_root: &str,
+        task_id: uuid::Uuid,
+    ) -> Result<(), crate::engine::StageFailure> {
+        let parsed = reqwest::Url::parse(api_root)
+            .map_err(|_| crate::engine::StageFailure::InvalidConfiguration)?;
+        if parsed.scheme() != "http"
+            || parsed.host_str() != Some("127.0.0.1")
+            || parsed.port().is_none()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.path() != "/"
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
+            return Err(crate::engine::StageFailure::InvalidConfiguration);
+        }
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .map_err(|_| crate::engine::StageFailure::InvalidConfiguration)?;
+        let response = client
+            .post(format!("{api_root}/__test/advance-branch-head"))
+            .json(&serde_json::json!({
+                "ref": format!("refs/heads/orchestrator/{task_id}"),
+                "sha": CRASH_TEST_HEAD_SHA
+            }))
+            .send()
+            .await
+            .map_err(|_| crate::engine::StageFailure::Internal)?;
+        if response.status() != StatusCode::OK {
+            return Err(crate::engine::StageFailure::Internal);
+        }
+        Ok(())
+    }
+
     struct ChildGuard(Child);
 
     impl Drop for ChildGuard {
@@ -6250,7 +7975,7 @@ mod tests {
         }
     }
 
-    fn crash_test_database_url() -> String {
+    fn crash_test_database_url(write_kind: CrashWriteKind) -> String {
         let database_url = std::env::var(CRASH_TEST_DATABASE_URL)
             .expect("isolated PostgreSQL runner must set the test database URL");
         let config: tokio_postgres::Config = database_url
@@ -6261,9 +7986,13 @@ mod tests {
                 && config.get_hostaddrs().is_empty(),
             "test PostgreSQL must use the runner's loopback TCP address"
         );
+        let expected_database = match write_kind {
+            CrashWriteKind::Branch => "orchestrator_test_github_crash",
+            CrashWriteKind::PullRequest => "orchestrator_test_github_pr_crash",
+        };
         assert_eq!(
             config.get_dbname(),
-            Some("orchestrator_test_github_crash"),
+            Some(expected_database),
             "test PostgreSQL must use its dedicated disposable database"
         );
         assert_eq!(
@@ -6280,6 +8009,7 @@ mod tests {
         marker: Option<std::path::PathBuf>,
         calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         lease_ttl: Duration,
+        write_kind: CrashWriteKind,
     ) -> crate::engine::Engine<
         crate::engine::PostgresEngineStore,
         CrashPolicy,
@@ -6300,11 +8030,209 @@ mod tests {
                 api_root,
                 marker,
                 calls,
+                write_kind,
             },
             recovery: CrashRecovery,
             mock_github: None,
             lease_ttl,
         }
+    }
+
+    #[tokio::test]
+    async fn conditional_merge_verifies_pinned_head_and_merged_commit() {
+        for issue_state in [issue(), closed_issue()] {
+            let permit = MergePullRequestPermit::synthetic();
+            let open = open_merge_pull(permit.task_id, permit.operation_id);
+            let merged = close_pull_with_identity(
+                permit.task_id,
+                &format!("<!-- mipsorcu-operation:{} -->", permit.operation_id),
+                &permit.trusted_head_sha,
+                "dddddddddddddddddddddddddddddddddddddddd",
+            );
+            let mut responses = merge_open_observation(open)
+                .into_iter()
+                .map(|body| ("200 OK", body, ""))
+                .collect::<Vec<_>>();
+            responses.push(("200 OK", r#"{"default_branch":"develop"}"#, ""));
+            responses.push((
+                "200 OK",
+                r#"{"sha":"dddddddddddddddddddddddddddddddddddddddd","merged":true,"message":"Pull Request successfully merged"}"#,
+                "",
+            ));
+            responses.push(("200 OK", r#"{"status":"ahead"}"#, ""));
+            responses.push(("200 OK", issue_state, ""));
+            responses.extend(
+                close_observation(issue_state, merged)
+                    .into_iter()
+                    .take(16)
+                    .map(|body| ("200 OK", body, "")),
+            );
+            let mut expected = merge_open_observation_requests();
+            expected.push("GET /repos/org/repo HTTP/1.1");
+            expected.push("PUT /repos/org/repo/pulls/7/merge HTTP/1.1");
+            expected.push("GET /repos/org/repo/compare/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa...dddddddddddddddddddddddddddddddddddddddd HTTP/1.1");
+            expected.push("GET /repos/org/repo/issues/5 HTTP/1.1");
+            expected.extend(close_observation_requests().into_iter().take(16));
+            assert_eq!(responses.len(), expected.len());
+            let (root, worker) = mock_sequence_checked_exact(responses, false, expected);
+            let result = GitHubAdapter::build(close_adapter(), "test-token", &root)
+                .unwrap()
+                .merge_pull_request(permit)
+                .await;
+            worker.join().unwrap();
+            assert_eq!(
+                result,
+                Ok("dddddddddddddddddddddddddddddddddddddddd".to_owned())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn conditional_merge_409_is_ambiguous_and_never_replayed() {
+        let permit = MergePullRequestPermit::synthetic();
+        let open = open_merge_pull(permit.task_id, permit.operation_id);
+        let mut responses = merge_open_observation(open)
+            .into_iter()
+            .map(|body| ("200 OK", body, ""))
+            .collect::<Vec<_>>();
+        responses.push(("200 OK", r#"{"default_branch":"develop"}"#, ""));
+        responses.push(("409 Conflict", "{}", ""));
+        let mut expected = merge_open_observation_requests();
+        expected.push("GET /repos/org/repo HTTP/1.1");
+        expected.push("PUT /repos/org/repo/pulls/7/merge HTTP/1.1");
+        let (root, worker) = mock_sequence_checked_exact(responses, false, expected);
+        let result = GitHubAdapter::build(close_adapter(), "test-token", &root)
+            .unwrap()
+            .merge_pull_request(permit)
+            .await;
+        worker.join().unwrap();
+        assert_eq!(result, Err(GitHubError::AmbiguousMerge));
+    }
+
+    #[tokio::test]
+    async fn conditional_merge_malformed_or_negative_response_is_ambiguous_without_replay() {
+        for merge_response in [
+            r#"{"sha":"#,
+            r#"{"sha":"dddddddddddddddddddddddddddddddddddddddd","merged":false,"message":"Merge blocked"}"#,
+        ] {
+            let permit = MergePullRequestPermit::synthetic();
+            let open = open_merge_pull(permit.task_id, permit.operation_id);
+            let mut responses = merge_open_observation(open)
+                .into_iter()
+                .map(|body| ("200 OK", body, ""))
+                .collect::<Vec<_>>();
+            responses.push(("200 OK", r#"{"default_branch":"develop"}"#, ""));
+            responses.push(("200 OK", merge_response, ""));
+            let mut expected = merge_open_observation_requests();
+            expected.push("GET /repos/org/repo HTTP/1.1");
+            expected.push("PUT /repos/org/repo/pulls/7/merge HTTP/1.1");
+            assert_eq!(
+                expected
+                    .iter()
+                    .filter(|request| request.starts_with("PUT /repos/org/repo/pulls/7/merge"))
+                    .count(),
+                1
+            );
+            assert_eq!(responses.len(), expected.len());
+            let (root, worker) = mock_sequence_checked_exact(responses, false, expected);
+            let result = GitHubAdapter::build(close_adapter(), "test-token", &root)
+                .unwrap()
+                .merge_pull_request(permit)
+                .await;
+            worker.join().unwrap();
+            assert_eq!(result, Err(GitHubError::AmbiguousMerge));
+        }
+    }
+
+    #[tokio::test]
+    async fn conditional_merge_rejects_result_outside_the_pinned_base_history() {
+        let permit = MergePullRequestPermit::synthetic();
+        let open = open_merge_pull(permit.task_id, permit.operation_id);
+        let mut responses = merge_open_observation(open)
+            .into_iter()
+            .map(|body| ("200 OK", body, ""))
+            .collect::<Vec<_>>();
+        responses.push(("200 OK", r#"{"default_branch":"develop"}"#, ""));
+        responses.push((
+            "200 OK",
+            r#"{"sha":"dddddddddddddddddddddddddddddddddddddddd","merged":true,"message":"Pull Request successfully merged"}"#,
+            "",
+        ));
+        responses.push(("200 OK", r#"{"status":"diverged"}"#, ""));
+        let mut expected = merge_open_observation_requests();
+        expected.push("GET /repos/org/repo HTTP/1.1");
+        expected.push("PUT /repos/org/repo/pulls/7/merge HTTP/1.1");
+        expected.push("GET /repos/org/repo/compare/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa...dddddddddddddddddddddddddddddddddddddddd HTTP/1.1");
+        let (root, worker) = mock_sequence_checked_exact(responses, false, expected);
+        let result = GitHubAdapter::build(close_adapter(), "test-token", &root)
+            .unwrap()
+            .merge_pull_request(permit)
+            .await;
+        worker.join().unwrap();
+        assert_eq!(result, Err(GitHubError::AmbiguousMerge));
+    }
+
+    #[tokio::test]
+    async fn conditional_merge_requires_develop_to_remain_the_default_branch() {
+        let permit = MergePullRequestPermit::synthetic();
+        let open = open_merge_pull(permit.task_id, permit.operation_id);
+        let mut responses = merge_open_observation(open)
+            .into_iter()
+            .map(|body| ("200 OK", body, ""))
+            .collect::<Vec<_>>();
+        responses.push(("200 OK", r#"{"default_branch":"main"}"#, ""));
+        let mut expected = merge_open_observation_requests();
+        expected.push("GET /repos/org/repo HTTP/1.1");
+        let (root, worker) = mock_sequence_checked_exact(responses, false, expected);
+        let result = GitHubAdapter::build(close_adapter(), "test-token", &root)
+            .unwrap()
+            .merge_pull_request(permit)
+            .await;
+        worker.join().unwrap();
+        assert_eq!(result, Err(GitHubError::DefaultBranchMismatch));
+    }
+
+    #[tokio::test]
+    async fn conditional_merge_rejects_failed_checks_before_put() {
+        let permit = MergePullRequestPermit::synthetic();
+        let open = open_merge_pull(permit.task_id, permit.operation_id);
+        let mut responses = merge_open_observation(open)
+            .into_iter()
+            .map(|body| ("200 OK", body, ""))
+            .collect::<Vec<_>>();
+        responses[4] = ("200 OK", failed_checks(), "");
+        let expected = merge_open_observation_requests()
+            .into_iter()
+            .take(5)
+            .collect();
+        let responses = responses.into_iter().take(5).collect();
+        let (root, worker) = mock_sequence_checked_exact(responses, false, expected);
+        let result = GitHubAdapter::build(close_adapter(), "test-token", &root)
+            .unwrap()
+            .merge_pull_request(permit)
+            .await;
+        worker.join().unwrap();
+        assert_eq!(result, Err(GitHubError::ChecksNotSuccessful));
+    }
+
+    #[tokio::test]
+    async fn conditional_merge_rejects_missing_formal_approval_before_put() {
+        let permit = MergePullRequestPermit::synthetic();
+        let open = open_merge_pull(permit.task_id, permit.operation_id);
+        let mut responses = merge_open_observation(open)
+            .into_iter()
+            .map(|body| ("200 OK", body, ""))
+            .collect::<Vec<_>>();
+        responses[6] = ("200 OK", no_reviews(), "");
+        responses[12] = ("200 OK", no_reviews(), "");
+        let (root, worker) =
+            mock_sequence_checked_exact(responses, false, merge_open_observation_requests());
+        let result = GitHubAdapter::build(close_adapter(), "test-token", &root)
+            .unwrap()
+            .merge_pull_request(permit)
+            .await;
+        worker.join().unwrap();
+        assert_eq!(result, Err(GitHubError::ReviewsInsufficient));
     }
 
     #[tokio::test]
@@ -6395,6 +8323,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn issue_close_rejects_changed_operation_marker_before_patch() {
+        let task_id = uuid::Uuid::from_u128(1);
+        let operation_id = uuid::Uuid::from_u128(2);
+        let pull = close_pull(task_id, operation_id);
+        let changed_pull = close_pull_with_body(task_id, "changed body without operation marker");
+        let mut responses = close_observation(issue(), pull);
+        responses[8] = changed_pull;
+        let expected = close_observation_requests().into_iter().take(9).collect();
+        let (root, worker) = mock_sequence_checked(
+            responses
+                .into_iter()
+                .take(9)
+                .map(|body| ("200 OK", body, ""))
+                .collect(),
+            false,
+            Some(expected),
+        );
+        let result = GitHubAdapter::build(close_adapter(), "test-token", &root)
+            .unwrap()
+            .close_merged_pull_request_issue(CloseIssuePermit::synthetic())
+            .await;
+        worker.join().unwrap();
+        assert_eq!(result, Err(GitHubError::StaleRevision));
+    }
+
+    #[tokio::test]
     async fn issue_close_patch_failure_is_ambiguous_and_never_replayed() {
         let task_id = uuid::Uuid::from_u128(1);
         let operation_id = uuid::Uuid::from_u128(2);
@@ -6406,6 +8360,32 @@ mod tests {
         responses.push(("500 Internal Server Error", "{}", ""));
         let mut expected = close_observation_requests();
         expected.push("PATCH /repos/org/repo/issues/5 HTTP/1.1");
+        let (root, worker) = mock_sequence_checked(responses, false, Some(expected));
+        let result = GitHubAdapter::build(close_adapter(), "test-token", &root)
+            .unwrap()
+            .close_merged_pull_request_issue(CloseIssuePermit::synthetic())
+            .await;
+        worker.join().unwrap();
+        assert_eq!(result, Err(GitHubError::AmbiguousIssueClose));
+    }
+
+    #[tokio::test]
+    async fn issue_close_rejects_changed_operation_marker_during_verification() {
+        let task_id = uuid::Uuid::from_u128(1);
+        let operation_id = uuid::Uuid::from_u128(2);
+        let pull = close_pull(task_id, operation_id);
+        let changed_pull = close_pull_with_body(task_id, "changed body without operation marker");
+        let mut responses = close_observation(issue(), pull)
+            .into_iter()
+            .map(|body| ("200 OK", body, ""))
+            .collect::<Vec<_>>();
+        responses.push(("200 OK", closed_issue(), ""));
+        let mut after = close_observation(closed_issue(), pull);
+        after[8] = changed_pull;
+        responses.extend(after.into_iter().take(9).map(|body| ("200 OK", body, "")));
+        let mut expected = close_observation_requests();
+        expected.push("PATCH /repos/org/repo/issues/5 HTTP/1.1");
+        expected.extend(close_observation_requests().into_iter().take(9));
         let (root, worker) = mock_sequence_checked(responses, false, Some(expected));
         let result = GitHubAdapter::build(close_adapter(), "test-token", &root)
             .unwrap()
@@ -6452,13 +8432,31 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires the disposable network-none PostgreSQL runner"]
     async fn branch_post_success_then_child_crash_recovers_ambiguous_without_replay() {
+        run_post_success_crash_recovery(
+            CrashWriteKind::Branch,
+            "github::tests::branch_post_success_then_child_crash_recovers_ambiguous_without_replay",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the disposable network-none PostgreSQL runner"]
+    async fn pull_request_post_success_then_child_crash_recovers_ambiguous_without_replay() {
+        run_post_success_crash_recovery(
+            CrashWriteKind::PullRequest,
+            "github::tests::pull_request_post_success_then_child_crash_recovers_ambiguous_without_replay",
+        )
+        .await;
+    }
+
+    async fn run_post_success_crash_recovery(write_kind: CrashWriteKind, test_name: &str) {
         use std::{
             fs,
             os::unix::process::ExitStatusExt,
             sync::atomic::{AtomicUsize, Ordering},
         };
 
-        let database_url = crash_test_database_url();
+        let database_url = crash_test_database_url(write_kind);
         if std::env::var(CRASH_TEST_PHASE).as_deref() == Ok("post") {
             let api_root = std::env::var(CRASH_TEST_API_ROOT)
                 .expect("parent supplies only its fake loopback API root");
@@ -6493,10 +8491,11 @@ mod tests {
                 Some(marker),
                 std::sync::Arc::new(AtomicUsize::new(0)),
                 Duration::from_secs(2),
+                write_kind,
             )
             .await;
             let _ = engine.run_one(CRASH_TEST_TASK_ID, CRASH_TEST_OWNER).await;
-            panic!("parent must kill the child after the simulated branch POST");
+            panic!("parent must kill the child after the simulated GitHub write");
         }
 
         let config: tokio_postgres::Config = database_url
@@ -6566,7 +8565,7 @@ mod tests {
                 idempotency_key: CRASH_TEST_IDEMPOTENCY_KEY,
             })
             .await
-            .expect("create disposable branch-crash task");
+            .expect("create disposable GitHub-write crash task");
         drop(task_store);
 
         let mut server = BranchCrashServer::start();
@@ -6575,12 +8574,7 @@ mod tests {
             uuid::Uuid::new_v4()
         ));
         let child = Command::new(std::env::current_exe().expect("current test executable"))
-            .args([
-                "--exact",
-                "github::tests::branch_post_success_then_child_crash_recovers_ambiguous_without_replay",
-                "--ignored",
-                "--nocapture",
-            ])
+            .args(["--exact", test_name, "--ignored", "--nocapture"])
             .env_clear()
             .env("HOME", "/tmp")
             .env(CRASH_TEST_DATABASE_URL, &database_url)
@@ -6592,15 +8586,14 @@ mod tests {
         let mut child = ChildGuard(child);
         tokio::time::timeout(Duration::from_secs(15), async {
             while !marker.exists() {
-                assert!(
-                    child.0.try_wait().expect("poll test child").is_none(),
-                    "test child exited before the parent observed the successful POST"
-                );
+                if child.0.try_wait().expect("poll test child").is_some() {
+                    panic!("test child exited before the parent observed the successful write");
+                }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("test child must report successful branch response within the bound");
+        .expect("test child must report successful GitHub write within the bound");
         assert!(
             child
                 .0
@@ -6644,14 +8637,45 @@ mod tests {
             .lock()
             .expect("read fake GitHub state")
             .clone();
+        let expected_head_sha = match write_kind {
+            CrashWriteKind::Branch => CRASH_TEST_BASE_SHA,
+            CrashWriteKind::PullRequest => CRASH_TEST_HEAD_SHA,
+        };
         assert_eq!(
             remote_ref,
             Some((
                 format!("refs/heads/orchestrator/{CRASH_TEST_TASK_ID}"),
-                CRASH_TEST_BASE_SHA.to_owned(),
+                expected_head_sha.to_owned(),
             ))
         );
         assert_eq!(server.posts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            server.branch_advances.load(Ordering::SeqCst),
+            match write_kind {
+                CrashWriteKind::Branch => 0,
+                CrashWriteKind::PullRequest => 1,
+            }
+        );
+        match write_kind {
+            CrashWriteKind::Branch => assert_eq!(server.pull_posts.load(Ordering::SeqCst), 0),
+            CrashWriteKind::PullRequest => {
+                assert_eq!(server.pull_posts.load(Ordering::SeqCst), 1);
+                assert_eq!(
+                    server
+                        .remote_pull
+                        .lock()
+                        .expect("read fake PR state")
+                        .clone(),
+                    Some((
+                        23,
+                        format!(
+                            "Closes #17\n\n<!-- mipsorcu-operation:{} -->",
+                            operation_key
+                        )
+                    ))
+                );
+            }
+        }
 
         child
             .0
@@ -6692,6 +8716,7 @@ mod tests {
             None,
             std::sync::Arc::clone(&calls),
             Duration::from_secs(30),
+            write_kind,
         )
         .await;
         assert_eq!(
@@ -6704,14 +8729,28 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert_eq!(server.posts.load(Ordering::SeqCst), 1);
         assert_eq!(
+            server.pull_posts.load(Ordering::SeqCst),
+            match write_kind {
+                CrashWriteKind::Branch => 0,
+                CrashWriteKind::PullRequest => 1,
+            }
+        );
+        assert_eq!(
             *server
                 .remote_ref
                 .lock()
                 .expect("read persisted fake remote state"),
             Some((
                 format!("refs/heads/orchestrator/{CRASH_TEST_TASK_ID}"),
-                CRASH_TEST_BASE_SHA.to_owned(),
+                expected_head_sha.to_owned(),
             ))
+        );
+        assert_eq!(
+            server.branch_advances.load(Ordering::SeqCst),
+            match write_kind {
+                CrashWriteKind::Branch => 0,
+                CrashWriteKind::PullRequest => 1,
+            }
         );
 
         let recovered = client

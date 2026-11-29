@@ -5,6 +5,7 @@ use std::os::unix::fs::MetadataExt;
 use std::{fs, io::Read, net::IpAddr, path::Path, time::Duration};
 
 use serde::Deserialize;
+use sha3::{Digest, Sha3_256};
 
 use crate::{
     agent::AutonomyConfig,
@@ -13,6 +14,7 @@ use crate::{
 };
 
 const MAX_POLICY_BYTES: u64 = 64 * 1024;
+const CONFIGURATION_FINGERPRINT_DOMAIN: &[u8] = b"mipsorcu:operator-configuration-snapshot:v1";
 
 #[derive(Clone)]
 pub struct PolicyBundle {
@@ -20,6 +22,7 @@ pub struct PolicyBundle {
     github: GitHubPolicy,
     validation_check: String,
     log_destination: Option<TrustedLogDestination>,
+    configuration_fingerprint: [u8; 32],
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -102,6 +105,14 @@ impl PolicyBundle {
         &self.validation_check
     }
 
+    /// Identifies the validated operator configuration values loaded into this bundle.
+    ///
+    /// This is a configuration snapshot fingerprint only. It is not a complete execution
+    /// fingerprint, GitHub rules observation, authorization proof, or merge permit.
+    pub fn operator_configuration_fingerprint(&self) -> [u8; 32] {
+        self.configuration_fingerprint
+    }
+
     /// Only use a bundle loaded from an operator-controlled path, not a task or database.
     pub fn log_destination(&self) -> Option<&TrustedLogDestination> {
         self.log_destination.as_ref()
@@ -151,6 +162,8 @@ impl PolicyBundle {
             return Err(PolicyError::InvalidValue);
         }
 
+        let configuration_fingerprint = fingerprint_policy_file(&file)?;
+
         let github = GitHubPolicy::new(
             file.repository,
             file.base_branch.clone(),
@@ -182,8 +195,135 @@ impl PolicyBundle {
             github,
             validation_check: file.validation_check,
             log_destination,
+            configuration_fingerprint,
         })
     }
+}
+
+/// Hashes every accepted PolicyFile value using a fixed, tagged, length-prefixed encoding.
+/// Keep this list in sync with PolicyFile; adding a configuration field requires adding it
+/// here and advancing the fingerprint schema domain above.
+fn fingerprint_policy_file(file: &PolicyFile) -> Result<[u8; 32], PolicyError> {
+    let PolicyFile {
+        version,
+        repository,
+        base_branch,
+        base_sha,
+        head_repository,
+        head_ref_prefix,
+        pull_author,
+        allowed_assignee,
+        required_checks,
+        minimum_approvals,
+        validation_check,
+        log_destination,
+        limits,
+    } = file;
+    let LimitsFile {
+        max_attempts,
+        max_runtime_seconds,
+        max_model_tokens,
+    } = limits;
+
+    let mut digest = Sha3_256::new();
+    digest.update(CONFIGURATION_FINGERPRINT_DOMAIN);
+
+    hash_u64_field(&mut digest, b"file_version", u64::from(*version))?;
+    hash_bytes_field(&mut digest, b"repository", repository.as_bytes())?;
+    hash_bytes_field(&mut digest, b"base_branch", base_branch.as_bytes())?;
+    hash_bytes_field(
+        &mut digest,
+        b"base_sha",
+        base_sha.to_ascii_lowercase().as_bytes(),
+    )?;
+    hash_bytes_field(&mut digest, b"head_repository", head_repository.as_bytes())?;
+    hash_bytes_field(&mut digest, b"head_ref_prefix", head_ref_prefix.as_bytes())?;
+    hash_bytes_field(&mut digest, b"pull_author", pull_author.as_bytes())?;
+    hash_bytes_field(
+        &mut digest,
+        b"allowed_assignee",
+        allowed_assignee.as_bytes(),
+    )?;
+
+    hash_u64_field(
+        &mut digest,
+        b"required_checks.count",
+        u64::try_from(required_checks.len()).map_err(|_| PolicyError::InvalidValue)?,
+    )?;
+    for CheckFile { name, app_id } in required_checks {
+        hash_bytes_field(&mut digest, b"required_checks.name", name.as_bytes())?;
+        hash_u64_field(&mut digest, b"required_checks.app_id", *app_id)?;
+    }
+    hash_u64_field(
+        &mut digest,
+        b"minimum_approvals",
+        u64::try_from(*minimum_approvals).map_err(|_| PolicyError::InvalidValue)?,
+    )?;
+    hash_bytes_field(
+        &mut digest,
+        b"validation_check",
+        validation_check.as_bytes(),
+    )?;
+    hash_u64_field(
+        &mut digest,
+        b"limits.max_attempts",
+        u64::from(*max_attempts),
+    )?;
+    hash_u64_field(
+        &mut digest,
+        b"limits.max_runtime_seconds",
+        *max_runtime_seconds,
+    )?;
+    hash_u64_field(&mut digest, b"limits.max_model_tokens", *max_model_tokens)?;
+
+    match log_destination {
+        None => hash_bytes_field(&mut digest, b"log_destination", b"absent")?,
+        Some(LogDestinationFile {
+            hostname,
+            addresses,
+        }) => {
+            hash_bytes_field(&mut digest, b"log_destination", b"present")?;
+            hash_bytes_field(
+                &mut digest,
+                b"log_destination.hostname",
+                hostname.as_bytes(),
+            )?;
+            hash_u64_field(
+                &mut digest,
+                b"log_destination.addresses.count",
+                u64::try_from(addresses.len()).map_err(|_| PolicyError::InvalidValue)?,
+            )?;
+            for address in addresses {
+                hash_bytes_field(
+                    &mut digest,
+                    b"log_destination.addresses.item",
+                    address.to_string().as_bytes(),
+                )?;
+            }
+        }
+    }
+
+    Ok(digest.finalize().into())
+}
+
+fn hash_bytes_field(digest: &mut Sha3_256, tag: &[u8], value: &[u8]) -> Result<(), PolicyError> {
+    digest.update(
+        u64::try_from(tag.len())
+            .map_err(|_| PolicyError::InvalidValue)?
+            .to_be_bytes(),
+    );
+    digest.update(tag);
+    digest.update(
+        u64::try_from(value.len())
+            .map_err(|_| PolicyError::InvalidValue)?
+            .to_be_bytes(),
+    );
+    digest.update(value);
+    Ok(())
+}
+
+fn hash_u64_field(digest: &mut Sha3_256, tag: &[u8], value: u64) -> Result<(), PolicyError> {
+    hash_bytes_field(digest, tag, &value.to_be_bytes())
 }
 
 fn open_policy_file(path: &Path) -> Result<fs::File, PolicyError> {
@@ -257,6 +397,159 @@ mod tests {
         assert_eq!(policy.max_model_tokens, 10_000);
         let _github_policy = bundle.github_policy();
         assert!(bundle.log_destination().is_none());
+    }
+
+    #[test]
+    fn configuration_fingerprint_ignores_json_formatting_and_object_key_order() {
+        let parsed: serde_json::Value = serde_json::from_str(VALID).unwrap();
+        let reordered = serde_json::to_vec(&parsed).unwrap();
+        let compact = VALID.split_whitespace().collect::<String>();
+        let original = PolicyBundle::parse(VALID.as_bytes()).unwrap();
+        let reordered = PolicyBundle::parse(&reordered).unwrap();
+        let compact = PolicyBundle::parse(compact.as_bytes()).unwrap();
+
+        assert_eq!(
+            original.operator_configuration_fingerprint(),
+            reordered.operator_configuration_fingerprint()
+        );
+        assert_eq!(
+            original.operator_configuration_fingerprint(),
+            compact.operator_configuration_fingerprint()
+        );
+    }
+
+    #[test]
+    fn configuration_fingerprint_changes_with_validated_policy_values() {
+        let base_fingerprint = PolicyBundle::parse(VALID.as_bytes())
+            .unwrap()
+            .operator_configuration_fingerprint();
+        let mut configurations: Vec<serde_json::Value> = Vec::new();
+
+        let mut value: serde_json::Value = serde_json::from_str(VALID).unwrap();
+        value["repository"] = serde_json::json!("org/other");
+        configurations.push(value);
+
+        let mut value: serde_json::Value = serde_json::from_str(VALID).unwrap();
+        value["base_sha"] = serde_json::json!("abcdef0123456789abcdef0123456789abcdef01");
+        configurations.push(value);
+
+        let mut value: serde_json::Value = serde_json::from_str(VALID).unwrap();
+        value["head_repository"] = serde_json::json!("fork/repo");
+        configurations.push(value);
+
+        let mut value: serde_json::Value = serde_json::from_str(VALID).unwrap();
+        value["head_ref_prefix"] = serde_json::json!("tasks");
+        configurations.push(value);
+
+        let mut value: serde_json::Value = serde_json::from_str(VALID).unwrap();
+        value["pull_author"] = serde_json::json!("another-bot");
+        configurations.push(value);
+
+        let mut value: serde_json::Value = serde_json::from_str(VALID).unwrap();
+        value["allowed_assignee"] = serde_json::json!("another-worker");
+        configurations.push(value);
+
+        let mut value: serde_json::Value = serde_json::from_str(VALID).unwrap();
+        value["required_checks"][0]["name"] = serde_json::json!("verify");
+        value["validation_check"] = serde_json::json!("verify");
+        configurations.push(value);
+
+        let mut value: serde_json::Value = serde_json::from_str(VALID).unwrap();
+        value["required_checks"][0]["app_id"] = serde_json::json!(43);
+        configurations.push(value);
+
+        let mut value: serde_json::Value = serde_json::from_str(VALID).unwrap();
+        value["minimum_approvals"] = serde_json::json!(2);
+        configurations.push(value);
+
+        let mut value: serde_json::Value = serde_json::from_str(VALID).unwrap();
+        value["limits"]["max_runtime_seconds"] = serde_json::json!(601);
+        configurations.push(value);
+
+        let mut value: serde_json::Value = serde_json::from_str(VALID).unwrap();
+        value["limits"]["max_model_tokens"] = serde_json::json!(10001);
+        configurations.push(value);
+
+        let mut value: serde_json::Value = serde_json::from_str(VALID).unwrap();
+        value["log_destination"] = serde_json::json!({
+            "hostname": "logs.example",
+            "addresses": ["1.1.1.1"]
+        });
+        configurations.push(value);
+
+        let mut value: serde_json::Value = serde_json::from_str(VALID).unwrap();
+        value["log_destination"] = serde_json::json!({
+            "hostname": "logs.example",
+            "addresses": ["1.0.0.1"]
+        });
+        let with_log_destination = serde_json::to_vec(&value).unwrap();
+        let with_log_destination = PolicyBundle::parse(&with_log_destination)
+            .unwrap()
+            .operator_configuration_fingerprint();
+        let mut other_log_destination: serde_json::Value = serde_json::from_str(VALID).unwrap();
+        other_log_destination["log_destination"] = serde_json::json!({
+            "hostname": "logs.example",
+            "addresses": ["1.1.1.1"]
+        });
+        let other_log_destination = serde_json::to_vec(&other_log_destination).unwrap();
+        assert_ne!(
+            with_log_destination,
+            PolicyBundle::parse(&other_log_destination)
+                .unwrap()
+                .operator_configuration_fingerprint()
+        );
+
+        for configuration in configurations {
+            let encoded = serde_json::to_vec(&configuration).unwrap();
+            assert_ne!(
+                base_fingerprint,
+                PolicyBundle::parse(&encoded)
+                    .unwrap()
+                    .operator_configuration_fingerprint()
+            );
+        }
+    }
+
+    #[test]
+    fn configuration_fingerprint_uses_the_normalized_base_sha() {
+        let lower_sha = "abcdef0123456789abcdef0123456789abcdef01";
+        let lower = VALID.replace("0123456789012345678901234567890123456789", lower_sha);
+        let uppercase = lower.replace(lower_sha, &lower_sha.to_uppercase());
+        assert_eq!(
+            PolicyBundle::parse(lower.as_bytes())
+                .unwrap()
+                .operator_configuration_fingerprint(),
+            PolicyBundle::parse(uppercase.as_bytes())
+                .unwrap()
+                .operator_configuration_fingerprint()
+        );
+    }
+
+    #[test]
+    fn serde_rejects_duplicate_policy_fields_at_each_struct_level() {
+        for invalid in [
+            VALID.replace(
+                "\"version\": 1,",
+                "\"version\": 1, \"version\": 1,",
+            ),
+            VALID.replace(
+                "\"max_runtime_seconds\": 600,",
+                "\"max_runtime_seconds\": 600, \"max_runtime_seconds\": 600,",
+            ),
+            VALID.replace(
+                "\"app_id\": 42",
+                "\"app_id\": 42, \"app_id\": 42",
+            ),
+            VALID.replace(
+                "\"version\": 1,",
+                "\"version\": 1, \"log_destination\": {\"hostname\":\"logs.example\",\"hostname\":\"logs.example\",\"addresses\":[\"1.1.1.1\"]},",
+            ),
+        ] {
+            assert!(matches!(
+                PolicyBundle::parse(invalid.as_bytes()),
+                Err(PolicyError::InvalidFormat)
+            ));
+        }
     }
 
     #[test]

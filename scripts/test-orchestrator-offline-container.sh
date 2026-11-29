@@ -427,11 +427,16 @@ if [[ "$mode" == postgres-tests ]]; then
                 printf "%s\n" "$selected_listing" | grep -Fx "docker_preflight::tests::container_inspect_rejects_ambiguous_or_unbounded_responses: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "github::tests::observes_one_stable_pull_request_candidate_without_granting_authority: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "github::tests::candidate_observation_requires_list_and_detail_bodies_to_match: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "github::tests::conditional_merge_verifies_pinned_head_and_merged_commit: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "github::tests::develop_rule_observation_compares_parameters_before_after_and_with_detail: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "github::tests::classic_protection_empty_or_unrecognized_200_is_unknown: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "github::tests::branch_post_success_then_child_crash_recovers_ambiguous_without_replay: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "github::tests::pull_request_post_success_then_child_crash_recovers_ambiguous_without_replay: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "engine::tests::postgres_issue_close_child_crash_recovers_without_replay: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor_lock::tests::serializes_processes_and_releases_after_process_death: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor_lock::tests::persisted_intent_remains_single_slot_after_process_kill: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor_lock::tests::read_intent_rejects_malformed_and_oversized_records: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "supervisor::tests::cpu_quota_uses_nanocpus_and_period: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "source_snapshot::tests::nonblocking_stdio_returns_when_escaped_child_holds_descriptors: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "workspace::tests::captures_subprocess_output_on_linux: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "artifact_receiver::tests::producer_binary_round_trips_worktree_into_verified_staging_when_configured: test" >/dev/null
@@ -446,7 +451,13 @@ if [[ "$mode" == postgres-tests ]]; then
                 "$selected" artifact_receiver::tests::completed_staging_reopens_after_process_restart_and_rejects_tampering --exact --ignored
                 "$selected" github::tests::observes_one_stable_pull_request_candidate_without_granting_authority --exact
                 "$selected" github::tests::candidate_observation --test-threads=1
+                "$selected" github::tests::conditional_merge --test-threads=1
+                "$selected" github::tests::observes_develop_rulesets --test-threads=1
+                "$selected" github::tests::ruleset_null_or_missing_bypass --test-threads=1
+                "$selected" github::tests::classic_protection_ --test-threads=1
+                "$selected" github::tests::develop_rule_observation_ --test-threads=1
                 "$selected" supervisor_lock::tests --test-threads=1
+                "$selected" supervisor::tests --test-threads=1
                 "$selected" source_snapshot::tests::nonblocking_stdio --test-threads=1
                 "$selected" --exact workspace::tests::captures_subprocess_output_on_linux
             fi
@@ -543,6 +554,7 @@ watchdog_pid=''
 state="$(docker inspect --format '{{.State.Status}}:{{.State.ExitCode}}' "$builder_id")"
 [[ "${build_statuses[0]}" == 0 && "${build_statuses[1]}" == 0 && "$capture_status" == 0 && "$state" == exited:0 ]] || {
     printf 'Build or bounded artifact transfer failed (state %s)\n' "$state" >&2
+    tail -n 80 "$task_dir/build.log" >&2 || true
     exit 1
 }
 source_manifest "$orchestrator" > "$task_dir/source.after-build"
@@ -664,6 +676,7 @@ CREATE DATABASE orchestrator_test_engine OWNER orchestrator_test;
 CREATE DATABASE orchestrator_test_crash OWNER orchestrator_test;
 CREATE DATABASE orchestrator_test_active_crash OWNER orchestrator_test;
 CREATE DATABASE orchestrator_test_github_crash OWNER orchestrator_test;
+CREATE DATABASE orchestrator_test_github_pr_crash OWNER orchestrator_test;
 CREATE DATABASE orchestrator_test_engine_issue_close_crash OWNER orchestrator_test;
 SQL
 
@@ -698,6 +711,7 @@ SQL
         'postgres_integration:orchestrator_test_store:postgres_claim_idempotency_expiry_fencing_and_recovery' \
         'engine_postgres:orchestrator_test_engine:real_engine_rejects_stale_base_and_does_not_reexecute_ambiguous_stage_after_restart' \
         'mipsorcu_orchestrator:orchestrator_test_github_crash:github::tests::branch_post_success_then_child_crash_recovers_ambiguous_without_replay' \
+        'mipsorcu_orchestrator:orchestrator_test_github_pr_crash:github::tests::pull_request_post_success_then_child_crash_recovers_ambiguous_without_replay' \
         'mipsorcu_orchestrator:orchestrator_test_engine_issue_close_crash:engine::tests::postgres_issue_close_child_crash_recovers_without_replay' \
         'postgres_integration:orchestrator_test_crash:postgres_server_crash_seed' \
         'postgres_integration:orchestrator_test_crash:postgres_server_crash_recover' \

@@ -9,8 +9,8 @@ use std::{
     error::Error,
     fmt::{self, Display, Formatter},
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    io::{Read, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -24,14 +24,19 @@ use uuid::Uuid;
 use crate::{
     agent::{AgentStage, Cancellation},
     docker_preflight::{
-        DockerContainerState, DockerPreflightError, check_rootless_docker_socket,
-        docker_intent_labels, inspect_docker_container, observe_docker_intent,
+        DockerContainerState, DockerPreflightError, INTENT_OPERATION_LABEL,
+        check_rootless_docker_socket, docker_intent_labels, inspect_docker_container,
+        observe_docker_intent,
     },
     source_snapshot::SourceSnapshot,
     supervisor_lock::{
-        SupervisorBinding, SupervisorIntent, SupervisorLock, SupervisorLockError,
+        SupervisorBinding, SupervisorContainerBinding, SupervisorIntent, SupervisorLock,
+        SupervisorLockError,
     },
 };
+
+#[cfg(target_os = "linux")]
+use crate::docker_preflight::DockerContainerStatus;
 
 const DOCKER_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_API_BYTES: usize = 1024 * 1024;
@@ -80,6 +85,32 @@ pub enum SupervisorError {
     OutputInvalid,
     Lock,
     Io,
+    CreateUnresolved(UnresolvedCreate),
+}
+
+/// Safe summary of a Docker create failure and its read-only reconciliation.
+/// It deliberately contains no container ID or raw daemon response.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UnresolvedCreate {
+    pub request: CreateRequestFailure,
+    pub reconciliation: CreateReconciliation,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CreateRequestFailure {
+    Timeout,
+    Transport,
+    Response,
+    InvalidIdentity,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CreateReconciliation {
+    NoCandidate,
+    ObservationRejected(DockerPreflightError),
+    InspectRejected,
+    BindingRejected(SupervisorLockError),
+    CandidateRecorded,
 }
 
 impl Display for SupervisorError {
@@ -90,7 +121,9 @@ impl Display for SupervisorError {
             Self::UnsafeWorkspace => "container workspace is not private and task-scoped",
             Self::RootlessUnavailable => "the selected Docker daemon is not verified rootless",
             Self::MissingCgroupController => "required cgroup v2 controllers are unavailable",
-            Self::AmbiguousContainer => "container identity is ambiguous; operation remains blocked",
+            Self::AmbiguousContainer => {
+                "container identity is ambiguous; operation remains blocked"
+            }
             Self::ContainerMismatch => "container identity does not match the durable operation",
             Self::DockerUnavailable => "Docker operation failed; durable intent remains unresolved",
             Self::DockerTimeout => "Docker operation timed out; durable intent remains unresolved",
@@ -103,6 +136,9 @@ impl Display for SupervisorError {
             Self::OutputInvalid => "container output failed validation",
             Self::Lock => "supervisor durable state could not be verified",
             Self::Io => "supervisor local I/O failed",
+            Self::CreateUnresolved(_) => {
+                "Docker create outcome is unresolved; operation remains blocked"
+            }
         })
     }
 }
@@ -146,6 +182,7 @@ impl RootlessMockWorker {
             return Err(SupervisorError::UnsupportedPlatform);
         }
         validate_config(&config)?;
+        lock.validate_state_directory(&config.state_directory)?;
         check_rootless_docker_socket(&config.daemon_socket)
             .await
             .map_err(|_| SupervisorError::RootlessUnavailable)?;
@@ -156,7 +193,7 @@ impl RootlessMockWorker {
             .retry(retry::never())
             .connect_timeout(DOCKER_TIMEOUT)
             .timeout(DOCKER_TIMEOUT)
-            .unix_socket(&config.daemon_socket)
+            .unix_socket(config.daemon_socket.as_path())
             .no_proxy()
             .build()
             .map_err(|_| SupervisorError::DockerUnavailable)?;
@@ -188,44 +225,147 @@ impl RootlessMockWorker {
             || operation_id.is_nil()
             || fencing_token == 0
             || attempt > 3
-            || !matches!(stage, AgentStage::Plan | AgentStage::Implement | AgentStage::Review)
+            || !matches!(
+                stage,
+                AgentStage::Plan | AgentStage::Implement | AgentStage::Review
+            )
         {
             return Err(SupervisorError::InvalidConfiguration);
         }
-        let _execution = self.lock.acquire_operation_guard(intent)?;
         self.config
             .source
             .verify_identity()
             .map_err(|_| SupervisorError::UnsafeWorkspace)?;
         self.lock.persist_intent(intent)?;
-        let gate = create_gate(&self.config.state_directory, operation_id)?;
-        let labels = docker_intent_labels(&intent).map_err(|_| SupervisorError::InvalidConfiguration)?;
-        let container_id = match self.create_container(intent, stage, &labels, gate.path()) .await {
-            Ok(id) => id,
-            Err(error) => return Err(error),
+        self.lock
+            .validate_state_directory(&self.config.state_directory)?;
+        let mut gate = create_gate(&self.config.state_directory, operation_id)?;
+        let labels =
+            docker_intent_labels(&intent).map_err(|_| SupervisorError::InvalidConfiguration)?;
+        // A dropped create future can leave a container whose ID is unknown.
+        // Preserve the closed gate before sending the request for later inspection.
+        gate.keep();
+        let container_id = match self
+            .create_container(intent, stage, &labels, gate.path())
+            .await
+        {
+            Ok(container_id) => container_id,
+            Err(error) => {
+                return Err(self
+                    .reconcile_uncertain_create(
+                        intent,
+                        stage,
+                        &labels,
+                        &mut gate,
+                        create_failure(&error),
+                    )
+                    .await);
+            }
         };
-        let inspect = self.inspect_full(&container_id).await?;
-        validate_inspect(&inspect, &container_id, &labels, &self.config)?;
-        if inspect.state.pid <= 0 || !inspect.state.running {
+        let mut container_id_is_durable = false;
+        let result = self
+            .run_created(
+                intent,
+                stage,
+                cancellation,
+                &container_id,
+                &mut gate,
+                &mut container_id_is_durable,
+            )
+            .await;
+        if result.is_err() && container_id_is_durable {
+            // Keep an unopened gate when cleanup cannot confirm removal.
+            if self
+                .cleanup_unresolved(intent, stage, &container_id, &labels)
+                .await
+                .is_ok()
+            {
+                gate.allow_removal();
+            }
+        } else if result.is_ok() {
+            gate.allow_removal();
+        }
+        result
+    }
+
+    async fn run_created(
+        &self,
+        intent: SupervisorIntent,
+        stage: AgentStage,
+        cancellation: Cancellation,
+        container_id: &str,
+        gate: &mut Gate,
+        container_id_is_durable: &mut bool,
+    ) -> Result<MockAgentResult, SupervisorError> {
+        let labels =
+            docker_intent_labels(&intent).map_err(|_| SupervisorError::InvalidConfiguration)?;
+        let inspect = self.inspect_full(container_id).await?;
+        validate_inspect(&inspect, container_id, &labels, &self.config, intent, stage)?;
+        if inspect.state.running
+            || inspect.state.paused
+            || inspect.state.restarting
+            || inspect.state.oom_killed
+            || inspect.state.dead
+            || inspect.state.pid != 0
+            || inspect.state.exit_code != 0
+            || !inspect.state.error.is_empty()
+        {
+            return Err(SupervisorError::ContainerMismatch);
+        }
+        #[cfg(target_os = "linux")]
+        if inspect.state.status != DockerContainerStatus::Created {
+            return Err(SupervisorError::ContainerMismatch);
+        }
+        self.lock
+            .persist_container_binding(&SupervisorContainerBinding {
+                intent,
+                container_id: container_id.to_owned(),
+            })?;
+        *container_id_is_durable = true;
+        self.request(
+            Method::POST,
+            &format!("/containers/{container_id}/start"),
+            None,
+            &[StatusCode::NO_CONTENT],
+        )
+        .await?;
+        let inspect = self.inspect_full(container_id).await?;
+        validate_inspect(&inspect, container_id, &labels, &self.config, intent, stage)?;
+        if !inspect.state.running
+            || inspect.state.paused
+            || inspect.state.restarting
+            || inspect.state.oom_killed
+            || inspect.state.dead
+            || inspect.state.pid <= 0
+            || inspect.state.exit_code != 0
+            || !inspect.state.error.is_empty()
+        {
+            return Err(SupervisorError::ContainerMismatch);
+        }
+        #[cfg(target_os = "linux")]
+        if inspect.state.status != DockerContainerStatus::Running {
             return Err(SupervisorError::ContainerMismatch);
         }
         let (cgroup_path, device, inode) = capture_cgroup(
             u32::try_from(inspect.state.pid).map_err(|_| SupervisorError::CgroupMismatch)?,
-            &container_id,
+            container_id,
         )?;
         let binding = SupervisorBinding {
             intent,
-            container_id: container_id.clone(),
+            container_id: container_id.to_owned(),
             cgroup_path,
             cgroup_device: device,
             cgroup_inode: inode,
             memory_bytes: self.config.memory_bytes,
-            cpu_quota_micros: self.config.nano_cpus / 1000,
+            cpu_quota_micros: cpu_quota_micros(
+                self.config.nano_cpus,
+                self.config.cpu_period_micros,
+            )?,
             cpu_period_micros: self.config.cpu_period_micros,
             pids_limit: self.config.pids_limit,
         };
         verify_effective_limits(Path::new("/sys/fs/cgroup"), &binding)?;
-        self.lock.persist_binding(&binding)?;
+        self.lock.persist_cgroup_binding(&binding)?;
 
         // The worker cannot run before the full container identity, cgroup inode,
         // and effective hard limits have reached stable storage.
@@ -236,18 +376,19 @@ impl RootlessMockWorker {
         let started = Instant::now();
         loop {
             if cancellation.cancelled() {
-                self.stop_and_resolve(intent, &binding).await?;
+                self.stop_and_prove(intent, &binding).await?;
                 return Err(SupervisorError::Cancelled);
             }
             if started.elapsed() >= self.config.operation_timeout {
-                self.stop_and_resolve(intent, &binding).await?;
+                self.stop_and_prove(intent, &binding).await?;
                 return Err(SupervisorError::TimedOut);
             }
-            let state = self.inspect_state(&container_id).await?;
+            let state = self.inspect_state(container_id).await?;
             if !state.running() {
+                let proof = self.stop_and_prove(intent, &binding).await?;
                 let bytes = read_bounded_result(&self.config.workspace)?;
                 let result = parse_result(&bytes, intent, stage)?;
-                self.stop_and_resolve(intent, &binding).await?;
+                self.lock.resolve_intent(proof)?;
                 return Ok(result);
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -256,10 +397,7 @@ impl RootlessMockWorker {
 
     /// Stop verification is idempotent only for the same durable operation.
     /// Missing or ambiguous bindings remain unresolved and never authorize replay.
-    pub async fn stop_and_verify(
-        &self,
-        intent: SupervisorIntent,
-    ) -> Result<(), SupervisorError> {
+    pub async fn stop_and_verify(&self, intent: SupervisorIntent) -> Result<(), SupervisorError> {
         if self.lock.read_intent()? != Some(intent) {
             return Err(SupervisorError::Lock);
         }
@@ -273,13 +411,69 @@ impl RootlessMockWorker {
         self.stop_and_resolve(intent, &binding).await
     }
 
+    async fn cleanup_unresolved(
+        &self,
+        intent: SupervisorIntent,
+        stage: AgentStage,
+        container_id: &str,
+        labels: &BTreeMap<String, String>,
+    ) -> Result<(), SupervisorError> {
+        let recorded = self
+            .lock
+            .read_container_binding(intent.operation_id)?
+            .ok_or(SupervisorError::AmbiguousContainer)?;
+        if recorded.intent != intent || recorded.container_id != container_id {
+            return Err(SupervisorError::ContainerMismatch);
+        }
+        if let Some(binding) = self.lock.read_binding(intent.operation_id)? {
+            if binding.intent != intent || binding.container_id != container_id {
+                return Err(SupervisorError::ContainerMismatch);
+            }
+            return self.stop_and_prove(intent, &binding).await.map(|_| ());
+        }
+
+        let inspect = self.inspect_full(container_id).await?;
+        validate_inspect(&inspect, container_id, labels, &self.config, intent, stage)?;
+        if inspect.state.running {
+            self.request(
+                Method::POST,
+                &format!("/containers/{container_id}/kill?signal=KILL"),
+                None,
+                &[StatusCode::NO_CONTENT, StatusCode::NOT_MODIFIED],
+            )
+            .await?;
+            self.wait_stopped(container_id).await?;
+        }
+        self.request(
+            Method::DELETE,
+            &format!("/containers/{container_id}?force=false&v=false"),
+            None,
+            &[StatusCode::NO_CONTENT, StatusCode::NOT_FOUND],
+        )
+        .await?;
+        match inspect_docker_container(&self.config.daemon_socket, container_id).await {
+            Err(DockerPreflightError::ContainerUnknown) => Ok(()),
+            _ => Err(SupervisorError::DockerResponse),
+        }
+    }
+
     async fn stop_and_resolve(
         &self,
         intent: SupervisorIntent,
         binding: &SupervisorBinding,
     ) -> Result<(), SupervisorError> {
-        let current = inspect_docker_container(&self.config.daemon_socket, &binding.container_id)
-            .await?;
+        let proof = self.stop_and_prove(intent, binding).await?;
+        self.lock.resolve_intent(proof)?;
+        Ok(())
+    }
+
+    async fn stop_and_prove(
+        &self,
+        intent: SupervisorIntent,
+        binding: &SupervisorBinding,
+    ) -> Result<crate::supervisor_lock::VerifiedContainerStop, SupervisorError> {
+        let current =
+            inspect_docker_container(&self.config.daemon_socket, &binding.container_id).await?;
         if current.running() {
             self.request(
                 Method::POST,
@@ -290,8 +484,8 @@ impl RootlessMockWorker {
             .await?;
             self.wait_stopped(&binding.container_id).await?;
         }
-        let stopped = inspect_docker_container(&self.config.daemon_socket, &binding.container_id)
-            .await?;
+        let stopped =
+            inspect_docker_container(&self.config.daemon_socket, &binding.container_id).await?;
         let proof = self
             .lock
             .verify_container_stopped(intent, binding, &stopped)?;
@@ -306,8 +500,7 @@ impl RootlessMockWorker {
             Err(DockerPreflightError::ContainerUnknown) => {}
             _ => return Err(SupervisorError::DockerResponse),
         }
-        self.lock.resolve_intent(proof)?;
-        Ok(())
+        Ok(proof)
     }
 
     async fn wait_stopped(&self, id: &str) -> Result<(), SupervisorError> {
@@ -328,13 +521,30 @@ impl RootlessMockWorker {
         labels: &BTreeMap<String, String>,
         gate_path: &Path,
     ) -> Result<String, SupervisorError> {
-        let source = self.config.source.path().to_str().ok_or(SupervisorError::InvalidConfiguration)?;
-        let workspace = self.config.workspace.to_str().ok_or(SupervisorError::InvalidConfiguration)?;
-        let gate = gate_path.to_str().ok_or(SupervisorError::InvalidConfiguration)?;
-        let outcome = if stage == AgentStage::Review { "approved" } else { "completed" };
+        let source = self
+            .config
+            .source
+            .path()
+            .to_str()
+            .ok_or(SupervisorError::InvalidConfiguration)?;
+        let workspace = self
+            .config
+            .workspace
+            .to_str()
+            .ok_or(SupervisorError::InvalidConfiguration)?;
+        let gate = gate_path
+            .to_str()
+            .ok_or(SupervisorError::InvalidConfiguration)?;
+        let outcome = if stage == AgentStage::Review {
+            "approved"
+        } else {
+            "completed"
+        };
         let body = json!({
             "Image": self.config.image,
-            "Cmd": ["/bin/sh", "-c", MOCK_BOOTSTRAP],
+            "Entrypoint": ["/bin/sh", "-c", MOCK_BOOTSTRAP],
+            "Cmd": [],
+            "User": "0:0",
             "Env": [
                 format!("MIPSORCU_TASK_ID={}", intent.task_id),
                 format!("MIPSORCU_OPERATION_ID={}", intent.operation_id),
@@ -344,6 +554,7 @@ impl RootlessMockWorker {
             ],
             "Labels": labels,
             "WorkingDir": "/workspace",
+            "Healthcheck": { "Test": ["NONE"] },
             "HostConfig": {
                 "NetworkMode": "none",
                 "ReadonlyRootfs": true,
@@ -351,11 +562,11 @@ impl RootlessMockWorker {
                 "CapDrop": ["ALL"],
                 "SecurityOpt": ["no-new-privileges:true"],
                 "Memory": self.config.memory_bytes,
-                "NanoCpus": self.config.nano_cpus,
-                "PidsLimit": self.config.pids_limit,
                 "CpuPeriod": self.config.cpu_period_micros,
-                "CpuQuota": self.config.nano_cpus / 1000,
+                "CpuQuota": docker_cpu_quota(self.config.nano_cpus, self.config.cpu_period_micros)?,
+                "PidsLimit": self.config.pids_limit,
                 "Init": true,
+                "RestartPolicy": { "Name": "no" },
                 "Binds": [
                     format!("{source}:/source:ro"),
                     format!("{workspace}:/workspace:rw"),
@@ -363,26 +574,73 @@ impl RootlessMockWorker {
                 ],
             }
         });
-        let response = self.request(
-            Method::POST,
-            "/containers/create",
-            Some(body),
-            &[StatusCode::CREATED],
-        ).await?;
-        let created: CreateResponse = serde_json::from_slice(&response)
-            .map_err(|_| SupervisorError::DockerResponse)?;
+        let response = self
+            .request(
+                Method::POST,
+                "/containers/create",
+                Some(body),
+                &[StatusCode::CREATED],
+            )
+            .await?;
+        let created: CreateResponse =
+            serde_json::from_slice(&response).map_err(|_| SupervisorError::DockerResponse)?;
         validate_container_id(&created.id)?;
         Ok(created.id)
     }
 
+    async fn reconcile_uncertain_create(
+        &self,
+        intent: SupervisorIntent,
+        stage: AgentStage,
+        labels: &BTreeMap<String, String>,
+        gate: &mut Gate,
+        request: CreateRequestFailure,
+    ) -> SupervisorError {
+        // The container may exist even when read-only reconciliation cannot
+        // identify it; preserve its closed start gate for later investigation.
+        gate.keep();
+        let unresolved = |reconciliation| {
+            SupervisorError::CreateUnresolved(UnresolvedCreate {
+                request,
+                reconciliation,
+            })
+        };
+        let observed = match observe_docker_intent(&self.config.daemon_socket, &intent).await {
+            Ok(Some(observed)) => observed,
+            Ok(None) => return unresolved(CreateReconciliation::NoCandidate),
+            Err(error) => return unresolved(CreateReconciliation::ObservationRejected(error)),
+        };
+        let container_id = observed.id();
+        let inspect = match self.inspect_full(container_id).await {
+            Ok(inspect) => inspect,
+            Err(_) => return unresolved(CreateReconciliation::InspectRejected),
+        };
+        if validate_inspect(&inspect, container_id, labels, &self.config, intent, stage).is_err() {
+            return unresolved(CreateReconciliation::InspectRejected);
+        }
+        if let Err(error) = self
+            .lock
+            .persist_container_binding(&SupervisorContainerBinding {
+                intent,
+                container_id: container_id.to_owned(),
+            })
+        {
+            return unresolved(CreateReconciliation::BindingRejected(error));
+        }
+        gate.keep();
+        unresolved(CreateReconciliation::CandidateRecorded)
+    }
+
     async fn inspect_full(&self, id: &str) -> Result<InspectResponse, SupervisorError> {
         validate_container_id(id)?;
-        let response = self.request(
-            Method::GET,
-            &format!("/containers/{id}/json"),
-            None,
-            &[StatusCode::OK],
-        ).await?;
+        let response = self
+            .request(
+                Method::GET,
+                &format!("/containers/{id}/json"),
+                None,
+                &[StatusCode::OK],
+            )
+            .await?;
         serde_json::from_slice(&response).map_err(|_| SupervisorError::DockerResponse)
     }
 
@@ -411,12 +669,19 @@ impl RootlessMockWorker {
         if !expected.contains(&response.status()) {
             return Err(SupervisorError::DockerResponse);
         }
-        if response.content_length().is_some_and(|size| size > MAX_API_BYTES as u64) {
+        if response
+            .content_length()
+            .is_some_and(|size| size > MAX_API_BYTES as u64)
+        {
             return Err(SupervisorError::DockerResponse);
         }
         let mut body = Vec::new();
         let mut stream = response;
-        while let Some(chunk) = stream.chunk().await.map_err(|_| SupervisorError::DockerUnavailable)? {
+        while let Some(chunk) = stream
+            .chunk()
+            .await
+            .map_err(|_| SupervisorError::DockerUnavailable)?
+        {
             if chunk.len() > MAX_API_BYTES.saturating_sub(body.len()) {
                 return Err(SupervisorError::DockerResponse);
             }
@@ -460,6 +725,8 @@ struct InspectResponse {
     host_config: InspectHostConfig,
     #[serde(rename = "State")]
     state: InspectState,
+    #[serde(rename = "Mounts")]
+    mounts: Vec<InspectMount>,
 }
 
 #[derive(Deserialize)]
@@ -468,6 +735,20 @@ struct InspectConfig {
     image: String,
     #[serde(rename = "Labels")]
     labels: BTreeMap<String, String>,
+    #[serde(rename = "Entrypoint")]
+    entrypoint: Option<Vec<String>>,
+    #[serde(rename = "Cmd")]
+    cmd: Option<Vec<String>>,
+    #[serde(rename = "Env")]
+    env: Vec<String>,
+    #[serde(rename = "User")]
+    user: String,
+    #[serde(rename = "WorkingDir")]
+    working_dir: String,
+    #[serde(rename = "Healthcheck")]
+    healthcheck: Option<Value>,
+    #[serde(rename = "Volumes")]
+    volumes: Option<BTreeMap<String, Value>>,
 }
 
 #[derive(Deserialize)]
@@ -484,26 +765,130 @@ struct InspectHostConfig {
     nano_cpus: u64,
     #[serde(rename = "PidsLimit")]
     pids_limit: Option<i64>,
+    #[serde(rename = "CpuPeriod")]
+    cpu_period: u64,
+    #[serde(rename = "CpuQuota")]
+    cpu_quota: i64,
+    #[serde(rename = "CapDrop")]
+    cap_drop: Vec<String>,
+    #[serde(rename = "SecurityOpt")]
+    security_opt: Vec<String>,
+    #[serde(rename = "Init")]
+    init: Option<bool>,
+    #[serde(rename = "RestartPolicy")]
+    restart_policy: InspectRestartPolicy,
+}
+
+#[derive(Deserialize)]
+struct InspectRestartPolicy {
+    #[serde(rename = "Name")]
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct InspectMount {
+    #[serde(rename = "Type")]
+    mount_type: String,
+    #[serde(rename = "Source")]
+    source: String,
+    #[serde(rename = "Destination")]
+    destination: String,
+    #[serde(rename = "Mode")]
+    mode: String,
+    #[serde(rename = "RW")]
+    writable: bool,
 }
 
 #[derive(Deserialize)]
 struct InspectState {
+    #[cfg(target_os = "linux")]
+    #[serde(rename = "Status")]
+    status: DockerContainerStatus,
     #[serde(rename = "Running")]
     running: bool,
+    #[serde(rename = "Paused")]
+    paused: bool,
+    #[serde(rename = "Restarting")]
+    restarting: bool,
+    #[serde(rename = "OOMKilled")]
+    oom_killed: bool,
+    #[serde(rename = "Dead")]
+    dead: bool,
     #[serde(rename = "Pid")]
     pid: i64,
+    #[serde(rename = "ExitCode")]
+    exit_code: i32,
+    #[serde(rename = "Error")]
+    error: String,
+    #[serde(rename = "StartedAt")]
+    _started_at: String,
+    #[serde(rename = "FinishedAt")]
+    _finished_at: String,
+}
+
+fn cpu_quota_micros(nano_cpus: u64, period_micros: u64) -> Result<u64, SupervisorError> {
+    let quota = u128::from(nano_cpus)
+        .checked_mul(u128::from(period_micros))
+        .ok_or(SupervisorError::InvalidConfiguration)?
+        / 1_000_000_000;
+    u64::try_from(quota).map_err(|_| SupervisorError::InvalidConfiguration)
+}
+
+fn docker_cpu_quota(nano_cpus: u64, period_micros: u64) -> Result<i64, SupervisorError> {
+    let quota = cpu_quota_micros(nano_cpus, period_micros)?;
+    if quota < 1_000 {
+        return Err(SupervisorError::InvalidConfiguration);
+    }
+    i64::try_from(quota).map_err(|_| SupervisorError::InvalidConfiguration)
+}
+
+fn validate_cpu_limits(nano_cpus: u64, period_micros: u64) -> Result<(), SupervisorError> {
+    if nano_cpus == 0 || !(1_000..=1_000_000).contains(&period_micros) {
+        return Err(SupervisorError::InvalidConfiguration);
+    }
+    docker_cpu_quota(nano_cpus, period_micros).map(|_| ())
+}
+
+fn expected_gate_path(
+    state_directory: &Path,
+    labels: &BTreeMap<String, String>,
+) -> Result<PathBuf, SupervisorError> {
+    let operation_id = labels
+        .get(INTENT_OPERATION_LABEL)
+        .ok_or(SupervisorError::ContainerMismatch)?;
+    Ok(state_directory.join(format!("{GATE_FILE_PREFIX}{operation_id}")))
+}
+
+fn expected_mock_env(intent: SupervisorIntent, stage: AgentStage) -> [String; 5] {
+    let outcome = if stage == AgentStage::Review {
+        "approved"
+    } else {
+        "completed"
+    };
+    [
+        format!("MIPSORCU_TASK_ID={}", intent.task_id),
+        format!("MIPSORCU_OPERATION_ID={}", intent.operation_id),
+        format!("MIPSORCU_ATTEMPT={}", intent.attempt),
+        format!("MIPSORCU_STAGE={}", stage_name(stage)),
+        format!("MIPSORCU_OUTCOME={outcome}"),
+    ]
+}
+
+fn environment_matches(actual: &[String], expected: &[String; 5]) -> bool {
+    actual.len() == expected.len() && expected.iter().all(|value| actual.contains(value))
 }
 
 fn validate_config(config: &MockContainerConfig) -> Result<(), SupervisorError> {
     let digest = config.image.split_once("@sha256:");
     if config.daemon_socket.as_os_str().is_empty()
         || digest.is_none_or(|(repo, hash)| {
-            repo.is_empty() || hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+            repo.is_empty()
+                || hash.len() != 64
+                || !hash.bytes().all(|byte| byte.is_ascii_hexdigit())
         })
         || config.memory_bytes < 32 * 1024 * 1024
-        || config.nano_cpus == 0
         || config.pids_limit == 0
-        || config.cpu_period_micros == 0
+        || validate_cpu_limits(config.nano_cpus, config.cpu_period_micros).is_err()
         || config.operation_timeout.is_zero()
         || config.operation_timeout > Duration::from_secs(60 * 60)
         || !config.state_directory.is_absolute()
@@ -511,16 +896,32 @@ fn validate_config(config: &MockContainerConfig) -> Result<(), SupervisorError> 
     {
         return Err(SupervisorError::InvalidConfiguration);
     }
-    let source = config.source.path().canonicalize().map_err(|_| SupervisorError::UnsafeWorkspace)?;
-    let workspace = config.workspace.canonicalize().map_err(|_| SupervisorError::UnsafeWorkspace)?;
-    let state = config.state_directory.canonicalize().map_err(|_| SupervisorError::UnsafeWorkspace)?;
-    if source == workspace || source.starts_with(&workspace) || workspace.starts_with(&source)
-        || workspace == state || workspace.starts_with(&state) || state.starts_with(&workspace)
+    let source = config
+        .source
+        .path()
+        .canonicalize()
+        .map_err(|_| SupervisorError::UnsafeWorkspace)?;
+    let workspace = config
+        .workspace
+        .canonicalize()
+        .map_err(|_| SupervisorError::UnsafeWorkspace)?;
+    let state = config
+        .state_directory
+        .canonicalize()
+        .map_err(|_| SupervisorError::UnsafeWorkspace)?;
+    if source == workspace
+        || source.starts_with(&workspace)
+        || workspace.starts_with(&source)
+        || workspace == state
+        || workspace.starts_with(&state)
+        || state.starts_with(&workspace)
     {
         return Err(SupervisorError::UnsafeWorkspace);
     }
-    let metadata = fs::symlink_metadata(&workspace).map_err(|_| SupervisorError::UnsafeWorkspace)?;
-    if !metadata.is_dir() || metadata.file_type().is_symlink() || metadata.mode() & 0o7777 != 0o700 {
+    let metadata =
+        fs::symlink_metadata(&workspace).map_err(|_| SupervisorError::UnsafeWorkspace)?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() || metadata.mode() & 0o7777 != 0o700
+    {
         return Err(SupervisorError::UnsafeWorkspace);
     }
     Ok(())
@@ -534,7 +935,10 @@ fn verify_delegated_cgroup_controllers(root: &Path) -> Result<(), SupervisorErro
     let controllers = fs::read_to_string(root.join("cgroup.controllers"))
         .map_err(|_| SupervisorError::CgroupUnavailable)?;
     for required in ["cpu", "memory", "pids"] {
-        if !controllers.split_ascii_whitespace().any(|controller| controller == required) {
+        if !controllers
+            .split_ascii_whitespace()
+            .any(|controller| controller == required)
+        {
             return Err(SupervisorError::MissingCgroupController);
         }
     }
@@ -545,16 +949,21 @@ fn capture_cgroup(pid: u32, container_id: &str) -> Result<(String, u64, u64), Su
     validate_container_id(container_id)?;
     let cgroups = fs::read_to_string(format!("/proc/{pid}/cgroup"))
         .map_err(|_| SupervisorError::CgroupUnavailable)?;
-    let path = cgroups.lines().find_map(|line| {
-        let mut fields = line.splitn(3, ':');
-        (fields.next() == Some("0") && fields.next() == Some(""))
-            .then(|| fields.next())
-            .flatten()
-    }).ok_or(SupervisorError::CgroupUnavailable)?;
+    let path = cgroups
+        .lines()
+        .find_map(|line| {
+            let mut fields = line.splitn(3, ':');
+            (fields.next() == Some("0") && fields.next() == Some(""))
+                .then(|| fields.next())
+                .flatten()
+        })
+        .ok_or(SupervisorError::CgroupUnavailable)?;
     if !path.contains(container_id) || !path.starts_with('/') || path.contains("..") {
         return Err(SupervisorError::CgroupMismatch);
     }
-    let relative = Path::new(path).strip_prefix("/").map_err(|_| SupervisorError::CgroupMismatch)?;
+    let relative = Path::new(path)
+        .strip_prefix("/")
+        .map_err(|_| SupervisorError::CgroupMismatch)?;
     let full = Path::new("/sys/fs/cgroup").join(relative);
     let metadata = fs::symlink_metadata(&full).map_err(|_| SupervisorError::CgroupUnavailable)?;
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
@@ -563,22 +972,43 @@ fn capture_cgroup(pid: u32, container_id: &str) -> Result<(String, u64, u64), Su
     Ok((path.to_owned(), metadata.dev(), metadata.ino()))
 }
 
-fn verify_effective_limits(root: &Path, binding: &SupervisorBinding) -> Result<(), SupervisorError> {
+fn verify_effective_limits(
+    root: &Path,
+    binding: &SupervisorBinding,
+) -> Result<(), SupervisorError> {
     verify_delegated_cgroup_controllers(root)?;
-    let relative = Path::new(&binding.cgroup_path).strip_prefix("/").map_err(|_| SupervisorError::CgroupMismatch)?;
+    let relative = Path::new(&binding.cgroup_path)
+        .strip_prefix("/")
+        .map_err(|_| SupervisorError::CgroupMismatch)?;
     let cgroup = root.join(relative);
     let metadata = fs::symlink_metadata(&cgroup).map_err(|_| SupervisorError::CgroupUnavailable)?;
-    if metadata.dev() != binding.cgroup_device || metadata.ino() != binding.cgroup_inode || metadata.file_type().is_symlink() {
+    if metadata.dev() != binding.cgroup_device
+        || metadata.ino() != binding.cgroup_inode
+        || metadata.file_type().is_symlink()
+    {
         return Err(SupervisorError::CgroupMismatch);
     }
-    let memory = fs::read_to_string(cgroup.join("memory.max")).map_err(|_| SupervisorError::CgroupUnavailable)?
-        .trim().parse::<u64>().map_err(|_| SupervisorError::ResourceLimitMismatch)?;
-    let cpu = fs::read_to_string(cgroup.join("cpu.max")).map_err(|_| SupervisorError::CgroupUnavailable)?;
+    let memory = fs::read_to_string(cgroup.join("memory.max"))
+        .map_err(|_| SupervisorError::CgroupUnavailable)?
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| SupervisorError::ResourceLimitMismatch)?;
+    let cpu = fs::read_to_string(cgroup.join("cpu.max"))
+        .map_err(|_| SupervisorError::CgroupUnavailable)?;
     let mut cpu_fields = cpu.split_ascii_whitespace();
-    let quota = cpu_fields.next().and_then(|value| value.parse::<u64>().ok()).ok_or(SupervisorError::ResourceLimitMismatch)?;
-    let period = cpu_fields.next().and_then(|value| value.parse::<u64>().ok()).ok_or(SupervisorError::ResourceLimitMismatch)?;
-    let pids = fs::read_to_string(cgroup.join("pids.max")).map_err(|_| SupervisorError::CgroupUnavailable)?
-        .trim().parse::<u64>().map_err(|_| SupervisorError::ResourceLimitMismatch)?;
+    let quota = cpu_fields
+        .next()
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or(SupervisorError::ResourceLimitMismatch)?;
+    let period = cpu_fields
+        .next()
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or(SupervisorError::ResourceLimitMismatch)?;
+    let pids = fs::read_to_string(cgroup.join("pids.max"))
+        .map_err(|_| SupervisorError::CgroupUnavailable)?
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| SupervisorError::ResourceLimitMismatch)?;
     if memory > binding.memory_bytes
         || u128::from(quota) * u128::from(binding.cpu_period_micros)
             > u128::from(binding.cpu_quota_micros) * u128::from(period)
@@ -594,15 +1024,89 @@ fn validate_inspect(
     requested_id: &str,
     labels: &BTreeMap<String, String>,
     config: &MockContainerConfig,
+    intent: SupervisorIntent,
+    stage: AgentStage,
 ) -> Result<(), SupervisorError> {
+    let expected_entrypoint = [
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        MOCK_BOOTSTRAP.to_owned(),
+    ];
+    let expected_source = config
+        .source
+        .path()
+        .canonicalize()
+        .map_err(|_| SupervisorError::UnsafeWorkspace)?;
+    let expected_workspace = config
+        .workspace
+        .canonicalize()
+        .map_err(|_| SupervisorError::UnsafeWorkspace)?;
+    let expected_gate = expected_gate_path(&config.state_directory, labels)?;
+    let expected_gate = expected_gate
+        .canonicalize()
+        .map_err(|_| SupervisorError::UnsafeWorkspace)?;
+    let expected_env = expected_mock_env(intent, stage);
+    let env_identity_matches = environment_matches(&inspect.config.env, &expected_env);
+    let expected_mounts = [
+        (expected_source, "/source", false),
+        (expected_workspace, "/workspace", true),
+        (expected_gate, GATE_PATH, false),
+    ];
+    let mounts_match = inspect.mounts.len() == expected_mounts.len()
+        && expected_mounts
+            .iter()
+            .all(|(source, destination, writable)| {
+                inspect
+                    .mounts
+                    .iter()
+                    .filter(|mount| {
+                        mount.mount_type == "bind"
+                            && Path::new(&mount.source).canonicalize().ok().as_ref() == Some(source)
+                            && mount.destination == *destination
+                            && mount.writable == *writable
+                            && mount.mode == if *writable { "rw" } else { "ro" }
+                    })
+                    .count()
+                    == 1
+            });
+    let healthcheck_disabled = inspect
+        .config
+        .healthcheck
+        .as_ref()
+        .and_then(|healthcheck| healthcheck.get("Test"))
+        .and_then(Value::as_array)
+        .is_some_and(|test| test.len() == 1 && test[0] == "NONE");
     if inspect.id != requested_id
         || inspect.config.image != config.image
         || &inspect.config.labels != labels
+        || inspect.config.entrypoint.as_deref() != Some(expected_entrypoint.as_slice())
+        || inspect
+            .config
+            .cmd
+            .as_deref()
+            .is_some_and(|cmd| !cmd.is_empty())
+        || inspect.config.user != "0:0"
+        || inspect.config.working_dir != "/workspace"
+        || !env_identity_matches
+        || inspect
+            .config
+            .volumes
+            .as_ref()
+            .is_some_and(|volumes| !volumes.is_empty())
+        || !healthcheck_disabled
+        || !mounts_match
         || inspect.host_config.network_mode != "none"
         || !inspect.host_config.readonly_rootfs
         || inspect.host_config.privileged
+        || inspect.host_config.cap_drop != ["ALL"]
+        || inspect.host_config.security_opt != ["no-new-privileges:true"]
+        || inspect.host_config.init != Some(true)
+        || inspect.host_config.restart_policy.name != "no"
         || inspect.host_config.memory != config.memory_bytes
-        || inspect.host_config.nano_cpus != config.nano_cpus
+        || inspect.host_config.nano_cpus != 0
+        || inspect.host_config.cpu_period != config.cpu_period_micros
+        || inspect.host_config.cpu_quota
+            != docker_cpu_quota(config.nano_cpus, config.cpu_period_micros)?
         || inspect.host_config.pids_limit != i64::try_from(config.pids_limit).ok()
     {
         return Err(SupervisorError::ContainerMismatch);
@@ -611,25 +1115,51 @@ fn validate_inspect(
 }
 
 fn validate_container_id(id: &str) -> Result<(), SupervisorError> {
-    if id.len() != 64 || !id.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()) {
+    if id.len() != 64
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    {
         return Err(SupervisorError::ContainerMismatch);
     }
     Ok(())
+}
+
+fn create_failure(error: &SupervisorError) -> CreateRequestFailure {
+    match error {
+        SupervisorError::DockerTimeout => CreateRequestFailure::Timeout,
+        SupervisorError::DockerUnavailable => CreateRequestFailure::Transport,
+        SupervisorError::ContainerMismatch => CreateRequestFailure::InvalidIdentity,
+        _ => CreateRequestFailure::Response,
+    }
 }
 
 fn stage_name(stage: AgentStage) -> &'static str {
     match stage {
         AgentStage::Plan => "plan",
         AgentStage::Implement => "implement",
+        AgentStage::Validate => "validate",
         AgentStage::Review => "review",
     }
 }
 
-fn parse_result(bytes: &[u8], intent: SupervisorIntent, stage: AgentStage) -> Result<MockAgentResult, SupervisorError> {
-    let result: MockAgentResult = serde_json::from_slice(bytes).map_err(|_| SupervisorError::OutputInvalid)?;
-    let expected_outcome = if stage == AgentStage::Review { MockOutcome::Approved } else { MockOutcome::Completed };
-    if result.task_id != intent.task_id || result.operation_id != intent.operation_id
-        || result.attempt != intent.attempt || result.stage != stage || result.outcome != expected_outcome
+fn parse_result(
+    bytes: &[u8],
+    intent: SupervisorIntent,
+    stage: AgentStage,
+) -> Result<MockAgentResult, SupervisorError> {
+    let result: MockAgentResult =
+        serde_json::from_slice(bytes).map_err(|_| SupervisorError::OutputInvalid)?;
+    let expected_outcome = if stage == AgentStage::Review {
+        MockOutcome::Approved
+    } else {
+        MockOutcome::Completed
+    };
+    if result.task_id != intent.task_id
+        || result.operation_id != intent.operation_id
+        || result.attempt != intent.attempt
+        || result.stage != stage
+        || result.outcome != expected_outcome
     {
         return Err(SupervisorError::OutputInvalid);
     }
@@ -639,16 +1169,29 @@ fn parse_result(bytes: &[u8], intent: SupervisorIntent, stage: AgentStage) -> Re
 fn read_bounded_result(workspace: &Path) -> Result<Vec<u8>, SupervisorError> {
     let path = workspace.join(".mipsorcu-result.json");
     let before = fs::symlink_metadata(&path).map_err(|_| SupervisorError::OutputInvalid)?;
-    if !before.is_file() || before.file_type().is_symlink() || before.nlink() != 1 || before.len() == 0 || before.len() > MAX_RESULT_BYTES as u64 {
+    if !before.is_file()
+        || before.file_type().is_symlink()
+        || before.nlink() != 1
+        || before.len() == 0
+        || before.len() > MAX_RESULT_BYTES as u64
+    {
         return Err(SupervisorError::OutputInvalid);
     }
-    let mut file = OpenOptions::new().read(true).custom_flags(libc_no_follow()).open(&path).map_err(|_| SupervisorError::OutputInvalid)?;
-    let opened = file.metadata().map_err(|_| SupervisorError::OutputInvalid)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc_no_follow())
+        .open(&path)
+        .map_err(|_| SupervisorError::OutputInvalid)?;
+    let opened = file
+        .metadata()
+        .map_err(|_| SupervisorError::OutputInvalid)?;
     if opened.dev() != before.dev() || opened.ino() != before.ino() {
         return Err(SupervisorError::OutputInvalid);
     }
     let mut bytes = Vec::with_capacity(before.len() as usize);
-    file.take((MAX_RESULT_BYTES + 1) as u64).read_to_end(&mut bytes).map_err(|_| SupervisorError::OutputInvalid)?;
+    file.take((MAX_RESULT_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| SupervisorError::OutputInvalid)?;
     if bytes.len() != before.len() as usize || bytes.len() > MAX_RESULT_BYTES {
         return Err(SupervisorError::OutputInvalid);
     }
@@ -662,21 +1205,925 @@ fn libc_no_follow() -> i32 {
 
 fn create_gate(state_directory: &Path, operation_id: Uuid) -> Result<Gate, SupervisorError> {
     let path = state_directory.join(format!("{GATE_FILE_PREFIX}{operation_id}"));
-    let file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).map_err(|_| SupervisorError::Io)?;
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|_| SupervisorError::Io)?;
     file.sync_all().map_err(|_| SupervisorError::Io)?;
-    File::open(state_directory).and_then(|directory| directory.sync_all()).map_err(|_| SupervisorError::Io)?;
-    Ok(Gate { path, file: Some(file) })
+    File::open(state_directory)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|_| SupervisorError::Io)?;
+    Ok(Gate {
+        path,
+        file: Some(file),
+        remove_on_drop: true,
+        released: false,
+    })
 }
 
 struct Gate {
     path: PathBuf,
     file: Option<File>,
+    remove_on_drop: bool,
+    released: bool,
 }
 
 impl Gate {
-    fn path(&self) -> &Path { &self.path }
-    fn release(mut self) -> Result<(), SupervisorError> {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+    fn release(&mut self) -> Result<(), SupervisorError> {
         let mut file = self.file.take().ok_or(SupervisorError::Io)?;
-        file.write_all(b"1").and_then(|()| file.sync_all()).map_err(|_| SupervisorError::Io)
+        self.released = true;
+        file.write_all(b"1").map_err(|_| SupervisorError::Io)?;
+        file.sync_all().map_err(|_| SupervisorError::Io)
+    }
+    fn keep(&mut self) {
+        self.remove_on_drop = false;
+    }
+    fn allow_removal(&mut self) {
+        self.remove_on_drop = true;
+    }
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        if self.remove_on_drop || self.released {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::BTreeMap,
+        fs,
+        io::{BufRead, BufReader, Read, Write},
+        os::unix::{fs::PermissionsExt, net::UnixListener},
+        path::{Path, PathBuf},
+        sync::Arc,
+        thread,
+        time::Duration,
+    };
+
+    use reqwest::{Client, redirect::Policy, retry};
+    use serde_json::json;
+    use uuid::Uuid;
+
+    use crate::{
+        agent::{AgentStage, Cancellation},
+        docker_preflight::{
+            INTENT_ATTEMPT_LABEL, INTENT_FENCING_LABEL, INTENT_OPERATION_LABEL, INTENT_TASK_LABEL,
+        },
+        source_snapshot::synthetic_snapshot,
+        supervisor_lock::{SupervisorIntent, acquire},
+    };
+
+    use super::{
+        CreateReconciliation, GATE_FILE_PREFIX, MockContainerConfig, RootlessMockWorker,
+        SupervisorError, cpu_quota_micros, docker_cpu_quota, environment_matches,
+        expected_gate_path, expected_mock_env, validate_cpu_limits,
+    };
+
+    #[test]
+    fn cpu_quota_uses_nanocpus_and_period() {
+        assert_eq!(cpu_quota_micros(1_000_000_000, 100_000), Ok(100_000));
+        assert_eq!(cpu_quota_micros(500_000_000, 100_000), Ok(50_000));
+        assert_eq!(
+            cpu_quota_micros(u64::MAX, u64::MAX),
+            Err(SupervisorError::InvalidConfiguration)
+        );
+    }
+
+    #[test]
+    fn cpu_limits_enforce_docker_period_and_quota_bounds() {
+        assert_eq!(validate_cpu_limits(1_000_000_000, 1_000), Ok(()));
+        assert_eq!(validate_cpu_limits(1_000_000_000, 1_000_000), Ok(()));
+        assert_eq!(
+            validate_cpu_limits(999_999_999, 1_000),
+            Err(SupervisorError::InvalidConfiguration)
+        );
+        assert_eq!(
+            validate_cpu_limits(1_000_000_000, 999),
+            Err(SupervisorError::InvalidConfiguration)
+        );
+        assert_eq!(
+            validate_cpu_limits(1_000_000_000, 1_000_001),
+            Err(SupervisorError::InvalidConfiguration)
+        );
+        assert_eq!(
+            docker_cpu_quota(i64::MAX as u64 + 1, 1_000_000_000),
+            Err(SupervisorError::InvalidConfiguration)
+        );
+    }
+
+    #[test]
+    fn gate_path_uses_the_docker_operation_label() {
+        let operation_id = "12345678-1234-1234-1234-123456789abc";
+        let labels = BTreeMap::from([(INTENT_OPERATION_LABEL.to_owned(), operation_id.to_owned())]);
+
+        assert_eq!(
+            expected_gate_path(Path::new("/state"), &labels),
+            Ok(PathBuf::from(format!(
+                "/state/{GATE_FILE_PREFIX}{operation_id}"
+            )))
+        );
+    }
+
+    #[test]
+    fn inspect_environment_must_match_the_requested_stage() {
+        let intent = SupervisorIntent {
+            task_id: Uuid::parse_str("12345678-1234-1234-1234-123456789abc").expect("uuid"),
+            operation_id: Uuid::parse_str("aaaaaaaa-1234-1234-1234-123456789abc").expect("uuid"),
+            attempt: 1,
+            fencing_token: 1,
+        };
+        let requested = expected_mock_env(intent, AgentStage::Plan);
+        let inspect_plan = expected_mock_env(intent, AgentStage::Plan);
+        let inspect_implement = expected_mock_env(intent, AgentStage::Implement);
+
+        assert!(environment_matches(&inspect_plan, &requested));
+        assert!(!environment_matches(&inspect_implement, &requested));
+    }
+
+    #[test]
+    fn released_gate_remains_until_owner_is_dropped() {
+        let directory = std::env::temp_dir().join(format!("mipsorcu-gate-test-{}", Uuid::new_v4()));
+        fs::create_dir(&directory).expect("create unique temp directory");
+        let _directory = TempDirectory(directory.clone());
+        let operation_id = Uuid::new_v4();
+
+        let mut gate = super::create_gate(&directory, operation_id).expect("create gate");
+        let path = gate.path().to_path_buf();
+        gate.release().expect("release gate");
+        assert!(path.is_file());
+
+        drop(gate);
+        assert!(!path.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn uncertain_create_is_observed_once_and_never_started_or_removed() {
+        for scenario in [
+            FakeCreateObservation::Unique,
+            FakeCreateObservation::None,
+            FakeCreateObservation::Multiple,
+            FakeCreateObservation::InspectMismatch,
+        ] {
+            let root =
+                std::env::temp_dir().join(format!("mipsorcu-supervisor-test-{}", Uuid::new_v4()));
+            fs::create_dir(&root).expect("create test root");
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
+                .expect("protect test root");
+            let _root = TempDirectory(root.clone());
+            let source_path = root.join("source");
+            let workspace = root.join("workspace");
+            let state = root.join("state");
+            for path in [&source_path, &workspace, &state] {
+                fs::create_dir(path).expect("create test directory");
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+                    .expect("protect test directory");
+            }
+
+            let task_id = Uuid::new_v4();
+            let operation_id = Uuid::new_v4();
+            let intent = SupervisorIntent {
+                task_id,
+                operation_id,
+                attempt: 1,
+                fencing_token: 17,
+            };
+            let snapshot = Arc::new(
+                synthetic_snapshot(
+                    source_path.clone(),
+                    task_id,
+                    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                )
+                .expect("synthetic snapshot"),
+            );
+            let daemon_socket = root.join("docker.sock");
+            let listener = UnixListener::bind(&daemon_socket).expect("bind fake Docker socket");
+            listener
+                .set_nonblocking(true)
+                .expect("make fake Docker listener nonblocking");
+            let id = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899";
+            let labels = BTreeMap::from([
+                (INTENT_TASK_LABEL.to_owned(), task_id.to_string()),
+                (INTENT_OPERATION_LABEL.to_owned(), operation_id.to_string()),
+                (INTENT_ATTEMPT_LABEL.to_owned(), "1".to_owned()),
+                (INTENT_FENCING_LABEL.to_owned(), "17".to_owned()),
+            ]);
+            let observed_requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let server_requests = Arc::clone(&observed_requests);
+            let server_labels = labels.clone();
+            let server_source = source_path.clone();
+            let server_workspace = workspace.clone();
+            let server_state = state.clone();
+            let server_id = id.to_owned();
+            let server = thread::spawn(move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                let mut quiet_since = None;
+                let mut saw_request = false;
+                let mut inspect_requests = 0usize;
+                while std::time::Instant::now() < deadline {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            saw_request = true;
+                            quiet_since = None;
+                            let (method, path) =
+                                read_http_request(stream.try_clone().expect("clone"));
+                            server_requests
+                                .lock()
+                                .expect("requests mutex")
+                                .push((method.clone(), path.clone()));
+                            let body = if method == "POST" && path == "/containers/create" {
+                                b"{malformed".to_vec()
+                            } else if method == "GET" && path.starts_with("/containers/json?") {
+                                let containers = match scenario {
+                                    FakeCreateObservation::None => json!([]),
+                                    FakeCreateObservation::Multiple => json!([
+                                        {"Id": server_id, "Labels": server_labels, "State": "created"},
+                                        {"Id": "bbccddeeff00112233445566778899aabbccddeeff00112233445566778899aa", "Labels": server_labels, "State": "created"}
+                                    ]),
+                                    _ => json!([{
+                                        "Id": server_id,
+                                        "Labels": server_labels,
+                                        "State": "created"
+                                    }]),
+                                };
+                                serde_json::to_vec(&containers).expect("list response")
+                            } else if method == "GET"
+                                && path == format!("/containers/{server_id}/json")
+                            {
+                                inspect_requests += 1;
+                                serde_json::to_vec(&json!({
+                                    "Id": server_id,
+                                    "Config": {
+                                        "Labels": server_labels,
+                                        "State": "created",
+                                        "Running": false
+                                    },
+                                    "State": {"Status": "created", "Running": false, "Pid": 0}
+                                }))
+                                .expect("observe inspect response")
+                            } else {
+                                Vec::new()
+                            };
+                            let (status, response) = if method == "POST"
+                                && path == "/containers/create"
+                            {
+                                ("201 Created", body)
+                            } else if method == "GET" && path.starts_with("/containers/json?") {
+                                ("200 OK", body)
+                            } else if method == "GET"
+                                && path == format!("/containers/{server_id}/json")
+                            {
+                                if inspect_requests == 1 {
+                                    ("200 OK", body)
+                                } else {
+                                    let full = full_inspect(
+                                        &server_id,
+                                        &server_labels,
+                                        &server_source,
+                                        &server_workspace,
+                                        &server_state
+                                            .join(format!("{GATE_FILE_PREFIX}{}", operation_id)),
+                                    );
+                                    let full = if scenario == FakeCreateObservation::InspectMismatch
+                                    {
+                                        let mut full = full;
+                                        full["Config"]["Image"] = json!("different-image");
+                                        full
+                                    } else {
+                                        full
+                                    };
+                                    ("200 OK", serde_json::to_vec(&full).expect("full inspect"))
+                                }
+                            } else {
+                                ("500 Internal Server Error", Vec::new())
+                            };
+                            let mut stream = stream;
+                            write!(
+                            stream,
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            response.len()
+                        )
+                        .expect("write response header");
+                            stream.write_all(&response).expect("write response body");
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            if saw_request {
+                                quiet_since.get_or_insert_with(std::time::Instant::now);
+                                if quiet_since.is_some_and(|start| {
+                                    start.elapsed() > Duration::from_millis(250)
+                                }) {
+                                    break;
+                                }
+                            }
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("fake Docker listener failed: {error}"),
+                    }
+                }
+            });
+
+            let lock = Arc::new(acquire(&state).expect("acquire private test lock"));
+            let client = Client::builder()
+                .http1_only()
+                .redirect(Policy::none())
+                .retry(retry::never())
+                .timeout(Duration::from_secs(2))
+                .unix_socket(daemon_socket.as_path())
+                .no_proxy()
+                .build()
+                .expect("build fake Docker client");
+            let worker = RootlessMockWorker {
+                config: MockContainerConfig {
+                    daemon_socket,
+                    image: format!("example.invalid/mock@sha256:{}", "0".repeat(64)),
+                    source: snapshot,
+                    workspace,
+                    state_directory: state.clone(),
+                    memory_bytes: 64 * 1024 * 1024,
+                    nano_cpus: 1_000_000_000,
+                    pids_limit: 32,
+                    cpu_period_micros: 100_000,
+                    operation_timeout: Duration::from_secs(1),
+                },
+                lock: Arc::clone(&lock),
+                client,
+            };
+
+            let result = worker
+                .run_mock_agent(
+                    task_id,
+                    operation_id,
+                    intent.attempt,
+                    intent.fencing_token,
+                    AgentStage::Plan,
+                    Cancellation::default(),
+                )
+                .await;
+            server.join().expect("fake Docker server");
+
+            let reconciliation = match scenario {
+                FakeCreateObservation::Unique => CreateReconciliation::CandidateRecorded,
+                FakeCreateObservation::None => CreateReconciliation::NoCandidate,
+                FakeCreateObservation::Multiple => CreateReconciliation::ObservationRejected(
+                    crate::docker_preflight::DockerPreflightError::AmbiguousIntentContainers,
+                ),
+                FakeCreateObservation::InspectMismatch => CreateReconciliation::InspectRejected,
+            };
+            assert_eq!(
+                result,
+                Err(SupervisorError::CreateUnresolved(super::UnresolvedCreate {
+                    request: super::CreateRequestFailure::Response,
+                    reconciliation,
+                }))
+            );
+            let binding = lock
+                .read_container_binding(operation_id)
+                .expect("read candidate durable identity")
+                .map(|binding| binding.container_id);
+            if scenario == FakeCreateObservation::Unique {
+                assert_eq!(binding, Some(id.to_owned()));
+            } else {
+                assert_eq!(binding, None);
+            }
+            let retained_gate = state.join(format!("{GATE_FILE_PREFIX}{operation_id}"));
+            assert_eq!(
+                fs::metadata(retained_gate)
+                    .expect("uncertain create keeps its closed gate")
+                    .len(),
+                0
+            );
+            let requests = observed_requests.lock().expect("requests mutex");
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|(method, path)| method == "POST" && path == "/containers/create")
+                    .count(),
+                1
+            );
+            assert!(requests.iter().all(|(method, path)| {
+                !(*method == "POST" && path.ends_with("/start"))
+                    && !(*method == "POST" && path.contains("/kill"))
+                    && !(*method == "DELETE")
+            }));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn paused_or_restarting_after_start_keeps_gate_closed() {
+        for (status, paused, restarting, pid) in
+            [("paused", true, false, 321), ("restarting", false, true, 0)]
+        {
+            let root = std::env::temp_dir().join(format!(
+                "mipsorcu-supervisor-state-{}-{}",
+                status,
+                Uuid::new_v4()
+            ));
+            fs::create_dir(&root).expect("create test root");
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
+                .expect("protect test root");
+            let _root = TempDirectory(root.clone());
+            let source_path = root.join("source");
+            let workspace = root.join("workspace");
+            let state = root.join("state");
+            for path in [&source_path, &workspace, &state] {
+                fs::create_dir(path).expect("create test directory");
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+                    .expect("protect test directory");
+            }
+
+            let task_id = Uuid::new_v4();
+            let operation_id = Uuid::new_v4();
+            let intent = SupervisorIntent {
+                task_id,
+                operation_id,
+                attempt: 1,
+                fencing_token: 23,
+            };
+            let snapshot = Arc::new(
+                synthetic_snapshot(
+                    source_path.clone(),
+                    task_id,
+                    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                )
+                .expect("synthetic snapshot"),
+            );
+            let daemon_socket = root.join("docker.sock");
+            let listener = UnixListener::bind(&daemon_socket).expect("bind fake Docker socket");
+            listener
+                .set_nonblocking(true)
+                .expect("make fake Docker listener nonblocking");
+            let id = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899";
+            let labels = BTreeMap::from([
+                (INTENT_TASK_LABEL.to_owned(), task_id.to_string()),
+                (INTENT_OPERATION_LABEL.to_owned(), operation_id.to_string()),
+                (INTENT_ATTEMPT_LABEL.to_owned(), "1".to_owned()),
+                (INTENT_FENCING_LABEL.to_owned(), "23".to_owned()),
+            ]);
+            let observed_requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let server_requests = Arc::clone(&observed_requests);
+            let server_labels = labels.clone();
+            let server_source = source_path.clone();
+            let server_workspace = workspace.clone();
+            let server_state = state.clone();
+            let server_id = id.to_owned();
+            let server_status = status.to_owned();
+            let server = thread::spawn(move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(4);
+                let mut inspect_requests = 0usize;
+                let mut handled = 0usize;
+                while handled < 5 && std::time::Instant::now() < deadline {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let (method, path) =
+                                read_http_request(stream.try_clone().expect("clone"));
+                            server_requests
+                                .lock()
+                                .expect("requests mutex")
+                                .push((method.clone(), path.clone()));
+                            handled += 1;
+                            let (status_code, response) =
+                                if method == "POST" && path == "/containers/create" {
+                                    ("201 Created", json!({ "Id": server_id }).to_string())
+                                } else if method == "GET"
+                                    && path == format!("/containers/{server_id}/json")
+                                {
+                                    inspect_requests += 1;
+                                    if inspect_requests == 1 {
+                                        let inspect = full_inspect(
+                                            &server_id,
+                                            &server_labels,
+                                            &server_source,
+                                            &server_workspace,
+                                            &server_state
+                                                .join(format!("{GATE_FILE_PREFIX}{operation_id}")),
+                                        );
+                                        ("200 OK", inspect.to_string())
+                                    } else if inspect_requests == 2 {
+                                        let mut inspect = full_inspect(
+                                            &server_id,
+                                            &server_labels,
+                                            &server_source,
+                                            &server_workspace,
+                                            &server_state
+                                                .join(format!("{GATE_FILE_PREFIX}{operation_id}")),
+                                        );
+                                        inspect["State"] = json!({
+                                            "Status": server_status,
+                                            "Running": true,
+                                            "Paused": paused,
+                                            "Restarting": restarting,
+                                            "OOMKilled": false,
+                                            "Dead": false,
+                                            "Pid": pid,
+                                            "ExitCode": 0,
+                                            "Error": "",
+                                            "StartedAt": "2026-01-02T03:04:05Z",
+                                            "FinishedAt": "0001-01-01T00:00:00Z"
+                                        });
+                                        ("200 OK", inspect.to_string())
+                                    } else {
+                                        // Cleanup cannot prove the daemon state; the operation must stay unresolved.
+                                        ("500 Internal Server Error", String::new())
+                                    }
+                                } else if method == "POST"
+                                    && path == format!("/containers/{server_id}/start")
+                                {
+                                    ("204 No Content", String::new())
+                                } else {
+                                    ("500 Internal Server Error", String::new())
+                                };
+                            write!(
+                                stream,
+                                "HTTP/1.1 {status_code}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                response.len()
+                            )
+                            .expect("write response header");
+                            stream
+                                .write_all(response.as_bytes())
+                                .expect("write response body");
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("fake Docker listener failed: {error}"),
+                    }
+                }
+                assert_eq!(handled, 5, "fake daemon should observe cleanup inspection");
+            });
+
+            let lock = Arc::new(acquire(&state).expect("acquire private test lock"));
+            let client = Client::builder()
+                .http1_only()
+                .redirect(Policy::none())
+                .retry(retry::never())
+                .timeout(Duration::from_secs(2))
+                .unix_socket(daemon_socket.as_path())
+                .no_proxy()
+                .build()
+                .expect("build fake Docker client");
+            let worker = RootlessMockWorker {
+                config: MockContainerConfig {
+                    daemon_socket,
+                    image: format!("example.invalid/mock@sha256:{}", "0".repeat(64)),
+                    source: snapshot,
+                    workspace,
+                    state_directory: state.clone(),
+                    memory_bytes: 64 * 1024 * 1024,
+                    nano_cpus: 1_000_000_000,
+                    pids_limit: 32,
+                    cpu_period_micros: 100_000,
+                    operation_timeout: Duration::from_secs(1),
+                },
+                lock: Arc::clone(&lock),
+                client,
+            };
+
+            assert_eq!(
+                worker
+                    .run_mock_agent(
+                        task_id,
+                        operation_id,
+                        intent.attempt,
+                        intent.fencing_token,
+                        AgentStage::Plan,
+                        Cancellation::default(),
+                    )
+                    .await,
+                Err(SupervisorError::ContainerMismatch)
+            );
+            server.join().expect("fake Docker server");
+
+            let gate = state.join(format!("{GATE_FILE_PREFIX}{operation_id}"));
+            assert_eq!(
+                fs::metadata(gate)
+                    .expect("failed inspection keeps closed gate")
+                    .len(),
+                0
+            );
+            assert_eq!(
+                lock.read_container_binding(operation_id)
+                    .expect("read durable container identity")
+                    .map(|binding| binding.container_id),
+                Some(id.to_owned())
+            );
+            let requests = observed_requests.lock().expect("requests mutex");
+            assert!(requests.iter().any(|(method, path)| {
+                method == "POST" && path == &format!("/containers/{id}/start")
+            }));
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|(method, path)| method == "GET" && path.ends_with("/json"))
+                    .count(),
+                3
+            );
+            assert!(requests.iter().all(|(method, path)| {
+                !(*method == "POST" && path.contains("/kill")) && !(*method == "DELETE")
+            }));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dropping_in_flight_create_keeps_intent_and_closed_gate() {
+        use std::sync::mpsc;
+
+        let root =
+            std::env::temp_dir().join(format!("mipsorcu-supervisor-abort-{}", Uuid::new_v4()));
+        fs::create_dir(&root).expect("create test root");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("protect test root");
+        let _root = TempDirectory(root.clone());
+        let source_path = root.join("source");
+        let workspace = root.join("workspace");
+        let state = root.join("state");
+        for path in [&source_path, &workspace, &state] {
+            fs::create_dir(path).expect("create test directory");
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+                .expect("protect test directory");
+        }
+
+        let task_id = Uuid::new_v4();
+        let operation_id = Uuid::new_v4();
+        let intent = SupervisorIntent {
+            task_id,
+            operation_id,
+            attempt: 1,
+            fencing_token: 19,
+        };
+        let snapshot = Arc::new(
+            synthetic_snapshot(
+                source_path,
+                task_id,
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            )
+            .expect("synthetic snapshot"),
+        );
+        let daemon_socket = root.join("docker.sock");
+        let listener = UnixListener::bind(&daemon_socket).expect("bind fake Docker socket");
+        listener
+            .set_nonblocking(true)
+            .expect("make fake Docker listener nonblocking");
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let server_requests = Arc::clone(&requests);
+        let (received_create_tx, received_create_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(4);
+            let (mut stream, method, path) = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let (method, path) = read_http_request(stream.try_clone().expect("clone"));
+                        break (stream, method, path);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "create request timed out"
+                        );
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("fake Docker listener failed: {error}"),
+                }
+            };
+            server_requests
+                .lock()
+                .expect("requests mutex")
+                .push((method.clone(), path.clone()));
+            received_create_tx
+                .send(())
+                .expect("test is waiting for create request");
+            assert_eq!(
+                (method.as_str(), path.as_str()),
+                ("POST", "/containers/create")
+            );
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .expect("set bounded request socket timeout");
+            let mut probe = [0u8; 1];
+            let _ = stream.read(&mut probe);
+            drop(stream);
+
+            let mut quiet_since = None;
+            while std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut extra, _)) => {
+                        quiet_since = None;
+                        let (method, path) =
+                            read_http_request(extra.try_clone().expect("clone extra request"));
+                        server_requests
+                            .lock()
+                            .expect("requests mutex")
+                            .push((method, path));
+                        extra
+                            .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .expect("reject unexpected request");
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        quiet_since.get_or_insert_with(std::time::Instant::now);
+                        if quiet_since
+                            .is_some_and(|start| start.elapsed() > Duration::from_millis(250))
+                        {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("fake Docker listener failed: {error}"),
+                }
+            }
+        });
+
+        let lock = Arc::new(acquire(&state).expect("acquire private test lock"));
+        let client = Client::builder()
+            .http1_only()
+            .redirect(Policy::none())
+            .retry(retry::never())
+            .timeout(Duration::from_secs(3))
+            .unix_socket(daemon_socket.as_path())
+            .no_proxy()
+            .build()
+            .expect("build fake Docker client");
+        let worker = RootlessMockWorker {
+            config: MockContainerConfig {
+                daemon_socket,
+                image: format!("example.invalid/mock@sha256:{}", "0".repeat(64)),
+                source: snapshot,
+                workspace,
+                state_directory: state.clone(),
+                memory_bytes: 64 * 1024 * 1024,
+                nano_cpus: 1_000_000_000,
+                pids_limit: 32,
+                cpu_period_micros: 100_000,
+                operation_timeout: Duration::from_secs(1),
+            },
+            lock: Arc::clone(&lock),
+            client,
+        };
+        let run = tokio::spawn(async move {
+            worker
+                .run_mock_agent(
+                    task_id,
+                    operation_id,
+                    intent.attempt,
+                    intent.fencing_token,
+                    AgentStage::Plan,
+                    Cancellation::default(),
+                )
+                .await
+        });
+        tokio::task::spawn_blocking(move || {
+            received_create_rx.recv_timeout(Duration::from_secs(2))
+        })
+        .await
+        .expect("wait task failed")
+        .expect("fake daemon did not receive create");
+        run.abort();
+        assert!(
+            run.await
+                .expect_err("aborted task must not return")
+                .is_cancelled()
+        );
+        server.join().expect("fake Docker server");
+
+        assert_eq!(
+            lock.read_intent().expect("read durable intent"),
+            Some(intent)
+        );
+        let gate_path = state.join(format!("{GATE_FILE_PREFIX}{operation_id}"));
+        assert_eq!(
+            fs::metadata(gate_path)
+                .expect("aborted create retains its closed gate")
+                .len(),
+            0
+        );
+        let requests = requests.lock().expect("requests mutex");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0],
+            ("POST".to_owned(), "/containers/create".to_owned())
+        );
+        assert!(requests.iter().all(|(method, path)| {
+            !(*method == "POST" && path.ends_with("/start"))
+                && !(*method == "POST" && path.contains("/kill"))
+                && !(*method == "DELETE")
+        }));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum FakeCreateObservation {
+        Unique,
+        None,
+        Multiple,
+        InspectMismatch,
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_http_request(mut stream: std::os::unix::net::UnixStream) -> (String, String) {
+        let mut reader = BufReader::new(&mut stream);
+        let mut first_line = String::new();
+        reader
+            .read_line(&mut first_line)
+            .expect("read request line");
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("read request headers");
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                content_length = value.trim().parse().expect("content length");
+            }
+        }
+        let mut request_body = vec![0u8; content_length];
+        reader
+            .read_exact(&mut request_body)
+            .expect("read request body");
+        let mut parts = first_line.split_whitespace();
+        let method = parts.next().expect("request method").to_owned();
+        let path = parts.next().expect("request path").to_owned();
+        (method, path)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn full_inspect(
+        id: &str,
+        labels: &BTreeMap<String, String>,
+        source: &Path,
+        workspace: &Path,
+        gate: &Path,
+    ) -> serde_json::Value {
+        let intent = SupervisorIntent {
+            task_id: labels[INTENT_TASK_LABEL].parse().expect("task id"),
+            operation_id: labels[INTENT_OPERATION_LABEL]
+                .parse()
+                .expect("operation id"),
+            attempt: labels[INTENT_ATTEMPT_LABEL].parse().expect("attempt"),
+            fencing_token: labels[INTENT_FENCING_LABEL].parse().expect("fencing token"),
+        };
+        json!({
+            "Id": id,
+            "Config": {
+                "Image": format!("example.invalid/mock@sha256:{}", "0".repeat(64)),
+                "Labels": labels,
+                "Entrypoint": ["/bin/sh", "-c", super::MOCK_BOOTSTRAP],
+                "Cmd": [],
+                "Env": expected_mock_env(intent, AgentStage::Plan),
+                "User": "0:0",
+                "WorkingDir": "/workspace",
+                "Healthcheck": {"Test": ["NONE"]}
+            },
+            "HostConfig": {
+                "NetworkMode": "none",
+                "ReadonlyRootfs": true,
+                "Privileged": false,
+                "Memory": 64 * 1024 * 1024u64,
+                "NanoCpus": 0,
+                "PidsLimit": 32,
+                "CpuPeriod": 100_000,
+                "CpuQuota": 100_000,
+                "CapDrop": ["ALL"],
+                "SecurityOpt": ["no-new-privileges:true"],
+                "Init": true,
+                "RestartPolicy": {"Name": "no"}
+            },
+            "State": {
+                "Status": "created",
+                "Running": false,
+                "Paused": false,
+                "Restarting": false,
+                "OOMKilled": false,
+                "Dead": false,
+                "Pid": 0,
+                "ExitCode": 0,
+                "Error": "",
+                "StartedAt": "0001-01-01T00:00:00Z",
+                "FinishedAt": "0001-01-01T00:00:00Z"
+            },
+            "Mounts": [
+                {"Type": "bind", "Source": source, "Destination": "/source", "Mode": "ro", "RW": false},
+                {"Type": "bind", "Source": workspace, "Destination": "/workspace", "Mode": "rw", "RW": true},
+                {"Type": "bind", "Source": gate, "Destination": super::GATE_PATH, "Mode": "ro", "RW": false}
+            ]
+        })
+    }
+
+    struct TempDirectory(PathBuf);
+
+    impl Drop for TempDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 }
