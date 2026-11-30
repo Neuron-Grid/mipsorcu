@@ -429,7 +429,9 @@ if [[ "$mode" == postgres-tests ]]; then
                 printf "%s\n" "$selected_listing" | grep -Fx "github::tests::candidate_observation_requires_list_and_detail_bodies_to_match: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "github::tests::conditional_merge_verifies_pinned_head_and_merged_commit: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "github::tests::develop_rule_observation_compares_parameters_before_after_and_with_detail: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "github::tests::unknown_rule_parameter_keys_make_the_affected_projection_unknown: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "github::tests::classic_protection_empty_or_unrecognized_200_is_unknown: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "claude_adapter::tests::sums_all_models_and_cache_counts_once_without_retaining_model_names: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "github::tests::branch_post_success_then_child_crash_recovers_ambiguous_without_replay: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "github::tests::pull_request_post_success_then_child_crash_recovers_ambiguous_without_replay: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "engine::tests::postgres_issue_close_child_crash_recovers_without_replay: test" >/dev/null
@@ -452,10 +454,12 @@ if [[ "$mode" == postgres-tests ]]; then
                 "$selected" github::tests::observes_one_stable_pull_request_candidate_without_granting_authority --exact
                 "$selected" github::tests::candidate_observation --test-threads=1
                 "$selected" github::tests::conditional_merge --test-threads=1
+                "$selected" claude_adapter::tests --test-threads=1
                 "$selected" github::tests::observes_develop_rulesets --test-threads=1
                 "$selected" github::tests::ruleset_null_or_missing_bypass --test-threads=1
                 "$selected" github::tests::classic_protection_ --test-threads=1
                 "$selected" github::tests::develop_rule_observation_ --test-threads=1
+                "$selected" github::tests::unknown_rule_parameter_keys_make_the_affected_projection_unknown --exact
                 "$selected" supervisor_lock::tests --test-threads=1
                 "$selected" supervisor::tests --test-threads=1
                 "$selected" source_snapshot::tests::nonblocking_stdio --test-threads=1

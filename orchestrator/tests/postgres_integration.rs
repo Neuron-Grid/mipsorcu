@@ -643,6 +643,11 @@ async fn postgres_claim_idempotency_expiry_fencing_and_recovery() {
         },
     );
     assert!(matches!(
+        left.prepare_operation(&lease, usage_operation_key, "plan", &[8u8; 32])
+            .await,
+        Err(StoreError::OperationConflict)
+    ));
+    assert!(matches!(
         left.complete_operation(&lease, usage_operation_key, &usage_result, 17)
             .await,
         Err(StoreError::OperationConflict)
@@ -653,6 +658,48 @@ async fn postgres_claim_idempotency_expiry_fencing_and_recovery() {
             .expect("usage remains exact once")
             .model_tokens,
         18
+    );
+
+    let concurrent_key = Uuid::new_v4();
+    let concurrent_hash = [12u8; 32];
+    let concurrent_result = serde_json::json!({"stage": "concurrent_plan"});
+    left.prepare_operation(&lease, concurrent_key, "concurrent_plan", &concurrent_hash)
+        .await
+        .expect("prepare operation before concurrent completion");
+    let completion_barrier = tokio::sync::Barrier::new(3);
+    let left_complete = async {
+        completion_barrier.wait().await;
+        left.complete_operation(&lease, concurrent_key, &concurrent_result, 13)
+            .await
+    };
+    let right_complete = async {
+        completion_barrier.wait().await;
+        right
+            .complete_operation(&lease, concurrent_key, &concurrent_result, 13)
+            .await
+    };
+    let (left_result, right_result, _) =
+        tokio::join!(left_complete, right_complete, completion_barrier.wait());
+    assert!(matches!(
+        (left_result, right_result),
+        (Ok(()), Err(StoreError::OperationConflict)) | (Err(StoreError::OperationConflict), Ok(()))
+    ));
+    assert_eq!(
+        left.get(task_a.task_id)
+            .await
+            .expect("read usage after competing completions")
+            .model_tokens,
+        31,
+        "concurrent completion commits invocation usage exactly once"
+    );
+    assert_eq!(
+        left.prepare_operation(&lease, concurrent_key, "concurrent_plan", &concurrent_hash)
+            .await
+            .expect("read result after competing completions"),
+        OperationStatus::Completed {
+            result: concurrent_result,
+            fencing_token: lease.fencing_token,
+        }
     );
 
     left.renew(&lease, Duration::from_secs(1))
@@ -1245,16 +1292,58 @@ async fn postgres_claim_idempotency_expiry_fencing_and_recovery() {
         .release(&resumed_lease)
         .await
         .expect("release merge handoff");
+    let before_handoff_claim = handoff_persistence_snapshot(&bootstrap, task_b.task_id).await;
+    assert_eq!(
+        before_handoff_claim.task["validation_result"]["passed"],
+        serde_json::Value::Bool(true),
+        "handoff fixture must include persisted validation to prove it remains unchanged"
+    );
+    assert!(
+        before_handoff_claim
+            .operation_intents
+            .as_array()
+            .is_some_and(|intents| !intents.is_empty()),
+        "the handoff fixture must already contain operation intent to prove it is preserved"
+    );
+    let mut remote_handoff_facts = handoff_facts.clone();
+    remote_handoff_facts.validated_head_sha = None;
     let pending_lease = restarted
         .claim_handoff(
             task_b.task_id,
             "worker-c",
             Duration::from_secs(5),
             &policy,
-            &handoff_facts,
+            &remote_handoff_facts,
         )
         .await
         .expect("claim the unmerged handoff only for verification");
+    assert_handoff_claim_only_changed_lease(
+        &bootstrap,
+        task_b.task_id,
+        &pending_lease,
+        &before_handoff_claim,
+    )
+    .await;
+    assert!(
+        matches!(
+            restarted
+                .claim_handoff(
+                    task_b.task_id,
+                    "worker-d",
+                    Duration::from_secs(5),
+                    &policy,
+                    &remote_handoff_facts
+                )
+                .await,
+            Err(StoreError::LeaseOccupied)
+        ),
+        "a concurrent handoff verifier must be blocked by the active lease"
+    );
+    assert_eq!(
+        handoff_persistence_snapshot(&bootstrap, task_b.task_id).await,
+        before_handoff_claim,
+        "a blocked handoff claim must not mutate task state or operation intent"
+    );
     assert_eq!(
         restarted
             .get(task_b.task_id)
@@ -1270,7 +1359,15 @@ async fn postgres_claim_idempotency_expiry_fencing_and_recovery() {
         .await
         .expect("release the unmerged handoff");
     let merged_facts = merged_closed_issue_facts(handoff_facts);
-    let mut no_fresh_ci = merged_facts.clone();
+    let mut merged_remote_facts = merged_facts.clone();
+    merged_remote_facts.validated_head_sha = None;
+    assert!(
+        merged_remote_facts.validated_head_sha.is_none(),
+        "the remote-only handoff claim must not contain local validation proof"
+    );
+    let before_invalid_handoff_claims =
+        handoff_persistence_snapshot(&bootstrap, task_b.task_id).await;
+    let mut no_fresh_ci = merged_remote_facts.clone();
     no_fresh_ci.ci = None;
     assert!(
         matches!(
@@ -1287,7 +1384,7 @@ async fn postgres_claim_idempotency_expiry_fencing_and_recovery() {
         ),
         "a persisted passed snapshot cannot substitute for fresh CI evidence"
     );
-    let mut missing_ancestry = merged_facts.clone();
+    let mut missing_ancestry = merged_remote_facts.clone();
     missing_ancestry.base_contains_merge_commit = false;
     assert!(
         matches!(
@@ -1304,16 +1401,29 @@ async fn postgres_claim_idempotency_expiry_fencing_and_recovery() {
         ),
         "a merged flag without proof that the current base contains its merge commit is insufficient"
     );
+    assert_eq!(
+        handoff_persistence_snapshot(&bootstrap, task_b.task_id).await,
+        before_invalid_handoff_claims,
+        "rejected remote evidence must not mutate the task or operation intent"
+    );
+    let before_proof_claim = handoff_persistence_snapshot(&bootstrap, task_b.task_id).await;
     let completion_lease = restarted
         .claim_handoff(
             task_b.task_id,
             "worker-c",
             Duration::from_secs(5),
             &policy,
-            &merged_facts,
+            &merged_remote_facts,
         )
         .await
-        .expect("claim after fresh merge and ancestry evidence");
+        .expect("claim for local verification after fresh merge and ancestry evidence");
+    assert_handoff_claim_only_changed_lease(
+        &bootstrap,
+        task_b.task_id,
+        &completion_lease,
+        &before_proof_claim,
+    )
+    .await;
     let handoff = restarted
         .get(task_b.task_id)
         .await
@@ -1954,6 +2064,75 @@ async fn postgres_claim_idempotency_expiry_fencing_and_recovery() {
     assert_eq!(
         persisted_unknown_journal, unknown_journal,
         "recovery rejects malformed journal without deleting or rewriting it"
+    );
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct HandoffPersistenceSnapshot {
+    task: serde_json::Value,
+    operation_intents: serde_json::Value,
+}
+
+async fn handoff_persistence_snapshot(
+    client: &tokio_postgres::Client,
+    task_id: Uuid,
+) -> HandoffPersistenceSnapshot {
+    let task = client
+        .query_one(
+            "SELECT to_jsonb(task_row) FROM orchestrator.tasks AS task_row WHERE id=$1",
+            &[&task_id],
+        )
+        .await
+        .expect("read task row before/after handoff claim")
+        .get(0);
+    let operation_intents = client
+        .query_one(
+            "SELECT COALESCE(jsonb_agg(to_jsonb(intent) ORDER BY operation_key), '[]'::jsonb) FROM orchestrator.task_operations AS intent WHERE task_id=$1",
+            &[&task_id],
+        )
+        .await
+        .expect("read operation intents before/after handoff claim")
+        .get(0);
+    HandoffPersistenceSnapshot {
+        task,
+        operation_intents,
+    }
+}
+
+async fn assert_handoff_claim_only_changed_lease(
+    client: &tokio_postgres::Client,
+    task_id: Uuid,
+    lease: &Lease,
+    before: &HandoffPersistenceSnapshot,
+) {
+    assert_eq!(lease.task_id, task_id);
+    assert_eq!(
+        handoff_persistence_snapshot(client, task_id).await,
+        *before,
+        "claim_handoff may not write task state, validation evidence, or operation intent before local proof"
+    );
+    let lease_row = client
+        .query_one(
+            "SELECT task_id, owner, fencing_token, expires_at IS NOT NULL FROM orchestrator.execution_lease WHERE singleton",
+            &[],
+        )
+        .await
+        .expect("read handoff execution lease");
+    let persisted: (Option<Uuid>, Option<String>, i64, bool) = (
+        lease_row.get(0),
+        lease_row.get(1),
+        lease_row.get(2),
+        lease_row.get(3),
+    );
+    assert_eq!(
+        persisted,
+        (
+            Some(task_id),
+            Some(lease.owner.clone()),
+            lease.fencing_token,
+            true,
+        ),
+        "claim_handoff must persist the returned lease and fencing token"
     );
 }
 

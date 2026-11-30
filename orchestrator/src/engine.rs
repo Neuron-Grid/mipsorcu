@@ -929,9 +929,23 @@ impl<
         policy: &TrustedPolicy,
     ) -> Result<ObservedFacts, ()> {
         let timeout = Duration::from_secs(5).min(self.lease_ttl / 2);
-        tokio::time::timeout(timeout, self.evidence.observe(task, policy))
+        tokio::time::timeout(timeout, self.observe_evidence(task, policy))
             .await
             .map_err(|_| ())?
+    }
+
+    async fn observe_evidence(
+        &self,
+        task: &TaskRecord,
+        policy: &TrustedPolicy,
+    ) -> Result<ObservedFacts, ()> {
+        let mut facts = self.evidence.observe(task, policy).await?;
+        if self.mock_github.is_none()
+            && matches!(task.state, State::Reviewing | State::Merging | State::Completed)
+        {
+            facts.validated_head_sha = None;
+        }
+        Ok(facts)
     }
 
     /// Claims a single queued task and advances it under the same lease until it
@@ -951,8 +965,7 @@ impl<
             .map_err(|_| EngineError::PolicyUnavailable)?;
         validate_execution_policy(&policy)?;
         let facts = self
-            .evidence
-            .observe(&snapshot, &policy)
+            .observe_evidence(&snapshot, &policy)
             .await
             .map_err(|_| EngineError::EvidenceUnavailable)?;
         verify_base(&snapshot, &policy, &facts)?;
@@ -979,8 +992,7 @@ impl<
             .map_err(|_| EngineError::PolicyUnavailable)?;
         validate_execution_policy(&policy)?;
         let facts = self
-            .evidence
-            .observe(&task, &policy)
+            .observe_evidence(&task, &policy)
             .await
             .map_err(|_| EngineError::EvidenceUnavailable)?;
         if task.checkpoint == Some(State::Merging) && facts.pr_merged {
@@ -1039,16 +1051,7 @@ impl<
             .observe_handoff_evidence(&task, &policy)
             .await
             .map_err(|_| EngineError::EvidenceUnavailable)?;
-        if task.state == State::Completed {
-            domain::validate_completed(&task, &policy, &facts)
-                .map_err(EngineError::InvalidTransition)?;
-        } else if facts.pr_merged {
-            let mut completed = task.clone();
-            domain::transition_from(&task, &mut completed, State::Completed, &policy, &facts)
-                .map_err(EngineError::InvalidTransition)?;
-        } else {
-            verify_base(&task, &policy, &facts)?;
-        }
+        validate_remote_authority_evidence(&task, &policy, &facts)?;
         let lease = self
             .store
             .claim_handoff(task_id, owner, self.lease_ttl, &policy, &facts)
@@ -1082,8 +1085,7 @@ impl<
             .map_err(|_| EngineError::PolicyUnavailable)?;
         validate_execution_policy(&policy)?;
         let facts = self
-            .evidence
-            .observe(&snapshot, &policy)
+            .observe_evidence(&snapshot, &policy)
             .await
             .map_err(|_| EngineError::EvidenceUnavailable)?;
         if snapshot.state == State::Merging && facts.pr_merged {
@@ -1138,7 +1140,7 @@ impl<
             {
                 self.observe_handoff_evidence(&task, &policy).await
             } else {
-                self.evidence.observe(&task, &policy).await
+                self.observe_evidence(&task, &policy).await
             }
             .map_err(|_| EngineError::EvidenceUnavailable)?;
             validate_task_journal(&task, &policy, before.pr_merged)?;
@@ -1151,21 +1153,22 @@ impl<
                         .work_deadline_expired(lease, &task, &policy)
                         .await?)
             {
-                validate_authority_evidence(&task, &policy, &before)?;
+                validate_remote_authority_evidence(&task, &policy, &before)?;
                 verify_base(&task, &policy, &before)?;
-                validate_merge_preconditions(&task, &policy, &before)?;
+                validate_merge_preconditions_without_local_proof(&task, &policy, &before)?;
                 self.store.release(lease).await?;
                 return Ok(StepResult::WaitingForHuman);
             }
+            let mut local_validation_proof = None;
             let local_validation = if self.mock_github.is_none()
                 && matches!(
                     task.state,
                     State::Reviewing | State::Merging | State::Completed
                 ) {
-                validate_authority_evidence(&task, &policy, &before)?;
+                validate_remote_authority_evidence(&task, &policy, &before)?;
                 let handoff_verification =
                     before.pr_merged && matches!(task.state, State::Merging | State::Completed);
-                let (verified, latest) = match self
+                let (verified, latest, proof) = match self
                     .verify_state_local_validation(
                         lease,
                         &task,
@@ -1209,6 +1212,7 @@ impl<
                     }
                 };
                 before = latest;
+                local_validation_proof = proof;
                 Some(verified)
             } else {
                 None
@@ -1285,10 +1289,15 @@ impl<
                             // A durable intent may outlive a successful remote write.
                             // Always observe again before reconciling it, even when this
                             // invocation starts with the Issue already closed.
-                            let latest = self
+                            let latest_remote = self
                                 .observe_handoff_evidence(&task, &policy)
                                 .await
                                 .map_err(|_| EngineError::EvidenceUnavailable)?;
+                            let latest = reattach_local_validation_proof(
+                                &task,
+                                &latest_remote,
+                                local_validation_proof.as_ref(),
+                            )?;
                             validate_authority_evidence(&task, &policy, &latest)?;
                             let reconciled = self
                                 .store
@@ -1312,10 +1321,15 @@ impl<
                                 }
                             }
                         } else {
-                            let latest = self
+                            let latest_remote = self
                                 .observe_handoff_evidence(&task, &policy)
                                 .await
                                 .map_err(|_| EngineError::EvidenceUnavailable)?;
+                            let latest = reattach_local_validation_proof(
+                                &task,
+                                &latest_remote,
+                                local_validation_proof.as_ref(),
+                            )?;
                             validate_authority_evidence(&task, &policy, &latest)?;
                             if latest.issue_open {
                                 self.store.release(lease).await?;
@@ -1489,8 +1503,16 @@ impl<
                     let execution = if stage == Stage::Merge {
                         self.execute_mock_merge(key, &task, &policy, &before)
                     } else {
-                        self.execute_guarded(stage, key, &task, &policy, budget, lease)
-                            .await
+                        self.execute_guarded(
+                            stage,
+                            key,
+                            &task,
+                            &policy,
+                            budget,
+                            local_validation_proof.as_ref(),
+                            lease,
+                        )
+                        .await
                     };
                     let output = match execution {
                         Ok(output) => output,
@@ -1594,6 +1616,12 @@ impl<
                                 )
                                 .await;
                         };
+                        let validated_head = matches!(
+                            task.state,
+                            State::Reviewing | State::Merging | State::Completed
+                        )
+                        .then_some(local_validation_proof.as_ref())
+                        .flatten();
                         if let Err(failure) = self
                             .verify_completed_operation_guarded(
                                 lease,
@@ -1607,6 +1635,7 @@ impl<
                                 &policy,
                                 &before,
                                 budget,
+                                validated_head,
                             )
                             .await
                         {
@@ -1762,11 +1791,25 @@ impl<
             }
             candidate.validation_passed = output.validation_passed;
             let mut next = next;
-            let after = self
-                .evidence
-                .observe(&candidate, &policy)
+            let after_remote = self
+                .observe_evidence(&candidate, &policy)
                 .await
                 .map_err(|_| EngineError::EvidenceUnavailable)?;
+            let after = if self.mock_github.is_none() && stage == Stage::Validate {
+                if local_validation_result {
+                    compose_local_validation_proof(&candidate, &after_remote)?.0
+                } else {
+                    after_remote
+                }
+            } else if self.mock_github.is_none() && stage == Stage::Review {
+                reattach_local_validation_proof(
+                    &candidate,
+                    &after_remote,
+                    local_validation_proof.as_ref(),
+                )?
+            } else {
+                after_remote
+            };
             verify_base(&candidate, &policy, &after)?;
             if stage == Stage::Validate {
                 candidate.validation_passed = local_validation_result
@@ -1866,13 +1909,19 @@ impl<
         task: &TaskRecord,
         policy: &TrustedPolicy,
         budget: ExecutionBudget,
+        validation_proof: Option<&LocalValidationProof>,
         lease: &Lease,
     ) -> Result<StageOutput, StageFailure> {
-        let preflight = self
-            .evidence
-            .observe(task, policy)
+        let preflight_remote = self
+            .observe_evidence(task, policy)
             .await
             .map_err(|_| StageFailure::EvidenceUnavailable)?;
+        let preflight = if stage == Stage::Review {
+            reattach_local_validation_proof(task, &preflight_remote, validation_proof)
+                .map_err(|_| StageFailure::InvalidInput)?
+        } else {
+            preflight_remote
+        };
         verify_base(task, policy, &preflight).map_err(|_| StageFailure::InvalidInput)?;
         if stage == Stage::Review {
             domain::require_review_evidence(task, policy, &preflight)
@@ -1909,9 +1958,17 @@ impl<
                 if self.store.renew(lease, self.lease_ttl).await.is_err() {
                     return StageFailure::LeaseUnavailable;
                 }
-                let facts = match self.evidence.observe(task, policy).await {
+                let facts_remote = match self.observe_evidence(task, policy).await {
                     Ok(facts) => facts,
                     Err(()) => return StageFailure::EvidenceUnavailable,
+                };
+                let facts = if stage == Stage::Review {
+                    match reattach_local_validation_proof(task, &facts_remote, validation_proof) {
+                        Ok(facts) => facts,
+                        Err(_) => return StageFailure::InvalidInput,
+                    }
+                } else {
+                    facts_remote
                 };
                 if verify_base(task, policy, &facts).is_err() {
                     return StageFailure::InvalidInput;
@@ -1955,8 +2012,7 @@ impl<
             return Err(StageFailure::InvalidInput);
         }
         let preflight = self
-            .evidence
-            .observe(task, policy)
+            .observe_evidence(task, policy)
             .await
             .map_err(|_| StageFailure::EvidenceUnavailable)?;
         validate_repair_evidence(task, policy, &preflight)?;
@@ -1985,7 +2041,7 @@ impl<
                 if self.store.renew(lease, self.lease_ttl).await.is_err() {
                     return StageFailure::LeaseUnavailable;
                 }
-                let facts = match self.evidence.observe(task, policy).await {
+                let facts = match self.observe_evidence(task, policy).await {
                     Ok(facts) => facts,
                     Err(()) => return StageFailure::EvidenceUnavailable,
                 };
@@ -2005,8 +2061,7 @@ impl<
             failure = heartbeat_future => return Err(failure),
         };
         let latest = self
-            .evidence
-            .observe(task, policy)
+            .observe_evidence(task, policy)
             .await
             .map_err(|_| StageFailure::EvidenceUnavailable)?;
         validate_repair_evidence(task, policy, &latest)?;
@@ -2027,6 +2082,7 @@ impl<
         policy: &TrustedPolicy,
         facts: &ObservedFacts,
         budget: ExecutionBudget,
+        validation_proof: Option<&LocalValidationProof>,
     ) -> Result<(), StageFailure> {
         let task_id = Uuid::parse_str(&task.task_id).map_err(|_| StageFailure::InvalidInput)?;
         if lease.task_id != task_id
@@ -2070,10 +2126,15 @@ impl<
                 if self.store.renew(lease, self.lease_ttl).await.is_err() {
                     return StageFailure::LeaseUnavailable;
                 }
-                let fresh = match self.evidence.observe(task, policy).await {
+                let fresh_remote = match self.observe_evidence(task, policy).await {
                     Ok(facts) => facts,
                     Err(()) => return StageFailure::EvidenceUnavailable,
                 };
+                let fresh =
+                    match reattach_local_validation_proof(task, &fresh_remote, validation_proof) {
+                        Ok(facts) => facts,
+                        Err(_) => return StageFailure::InvalidInput,
+                    };
                 if validate_authority_evidence(task, policy, &fresh).is_err() {
                     return StageFailure::InvalidInput;
                 }
@@ -2087,11 +2148,12 @@ impl<
             },
             failure = heartbeat_future => return Err(failure),
         }
-        let latest = self
-            .evidence
-            .observe(task, policy)
+        let latest_remote = self
+            .observe_evidence(task, policy)
             .await
             .map_err(|_| StageFailure::EvidenceUnavailable)?;
+        let latest = reattach_local_validation_proof(task, &latest_remote, validation_proof)
+            .map_err(|_| StageFailure::InvalidInput)?;
         validate_authority_evidence(task, policy, &latest)
             .map_err(|_| StageFailure::InvalidInput)?;
         Ok(())
@@ -2104,8 +2166,8 @@ impl<
         policy: &TrustedPolicy,
         initial: ObservedFacts,
         handoff_verification: bool,
-    ) -> Result<(bool, ObservedFacts), StageFailure> {
-        validate_authority_evidence(task, policy, &initial)
+    ) -> Result<(bool, ObservedFacts, Option<LocalValidationProof>), StageFailure> {
+        validate_remote_authority_evidence(task, policy, &initial)
             .map_err(stage_failure_from_engine_error)?;
         let task_id = Uuid::parse_str(&task.task_id).map_err(|_| StageFailure::InvalidInput)?;
         let operation_key =
@@ -2128,15 +2190,24 @@ impl<
                 handoff_verification,
             )
             .await?;
-        let latest = if handoff_verification {
+        let latest_remote = if handoff_verification {
             self.observe_handoff_evidence(task, policy).await
         } else {
-            self.evidence.observe(task, policy).await
+            self.observe_evidence(task, policy).await
         }
         .map_err(|_| StageFailure::EvidenceUnavailable)?;
-        validate_authority_evidence(task, policy, &latest)
+        validate_remote_authority_evidence(task, policy, &latest_remote)
             .map_err(stage_failure_from_engine_error)?;
-        Ok((verified, latest))
+        let (latest, proof) = if verified {
+            let (composed, proof) = compose_local_validation_proof(task, &latest_remote)
+                .map_err(stage_failure_from_engine_error)?;
+            validate_authority_evidence(task, policy, &composed)
+                .map_err(stage_failure_from_engine_error)?;
+            (composed, Some(proof))
+        } else {
+            (latest_remote, None)
+        };
+        Ok((verified, latest, proof))
     }
 
     async fn verify_local_validation_guarded(
@@ -2151,10 +2222,10 @@ impl<
         let preflight = if handoff_verification {
             self.observe_handoff_evidence(task, policy).await
         } else {
-            self.evidence.observe(task, policy).await
+            self.observe_evidence(task, policy).await
         }
         .map_err(|_| StageFailure::EvidenceUnavailable)?;
-        validate_authority_evidence(task, policy, &preflight)
+        validate_remote_authority_evidence(task, policy, &preflight)
             .map_err(|_| StageFailure::InvalidInput)?;
         let renew = if handoff_verification {
             self.store
@@ -2181,12 +2252,12 @@ impl<
                 let facts = match if handoff_verification {
                     self.observe_handoff_evidence(task, policy).await
                 } else {
-                    self.evidence.observe(task, policy).await
+                    self.observe_evidence(task, policy).await
                 } {
                     Ok(facts) => facts,
                     Err(()) => return StageFailure::EvidenceUnavailable,
                 };
-                if validate_authority_evidence(task, policy, &facts).is_err() {
+                if validate_remote_authority_evidence(task, policy, &facts).is_err() {
                     return StageFailure::InvalidInput;
                 }
                 let renewed = if handoff_verification {
@@ -2658,6 +2729,203 @@ fn verify_base(
         return Err(EngineError::InvalidTransition(domain::Error::StaleHead));
     }
     Ok(())
+}
+
+/// Validates authority facts that can be established from the fresh remote
+/// observation alone. Local validation remains absent until the runner proves
+/// it under the current lease.
+fn validate_remote_authority_evidence(
+    task: &TaskRecord,
+    policy: &TrustedPolicy,
+    facts: &ObservedFacts,
+) -> Result<(), EngineError> {
+    match task.state {
+        State::Reviewing => validate_remote_review_evidence(task, policy, facts),
+        State::Merging if facts.pr_merged => {
+            validate_remote_completed_evidence(task, policy, facts)
+        }
+        State::Merging => {
+            verify_base(task, policy, facts)?;
+            validate_remote_review_evidence(task, policy, facts)?;
+            validate_merge_preconditions_without_local_proof(task, policy, facts)
+        }
+        State::Completed => validate_remote_completed_evidence(task, policy, facts),
+        _ => verify_base(task, policy, facts),
+    }
+}
+
+fn validate_remote_review_evidence(
+    task: &TaskRecord,
+    policy: &TrustedPolicy,
+    facts: &ObservedFacts,
+) -> Result<(), EngineError> {
+    verify_base(task, policy, facts)?;
+    let head = task.head_sha.as_deref().ok_or(EngineError::InvalidTask)?;
+    if task.pull_request.is_none()
+        || task.pull_request != facts.pr_number
+        || facts.pr_head_sha.as_deref() != Some(head)
+        || facts.pr_base_ref.as_deref() != Some(policy.base_ref.as_str())
+        || facts.pr_base_sha.as_deref() != Some(policy.base_sha.as_str())
+        || facts.pr_merged
+    {
+        return Err(EngineError::InvalidTransition(
+            domain::Error::PullRequestMismatch,
+        ));
+    }
+    if let Some(ci) = facts.ci.as_ref()
+        && (ci.head_sha != head
+            || Some(ci.pull_request) != task.pull_request
+            || facts.head_sha != ci.head_sha
+            || facts.pr_head_sha.as_deref() != Some(ci.head_sha.as_str()))
+    {
+        return Err(EngineError::InvalidTransition(domain::Error::StaleHead));
+    }
+    if facts
+        .ci
+        .as_ref()
+        .is_some_and(|ci| ci.status == domain::CiStatus::Passed)
+        && policy
+            .required_checks
+            .iter()
+            .any(|check| !facts.checks_passed.contains(check))
+    {
+        return Err(EngineError::InvalidTransition(
+            domain::Error::ChecksIncomplete,
+        ));
+    }
+    Ok(())
+}
+
+fn validate_remote_completed_evidence(
+    task: &TaskRecord,
+    policy: &TrustedPolicy,
+    facts: &ObservedFacts,
+) -> Result<(), EngineError> {
+    let head = task.head_sha.as_deref().ok_or(EngineError::InvalidTask)?;
+    let pull = task.pull_request.ok_or(EngineError::InvalidTask)?;
+    let ci = facts
+        .ci
+        .as_ref()
+        .ok_or_else(|| EngineError::InvalidTransition(domain::Error::ChecksIncomplete))?;
+    if facts.policy_base_sha != policy.base_sha
+        || facts.policy_base_ref != policy.base_ref
+        || task.base_sha != policy.base_sha
+        || facts.head_sha != head
+        || ci.head_sha != head
+        || ci.pull_request != pull
+        || ci.status != domain::CiStatus::Passed
+        || facts.pr_number != Some(pull)
+        || facts.pr_head_sha.as_deref() != Some(head)
+        || facts.pr_base_ref.as_deref() != Some(policy.base_ref.as_str())
+        || !valid_git_sha(&facts.base_sha)
+        || !facts.pr_base_sha.as_deref().is_some_and(valid_git_sha)
+        || !facts.pr_merged
+        || !facts.merge_commit_sha.as_deref().is_some_and(valid_git_sha)
+        || !facts.base_contains_merge_commit
+        || !facts.reviewer_approved
+        || policy
+            .required_checks
+            .iter()
+            .any(|check| !facts.checks_passed.contains(check))
+    {
+        return Err(EngineError::InvalidTransition(
+            domain::Error::PullRequestMismatch,
+        ));
+    }
+    Ok(())
+}
+
+fn validate_merge_preconditions_without_local_proof(
+    task: &TaskRecord,
+    policy: &TrustedPolicy,
+    facts: &ObservedFacts,
+) -> Result<(), EngineError> {
+    let head = task.head_sha.as_deref().ok_or(EngineError::InvalidTask)?;
+    let pull = task.pull_request.ok_or(EngineError::InvalidTask)?;
+    let ci_passed_for_head = facts.ci.as_ref().is_some_and(|ci| {
+        ci.status == domain::CiStatus::Passed && ci.head_sha == head && ci.pull_request == pull
+    });
+    if task.state != State::Merging
+        || task.attempts > policy.max_attempts
+        || !task.validation_passed
+        || policy.base_ref == "main"
+        || facts.pr_merged
+        || facts.head_sha != head
+        || !ci_passed_for_head
+        || facts.pr_head_sha.as_deref() != Some(head)
+        || facts.pr_number != Some(pull)
+        || facts.pr_base_ref.as_deref() != Some(policy.base_ref.as_str())
+        || facts.pr_base_sha.as_deref() != Some(policy.base_sha.as_str())
+        || !facts.reviewer_approved
+        || policy
+            .required_checks
+            .iter()
+            .any(|check| !facts.checks_passed.contains(check))
+    {
+        return Err(EngineError::InvalidTransition(
+            domain::Error::InvalidTransition,
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+struct LocalValidationProof {
+    head_sha: String,
+}
+
+fn compose_local_validation_proof(
+    task: &TaskRecord,
+    facts: &ObservedFacts,
+) -> Result<(ObservedFacts, LocalValidationProof), EngineError> {
+    let head = task.head_sha.as_deref().ok_or(EngineError::InvalidTask)?;
+    let pull_matches = match task.pull_request {
+        Some(pull) => facts.pr_number == Some(pull) && facts.pr_head_sha.as_deref() == Some(head),
+        None => facts.pr_number.is_none() && facts.pr_head_sha.is_none(),
+    };
+    if facts.head_sha != head || !pull_matches {
+        return Err(EngineError::InvalidTransition(domain::Error::StaleHead));
+    }
+    if facts
+        .validated_head_sha
+        .as_deref()
+        .is_some_and(|validated| validated != head)
+    {
+        return Err(EngineError::InvalidTransition(domain::Error::StaleHead));
+    }
+    let mut composed = facts.clone();
+    composed.validated_head_sha = Some(head.to_owned());
+    Ok((
+        composed,
+        LocalValidationProof {
+            head_sha: head.to_owned(),
+        },
+    ))
+}
+
+fn reattach_local_validation_proof(
+    task: &TaskRecord,
+    facts: &ObservedFacts,
+    proof: Option<&LocalValidationProof>,
+) -> Result<ObservedFacts, EngineError> {
+    let mut remote_facts = facts.clone();
+    remote_facts.validated_head_sha = None;
+    match proof {
+        Some(proof) if task.head_sha.as_deref() == Some(proof.head_sha.as_str()) => {
+            compose_local_validation_proof(task, &remote_facts).map(|(facts, _)| facts)
+        }
+        Some(_) => Err(EngineError::InvalidTransition(domain::Error::StaleHead)),
+        None => Ok(remote_facts),
+    }
+}
+
+pub(crate) fn handoff_remote_evidence_is_valid(
+    task: &TaskRecord,
+    policy: &TrustedPolicy,
+    facts: &ObservedFacts,
+) -> bool {
+    matches!(task.state, State::Merging | State::Completed)
+        && validate_remote_authority_evidence(task, policy, facts).is_ok()
 }
 
 fn validate_authority_evidence(
@@ -3481,22 +3749,8 @@ mod tests {
             if db.task.task_id != task_id.to_string() {
                 return Err(StoreError::TaskMissing);
             }
-            match db.task.state {
-                State::Merging if facts.pr_merged => {
-                    let mut candidate = db.task.clone();
-                    domain::transition_from(
-                        &db.task,
-                        &mut candidate,
-                        State::Completed,
-                        policy,
-                        facts,
-                    )
-                    .map_err(|_| StoreError::InvalidRecord)?;
-                }
-                State::Merging => {}
-                State::Completed => domain::validate_completed(&db.task, policy, facts)
-                    .map_err(|_| StoreError::InvalidRecord)?,
-                _ => return Err(StoreError::InvalidRecord),
+            if !handoff_remote_evidence_is_valid(&db.task, policy, facts) {
+                return Err(StoreError::InvalidRecord);
             }
             Ok(Lease {
                 task_id,
@@ -3554,21 +3808,8 @@ mod tests {
             if db.task.task_id != lease.task_id.to_string() {
                 return Err(StoreError::TaskMissing);
             }
-            match db.task.state {
-                State::Merging => {
-                    let mut completed = db.task.clone();
-                    domain::transition_from(
-                        &db.task,
-                        &mut completed,
-                        State::Completed,
-                        policy,
-                        facts,
-                    )
-                    .map_err(|_| StoreError::InvalidRecord)?;
-                }
-                State::Completed => domain::validate_completed(&db.task, policy, facts)
-                    .map_err(|_| StoreError::InvalidRecord)?,
-                _ => return Err(StoreError::InvalidRecord),
+            if !handoff_remote_evidence_is_valid(&db.task, policy, facts) {
+                return Err(StoreError::InvalidRecord);
             }
             Ok(())
         }
@@ -6212,6 +6453,7 @@ mod tests {
             facts.issue_open = false;
             facts.merge_commit_sha = Some("cccccccccccccccccccccccccccccccccccccccc".into());
             facts.base_contains_merge_commit = true;
+            facts.validated_head_sha = None;
         }
         engine.runner.verified_local_validation = Some(true);
         assert_eq!(
@@ -6220,6 +6462,127 @@ mod tests {
         );
         assert_eq!(db.lock().unwrap().task.state, State::Completed);
         assert_eq!(engine.runner.verification_calls.lock().unwrap().len(), 1);
+        assert!(facts.lock().unwrap().validated_head_sha.is_none());
+    }
+
+    #[tokio::test]
+    async fn validate_stage_composes_independent_proof_before_review_when_pr_is_new() {
+        let (mut engine, db, id, facts) = fixture();
+        {
+            let mut db = db.lock().unwrap();
+            db.task.state = State::Validating;
+            db.task.attempts = 1;
+            db.task.assignee = Some("bot".into());
+            db.task.implementer = Some("codex".into());
+            db.task.reviewer = Some("claude".into());
+            db.task.session_id = Some(id.to_string());
+            db.task.head_sha = Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into());
+            db.task.pull_request = None;
+            db.task.validation_passed = false;
+        }
+        facts.lock().unwrap().validated_head_sha = None;
+        engine.runner.verified_local_validation = Some(true);
+
+        assert_eq!(
+            engine
+                .run_claimed(&Lease {
+                    task_id: id,
+                    owner: "worker".into(),
+                    fencing_token: 1,
+                })
+                .await
+                .unwrap(),
+            StepResult::WaitingForHuman
+        );
+        let db = db.lock().unwrap();
+        assert_eq!(db.task.state, State::Merging);
+        assert_eq!(db.task.pull_request, Some(7));
+        assert!(db.task.validation_passed);
+        assert!(facts.lock().unwrap().validated_head_sha.is_none());
+        assert_eq!(engine.runner.verification_calls.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn handoff_rejects_remote_head_or_ci_changes_after_local_verification() {
+        #[derive(Clone, Copy)]
+        enum Change {
+            Head,
+            CiStatus,
+        }
+
+        struct ChangingHandoffEvidence {
+            calls: std::sync::atomic::AtomicUsize,
+            change_after: usize,
+            change: Change,
+            facts: ObservedFacts,
+        }
+
+        impl EvidenceSource for ChangingHandoffEvidence {
+            async fn observe(
+                &self,
+                _: &TaskRecord,
+                _: &TrustedPolicy,
+            ) -> Result<ObservedFacts, ()> {
+                let call = self.calls.fetch_add(1, Ordering::SeqCst);
+                let mut facts = self.facts.clone();
+                if call >= self.change_after {
+                    match self.change {
+                        Change::Head => {
+                            facts.head_sha = "dddddddddddddddddddddddddddddddddddddddd".into()
+                        }
+                        Change::CiStatus => {
+                            facts.ci.as_mut().ok_or(())?.status = domain::CiStatus::Failed;
+                        }
+                    }
+                }
+                Ok(facts)
+            }
+        }
+
+        for change in [Change::Head, Change::CiStatus] {
+            let (mut engine, db, id, observed) = fixture();
+            {
+                let mut db = db.lock().unwrap();
+                db.task.state = State::Merging;
+                db.task.attempts = 1;
+                db.task.head_sha = Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into());
+                db.task.pull_request = Some(7);
+                db.task.validation_passed = true;
+            }
+            {
+                let mut facts = observed.lock().unwrap();
+                facts.pr_merged = true;
+                facts.issue_open = false;
+                facts.merge_commit_sha = Some("cccccccccccccccccccccccccccccccccccccccc".into());
+                facts.base_contains_merge_commit = true;
+                facts.validated_head_sha = None;
+            }
+            engine.runner.verified_local_validation = Some(true);
+            let evidence = ChangingHandoffEvidence {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                change_after: 3,
+                change,
+                facts: observed.lock().unwrap().clone(),
+            };
+            let engine = Engine {
+                store: engine.store,
+                policies: engine.policies,
+                evidence,
+                runner: engine.runner,
+                recovery: engine.recovery,
+                mock_github: None,
+                lease_ttl: engine.lease_ttl,
+            };
+
+            assert!(matches!(
+                engine.complete_handoff(id, "handoff-worker").await,
+                Err(EngineError::InvalidOperationResult)
+            ));
+            let db = db.lock().unwrap();
+            assert_eq!(db.task.state, State::Merging);
+            assert_eq!(db.saves, 0);
+            assert!(db.ops.is_empty());
+        }
     }
 
     #[tokio::test]
@@ -6301,6 +6664,7 @@ mod tests {
             facts.pr_merged = true;
             facts.merge_commit_sha = Some("cccccccccccccccccccccccccccccccccccccccc".into());
             facts.base_contains_merge_commit = true;
+            facts.validated_head_sha = None;
         }
         engine.runner.verified_local_validation = None;
         assert!(matches!(
@@ -8248,6 +8612,7 @@ mod tests {
                     &task,
                     &engine.policies.0,
                     budget,
+                    None,
                     &lease
                 )
                 .await

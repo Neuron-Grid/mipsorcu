@@ -6,8 +6,8 @@ use crate::{
     },
     engine::EvidenceSource,
     github::{
-        CiStatus as GitHubCiStatus, GitHubAdapter, GitHubError, IssueExpectation,
-        ObservedPullRequest, PullExpectation, PullStatus, VerifiedIssue,
+        CiStatus as GitHubCiStatus, GitHubAdapter, GitHubError, GitHubUserId, IssueExpectation,
+        ObservedPullRequest, PullExpectation, PullStatus, VerifiedIssue, VerifiedIssueAssignees,
     },
     policy::PolicyBundle,
     workspace::{observe_worktree, observe_worktree_head},
@@ -24,6 +24,8 @@ pub struct GitHubEvidenceSource {
     validation_check: String,
     repository_root: PathBuf,
     workspace_root: PathBuf,
+    repository: String,
+    expected_assignee_id: Option<GitHubUserId>,
 }
 
 impl GitHubEvidenceSource {
@@ -49,9 +51,26 @@ impl GitHubEvidenceSource {
             adapter,
             trusted_policy: bundle.task_policy().clone(),
             validation_check: bundle.validation_check().to_owned(),
+            repository: bundle.github_policy().repository().to_owned(),
             repository_root,
             workspace_root,
+            expected_assignee_id: None,
         })
+    }
+
+    /// Binds the policy's assignee label to an operator-configured stable GitHub
+    /// user ID. The label and ID must come from the same trusted configuration;
+    /// task/database values are never used to create this mapping.
+    pub fn with_assignee_identity(
+        mut self,
+        configured_assignee: &str,
+        github_user_id: GitHubUserId,
+    ) -> Result<Self, GitHubError> {
+        if configured_assignee != self.trusted_policy.allowed_assignee {
+            return Err(GitHubError::InvalidConfiguration);
+        }
+        self.expected_assignee_id = Some(github_user_id);
+        Ok(self)
     }
 
     async fn observe_local_head(&self, task: &TaskRecord) -> Result<Option<String>, ()> {
@@ -99,7 +118,11 @@ impl EvidenceSource for GitHubEvidenceSource {
         task: &TaskRecord,
         policy: &TrustedPolicy,
     ) -> Result<ObservedFacts, ()> {
-        if !same_policy(policy, &self.trusted_policy) {
+        if !trusted_assignee_identity_is_configured(
+            self.expected_assignee_id,
+            policy,
+            &self.trusted_policy,
+        ) {
             return Err(());
         }
         let local_head = self.observe_local_head(task).await?;
@@ -125,7 +148,17 @@ impl EvidenceSource for GitHubEvidenceSource {
                 )
                 .await
                 .map_err(|_| ())?;
-            return facts_from_issue(task, policy, &issue, local_head.as_deref());
+            let assignees = self
+                .verify_assignees(task.issue_number, IssueExpectation::Open, &policy.base_sha)
+                .await?;
+            return facts_from_issue(
+                task,
+                policy,
+                &issue,
+                &assignees,
+                &self.assignee_binding()?,
+                local_head.as_deref(),
+            );
         };
 
         let head_sha = task.head_sha.as_deref().ok_or(())?;
@@ -158,11 +191,64 @@ impl EvidenceSource for GitHubEvidenceSource {
             )
             .await
             .map_err(|_| ())?;
-        facts_from_pull(task, policy, &issue, &observed, &self.validation_check)
+        let assignees = self
+            .verify_assignees(
+                task.issue_number,
+                issue_expectation,
+                issue.base_sha.as_str(),
+            )
+            .await?;
+        facts_from_pull(
+            task,
+            policy,
+            &issue,
+            &observed,
+            &assignees,
+            &self.assignee_binding()?,
+            &self.validation_check,
+        )
     }
 }
 
 impl GitHubEvidenceSource {
+    fn assignee_binding(&self) -> Result<TrustedAssigneeBinding<'_>, ()> {
+        Ok(TrustedAssigneeBinding {
+            repository: &self.repository,
+            expected_id: self.expected_assignee_id.ok_or(())?,
+        })
+    }
+
+    async fn verify_assignees(
+        &self,
+        issue_number: u64,
+        issue_state: IssueExpectation,
+        expected_base_sha: &str,
+    ) -> Result<VerifiedIssueAssignees, ()> {
+        let expected_id = self.expected_assignee_id.ok_or(())?;
+        let evidence = self
+            .adapter
+            .verify_issue_assignees(
+                issue_number,
+                issue_state,
+                Some(expected_base_sha),
+                &[expected_id],
+            )
+            .await
+            .map_err(|_| ())?;
+        if !assignee_evidence_matches(
+            &evidence,
+            self.repository.as_str(),
+            issue_number,
+            issue_state,
+            &self.trusted_policy.base_ref,
+            expected_base_sha,
+            expected_id,
+        ) {
+            return Err(());
+        }
+        Ok(evidence)
+    }
+
     async fn expected_states(
         &self,
         task: &TaskRecord,
@@ -216,6 +302,8 @@ fn facts_from_issue(
     task: &TaskRecord,
     policy: &TrustedPolicy,
     issue: &VerifiedIssue,
+    assignees: &VerifiedIssueAssignees,
+    binding: &TrustedAssigneeBinding<'_>,
     observed_head: Option<&str>,
 ) -> Result<ObservedFacts, ()> {
     if issue.issue_number != task.issue_number
@@ -223,6 +311,15 @@ fn facts_from_issue(
         || issue.base_branch != policy.base_ref
         || issue.base_sha != policy.base_sha
         || task.base_sha != policy.base_sha
+        || !assignee_evidence_matches(
+            assignees,
+            binding.repository,
+            task.issue_number,
+            IssueExpectation::Open,
+            &issue.base_branch,
+            &issue.base_sha,
+            binding.expected_id,
+        )
     {
         return Err(());
     }
@@ -252,8 +349,15 @@ fn facts_from_pull(
     policy: &TrustedPolicy,
     issue: &VerifiedIssue,
     pull: &ObservedPullRequest,
+    assignees: &VerifiedIssueAssignees,
+    binding: &TrustedAssigneeBinding<'_>,
     validation_check: &str,
 ) -> Result<ObservedFacts, ()> {
+    let issue_expectation = match issue.issue_state.as_str() {
+        "open" => IssueExpectation::Open,
+        "closed" => IssueExpectation::Closed,
+        _ => return Err(()),
+    };
     if issue.issue_number != task.issue_number
         || pull.issue_number != task.issue_number
         || task.pull_request != Some(pull.pull_number)
@@ -262,6 +366,15 @@ fn facts_from_pull(
         || pull.base_branch != policy.base_ref
         || pull.head_sha != task.head_sha.as_deref().ok_or(())?
         || task.assignee.as_deref() != Some(policy.allowed_assignee.as_str())
+        || !assignee_evidence_matches(
+            assignees,
+            binding.repository,
+            task.issue_number,
+            issue_expectation,
+            &issue.base_branch,
+            &issue.base_sha,
+            binding.expected_id,
+        )
         || !policy
             .required_checks
             .iter()
@@ -305,7 +418,8 @@ fn facts_from_pull(
         issue_open: issue.issue_state == "open",
         base_sha: issue.base_sha.clone(),
         head_sha: pull.head_sha.clone(),
-        validated_head_sha: (ci_status == DomainCiStatus::Passed).then(|| pull.head_sha.clone()),
+        // Remote CI is not evidence that the isolated local validator ran.
+        validated_head_sha: None,
         pr_number: Some(pull.pull_number),
         pr_head_sha: Some(pull.head_sha.clone()),
         pr_base_ref: Some(pull.base_branch.clone()),
@@ -324,6 +438,29 @@ fn facts_from_pull(
     })
 }
 
+#[derive(Clone, Copy)]
+struct TrustedAssigneeBinding<'a> {
+    repository: &'a str,
+    expected_id: GitHubUserId,
+}
+
+fn assignee_evidence_matches(
+    evidence: &VerifiedIssueAssignees,
+    repository: &str,
+    issue_number: u64,
+    issue_state: IssueExpectation,
+    base_branch: &str,
+    base_sha: &str,
+    expected_assignee_id: GitHubUserId,
+) -> bool {
+    evidence.repository() == repository
+        && evidence.issue_number() == issue_number
+        && evidence.issue_state() == issue_state
+        && evidence.base_branch() == base_branch
+        && evidence.base_sha() == base_sha
+        && evidence.assignee_ids() == [expected_assignee_id]
+}
+
 fn same_policy(left: &TrustedPolicy, right: &TrustedPolicy) -> bool {
     left.base_ref == right.base_ref
         && left.base_sha == right.base_sha
@@ -334,16 +471,34 @@ fn same_policy(left: &TrustedPolicy, right: &TrustedPolicy) -> bool {
         && left.max_model_tokens == right.max_model_tokens
 }
 
+fn trusted_assignee_identity_is_configured(
+    expected_assignee_id: Option<GitHubUserId>,
+    policy: &TrustedPolicy,
+    trusted_policy: &TrustedPolicy,
+) -> bool {
+    expected_assignee_id.is_some() && same_policy(policy, trusted_policy)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        expected_state_candidates, facts_from_issue, facts_from_pull, local_head_matches_task,
+        GitHubEvidenceSource, TrustedAssigneeBinding, expected_state_candidates, facts_from_issue,
+        facts_from_pull, local_head_matches_task, trusted_assignee_identity_is_configured,
     };
     use crate::{
         domain::{State, TaskRecord, TrustedPolicy},
-        github::{CiStatus, ObservedPullRequest, PullStatus, VerifiedIssue},
+        engine::EvidenceSource,
+        github::{
+            CiStatus, GitHubAdapter, GitHubPolicy, GitHubUserId, IssueExpectation,
+            ObservedPullRequest, PullStatus, RequiredCheck, VerifiedIssue, VerifiedIssueAssignees,
+        },
     };
-    use std::time::Duration;
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        thread,
+        time::Duration,
+    };
 
     fn policy() -> TrustedPolicy {
         TrustedPolicy {
@@ -407,6 +562,152 @@ mod tests {
         }
     }
 
+    fn binding() -> TrustedAssigneeBinding<'static> {
+        TrustedAssigneeBinding {
+            repository: "org/repo",
+            expected_id: GitHubUserId::new(42).unwrap(),
+        }
+    }
+
+    fn assignees() -> VerifiedIssueAssignees {
+        VerifiedIssueAssignees::synthetic_for_test(
+            "org/repo",
+            7,
+            IssueExpectation::Open,
+            &[GitHubUserId::new(42).unwrap()],
+            "develop",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        )
+    }
+
+    #[tokio::test]
+    async fn issue_observation_uses_fake_github_assignee_evidence() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let expected_paths = [
+            "/repos/org/repo/issues/7",
+            "/repos/org/repo/commits/develop",
+            "/repos/org/repo/commits/develop",
+            "/repos/org/repo/issues/7",
+            "/repos/org/repo/issues/7",
+            "/repos/org/repo/commits/develop",
+            "/repos/org/repo/commits/develop",
+            "/repos/org/repo/issues/7",
+        ];
+        let server = thread::spawn(move || {
+            let issue_body =
+                r#"{"number":7,"state":"open","assignees":[{"id":42,"login":"worker"}]}"#;
+            let base_body = r#"{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#;
+            for (index, expected_path) in expected_paths.into_iter().enumerate() {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0_u8; 2048];
+                loop {
+                    let count = stream.read(&mut chunk).unwrap();
+                    request.extend_from_slice(&chunk[..count]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let request = String::from_utf8(request).unwrap();
+                assert!(request.starts_with(&format!("GET {expected_path} HTTP/1.1")));
+                let body = if index == 1 || index == 2 || index == 5 || index == 6 {
+                    base_body
+                } else {
+                    issue_body
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!(
+            "mipsorcu-github-evidence-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let repository_root = root.join("repository");
+        let workspace_root = root.join("workspaces");
+        std::fs::create_dir_all(&repository_root).unwrap();
+        std::fs::create_dir_all(&workspace_root).unwrap();
+        let trusted_policy = policy();
+        let github_policy = GitHubPolicy::new(
+            "org/repo",
+            "develop",
+            "org/repo",
+            "orchestrator",
+            "bot",
+            vec![RequiredCheck::new("ci", 1).unwrap()],
+            1,
+        )
+        .unwrap();
+        let source = GitHubEvidenceSource {
+            adapter: GitHubAdapter::new_for_test(
+                github_policy,
+                "synthetic-token",
+                &format!("http://{address}"),
+            )
+            .unwrap(),
+            trusted_policy: trusted_policy.clone(),
+            validation_check: "ci".into(),
+            repository_root: std::fs::canonicalize(&repository_root).unwrap(),
+            workspace_root: std::fs::canonicalize(&workspace_root).unwrap(),
+            repository: "org/repo".into(),
+            expected_assignee_id: Some(GitHubUserId::new(42).unwrap()),
+        };
+        let task = TaskRecord {
+            task_id: uuid::Uuid::new_v4().to_string(),
+            issue_number: 7,
+            base_sha: trusted_policy.base_sha.clone(),
+            max_attempts: 3,
+            head_sha: None,
+            state: State::Planning,
+            attempts: 0,
+            assignee: None,
+            implementer: None,
+            reviewer: None,
+            session_id: None,
+            mock_github_journal: None,
+            mock_runtime_fingerprint: None,
+            validation_passed: false,
+            pull_request: None,
+            checkpoint: None,
+            elapsed: Duration::ZERO,
+            model_tokens: 0,
+            model_budget: 100,
+        };
+
+        let unconfigured_source = GitHubEvidenceSource {
+            adapter: source.adapter.clone(),
+            trusted_policy: trusted_policy.clone(),
+            validation_check: "ci".into(),
+            repository_root: source.repository_root.clone(),
+            workspace_root: source.workspace_root.clone(),
+            repository: "org/repo".into(),
+            expected_assignee_id: None,
+        };
+        assert!(
+            unconfigured_source
+                .observe(&task, &trusted_policy)
+                .await
+                .is_err()
+        );
+        let facts = source.observe(&task, &trusted_policy).await.unwrap();
+        server.join().unwrap();
+        assert_eq!(facts.approved_assignee, "worker");
+        assert!(facts.issue_open);
+        assert!(facts.validated_head_sha.is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn issue_only_facts_have_no_head_or_validation_claim() {
         let task = TaskRecord {
@@ -421,7 +722,8 @@ mod tests {
             base_sha: policy().base_sha.clone(),
             ..task
         };
-        let facts = facts_from_issue(&task, &policy(), &issue(), None).unwrap();
+        let facts =
+            facts_from_issue(&task, &policy(), &issue(), &assignees(), &binding(), None).unwrap();
         assert!(facts.issue_open);
         assert_eq!(facts.base_sha, policy().base_sha);
         assert!(facts.head_sha.is_empty());
@@ -432,11 +734,17 @@ mod tests {
 
     #[test]
     fn pull_facts_require_matching_issue_head_assignee_and_checks() {
-        let facts = facts_from_pull(&task(), &policy(), &issue(), &pull(), "ci").unwrap();
-        assert_eq!(
-            facts.validated_head_sha.as_deref(),
-            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
-        );
+        let facts = facts_from_pull(
+            &task(),
+            &policy(),
+            &issue(),
+            &pull(),
+            &assignees(),
+            &binding(),
+            "ci",
+        )
+        .unwrap();
+        assert!(facts.validated_head_sha.is_none());
         assert_eq!(facts.pr_number, Some(9));
         assert_eq!(
             facts.ci.as_ref().map(|ci| ci.status),
@@ -446,8 +754,30 @@ mod tests {
 
         let mut stale = pull();
         stale.issue_number = 8;
-        assert!(facts_from_pull(&task(), &policy(), &issue(), &stale, "ci").is_err());
-        assert!(facts_from_pull(&task(), &policy(), &issue(), &pull(), "integration").is_err());
+        assert!(
+            facts_from_pull(
+                &task(),
+                &policy(),
+                &issue(),
+                &stale,
+                &assignees(),
+                &binding(),
+                "ci"
+            )
+            .is_err()
+        );
+        assert!(
+            facts_from_pull(
+                &task(),
+                &policy(),
+                &issue(),
+                &pull(),
+                &assignees(),
+                &binding(),
+                "integration"
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -468,7 +798,16 @@ mod tests {
                 ci_status: github_status,
                 ..pull()
             };
-            let facts = facts_from_pull(&task, &policy(), &issue(), &pull, "ci").unwrap();
+            let facts = facts_from_pull(
+                &task,
+                &policy(),
+                &issue(),
+                &pull,
+                &assignees(),
+                &binding(),
+                "ci",
+            )
+            .unwrap();
             assert_eq!(facts.pr_number, Some(9));
             assert_eq!(
                 facts.pr_head_sha.as_deref(),
@@ -489,8 +828,30 @@ mod tests {
             state: State::Reviewing,
             ..task()
         };
-        assert!(facts_from_pull(&reviewing, &policy(), &issue(), &pull, "ci").is_ok());
-        assert!(facts_from_pull(&task(), &policy(), &issue(), &pull, "ci").is_err());
+        assert!(
+            facts_from_pull(
+                &reviewing,
+                &policy(),
+                &issue(),
+                &pull,
+                &assignees(),
+                &binding(),
+                "ci"
+            )
+            .is_ok()
+        );
+        assert!(
+            facts_from_pull(
+                &task(),
+                &policy(),
+                &issue(),
+                &pull,
+                &assignees(),
+                &binding(),
+                "ci"
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -513,5 +874,25 @@ mod tests {
         assert!(!local_head_matches_task(Some(other), None, base));
         assert!(local_head_matches_task(Some(other), Some(other), base));
         assert!(!local_head_matches_task(Some(base), Some(other), base));
+    }
+
+    #[test]
+    fn missing_numeric_assignee_identity_fails_closed_before_remote_observation() {
+        let policy = policy();
+        assert!(!trusted_assignee_identity_is_configured(
+            None, &policy, &policy
+        ));
+        assert!(trusted_assignee_identity_is_configured(
+            Some(GitHubUserId::new(42).unwrap()),
+            &policy,
+            &policy
+        ));
+        let mut changed_policy = policy.clone();
+        changed_policy.allowed_assignee = "other-worker".into();
+        assert!(!trusted_assignee_identity_is_configured(
+            Some(GitHubUserId::new(42).unwrap()),
+            &changed_policy,
+            &policy
+        ));
     }
 }

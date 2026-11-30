@@ -5,11 +5,12 @@
 //! cannot construct until durable intent and live fencing can be independently proven.
 
 use reqwest::{Client, Response, StatusCode, header};
-use serde::{Deserialize, Deserializer, de::IgnoredAny};
+use serde::{Deserialize, Deserializer, de::IgnoredAny, de::SeqAccess, de::Visitor};
 use std::{
     collections::BTreeMap,
     fmt,
     net::{IpAddr, SocketAddr},
+    num::NonZeroU64,
     time::Duration,
 };
 
@@ -23,6 +24,7 @@ const MAX_JOB_LOG_BYTES: usize = 1024 * 1024;
 const MAX_LOG_ADDRESSES: usize = 16;
 const MAX_BRANCH_REF_BYTES: usize = 255;
 const MAX_GITHUB_METADATA_VALUE_BYTES: usize = 256;
+const MAX_ISSUE_ASSIGNEES: usize = 100;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GitHubPolicy {
@@ -77,6 +79,10 @@ impl GitHubPolicy {
             required_checks,
             minimum_approvals,
         })
+    }
+
+    pub fn repository(&self) -> &str {
+        &self.repository
     }
 }
 
@@ -559,6 +565,15 @@ pub struct GitHubAdapter {
 impl GitHubAdapter {
     pub fn new(policy: GitHubPolicy, token: &str) -> Result<Self, GitHubError> {
         Self::build(policy, token, API_ROOT)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(
+        policy: GitHubPolicy,
+        token: &str,
+        api_root: &str,
+    ) -> Result<Self, GitHubError> {
+        Self::build(policy, token, api_root)
     }
 
     fn build(policy: GitHubPolicy, token: &str, api_root: &str) -> Result<Self, GitHubError> {
@@ -1281,9 +1296,11 @@ impl GitHubAdapter {
                 .signatures
                 .get(id)
                 .ok_or(GitHubError::IncompleteEvidence)?;
-            if detail.rules.iter().any(|rule| {
-                !valid_github_metadata_value(&rule.rule_type)
-            }) || !effective_rules_match_detail(effective_for_ruleset, &detail.rules)
+            if detail
+                .rules
+                .iter()
+                .any(|rule| !valid_github_metadata_value(&rule.rule_type))
+                || !effective_rules_match_detail(effective_for_ruleset, &detail.rules)
             {
                 return Err(GitHubError::IncompleteEvidence);
             }
@@ -2237,6 +2254,72 @@ impl GitHubAdapter {
         })
     }
 
+    /// Re-read an Issue and the configured base to verify its complete assignee
+    /// identity against IDs supplied by trusted operator configuration. The IDs
+    /// are match criteria only; this observation does not authorize a task action.
+    /// Missing, null, oversized, paginated, duplicated, or unexpected assignees
+    /// fail closed. The ordinary `verify_issue` method remains unchanged for
+    /// callers that do not require assignee evidence.
+    pub async fn verify_issue_assignees(
+        &self,
+        issue_number: u64,
+        expected_issue: IssueExpectation,
+        expected_base_sha: Option<&str>,
+        expected_assignee_ids: &[GitHubUserId],
+    ) -> Result<VerifiedIssueAssignees, GitHubError> {
+        if issue_number == 0
+            || expected_base_sha.is_some_and(|sha| !valid_sha(sha))
+            || expected_assignee_ids.is_empty()
+            || expected_assignee_ids.len() >= MAX_ISSUE_ASSIGNEES
+        {
+            return Err(GitHubError::InvalidTaskReference);
+        }
+        let expected = normalize_assignee_ids(expected_assignee_ids.to_vec())?;
+        let root = format!("{}/repos/{}", self.api_root, self.policy.repository);
+        let first_assignees = self
+            .fetch_issue_assignee_ids(&root, issue_number, expected_issue)
+            .await?;
+        if first_assignees != expected {
+            return Err(GitHubError::IssueAssigneeMismatch);
+        }
+        let base_sha = self.fetch_base_sha(&root).await?;
+        if expected_base_sha.is_some_and(|sha| !base_sha.eq_ignore_ascii_case(sha)) {
+            return Err(GitHubError::StaleRevision);
+        }
+        if self.fetch_base_sha(&root).await? != base_sha {
+            return Err(GitHubError::StaleRevision);
+        }
+        let latest_assignees = self
+            .fetch_issue_assignee_ids(&root, issue_number, expected_issue)
+            .await?;
+        if first_assignees != latest_assignees {
+            return Err(GitHubError::StaleRevision);
+        }
+        if latest_assignees != expected {
+            return Err(GitHubError::IssueAssigneeMismatch);
+        }
+        Ok(VerifiedIssueAssignees {
+            repository: self.policy.repository.clone(),
+            issue_number,
+            issue_state: expected_issue,
+            assignee_ids: latest_assignees,
+            base_branch: self.policy.base_branch.clone(),
+            base_sha,
+        })
+    }
+
+    async fn fetch_issue_assignee_ids(
+        &self,
+        root: &str,
+        issue_number: u64,
+        expected: IssueExpectation,
+    ) -> Result<Vec<GitHubUserId>, GitHubError> {
+        let issue: IssueAssigneesResponse = self
+            .get_json(&format!("{root}/issues/{issue_number}"))
+            .await?;
+        project_issue_assignee_ids(issue, issue_number, expected)
+    }
+
     async fn fetch_base_sha(&self, root: &str) -> Result<String, GitHubError> {
         let commit: CommitResponse = self
             .get_json(&format!("{root}/commits/{}", self.policy.base_branch))
@@ -2537,6 +2620,114 @@ pub struct VerifiedIssue {
     pub issue_state: String,
     pub base_branch: String,
     pub base_sha: String,
+}
+
+/// Stable GitHub user identity. Login names are deliberately excluded from
+/// this evidence type because they are mutable and must not grant authority.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct GitHubUserId(NonZeroU64);
+
+impl GitHubUserId {
+    /// Constructs a non-zero identifier for matching against trusted operator
+    /// configuration. Supplying an ID does not grant permission to act as it.
+    pub fn new(value: u64) -> Result<Self, GitHubError> {
+        NonZeroU64::new(value)
+            .map(Self)
+            .ok_or(GitHubError::InvalidConfiguration)
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+
+/// Stable-ID-only observation of an Issue's complete assignee set. Its
+/// constructor is private and the producing method checks two matching reads.
+/// It is evidence, not a write or execution permit.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VerifiedIssueAssignees {
+    repository: String,
+    issue_number: u64,
+    issue_state: IssueExpectation,
+    assignee_ids: Vec<GitHubUserId>,
+    base_branch: String,
+    base_sha: String,
+}
+
+impl VerifiedIssueAssignees {
+    pub fn repository(&self) -> &str {
+        &self.repository
+    }
+
+    pub fn issue_number(&self) -> u64 {
+        self.issue_number
+    }
+
+    pub fn issue_state(&self) -> IssueExpectation {
+        self.issue_state
+    }
+
+    pub fn assignee_ids(&self) -> &[GitHubUserId] {
+        &self.assignee_ids
+    }
+
+    pub fn base_branch(&self) -> &str {
+        &self.base_branch
+    }
+
+    pub fn base_sha(&self) -> &str {
+        &self.base_sha
+    }
+
+    #[cfg(test)]
+    pub(crate) fn synthetic_for_test(
+        repository: &str,
+        issue_number: u64,
+        issue_state: IssueExpectation,
+        assignee_ids: &[GitHubUserId],
+        base_branch: &str,
+        base_sha: &str,
+    ) -> Self {
+        Self {
+            repository: repository.to_owned(),
+            issue_number,
+            issue_state,
+            assignee_ids: assignee_ids.to_vec(),
+            base_branch: base_branch.to_owned(),
+            base_sha: base_sha.to_owned(),
+        }
+    }
+}
+
+fn normalize_assignee_ids(
+    mut assignee_ids: Vec<GitHubUserId>,
+) -> Result<Vec<GitHubUserId>, GitHubError> {
+    if assignee_ids.len() >= MAX_ISSUE_ASSIGNEES {
+        return Err(GitHubError::IncompleteEvidence);
+    }
+    assignee_ids.sort_unstable();
+    if assignee_ids.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(GitHubError::IssueAssigneeMismatch);
+    }
+    Ok(assignee_ids)
+}
+
+fn project_issue_assignee_ids(
+    issue: IssueAssigneesResponse,
+    expected_issue_number: u64,
+    expected_state: IssueExpectation,
+) -> Result<Vec<GitHubUserId>, GitHubError> {
+    if issue.number != expected_issue_number
+        || issue.state != expected_state.as_api_state()
+        || issue.pull_request
+    {
+        return Err(GitHubError::IssueStateMismatch);
+    }
+    let assignees = issue.assignees.ok_or(GitHubError::IncompleteEvidence)?;
+    if assignees.0.len() >= MAX_ISSUE_ASSIGNEES {
+        return Err(GitHubError::IncompleteEvidence);
+    }
+    normalize_assignee_ids(assignees.0)
 }
 
 /// An operator-pinned log host and its independently supplied public addresses.
@@ -2901,6 +3092,7 @@ pub enum GitHubError {
     ResponseTooLarge,
     IncompleteEvidence,
     IssueStateMismatch,
+    IssueAssigneeMismatch,
     RepositoryMismatch,
     StaleRevision,
     PullStateMismatch,
@@ -2917,6 +3109,61 @@ pub enum GitHubError {
 struct IssueResponse {
     number: u64,
     state: String,
+}
+
+#[derive(Deserialize)]
+struct IssueAssigneesResponse {
+    number: u64,
+    state: String,
+    assignees: Option<BoundedIssueAssignees>,
+    #[serde(default, deserialize_with = "field_is_present")]
+    pull_request: bool,
+}
+
+#[derive(Deserialize)]
+struct IssueAssigneeResponse {
+    id: u64,
+}
+
+struct BoundedIssueAssignees(Vec<GitHubUserId>);
+
+impl<'de> Deserialize<'de> for BoundedIssueAssignees {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct IssueAssigneesVisitor;
+
+        impl<'de> Visitor<'de> for IssueAssigneesVisitor {
+            type Value = BoundedIssueAssignees;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a bounded array of GitHub assignee objects")
+            }
+
+            fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut assignees = Vec::new();
+                while assignees.len() < MAX_ISSUE_ASSIGNEES {
+                    let Some(assignee) = sequence.next_element::<IssueAssigneeResponse>()? else {
+                        return Ok(BoundedIssueAssignees(assignees));
+                    };
+                    let id = NonZeroU64::new(assignee.id)
+                        .map(GitHubUserId)
+                        .ok_or_else(|| serde::de::Error::custom("invalid assignee ID"))?;
+                    assignees.push(id);
+                }
+                if sequence.next_element::<IgnoredAny>()?.is_some() {
+                    return Err(serde::de::Error::custom("too many assignees"));
+                }
+                Ok(BoundedIssueAssignees(assignees))
+            }
+        }
+
+        deserializer.deserialize_seq(IssueAssigneesVisitor)
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -3165,6 +3412,16 @@ fn project_required_status_checks(
     parameters: &JsonField<serde_json::Value>,
 ) -> Option<RequiredStatusChecksObservation> {
     let object = parameters_object(parameters)?;
+    if !object_has_only_keys(
+        object,
+        &[
+            "strict_required_status_checks_policy",
+            "do_not_enforce_on_create",
+            "required_status_checks",
+        ],
+    ) {
+        return None;
+    }
     let strict_required_status_checks_policy = object
         .get("strict_required_status_checks_policy")?
         .as_bool()?;
@@ -3176,6 +3433,9 @@ fn project_required_status_checks(
         .iter()
         .map(|check| {
             let check = check.as_object()?;
+            if !object_has_only_keys(check, &["context", "integration_id"]) {
+                return None;
+            }
             let context = check.get("context")?.as_str()?;
             if !valid_github_metadata_value(context) {
                 return None;
@@ -3209,17 +3469,29 @@ fn project_pull_request_rule(
     parameters: &JsonField<serde_json::Value>,
 ) -> Option<PullRequestRuleObservation> {
     let object = parameters_object(parameters)?;
-    let dismiss_stale_reviews_on_push = object
-        .get("dismiss_stale_reviews_on_push")?
-        .as_bool()?;
+    if !object_has_only_keys(
+        object,
+        &[
+            "allowed_merge_methods",
+            "dismiss_stale_reviews_on_push",
+            "dismissal_restriction",
+            "require_code_owner_review",
+            "require_extra_approval_for_unattributed_changes",
+            "require_last_push_approval",
+            "required_approving_review_count",
+            "required_review_thread_resolution",
+            "required_reviewers",
+        ],
+    ) {
+        return None;
+    }
+    let dismiss_stale_reviews_on_push = object.get("dismiss_stale_reviews_on_push")?.as_bool()?;
     let require_code_owner_review = object.get("require_code_owner_review")?.as_bool()?;
     let require_last_push_approval = object.get("require_last_push_approval")?.as_bool()?;
-    let required_approving_review_count = object
-        .get("required_approving_review_count")?
-        .as_u64()?;
-    let required_review_thread_resolution = object
-        .get("required_review_thread_resolution")?
-        .as_bool()?;
+    let required_approving_review_count =
+        object.get("required_approving_review_count")?.as_u64()?;
+    let required_review_thread_resolution =
+        object.get("required_review_thread_resolution")?.as_bool()?;
 
     Some(PullRequestRuleObservation {
         allowed_merge_methods: observed_field(object, "allowed_merge_methods", |value| {
@@ -3240,28 +3512,31 @@ fn project_pull_request_rule(
         dismiss_stale_reviews_on_push,
         dismissal_restriction: observed_field(object, "dismissal_restriction", |value| {
             let restriction = value.as_object()?;
+            if !object_has_only_keys(restriction, &["enabled", "allowed_actors"]) {
+                return None;
+            }
             let enabled = restriction.get("enabled")?.as_bool()?;
-            let allowed_actor_count = observed_field(
-                restriction,
-                "allowed_actors",
-                |actors| {
-                    let actors = actors.as_array()?;
-                    if actors.len() >= 100
-                        || actors.iter().any(|actor| {
-                            actor.as_object().is_none_or(|actor| {
-                                actor.get("id").and_then(serde_json::Value::as_u64).is_none()
-                                    || actor
-                                        .get("type")
-                                        .and_then(serde_json::Value::as_str)
-                                        .is_none_or(|kind| !valid_github_metadata_value(kind))
-                            })
+            let allowed_actor_count = observed_field(restriction, "allowed_actors", |actors| {
+                let actors = actors.as_array()?;
+                if actors.len() >= 100
+                    || actors.iter().any(|actor| {
+                        actor.as_object().is_none_or(|actor| {
+                            !object_has_only_keys(actor, &["id", "type"])
+                                || actor
+                                    .get("id")
+                                    .and_then(serde_json::Value::as_u64)
+                                    .is_none()
+                                || actor
+                                    .get("type")
+                                    .and_then(serde_json::Value::as_str)
+                                    .is_none_or(|kind| !valid_github_metadata_value(kind))
                         })
-                    {
-                        return None;
-                    }
-                    Some(actors.len())
-                },
-            );
+                    })
+                {
+                    return None;
+                }
+                Some(actors.len())
+            });
             Some(DismissalRestrictionObservation {
                 enabled,
                 allowed_actor_count,
@@ -3285,6 +3560,16 @@ fn project_pull_request_rule(
                 .iter()
                 .map(|reviewer| {
                     let reviewer = reviewer.as_object()?;
+                    if !object_has_only_keys(
+                        reviewer,
+                        &["file_patterns", "minimum_approvals", "reviewer"],
+                    ) {
+                        return None;
+                    }
+                    let reviewer_identity = reviewer.get("reviewer")?.as_object()?;
+                    if !object_has_only_keys(reviewer_identity, &["id", "type"]) {
+                        return None;
+                    }
                     let reviewer_type = reviewer
                         .get("reviewer")?
                         .as_object()?
@@ -3293,11 +3578,7 @@ fn project_pull_request_rule(
                     if reviewer_type != "Team" {
                         return None;
                     }
-                    let reviewer_id = reviewer
-                        .get("reviewer")?
-                        .as_object()?
-                        .get("id")?
-                        .as_u64()?;
+                    let reviewer_id = reviewer.get("reviewer")?.as_object()?.get("id")?.as_u64()?;
                     if reviewer_id == 0 {
                         return None;
                     }
@@ -3312,9 +3593,7 @@ fn project_pull_request_rule(
                             valid_github_metadata_value(pattern).then(|| pattern.to_owned())
                         })
                         .collect::<Option<Vec<_>>>()?;
-                    let minimum_approvals = reviewer
-                        .get("minimum_approvals")?
-                        .as_u64()?;
+                    let minimum_approvals = reviewer.get("minimum_approvals")?.as_u64()?;
                     Some(RequiredReviewerObservation {
                         reviewer_id,
                         file_patterns,
@@ -3333,6 +3612,15 @@ fn parameters_object(
         JsonField::Value(value) => value.as_object(),
         JsonField::Missing | JsonField::Null => None,
     }
+}
+
+fn object_has_only_keys(
+    object: &serde_json::Map<String, serde_json::Value>,
+    allowed_keys: &[&str],
+) -> bool {
+    object
+        .keys()
+        .all(|key| allowed_keys.contains(&key.as_str()))
 }
 
 fn observed_field<T>(
@@ -5214,11 +5502,26 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert_eq!(status.checks[0].integration_id, IntegrationIdObservation::Specific(7));
-        assert_eq!(status.checks[1].integration_id, IntegrationIdObservation::Unknown);
-        assert_eq!(status.checks[2].integration_id, IntegrationIdObservation::Missing);
-        assert_eq!(status.checks[3].integration_id, IntegrationIdObservation::Null);
-        assert_eq!(status.checks[4].integration_id, IntegrationIdObservation::Unknown);
+        assert_eq!(
+            status.checks[0].integration_id,
+            IntegrationIdObservation::Specific(7)
+        );
+        assert_eq!(
+            status.checks[1].integration_id,
+            IntegrationIdObservation::Unknown
+        );
+        assert_eq!(
+            status.checks[2].integration_id,
+            IntegrationIdObservation::Missing
+        );
+        assert_eq!(
+            status.checks[3].integration_id,
+            IntegrationIdObservation::Null
+        );
+        assert_eq!(
+            status.checks[4].integration_id,
+            IntegrationIdObservation::Unknown
+        );
         assert_eq!(status.do_not_enforce_on_create, ObservedField::Known(false));
 
         let pull = rules
@@ -5249,6 +5552,177 @@ mod tests {
         let debug = format!("{:?}", observation.rulesets[0].rules);
         for private_value in ["ci / unit", "any app?", "src/**", "org/repo"] {
             assert!(!debug.contains(private_value));
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_rule_parameter_keys_make_the_affected_projection_unknown() {
+        enum ExpectedProjection {
+            Rule,
+            DismissalRestriction,
+            AllowedActorCount,
+            RequiredReviewers,
+        }
+
+        let pull_parameters = || {
+            serde_json::json!({
+                "allowed_merge_methods": ["merge"],
+                "dismiss_stale_reviews_on_push": true,
+                "require_code_owner_review": false,
+                "require_last_push_approval": false,
+                "required_approving_review_count": 1,
+                "required_review_thread_resolution": true,
+            })
+        };
+        let required_status_parameters = || {
+            serde_json::json!({
+                "strict_required_status_checks_policy": true,
+                "required_status_checks": [{"context": "ci / unit"}],
+            })
+        };
+
+        let mut status_unknown_top_level = required_status_parameters();
+        status_unknown_top_level["new_enforcement_policy"] = serde_json::json!(true);
+
+        let mut status_unknown_check = required_status_parameters();
+        status_unknown_check["required_status_checks"][0]["new_check_policy"] =
+            serde_json::json!("restricted");
+
+        let mut pull_unknown_top_level = pull_parameters();
+        pull_unknown_top_level["new_review_policy"] = serde_json::json!(true);
+
+        let mut pull_unknown_dismissal = pull_parameters();
+        pull_unknown_dismissal["dismissal_restriction"] = serde_json::json!({
+            "enabled": true,
+            "allowed_actors": [],
+            "new_dismissal_policy": "restricted",
+        });
+
+        let mut pull_unknown_allowed_actor = pull_parameters();
+        pull_unknown_allowed_actor["dismissal_restriction"] = serde_json::json!({
+            "enabled": true,
+            "allowed_actors": [{"id": 15, "type": "Team", "new_actor_policy": true}],
+        });
+
+        let mut pull_unknown_required_reviewer = pull_parameters();
+        pull_unknown_required_reviewer["required_reviewers"] = serde_json::json!([{
+            "file_patterns": ["src/**"],
+            "minimum_approvals": 1,
+            "reviewer": {"id": 15, "type": "Team"},
+            "new_reviewer_policy": true,
+        }]);
+
+        let mut pull_unknown_reviewer_identity = pull_parameters();
+        pull_unknown_reviewer_identity["required_reviewers"] = serde_json::json!([{
+            "file_patterns": ["src/**"],
+            "minimum_approvals": 1,
+            "reviewer": {"id": 15, "type": "Team", "new_identity_policy": true},
+        }]);
+
+        let cases = [
+            (
+                "required_status_checks",
+                status_unknown_top_level,
+                ExpectedProjection::Rule,
+            ),
+            (
+                "required_status_checks",
+                status_unknown_check,
+                ExpectedProjection::Rule,
+            ),
+            (
+                "pull_request",
+                pull_unknown_top_level,
+                ExpectedProjection::Rule,
+            ),
+            (
+                "pull_request",
+                pull_unknown_dismissal,
+                ExpectedProjection::DismissalRestriction,
+            ),
+            (
+                "pull_request",
+                pull_unknown_allowed_actor,
+                ExpectedProjection::AllowedActorCount,
+            ),
+            (
+                "pull_request",
+                pull_unknown_required_reviewer,
+                ExpectedProjection::RequiredReviewers,
+            ),
+            (
+                "pull_request",
+                pull_unknown_reviewer_identity,
+                ExpectedProjection::RequiredReviewers,
+            ),
+        ];
+
+        for (rule_type, parameters, expected) in cases {
+            let effective: &'static str = Box::leak(
+                serde_json::to_string(&serde_json::json!([{
+                    "type": rule_type,
+                    "ruleset_source_type": "Repository",
+                    "ruleset_source": "org/repo",
+                    "ruleset_id": 42,
+                    "parameters": parameters,
+                }]))
+                .unwrap()
+                .into_boxed_str(),
+            );
+            let detail: &'static str = Box::leak(
+                serde_json::to_string(&serde_json::json!({
+                    "id": 42,
+                    "source_type": "Repository",
+                    "source": "org/repo",
+                    "target": "branch",
+                    "enforcement": "active",
+                    "rules": [{"type": rule_type, "parameters": parameters}],
+                    "bypass_actors": [],
+                }))
+                .unwrap()
+                .into_boxed_str(),
+            );
+            let responses = vec![
+                ("200 OK", effective, ""),
+                ("200 OK", detail, ""),
+                ("200 OK", effective, ""),
+                ("404 Not Found", "{}", ""),
+            ];
+            let (root, worker) = mock_sequence(responses, false);
+            let observation = adapter(&root).observe_develop_branch_rules().await.unwrap();
+            worker.join().unwrap();
+
+            let actual = &observation.rulesets[0].rules[0].parameters;
+            match expected {
+                ExpectedProjection::Rule => {
+                    assert_eq!(*actual, RuleParametersObservation::Unknown);
+                }
+                ExpectedProjection::DismissalRestriction => {
+                    let RuleParametersObservation::PullRequest(pull) = actual else {
+                        panic!("known pull_request fields should remain projected");
+                    };
+                    assert_eq!(
+                        pull.dismissal_restriction,
+                        ObservedField::Unknown,
+                        "unexpected projection for parameters: {parameters}"
+                    );
+                }
+                ExpectedProjection::AllowedActorCount => {
+                    let RuleParametersObservation::PullRequest(pull) = actual else {
+                        panic!("known pull_request fields should remain projected");
+                    };
+                    let ObservedField::Known(restriction) = &pull.dismissal_restriction else {
+                        panic!("known dismissal restriction should remain projected");
+                    };
+                    assert_eq!(restriction.allowed_actor_count, ObservedField::Unknown);
+                }
+                ExpectedProjection::RequiredReviewers => {
+                    let RuleParametersObservation::PullRequest(pull) = actual else {
+                        panic!("known pull_request fields should remain projected");
+                    };
+                    assert_eq!(pull.required_reviewers, ObservedField::Unknown);
+                }
+            }
         }
     }
 
@@ -6851,6 +7325,159 @@ mod tests {
             .unwrap();
         worker.join().unwrap();
         assert_eq!(verified.base_sha, sha);
+    }
+
+    #[tokio::test]
+    async fn verifies_assignee_ids_across_two_order_independent_reads() {
+        let first = r#"{"number":5,"state":"open","assignees":[{"id":9,"login":"old-login"},{"id":4,"login":"other"}]}"#;
+        let second = r#"{"number":5,"state":"open","assignees":[{"id":4,"login":"other"},{"id":9,"login":"new-login"}]}"#;
+        let expected = [GitHubUserId::new(9).unwrap(), GitHubUserId::new(4).unwrap()];
+        let responses = vec![
+            ("200 OK", first, ""),
+            ("200 OK", base(), ""),
+            ("200 OK", base(), ""),
+            ("200 OK", second, ""),
+        ];
+        let requests = vec![
+            "GET /repos/org/repo/issues/5 HTTP/1.1",
+            "GET /repos/org/repo/commits/develop HTTP/1.1",
+            "GET /repos/org/repo/commits/develop HTTP/1.1",
+            "GET /repos/org/repo/issues/5 HTTP/1.1",
+        ];
+        let (root, worker) = mock_sequence_checked_exact(responses, false, requests);
+        let observation = adapter(&root)
+            .verify_issue_assignees(5, IssueExpectation::Open, Some(&"a".repeat(40)), &expected)
+            .await
+            .unwrap();
+        worker.join().unwrap();
+
+        assert_eq!(observation.repository(), "org/repo");
+        assert_eq!(observation.issue_number(), 5);
+        assert_eq!(observation.issue_state(), IssueExpectation::Open);
+        assert_eq!(observation.base_branch(), "develop");
+        assert_eq!(
+            observation.base_sha(),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+        assert_eq!(
+            observation.assignee_ids(),
+            &[GitHubUserId::new(4).unwrap(), GitHubUserId::new(9).unwrap()]
+        );
+        let debug = format!("{observation:?}");
+        assert!(!debug.contains("old-login"));
+        assert!(!debug.contains("new-login"));
+        assert!(!debug.contains("other"));
+    }
+
+    #[tokio::test]
+    async fn verified_assignees_preserve_the_closed_issue_state() {
+        let closed_issue = r#"{"number":5,"state":"closed","assignees":[{"id":9}]}"#;
+        let expected = [GitHubUserId::new(9).unwrap()];
+        let responses = vec![
+            ("200 OK", closed_issue, ""),
+            ("200 OK", base(), ""),
+            ("200 OK", base(), ""),
+            ("200 OK", closed_issue, ""),
+        ];
+        let requests = vec![
+            "GET /repos/org/repo/issues/5 HTTP/1.1",
+            "GET /repos/org/repo/commits/develop HTTP/1.1",
+            "GET /repos/org/repo/commits/develop HTTP/1.1",
+            "GET /repos/org/repo/issues/5 HTTP/1.1",
+        ];
+        let (root, worker) = mock_sequence_checked_exact(responses, false, requests);
+        let observation = adapter(&root)
+            .verify_issue_assignees(5, IssueExpectation::Closed, None, &expected)
+            .await
+            .unwrap();
+        worker.join().unwrap();
+
+        assert_eq!(observation.issue_state(), IssueExpectation::Closed);
+        assert_ne!(observation.issue_state(), IssueExpectation::Open);
+    }
+
+    #[tokio::test]
+    async fn rejects_missing_null_duplicate_foreign_and_oversized_assignee_evidence() {
+        let expected = [GitHubUserId::new(9).unwrap()];
+        let oversized = format!(
+            r#"{{"number":5,"state":"open","assignees":[{}]}}"#,
+            (1..=MAX_ISSUE_ASSIGNEES)
+                .map(|id| format!(r#"{{"id":{id}}}"#))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let oversized_response: IssueAssigneesResponse = serde_json::from_str(&oversized).unwrap();
+        assert_eq!(
+            project_issue_assignee_ids(oversized_response, 5, IssueExpectation::Open),
+            Err(GitHubError::IncompleteEvidence)
+        );
+        for (response, expected_error) in [
+            (
+                r#"{"number":5,"state":"open"}"#,
+                GitHubError::IncompleteEvidence,
+            ),
+            (
+                r#"{"number":5,"state":"open","assignees":null}"#,
+                GitHubError::IncompleteEvidence,
+            ),
+            (
+                r#"{"number":5,"state":"open","assignees":[]}"#,
+                GitHubError::IssueAssigneeMismatch,
+            ),
+            (
+                r#"{"number":5,"state":"open","assignees":[{"id":9},{"id":9}]}"#,
+                GitHubError::IssueAssigneeMismatch,
+            ),
+            (
+                r#"{"number":5,"state":"open","assignees":[{"id":10}]}"#,
+                GitHubError::IssueAssigneeMismatch,
+            ),
+        ] {
+            let (root, worker) = mock(vec![response]);
+            let result = adapter(&root)
+                .verify_issue_assignees(5, IssueExpectation::Open, None, &expected)
+                .await;
+            worker.join().unwrap();
+            assert_eq!(result, Err(expected_error));
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_assignee_read_changes_and_pagination() {
+        let expected = [GitHubUserId::new(9).unwrap()];
+        let first = r#"{"number":5,"state":"open","assignees":[{"id":9}]}"#;
+        let changed = r#"{"number":5,"state":"open","assignees":[{"id":10}]}"#;
+        let (root, worker) = mock(vec![first, base(), base(), changed]);
+        let result = adapter(&root)
+            .verify_issue_assignees(5, IssueExpectation::Open, None, &expected)
+            .await;
+        worker.join().unwrap();
+        assert_eq!(result, Err(GitHubError::StaleRevision));
+
+        let (root, worker) = mock_with_headers(
+            "200 OK",
+            vec![(
+                first,
+                "Link: <https://api.github.com/?page=2>; rel=\"next\"\r\n",
+            )],
+        );
+        let result = adapter(&root)
+            .verify_issue_assignees(5, IssueExpectation::Open, None, &expected)
+            .await;
+        worker.join().unwrap();
+        assert_eq!(result, Err(GitHubError::IncompleteEvidence));
+    }
+
+    #[tokio::test]
+    async fn rejects_pull_requests_returned_by_the_issue_endpoint() {
+        let expected = [GitHubUserId::new(9).unwrap()];
+        let pull_request = r#"{"number":5,"state":"open","assignees":[{"id":9}],"pull_request":{"url":"https://api.github.com/repos/org/repo/pulls/5"}}"#;
+        let (root, worker) = mock(vec![pull_request]);
+        let result = adapter(&root)
+            .verify_issue_assignees(5, IssueExpectation::Open, None, &expected)
+            .await;
+        worker.join().unwrap();
+        assert_eq!(result, Err(GitHubError::IssueStateMismatch));
     }
 
     #[tokio::test]

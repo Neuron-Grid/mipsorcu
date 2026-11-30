@@ -383,23 +383,14 @@ impl TaskStore {
             return Err(StoreError::LeaseOccupied);
         }
         let task = tx.query_opt("SELECT id, issue_number, base_sha, head_sha, status::text, repair_count, issue_assignee, COALESCE((validation_result->>'passed')::boolean, false), pr_number, checkpoint, COALESCE(extract(epoch from clock_timestamp() - execution_started_at)::bigint, 0), model_usage, resume_state::text, implementer, reviewer, session_id, mock_github_journal, repair_count, mock_runtime_fingerprint, max_attempts, model_budget FROM orchestrator.tasks WHERE id=$1 FOR UPDATE", &[&task_id]).await?.ok_or(StoreError::TaskMissing).and_then(|row| decode_task(&row))?;
-        match task.state {
-            State::Merging if facts.pr_merged => {
-                let mut completed = task.clone();
-                domain::transition(&mut completed, State::Completed, policy, facts)
-                    .map_err(|_| StoreError::InvalidRecord)?;
-            }
-            State::Merging => {}
-            State::Completed => domain::validate_completed(&task, policy, facts)
-                .map_err(|_| StoreError::InvalidRecord)?,
-            _ => return Err(StoreError::InvalidRecord),
+        if !crate::engine::handoff_remote_evidence_is_valid(&task, policy, facts) {
+            return Err(StoreError::InvalidRecord);
         }
         let token: i64 = tx
             .query_one("SELECT nextval('orchestrator.fencing_token_seq')", &[])
             .await?
             .get(0);
         tx.execute("UPDATE orchestrator.execution_lease SET task_id=$1, owner=$2, fencing_token=$3, expires_at=clock_timestamp() + make_interval(secs => $4::bigint::double precision) WHERE singleton", &[&task_id,&owner,&token,&seconds]).await?;
-        persist_recovered(&tx, &task, owner, facts).await?;
         tx.commit().await?;
         Ok(Lease {
             task_id,
@@ -486,15 +477,8 @@ impl TaskStore {
         require_live_lease(&tx, lease).await?;
         let row = tx.query_opt("SELECT id, issue_number, base_sha, head_sha, status::text, repair_count, issue_assignee, COALESCE((validation_result->>'passed')::boolean, false), pr_number, checkpoint, COALESCE(extract(epoch from clock_timestamp() - execution_started_at)::bigint, 0), model_usage, resume_state::text, implementer, reviewer, session_id, mock_github_journal, repair_count, mock_runtime_fingerprint, max_attempts, model_budget FROM orchestrator.tasks WHERE id=$1 FOR UPDATE", &[&lease.task_id]).await?.ok_or(StoreError::TaskMissing)?;
         let task = decode_task(&row)?;
-        match task.state {
-            State::Merging => {
-                let mut completed = task.clone();
-                domain::transition_from(&task, &mut completed, State::Completed, policy, facts)
-                    .map_err(|_| StoreError::InvalidRecord)?;
-            }
-            State::Completed => domain::validate_completed(&task, policy, facts)
-                .map_err(|_| StoreError::InvalidRecord)?,
-            _ => return Err(StoreError::InvalidRecord),
+        if !crate::engine::handoff_remote_evidence_is_valid(&task, policy, facts) {
+            return Err(StoreError::InvalidRecord);
         }
         let changed = tx.execute("UPDATE orchestrator.execution_lease SET expires_at=clock_timestamp() + make_interval(secs => $4::bigint::double precision) WHERE singleton AND task_id=$1 AND owner=$2 AND fencing_token=$3 AND expires_at > clock_timestamp()", &[&lease.task_id, &lease.owner, &lease.fencing_token, &seconds]).await?;
         if changed == 1 {

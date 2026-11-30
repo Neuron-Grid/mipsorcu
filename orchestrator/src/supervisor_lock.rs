@@ -31,12 +31,20 @@ const INTENT_BYTES: usize = 52;
 const BINDING_PREFIX: &str = ".mipsorcu-supervisor.binding-";
 #[cfg(target_os = "linux")]
 const CONTAINER_BINDING_PREFIX: &str = ".mipsorcu-supervisor.container-";
+#[cfg(all(test, target_os = "linux"))]
+const WORKSPACE_TASK_PREFIX: &str = ".mipsorcu-supervisor.workspace-task-";
 #[cfg(target_os = "linux")]
 const RESOLVED_PREFIX: &str = ".mipsorcu-supervisor.resolved-";
 #[cfg(target_os = "linux")]
 const MAX_BINDING_BYTES: u64 = 2048;
 #[cfg(target_os = "linux")]
 const MAX_CONTAINER_BINDING_BYTES: u64 = 512;
+#[cfg(all(test, target_os = "linux"))]
+const MAX_WORKSPACE_BINDING_BYTES: u64 = 256;
+#[cfg(all(test, target_os = "linux"))]
+const MAX_WORKSPACE_BINDINGS: usize = 4096;
+#[cfg(all(test, target_os = "linux"))]
+const MAX_WORKSPACE_SCAN_ENTRIES: usize = 16_384;
 
 /// Durable identity and requested limits for one started container.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -51,6 +59,39 @@ pub struct SupervisorBinding {
     pub cpu_quota_micros: u64,
     pub cpu_period_micros: u64,
     pub pids_limit: u64,
+}
+
+/// Opaque, process-local evidence for one durable task/workspace binding.
+/// The immutable manifest lives beside the supervisor lock. The path and
+/// directory identities are intentionally not exposed as fields to callers.
+#[cfg(all(test, target_os = "linux"))]
+#[derive(Clone)]
+pub(crate) struct WorkspaceBinding {
+    task_id: Uuid,
+    path: PathBuf,
+    workspace_device: u64,
+    workspace_inode: u64,
+    parent_device: u64,
+    parent_inode: u64,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl WorkspaceBinding {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DurableWorkspaceBinding {
+    version: u32,
+    task_id: Uuid,
+    device: u64,
+    inode: u64,
+    parent_device: u64,
+    parent_inode: u64,
 }
 
 /// Durable identity for a container created for an unresolved operation.
@@ -291,6 +332,310 @@ impl SupervisorLock {
             return Err(SupervisorLockError::UnsafeDirectory);
         }
         Ok(())
+    }
+
+    /// Bind a task UUID and an existing private workspace directory in both
+    /// directions. A new binding is accepted only while the workspace is
+    /// empty. Once the manifest is durable, later stages may reuse the same
+    /// workspace with user data present.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn bind_task_workspace(
+        &self,
+        task_id: Uuid,
+        workspace: &Path,
+    ) -> Result<WorkspaceBinding, SupervisorLockError> {
+        self.bind_task_workspace_with_sync(task_id, workspace, File::sync_all, File::sync_all)
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    fn bind_task_workspace_with_sync<F, D>(
+        &self,
+        task_id: Uuid,
+        workspace: &Path,
+        mut sync_file: F,
+        mut sync_directory: D,
+    ) -> Result<WorkspaceBinding, SupervisorLockError>
+    where
+        F: FnMut(&File) -> io::Result<()>,
+        D: FnMut(&File) -> io::Result<()>,
+    {
+        let _operation = self
+            .operation_state
+            .lock()
+            .map_err(|_| SupervisorLockError::Io)?;
+        if task_id.is_nil() {
+            return Err(SupervisorLockError::InvalidIntent);
+        }
+
+        let uid = current_uid().map_err(|_| SupervisorLockError::Io)?;
+        let (path, workspace_metadata, parent_metadata) = inspect_task_workspace(workspace, uid)?;
+        let record = DurableWorkspaceBinding {
+            version: 1,
+            task_id,
+            device: workspace_metadata.dev(),
+            inode: workspace_metadata.ino(),
+            parent_device: parent_metadata.dev(),
+            parent_inode: parent_metadata.ino(),
+        };
+        let task_path = self.workspace_task_path(task_id);
+        let records = self.read_all_workspace_records()?;
+        let is_new_binding =
+            if let Some(existing) = records.iter().find(|existing| existing.task_id == task_id) {
+                if *existing != record {
+                    return Err(SupervisorLockError::InvalidIntentRecord);
+                }
+                false
+            } else {
+                if records.len() >= MAX_WORKSPACE_BINDINGS
+                    || records.iter().any(|existing| {
+                        existing.parent_device != record.parent_device
+                            || existing.parent_inode != record.parent_inode
+                    })
+                    || records.iter().any(|existing| {
+                        existing.device == record.device && existing.inode == record.inode
+                    })
+                    || !workspace_is_empty(&path)?
+                {
+                    return Err(SupervisorLockError::InvalidIntentRecord);
+                }
+                self.ensure_workspace_record(
+                    &task_path,
+                    &record,
+                    false,
+                    &mut sync_file,
+                    &mut sync_directory,
+                )?;
+                true
+            };
+
+        // Re-sync an existing or just-created record. This makes a retry after
+        // a failed directory sync durable before a caller can start a worker.
+        self.ensure_workspace_record(
+            &task_path,
+            &record,
+            true,
+            &mut sync_file,
+            &mut sync_directory,
+        )?;
+        if is_new_binding && !workspace_is_empty(&path)? {
+            return Err(SupervisorLockError::UnsafeDirectory);
+        }
+
+        let binding = WorkspaceBinding {
+            task_id,
+            path,
+            workspace_device: workspace_metadata.dev(),
+            workspace_inode: workspace_metadata.ino(),
+            parent_device: parent_metadata.dev(),
+            parent_inode: parent_metadata.ino(),
+        };
+        self.verify_workspace_binding(&binding, uid)?;
+        Ok(binding)
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn verify_task_workspace(
+        &self,
+        binding: &WorkspaceBinding,
+    ) -> Result<(), SupervisorLockError> {
+        let _operation = self
+            .operation_state
+            .lock()
+            .map_err(|_| SupervisorLockError::Io)?;
+        let uid = current_uid().map_err(|_| SupervisorLockError::Io)?;
+        self.verify_workspace_binding(binding, uid)
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    fn verify_workspace_binding(
+        &self,
+        binding: &WorkspaceBinding,
+        uid: u32,
+    ) -> Result<(), SupervisorLockError> {
+        let (path, workspace_metadata, parent_metadata) =
+            inspect_task_workspace(&binding.path, uid)?;
+        if path != binding.path
+            || workspace_metadata.dev() != binding.workspace_device
+            || workspace_metadata.ino() != binding.workspace_inode
+            || parent_metadata.dev() != binding.parent_device
+            || parent_metadata.ino() != binding.parent_inode
+        {
+            return Err(SupervisorLockError::UnsafeDirectory);
+        }
+        let record = DurableWorkspaceBinding {
+            version: 1,
+            task_id: binding.task_id,
+            device: binding.workspace_device,
+            inode: binding.workspace_inode,
+            parent_device: binding.parent_device,
+            parent_inode: binding.parent_inode,
+        };
+        let records = self.read_all_workspace_records()?;
+        if records
+            .iter()
+            .filter(|candidate| candidate.task_id == binding.task_id)
+            .count()
+            != 1
+            || !records.contains(&record)
+            || records.iter().any(|candidate| {
+                candidate.task_id != binding.task_id
+                    && candidate.device == binding.workspace_device
+                    && candidate.inode == binding.workspace_inode
+            })
+        {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        Ok(())
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    fn ensure_workspace_record<F, D>(
+        &self,
+        path: &Path,
+        record: &DurableWorkspaceBinding,
+        must_exist: bool,
+        sync_file: &mut F,
+        sync_directory: &mut D,
+    ) -> Result<(), SupervisorLockError>
+    where
+        F: FnMut(&File) -> io::Result<()>,
+        D: FnMut(&File) -> io::Result<()>,
+    {
+        match fs::symlink_metadata(path) {
+            Ok(before) => {
+                self.validate_owned_file(path, &before)?;
+                if self.read_workspace_record(path)? != Some(*record) {
+                    return Err(SupervisorLockError::InvalidIntentRecord);
+                }
+                let file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(path)
+                    .map_err(|_| SupervisorLockError::Io)?;
+                let opened = file.metadata().map_err(|_| SupervisorLockError::Io)?;
+                self.validate_owned_file(path, &opened)?;
+                if !same_file(&before, &opened) {
+                    return Err(SupervisorLockError::UnsafeIntentFile);
+                }
+                self.sync_owned_record(path, &file, &opened, sync_file, sync_directory)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound && !must_exist => {
+                let bytes = serde_json::to_vec(record)
+                    .map_err(|_| SupervisorLockError::InvalidIntentRecord)?;
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(path)
+                    .map_err(|_| SupervisorLockError::Io)?;
+                let opened = file.metadata().map_err(|_| SupervisorLockError::Io)?;
+                self.validate_owned_file(path, &opened)?;
+                file.write_all(&bytes)
+                    .map_err(|_| SupervisorLockError::Io)?;
+                self.sync_owned_record(path, &file, &opened, sync_file, sync_directory)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                Err(SupervisorLockError::InvalidIntentRecord)
+            }
+            Err(_) => Err(SupervisorLockError::Io),
+        }
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    fn read_workspace_record(
+        &self,
+        path: &Path,
+    ) -> Result<Option<DurableWorkspaceBinding>, SupervisorLockError> {
+        let before = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(SupervisorLockError::Io),
+        };
+        self.validate_owned_file(path, &before)?;
+        if before.len() == 0 || before.len() > MAX_WORKSPACE_BINDING_BYTES {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .open(path)
+            .map_err(|_| SupervisorLockError::Io)?;
+        let opened = file.metadata().map_err(|_| SupervisorLockError::Io)?;
+        self.validate_owned_file(path, &opened)?;
+        if !same_file(&before, &opened) {
+            return Err(SupervisorLockError::UnsafeIntentFile);
+        }
+        let mut bytes = Vec::with_capacity(before.len() as usize);
+        file.take(MAX_WORKSPACE_BINDING_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| SupervisorLockError::Io)?;
+        let after = fs::symlink_metadata(path).map_err(|_| SupervisorLockError::Io)?;
+        self.validate_owned_file(path, &after)?;
+        if bytes.len() as u64 != before.len()
+            || bytes.len() as u64 > MAX_WORKSPACE_BINDING_BYTES
+            || !same_file(&opened, &after)
+        {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        let record: DurableWorkspaceBinding =
+            serde_json::from_slice(&bytes).map_err(|_| SupervisorLockError::InvalidIntentRecord)?;
+        if record.version != 1
+            || record.task_id.is_nil()
+            || record.device == 0
+            || record.inode == 0
+            || record.parent_device == 0
+            || record.parent_inode == 0
+        {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        Ok(Some(record))
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    fn read_all_workspace_records(
+        &self,
+    ) -> Result<Vec<DurableWorkspaceBinding>, SupervisorLockError> {
+        // The path-backed directory scan is bracketed by the retained lock
+        // directory identity check. Replacing a trusted parent path between
+        // these checks by a hostile same-UID process remains out of scope.
+        self.validate_state_directory(&self.directory_path)?;
+        let mut records = Vec::new();
+        let mut scanned = 0usize;
+        for entry in fs::read_dir(&self.directory_path).map_err(|_| SupervisorLockError::Io)? {
+            let entry = entry.map_err(|_| SupervisorLockError::Io)?;
+            scanned = scanned
+                .checked_add(1)
+                .filter(|count| *count <= MAX_WORKSPACE_SCAN_ENTRIES)
+                .ok_or(SupervisorLockError::InvalidIntentRecord)?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(task_text) = name.strip_prefix(WORKSPACE_TASK_PREFIX) else {
+                continue;
+            };
+            let task_id =
+                Uuid::parse_str(task_text).map_err(|_| SupervisorLockError::InvalidIntentRecord)?;
+            if task_id.is_nil() || task_id.to_string() != task_text {
+                return Err(SupervisorLockError::InvalidIntentRecord);
+            }
+            let path = entry.path();
+            let record = self
+                .read_workspace_record(&path)?
+                .ok_or(SupervisorLockError::InvalidIntentRecord)?;
+            if record.task_id != task_id
+                || records.iter().any(|prior: &DurableWorkspaceBinding| {
+                    prior.task_id == record.task_id
+                        || (prior.device == record.device && prior.inode == record.inode)
+                        || prior.parent_device != record.parent_device
+                        || prior.parent_inode != record.parent_inode
+                })
+            {
+                return Err(SupervisorLockError::InvalidIntentRecord);
+            }
+            if records.len() >= MAX_WORKSPACE_BINDINGS {
+                return Err(SupervisorLockError::InvalidIntentRecord);
+            }
+            records.push(record);
+        }
+        self.validate_state_directory(&self.directory_path)?;
+        Ok(records)
     }
 
     /// Reads the existing operation intent without removing or resolving it.
@@ -869,6 +1214,12 @@ impl SupervisorLock {
             .join(format!("{CONTAINER_BINDING_PREFIX}{operation_id}"))
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    fn workspace_task_path(&self, task_id: Uuid) -> PathBuf {
+        self.directory_path
+            .join(format!("{WORKSPACE_TASK_PREFIX}{task_id}"))
+    }
+
     #[cfg(target_os = "linux")]
     fn resolved_path(&self, operation_id: Uuid) -> PathBuf {
         self.directory_path
@@ -1067,6 +1418,72 @@ fn decode_intent(bytes: &[u8; INTENT_BYTES]) -> Result<SupervisorIntent, Supervi
     })
 }
 
+#[cfg(all(test, target_os = "linux"))]
+fn inspect_task_workspace(
+    workspace: &Path,
+    uid: u32,
+) -> Result<(PathBuf, fs::Metadata, fs::Metadata), SupervisorLockError> {
+    if !workspace.is_absolute() {
+        return Err(SupervisorLockError::UnsafeDirectory);
+    }
+    let before =
+        fs::symlink_metadata(workspace).map_err(|_| SupervisorLockError::UnsafeDirectory)?;
+    if !before.is_dir() || before.file_type().is_symlink() {
+        return Err(SupervisorLockError::UnsafeDirectory);
+    }
+    validate_directory(&before, uid).map_err(|_| SupervisorLockError::UnsafeDirectory)?;
+
+    let path = fs::canonicalize(workspace).map_err(|_| SupervisorLockError::UnsafeDirectory)?;
+    let opened_directory = File::open(&path).map_err(|_| SupervisorLockError::UnsafeDirectory)?;
+    let opened = opened_directory
+        .metadata()
+        .map_err(|_| SupervisorLockError::UnsafeDirectory)?;
+    let current = fs::symlink_metadata(&path).map_err(|_| SupervisorLockError::UnsafeDirectory)?;
+    validate_directory(&opened, uid).map_err(|_| SupervisorLockError::UnsafeDirectory)?;
+    validate_directory(&current, uid).map_err(|_| SupervisorLockError::UnsafeDirectory)?;
+    if !same_file(&before, &opened) || !same_file(&opened, &current) {
+        return Err(SupervisorLockError::UnsafeDirectory);
+    }
+
+    let parent = path.parent().ok_or(SupervisorLockError::UnsafeDirectory)?;
+    let parent_before =
+        fs::symlink_metadata(parent).map_err(|_| SupervisorLockError::UnsafeDirectory)?;
+    if !parent_before.is_dir() || parent_before.file_type().is_symlink() {
+        return Err(SupervisorLockError::UnsafeDirectory);
+    }
+    validate_directory(&parent_before, uid).map_err(|_| SupervisorLockError::UnsafeDirectory)?;
+    let parent_directory = File::open(parent).map_err(|_| SupervisorLockError::UnsafeDirectory)?;
+    let parent_opened = parent_directory
+        .metadata()
+        .map_err(|_| SupervisorLockError::UnsafeDirectory)?;
+    let parent_after =
+        fs::symlink_metadata(parent).map_err(|_| SupervisorLockError::UnsafeDirectory)?;
+    validate_directory(&parent_opened, uid).map_err(|_| SupervisorLockError::UnsafeDirectory)?;
+    validate_directory(&parent_after, uid).map_err(|_| SupervisorLockError::UnsafeDirectory)?;
+    if !same_file(&parent_before, &parent_opened) || !same_file(&parent_opened, &parent_after) {
+        return Err(SupervisorLockError::UnsafeDirectory);
+    }
+
+    let final_workspace =
+        fs::symlink_metadata(&path).map_err(|_| SupervisorLockError::UnsafeDirectory)?;
+    let final_parent =
+        fs::symlink_metadata(parent).map_err(|_| SupervisorLockError::UnsafeDirectory)?;
+    if !same_file(&opened, &final_workspace) || !same_file(&parent_opened, &final_parent) {
+        return Err(SupervisorLockError::UnsafeDirectory);
+    }
+    Ok((path, opened, parent_opened))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn workspace_is_empty(path: &Path) -> Result<bool, SupervisorLockError> {
+    let mut entries = fs::read_dir(path).map_err(|_| SupervisorLockError::UnsafeDirectory)?;
+    match entries.next() {
+        None => Ok(true),
+        Some(Ok(_)) => Ok(false),
+        Some(Err(_)) => Err(SupervisorLockError::Io),
+    }
+}
+
 fn current_uid() -> io::Result<u32> {
     let output = Command::new("/usr/bin/id")
         .arg("-u")
@@ -1203,6 +1620,16 @@ mod tests {
             .expect("test lock file creation failed");
         fs::set_permissions(path, fs::Permissions::from_mode(mode))
             .expect("test lock file chmod failed");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn create_workspace(parent: &Path, name: &str) -> PathBuf {
+        let path = parent.join(name);
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .expect("workspace creation failed");
+        path
     }
 
     fn run_child(directory: &Path, mode: &str) -> std::process::Child {
@@ -1870,6 +2297,173 @@ mod tests {
         assert_eq!(
             lock.validate_state_directory(permissive_directory.path()),
             Err(SupervisorLockError::UnsafeDirectory)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn task_workspace_binding_is_bidirectional_and_survives_stage_data_and_restart() {
+        let state = TempDir::new();
+        let workspace_parent = TempDir::new();
+        let workspace = create_workspace(workspace_parent.path(), "task-a");
+        let task_id = Uuid::from_u128(0x1234);
+        let lock = acquire(state.path()).expect("lock acquisition failed");
+
+        let binding = lock
+            .bind_task_workspace(task_id, &workspace)
+            .expect("initial workspace binding failed");
+        fs::write(workspace.join("stage-output.txt"), b"retained user work")
+            .expect("stage data write failed");
+        lock.verify_task_workspace(&binding)
+            .expect("workspace verification failed after stage write");
+        assert_eq!(
+            lock.bind_task_workspace(task_id, &workspace)
+                .expect("same task workspace reuse failed")
+                .path(),
+            workspace.as_path()
+        );
+        let sibling = create_workspace(workspace_parent.path(), "task-b");
+        lock.bind_task_workspace(Uuid::from_u128(0x1235), &sibling)
+            .expect("sibling workspace under the shared parent was rejected");
+
+        drop(lock);
+        let restarted_lock = acquire(state.path()).expect("lock reacquisition failed");
+        let resumed = restarted_lock
+            .bind_task_workspace(task_id, &workspace)
+            .expect("same task workspace was not recoverable after restart");
+        restarted_lock
+            .verify_task_workspace(&resumed)
+            .expect("restarted workspace verification failed");
+        assert_eq!(
+            fs::read(workspace.join("stage-output.txt")).expect("stage data disappeared"),
+            b"retained user work"
+        );
+
+        assert_eq!(
+            restarted_lock
+                .bind_task_workspace(Uuid::from_u128(0x5678), &workspace)
+                .err(),
+            Some(SupervisorLockError::InvalidIntentRecord)
+        );
+        let other_workspace = create_workspace(workspace_parent.path(), "task-a-replacement");
+        assert_eq!(
+            restarted_lock
+                .bind_task_workspace(task_id, &other_workspace)
+                .err(),
+            Some(SupervisorLockError::InvalidIntentRecord)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn task_workspace_binding_rejects_symlinks_and_nonempty_first_use() {
+        let state = TempDir::new();
+        let workspace_parent = TempDir::new();
+        let workspace = create_workspace(workspace_parent.path(), "nonempty");
+        fs::write(workspace.join("existing.txt"), b"keep").expect("fixture write failed");
+        let lock = acquire(state.path()).expect("lock acquisition failed");
+        assert_eq!(
+            lock.bind_task_workspace(Uuid::from_u128(0x100), &workspace)
+                .err(),
+            Some(SupervisorLockError::InvalidIntentRecord)
+        );
+        assert_eq!(fs::read(workspace.join("existing.txt")).unwrap(), b"keep");
+
+        let target = create_workspace(workspace_parent.path(), "symlink-target");
+        let alias = workspace_parent.path().join("symlink");
+        symlink(&target, &alias).expect("workspace symlink creation failed");
+        assert_eq!(
+            lock.bind_task_workspace(Uuid::from_u128(0x101), &alias)
+                .err(),
+            Some(SupervisorLockError::UnsafeDirectory)
+        );
+
+        let permissive_workspace = create_workspace(workspace_parent.path(), "permissive");
+        fs::set_permissions(&permissive_workspace, fs::Permissions::from_mode(0o755))
+            .expect("workspace chmod failed");
+        assert_eq!(
+            lock.bind_task_workspace(Uuid::from_u128(0x102), &permissive_workspace)
+                .err(),
+            Some(SupervisorLockError::UnsafeDirectory)
+        );
+
+        let anchor = create_workspace(workspace_parent.path(), "anchor");
+        lock.bind_task_workspace(Uuid::from_u128(0x105), &anchor)
+            .expect("anchor workspace binding failed");
+        let nested = create_workspace(&anchor, "nested-task");
+        assert_eq!(
+            lock.bind_task_workspace(Uuid::from_u128(0x103), &nested)
+                .err(),
+            Some(SupervisorLockError::InvalidIntentRecord)
+        );
+
+        let separate_parent = TempDir::new();
+        let separate_workspace = create_workspace(separate_parent.path(), "separate");
+        assert_eq!(
+            lock.bind_task_workspace(Uuid::from_u128(0x104), &separate_workspace)
+                .err(),
+            Some(SupervisorLockError::InvalidIntentRecord)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn task_workspace_binding_recovers_sync_failures_and_rejects_partial_records() {
+        let state = TempDir::new();
+        let workspace_parent = TempDir::new();
+        let workspace = create_workspace(workspace_parent.path(), "sync-retry");
+        let task_id = Uuid::from_u128(0x200);
+        let lock = acquire(state.path()).expect("lock acquisition failed");
+
+        assert_eq!(
+            lock.bind_task_workspace_with_sync(
+                task_id,
+                &workspace,
+                |_| Err(io::Error::other("injected file sync failure")),
+                |_| Ok(()),
+            )
+            .err(),
+            Some(SupervisorLockError::Io)
+        );
+        assert!(lock.bind_task_workspace(task_id, &workspace).is_ok());
+
+        let directory_sync_workspace = create_workspace(workspace_parent.path(), "directory-sync");
+        let directory_sync_task = Uuid::from_u128(0x202);
+        assert_eq!(
+            lock.bind_task_workspace_with_sync(
+                directory_sync_task,
+                &directory_sync_workspace,
+                |file| file.sync_all(),
+                |_| Err(io::Error::other("injected directory sync failure")),
+            )
+            .err(),
+            Some(SupervisorLockError::Io)
+        );
+        assert!(
+            lock.bind_task_workspace(directory_sync_task, &directory_sync_workspace)
+                .is_ok()
+        );
+
+        let partial_workspace = create_workspace(workspace_parent.path(), "partial");
+        let partial_task = Uuid::from_u128(0x201);
+        let partial_path = lock.workspace_task_path(partial_task);
+        let mut partial_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&partial_path)
+            .expect("partial-record fixture creation failed");
+        partial_file
+            .write_all(b"{\"version\":1")
+            .expect("partial-record fixture write failed");
+        partial_file.sync_all().expect("partial-record sync failed");
+        lock.directory
+            .sync_all()
+            .expect("state directory sync failed");
+        assert_eq!(
+            lock.bind_task_workspace(partial_task, &partial_workspace)
+                .err(),
+            Some(SupervisorLockError::InvalidIntentRecord)
         );
     }
 

@@ -16,6 +16,8 @@ const MAX_STREAM_BYTES: usize = 1024 * 1024;
 const MAX_LINE_BYTES: usize = 128 * 1024;
 const SCHEMA_PATH: &str = "/run/mipsorcu/codex-output-schema.json";
 const OUTPUT_SCHEMA: &str = r#"{"type":"object","properties":{"task_id":{"type":"string"},"operation_id":{"type":"string"},"invocation_id":{"type":"string"},"outcome":{"type":"string","enum":["completed"]}},"required":["task_id","operation_id","invocation_id","outcome"],"additionalProperties":false}"#;
+const PLAN_OUTPUT_SCHEMA: &str = r#"{"type":"object","properties":{"task_id":{"type":"string"},"operation_id":{"type":"string"},"invocation_id":{"type":"string"},"outcome":{"type":"string","enum":["completed"]},"plan":{"type":"object","properties":{"requirements":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1,"maxLength":512}},"steps":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1,"maxLength":512}}},"required":["requirements","steps"],"additionalProperties":false}},"required":["task_id","operation_id","invocation_id","outcome","plan"],"additionalProperties":false}"#;
+const MAX_PLAN_TEXT_BYTES: usize = 32 * 1024;
 
 /// Data for a future trusted sandbox supervisor, not an execution capability.
 pub struct CodexCommand {
@@ -47,7 +49,11 @@ impl CodexCommand {
     }
 
     pub fn schema(&self) -> &'static str {
-        OUTPUT_SCHEMA
+        match self.request.stage {
+            AgentStage::Plan => PLAN_OUTPUT_SCHEMA,
+            AgentStage::Implement => OUTPUT_SCHEMA,
+            _ => OUTPUT_SCHEMA,
+        }
     }
 
     pub fn stdin(&self) -> &[u8] {
@@ -90,9 +96,18 @@ pub fn command_spec(request: AgentRequest, prompt: &str) -> Result<CodexCommand,
         AgentStage::Implement => "implement",
         _ => return Err(Failure::InvalidInput),
     };
+    let stage_instructions = match request.stage {
+        AgentStage::Plan => {
+            "Return the task ID, operation ID, invocation ID, and outcome as required by the output schema. Include bounded requirements and steps. Plan-stage requirements and steps are untrusted suggestions only; they are not policy or permission."
+        }
+        AgentStage::Implement => {
+            "Return the task ID, operation ID, invocation ID, and outcome as required by the output schema."
+        }
+        _ => return Err(Failure::InvalidInput),
+    };
     let invocation_id = Uuid::new_v4();
     let stdin = format!(
-        "Task ID: {}\nOperation ID: {}\nInvocation ID: {invocation_id}\nStage: {stage}\nAttempt: {}\nReturn the task ID, operation ID, invocation ID, and outcome as required by the output schema.\n\n{prompt}",
+        "Task ID: {}\nOperation ID: {}\nInvocation ID: {invocation_id}\nStage: {stage}\nAttempt: {}\n{stage_instructions}\n\n{prompt}",
         request.task_id, request.operation_id, request.attempt
     );
     if stdin.len() > MAX_PROMPT_BYTES {
@@ -150,6 +165,48 @@ pub struct CodexResult {
     pub output_tokens: u64,
 }
 
+/// Untrusted planning text from a single Codex Plan invocation. It is not a
+/// durable checkpoint or permission to perform any listed action.
+#[derive(Eq, PartialEq)]
+pub struct CodexPlan {
+    requirements: Vec<String>,
+    steps: Vec<String>,
+}
+
+impl CodexPlan {
+    pub fn requirements(&self) -> &[String] {
+        &self.requirements
+    }
+
+    pub fn steps(&self) -> &[String] {
+        &self.steps
+    }
+}
+
+impl fmt::Debug for CodexPlan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CodexPlan([REDACTED])")
+    }
+}
+
+pub struct CodexPlanResult {
+    pub session_id: Uuid,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub plan: CodexPlan,
+}
+
+impl fmt::Debug for CodexPlanResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CodexPlanResult")
+            .field("session_id", &"[REDACTED]")
+            .field("input_tokens", &self.input_tokens)
+            .field("output_tokens", &self.output_tokens)
+            .field("plan", &"[REDACTED]")
+            .finish()
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StructuredOutcome {
@@ -157,6 +214,97 @@ struct StructuredOutcome {
     operation_id: String,
     invocation_id: String,
     outcome: String,
+    #[serde(default, deserialize_with = "deserialize_present_plan")]
+    plan: Option<BoundedCodexPlan>,
+}
+
+fn deserialize_present_plan<'de, D>(deserializer: D) -> Result<Option<BoundedCodexPlan>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    BoundedCodexPlan::deserialize(deserializer).map(Some)
+}
+
+struct BoundedCodexPlan {
+    requirements: BoundedPlanItems,
+    steps: BoundedPlanItems,
+}
+
+impl<'de> Deserialize<'de> for BoundedCodexPlan {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct PlanFields {
+            requirements: BoundedPlanItems,
+            steps: BoundedPlanItems,
+        }
+
+        let fields = PlanFields::deserialize(deserializer)?;
+        if fields.requirements.0.is_empty() || fields.steps.0.is_empty() {
+            return Err(serde::de::Error::custom("plan lists must not be empty"));
+        }
+        fields
+            .requirements
+            .0
+            .iter()
+            .chain(&fields.steps.0)
+            .try_fold(0usize, |total, value| total.checked_add(value.len()))
+            .filter(|total| *total <= MAX_PLAN_TEXT_BYTES)
+            .ok_or_else(|| serde::de::Error::custom("plan text exceeds size limit"))?;
+        Ok(Self {
+            requirements: fields.requirements,
+            steps: fields.steps,
+        })
+    }
+}
+
+struct BoundedPlanItems(Vec<String>);
+
+impl<'de> Deserialize<'de> for BoundedPlanItems {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct PlanItemsVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for PlanItemsVisitor {
+            type Value = BoundedPlanItems;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a bounded list of non-empty plan strings")
+            }
+
+            fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut values = Vec::new();
+                let mut total_bytes = 0usize;
+                while values.len() < 32 {
+                    let Some(value) = sequence.next_element::<String>()? else {
+                        return Ok(BoundedPlanItems(values));
+                    };
+                    if value.trim().is_empty() || value.contains('\0') || value.len() > 512 {
+                        return Err(serde::de::Error::custom("invalid plan string"));
+                    }
+                    total_bytes = total_bytes
+                        .checked_add(value.len())
+                        .filter(|total| *total <= MAX_PLAN_TEXT_BYTES)
+                        .ok_or_else(|| serde::de::Error::custom("plan list too large"))?;
+                    values.push(value);
+                }
+                if sequence.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    return Err(serde::de::Error::custom("too many plan strings"));
+                }
+                Ok(BoundedPlanItems(values))
+            }
+        }
+
+        deserializer.deserialize_seq(PlanItemsVisitor)
+    }
 }
 
 #[derive(Deserialize)]
@@ -190,6 +338,52 @@ pub fn parse_jsonl(
     command: &CodexCommand,
     exit_success: bool,
 ) -> Result<CodexResult, Failure> {
+    if command.request.stage != AgentStage::Implement {
+        return Err(Failure::InvalidInput);
+    }
+    let (session_id, input_tokens, output_tokens, parsed) =
+        parse_completed_output(bytes, final_message, command, exit_success)?;
+    if parsed.plan.is_some() {
+        return Err(Failure::InvalidInput);
+    }
+    Ok(CodexResult {
+        session_id,
+        input_tokens,
+        output_tokens,
+    })
+}
+
+/// Validate and return the bounded, in-memory Plan from a Plan-stage invocation.
+/// Plan strings remain untrusted and are not durable recovery evidence.
+pub fn parse_plan_jsonl(
+    bytes: &[u8],
+    final_message: &[u8],
+    command: &CodexCommand,
+    exit_success: bool,
+) -> Result<CodexPlanResult, Failure> {
+    if command.request.stage != AgentStage::Plan {
+        return Err(Failure::InvalidInput);
+    }
+    let (session_id, input_tokens, output_tokens, parsed) =
+        parse_completed_output(bytes, final_message, command, exit_success)?;
+    let plan = parsed.plan.ok_or(Failure::InvalidInput)?;
+    Ok(CodexPlanResult {
+        session_id,
+        input_tokens,
+        output_tokens,
+        plan: CodexPlan {
+            requirements: plan.requirements.0,
+            steps: plan.steps.0,
+        },
+    })
+}
+
+fn parse_completed_output(
+    bytes: &[u8],
+    final_message: &[u8],
+    command: &CodexCommand,
+    exit_success: bool,
+) -> Result<(Uuid, u64, u64, StructuredOutcome), Failure> {
     let request = command.request;
     validate_request(request)?;
     if !exit_success {
@@ -285,11 +479,7 @@ pub fn parse_jsonl(
     if parsed.outcome != "completed" {
         return Err(Failure::InvalidInput);
     }
-    Ok(CodexResult {
-        session_id,
-        input_tokens,
-        output_tokens,
-    })
+    Ok((session_id, input_tokens, output_tokens, parsed))
 }
 
 #[cfg(test)]
@@ -303,6 +493,13 @@ mod tests {
             stage: AgentStage::Implement,
             role: AgentRole::Implementer,
             attempt: 0,
+        }
+    }
+
+    fn plan_request() -> AgentRequest {
+        AgentRequest {
+            stage: AgentStage::Plan,
+            ..request()
         }
     }
 
@@ -338,7 +535,11 @@ mod tests {
     }
 
     fn final_message(command: &CodexCommand, task: Uuid, operation: Uuid) -> Vec<u8> {
-        serde_json::json!({"task_id": task.to_string(), "operation_id": operation.to_string(), "invocation_id": command.invocation_id.to_string(), "outcome":"completed"}).to_string().into_bytes()
+        let mut message = serde_json::json!({"task_id": task.to_string(), "operation_id": operation.to_string(), "invocation_id": command.invocation_id.to_string(), "outcome":"completed"});
+        if command.request.stage == AgentStage::Plan {
+            message["plan"] = serde_json::json!({"requirements":["task id is verified"],"steps":["review result before action"]});
+        }
+        message.to_string().into_bytes()
     }
 
     fn stream(final_message: &[u8]) -> Vec<u8> {
@@ -376,6 +577,7 @@ mod tests {
                 .any(|args| args == ["--output-last-message", spec.output_path.as_str()])
         );
         assert!(serde_json::from_str::<serde_json::Value>(spec.schema()).is_ok());
+        assert_eq!(spec.schema(), OUTPUT_SCHEMA);
         assert!(!format!("{spec:?}").contains("private task"));
         assert!(command_spec(request(), &"x".repeat(MAX_PROMPT_BYTES)).is_err());
         assert!(
@@ -388,6 +590,32 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn plan_command_selects_a_bounded_plan_schema_without_changing_implement_schema() {
+        let plan = command_spec(plan_request(), "private task").unwrap();
+        let schema: serde_json::Value = serde_json::from_str(plan.schema()).unwrap();
+        assert_eq!(
+            schema["properties"]["plan"]["properties"]["requirements"]["maxItems"],
+            32
+        );
+        assert_eq!(
+            schema["properties"]["plan"]["properties"]["requirements"]["items"]["maxLength"],
+            512
+        );
+        let plan_prompt = std::str::from_utf8(plan.stdin()).unwrap();
+        assert!(plan_prompt.contains("Include bounded requirements and steps"));
+        assert!(plan_prompt.contains("untrusted suggestions only"));
+        assert!(!format!("{plan:?}").contains("private task"));
+
+        let implement = command_spec(request(), "private task").unwrap();
+        assert_eq!(implement.schema(), OUTPUT_SCHEMA);
+        let implement_prompt = std::str::from_utf8(implement.stdin()).unwrap();
+        assert!(implement_prompt.contains("Stage: implement"));
+        assert!(implement_prompt.contains("as required by the output schema"));
+        assert!(!implement_prompt.contains("requirements and steps"));
+        assert!(!implement_prompt.contains("untrusted suggestions"));
     }
 
     #[test]
@@ -519,6 +747,110 @@ mod tests {
                 input_tokens: 10,
                 output_tokens: 3
             })
+        );
+    }
+
+    #[test]
+    fn parses_a_bounded_plan_only_for_the_correlated_plan_stage() {
+        let command = command_spec(plan_request(), "task").unwrap();
+        let output = final_message(
+            &command,
+            plan_request().task_id,
+            plan_request().operation_id,
+        );
+        let parsed = parse_plan_jsonl(&stream(&output), &output, &command, true).unwrap();
+        assert_eq!(parsed.session_id, Uuid::from_u128(3));
+        assert_eq!(parsed.input_tokens, 10);
+        assert_eq!(parsed.output_tokens, 3);
+        assert_eq!(parsed.plan.requirements(), &["task id is verified"]);
+        assert_eq!(parsed.plan.steps(), &["review result before action"]);
+        assert!(!format!("{:?}", parsed.plan).contains("task id is verified"));
+        assert_eq!(
+            parse_jsonl(&stream(&output), &output, &command, true),
+            Err(Failure::InvalidInput)
+        );
+
+        let implement = command_spec(request(), "task").unwrap();
+        let implement_output = final_message(&implement, request().task_id, request().operation_id);
+        assert_eq!(
+            parse_plan_jsonl(
+                &stream(&implement_output),
+                &implement_output,
+                &implement,
+                true
+            )
+            .err(),
+            Some(Failure::InvalidInput)
+        );
+    }
+
+    #[test]
+    fn rejects_missing_oversized_or_unknown_plan_fields() {
+        let command = command_spec(plan_request(), "task").unwrap();
+        let valid = final_message(
+            &command,
+            plan_request().task_id,
+            plan_request().operation_id,
+        );
+        for modified in [
+            serde_json::json!({"task_id":plan_request().task_id.to_string(),"operation_id":plan_request().operation_id.to_string(),"invocation_id":command.invocation_id.to_string(),"outcome":"completed"}),
+            serde_json::json!({"task_id":plan_request().task_id.to_string(),"operation_id":plan_request().operation_id.to_string(),"invocation_id":command.invocation_id.to_string(),"outcome":"completed","plan":null}),
+            serde_json::json!({"task_id":plan_request().task_id.to_string(),"operation_id":plan_request().operation_id.to_string(),"invocation_id":command.invocation_id.to_string(),"outcome":"completed","plan":{"requirements":[],"steps":["step"]}}),
+            serde_json::json!({"task_id":plan_request().task_id.to_string(),"operation_id":plan_request().operation_id.to_string(),"invocation_id":command.invocation_id.to_string(),"outcome":"completed","plan":{"requirements":["requirement"],"steps":[" "]}}),
+            serde_json::json!({"task_id":plan_request().task_id.to_string(),"operation_id":plan_request().operation_id.to_string(),"invocation_id":command.invocation_id.to_string(),"outcome":"completed","plan":{"requirements":["x".repeat(513)],"steps":["step"]}}),
+            serde_json::json!({"task_id":plan_request().task_id.to_string(),"operation_id":plan_request().operation_id.to_string(),"invocation_id":command.invocation_id.to_string(),"outcome":"completed","plan":{"requirements":["requirement"],"steps":["step"],"command":"untrusted"}}),
+        ] {
+            let final_message = modified.to_string().into_bytes();
+            let output = stream(&final_message);
+            assert!(parse_plan_jsonl(&output, &final_message, &command, true).is_err());
+        }
+        let mut excessive = serde_json::from_slice::<serde_json::Value>(&valid).unwrap();
+        excessive["plan"]["requirements"] =
+            serde_json::json!((0..33).map(|_| "requirement").collect::<Vec<_>>());
+        let final_message = excessive.to_string().into_bytes();
+        assert!(parse_plan_jsonl(&stream(&final_message), &final_message, &command, true).is_err());
+    }
+
+    #[test]
+    fn plan_item_limit_counts_utf8_bytes() {
+        let command = command_spec(plan_request(), "task").unwrap();
+        let mut exact_limit = serde_json::json!({
+            "task_id": plan_request().task_id.to_string(),
+            "operation_id": plan_request().operation_id.to_string(),
+            "invocation_id": command.invocation_id.to_string(),
+            "outcome": "completed",
+            "plan": {"requirements": ["é".repeat(256)], "steps": ["step"]}
+        });
+        let exact_message = exact_limit.to_string().into_bytes();
+        assert!(parse_plan_jsonl(&stream(&exact_message), &exact_message, &command, true).is_ok());
+
+        exact_limit["plan"]["requirements"] = serde_json::json!(["é".repeat(257)]);
+        let oversized_message = exact_limit.to_string().into_bytes();
+        assert!(
+            parse_plan_jsonl(
+                &stream(&oversized_message),
+                &oversized_message,
+                &command,
+                true
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn implement_parser_rejects_plan_output_in_its_existing_schema_path() {
+        let command = command_spec(request(), "task").unwrap();
+        let message = serde_json::json!({
+            "task_id": request().task_id.to_string(),
+            "operation_id": request().operation_id.to_string(),
+            "invocation_id": command.invocation_id.to_string(),
+            "outcome": "completed",
+            "plan": {"requirements":["requirement"],"steps":["step"]}
+        });
+        let final_message = message.to_string().into_bytes();
+        assert_eq!(
+            parse_jsonl(&stream(&final_message), &final_message, &command, true),
+            Err(Failure::InvalidInput)
         );
     }
 
