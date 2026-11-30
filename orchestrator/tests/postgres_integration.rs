@@ -302,7 +302,7 @@ async fn postgres_claim_idempotency_expiry_fencing_and_recovery() {
         .expect("apply mock runtime fingerprint migration to throwaway database");
 
     let policy = TrustedPolicy {
-        base_ref: "main".to_owned(),
+        base_ref: "develop".to_owned(),
         base_sha: BASE_SHA.to_owned(),
         allowed_assignee: "worker-a".to_owned(),
         required_checks: vec!["ci".to_owned()],
@@ -311,7 +311,7 @@ async fn postgres_claim_idempotency_expiry_fencing_and_recovery() {
         max_model_tokens: 100_000,
     };
     let facts = ObservedFacts {
-        policy_base_ref: "main".to_owned(),
+        policy_base_ref: "develop".to_owned(),
         policy_base_sha: BASE_SHA.to_owned(),
         issue_open: true,
         base_sha: BASE_SHA.to_owned(),
@@ -1307,6 +1307,34 @@ async fn postgres_claim_idempotency_expiry_fencing_and_recovery() {
     );
     let mut remote_handoff_facts = handoff_facts.clone();
     remote_handoff_facts.validated_head_sha = None;
+    let lease_before_main_rejection = execution_lease_snapshot(&bootstrap).await;
+    let mut main_policy = policy.clone();
+    main_policy.base_ref = "main".to_owned();
+    let mut main_facts = remote_handoff_facts.clone();
+    main_facts.policy_base_ref = "main".to_owned();
+    main_facts.pr_base_ref = Some("main".to_owned());
+    assert!(matches!(
+        restarted
+            .claim_handoff(
+                task_b.task_id,
+                "worker-c",
+                Duration::from_secs(5),
+                &main_policy,
+                &main_facts,
+            )
+            .await,
+        Err(StoreError::InvalidRecord)
+    ));
+    assert_eq!(
+        execution_lease_snapshot(&bootstrap).await,
+        lease_before_main_rejection,
+        "a main-branch handoff must not alter the lease"
+    );
+    assert_eq!(
+        handoff_persistence_snapshot(&bootstrap, task_b.task_id).await,
+        before_handoff_claim,
+        "a main-branch handoff must not alter task or operation records"
+    );
     let pending_lease = restarted
         .claim_handoff(
             task_b.task_id,
@@ -1324,6 +1352,7 @@ async fn postgres_claim_idempotency_expiry_fencing_and_recovery() {
         &before_handoff_claim,
     )
     .await;
+    let occupied_lease = execution_lease_snapshot(&bootstrap).await;
     assert!(
         matches!(
             restarted
@@ -1339,6 +1368,7 @@ async fn postgres_claim_idempotency_expiry_fencing_and_recovery() {
         ),
         "a concurrent handoff verifier must be blocked by the active lease"
     );
+    assert_eq!(execution_lease_snapshot(&bootstrap).await, occupied_lease);
     assert_eq!(
         handoff_persistence_snapshot(&bootstrap, task_b.task_id).await,
         before_handoff_claim,
@@ -1354,8 +1384,40 @@ async fn postgres_claim_idempotency_expiry_fencing_and_recovery() {
     );
     let mut premature = merging.clone();
     assert!(domain::transition(&mut premature, State::Completed, &policy, &handoff_facts).is_err());
+    bootstrap
+        .execute(
+            "UPDATE orchestrator.execution_lease SET expires_at=clock_timestamp() - interval '1 second' WHERE singleton AND task_id=$1 AND fencing_token=$2",
+            &[&task_b.task_id, &pending_lease.fencing_token],
+        )
+        .await
+        .expect("expire the disposable unmerged handoff lease");
+    let before_unmerged_recovery = handoff_persistence_snapshot(&bootstrap, task_b.task_id).await;
+    let verifier = MockRecoveryVerifier {
+        task_id: task_b.task_id,
+        owner: pending_lease.owner.clone(),
+        fencing_token: pending_lease.fencing_token,
+    };
+    let recovered_unmerged = restarted
+        .recover_for_local_validation(
+            task_b.task_id,
+            "worker-unmerged-recovery",
+            Duration::from_secs(5),
+            &verifier,
+            &policy,
+            &remote_handoff_facts,
+        )
+        .await
+        .expect("reacquire unmerged handoff for local verification");
+    assert!(recovered_unmerged.fencing_token > pending_lease.fencing_token);
+    assert_handoff_claim_only_changed_lease(
+        &bootstrap,
+        task_b.task_id,
+        &recovered_unmerged,
+        &before_unmerged_recovery,
+    )
+    .await;
     restarted
-        .release(&pending_lease)
+        .release(&recovered_unmerged)
         .await
         .expect("release the unmerged handoff");
     let merged_facts = merged_closed_issue_facts(handoff_facts);
@@ -1367,6 +1429,7 @@ async fn postgres_claim_idempotency_expiry_fencing_and_recovery() {
     );
     let before_invalid_handoff_claims =
         handoff_persistence_snapshot(&bootstrap, task_b.task_id).await;
+    let lease_before_invalid_claims = execution_lease_snapshot(&bootstrap).await;
     let mut no_fresh_ci = merged_remote_facts.clone();
     no_fresh_ci.ci = None;
     assert!(
@@ -1383,6 +1446,23 @@ async fn postgres_claim_idempotency_expiry_fencing_and_recovery() {
             Err(StoreError::InvalidRecord)
         ),
         "a persisted passed snapshot cannot substitute for fresh CI evidence"
+    );
+    let mut stale_head = merged_remote_facts.clone();
+    stale_head.pr_head_sha = Some("1111111111111111111111111111111111111111".into());
+    assert!(
+        matches!(
+            restarted
+                .claim_handoff(
+                    task_b.task_id,
+                    "worker-c",
+                    Duration::from_secs(5),
+                    &policy,
+                    &stale_head
+                )
+                .await,
+            Err(StoreError::InvalidRecord)
+        ),
+        "a different PR head must not acquire a handoff lease"
     );
     let mut missing_ancestry = merged_remote_facts.clone();
     missing_ancestry.base_contains_merge_commit = false;
@@ -1406,6 +1486,11 @@ async fn postgres_claim_idempotency_expiry_fencing_and_recovery() {
         before_invalid_handoff_claims,
         "rejected remote evidence must not mutate the task or operation intent"
     );
+    assert_eq!(
+        execution_lease_snapshot(&bootstrap).await,
+        lease_before_invalid_claims,
+        "rejected evidence must not alter the lease or its fencing token"
+    );
     let before_proof_claim = handoff_persistence_snapshot(&bootstrap, task_b.task_id).await;
     let completion_lease = restarted
         .claim_handoff(
@@ -1424,6 +1509,39 @@ async fn postgres_claim_idempotency_expiry_fencing_and_recovery() {
         &before_proof_claim,
     )
     .await;
+    bootstrap
+        .execute(
+            "UPDATE orchestrator.execution_lease SET expires_at=clock_timestamp() - interval '1 second' WHERE singleton AND task_id=$1 AND fencing_token=$2",
+            &[&task_b.task_id, &completion_lease.fencing_token],
+        )
+        .await
+        .expect("expire the disposable merged handoff lease");
+    let before_handoff_recovery = handoff_persistence_snapshot(&bootstrap, task_b.task_id).await;
+    let recovery_verifier = MockRecoveryVerifier {
+        task_id: task_b.task_id,
+        owner: completion_lease.owner.clone(),
+        fencing_token: completion_lease.fencing_token,
+    };
+    let recovered_handoff = restarted
+        .recover_for_local_validation(
+            task_b.task_id,
+            "worker-recovered-handoff",
+            Duration::from_secs(5),
+            &recovery_verifier,
+            &policy,
+            &merged_remote_facts,
+        )
+        .await
+        .expect("reacquire merged handoff after mock stop confirmation");
+    assert!(recovered_handoff.fencing_token > completion_lease.fencing_token);
+    assert_handoff_claim_only_changed_lease(
+        &bootstrap,
+        task_b.task_id,
+        &recovered_handoff,
+        &before_handoff_recovery,
+    )
+    .await;
+    let completion_lease = recovered_handoff;
     let handoff = restarted
         .get(task_b.task_id)
         .await
@@ -1460,6 +1578,120 @@ async fn postgres_claim_idempotency_expiry_fencing_and_recovery() {
         .release(&completion_lease)
         .await
         .expect("release completed handoff");
+
+    let review_task = new_task(108, Uuid::new_v4());
+    restarted
+        .create(&review_task)
+        .await
+        .expect("create review task");
+    let review_lease = restarted
+        .claim(
+            review_task.task_id,
+            "worker-review",
+            Duration::from_secs(5),
+            &policy,
+            &facts,
+        )
+        .await
+        .expect("claim review task");
+    let review_facts =
+        advance_to_reviewing(&mut restarted, &review_lease, &policy, facts.clone(), 53).await;
+    bootstrap
+        .execute(
+            "UPDATE orchestrator.execution_lease SET expires_at=clock_timestamp() - interval '1 second' WHERE singleton AND task_id=$1 AND fencing_token=$2",
+            &[&review_task.task_id, &review_lease.fencing_token],
+        )
+        .await
+        .expect("expire disposable review lease");
+    let legacy_verifier = MockRecoveryVerifier {
+        task_id: review_task.task_id,
+        owner: review_lease.owner.clone(),
+        fencing_token: review_lease.fencing_token,
+    };
+    let legacy_review_lease = restarted
+        .recover(
+            review_task.task_id,
+            "worker-mock-recovery",
+            Duration::from_secs(5),
+            &legacy_verifier,
+            &policy,
+            &review_facts,
+        )
+        .await
+        .expect("existing mock review recovery still resumes");
+    let persisted_worker: String = bootstrap
+        .query_one(
+            "SELECT assigned_worker FROM orchestrator.tasks WHERE id=$1",
+            &[&review_task.task_id],
+        )
+        .await
+        .expect("read mock recovery worker")
+        .get(0);
+    assert_eq!(persisted_worker, "worker-mock-recovery");
+    bootstrap
+        .execute(
+            "UPDATE orchestrator.execution_lease SET expires_at=clock_timestamp() - interval '1 second' WHERE singleton AND task_id=$1 AND fencing_token=$2",
+            &[&review_task.task_id, &legacy_review_lease.fencing_token],
+        )
+        .await
+        .expect("expire disposable review lease again");
+    let before_review_recovery =
+        handoff_persistence_snapshot(&bootstrap, review_task.task_id).await;
+    let expired_review_lease = execution_lease_snapshot(&bootstrap).await;
+    let review_verifier = MockRecoveryVerifier {
+        task_id: review_task.task_id,
+        owner: legacy_review_lease.owner.clone(),
+        fencing_token: legacy_review_lease.fencing_token,
+    };
+    let mut pending_review_facts = review_facts.clone();
+    pending_review_facts.validated_head_sha = None;
+    pending_review_facts.ci.as_mut().expect("review CI").status = domain::CiStatus::Pending;
+    let mut stale_review_facts = pending_review_facts.clone();
+    stale_review_facts.pr_head_sha = Some("1111111111111111111111111111111111111111".into());
+    assert!(matches!(
+        restarted
+            .recover_for_local_validation(
+                review_task.task_id,
+                "worker-stale-review",
+                Duration::from_secs(5),
+                &review_verifier,
+                &policy,
+                &stale_review_facts,
+            )
+            .await,
+        Err(StoreError::InvalidRecord)
+    ));
+    assert_eq!(
+        execution_lease_snapshot(&bootstrap).await,
+        expired_review_lease
+    );
+    assert_eq!(
+        handoff_persistence_snapshot(&bootstrap, review_task.task_id).await,
+        before_review_recovery
+    );
+    let recovered_review = restarted
+        .recover_for_local_validation(
+            review_task.task_id,
+            "worker-review-recovery",
+            Duration::from_secs(5),
+            &review_verifier,
+            &policy,
+            &pending_review_facts,
+        )
+        .await
+        .expect("reacquire review lease with pending CI for local verification");
+    assert!(recovered_review.fencing_token > legacy_review_lease.fencing_token);
+    assert_handoff_claim_only_changed_lease(
+        &bootstrap,
+        review_task.task_id,
+        &recovered_review,
+        &before_review_recovery,
+    )
+    .await;
+    restarted
+        .release(&recovered_review)
+        .await
+        .expect("release review lease");
 
     let task_c = new_task(104, Uuid::new_v4());
     restarted
@@ -2073,6 +2305,17 @@ struct HandoffPersistenceSnapshot {
     operation_intents: serde_json::Value,
 }
 
+async fn execution_lease_snapshot(client: &tokio_postgres::Client) -> serde_json::Value {
+    client
+        .query_one(
+            "SELECT to_jsonb(lease_row) FROM orchestrator.execution_lease AS lease_row WHERE singleton",
+            &[],
+        )
+        .await
+        .expect("read execution lease before/after rejected handoff")
+        .get(0)
+}
+
 async fn handoff_persistence_snapshot(
     client: &tokio_postgres::Client,
     task_id: Uuid,
@@ -2175,6 +2418,20 @@ async fn advance_to_merging(
     store: &mut TaskStore,
     lease: &Lease,
     policy: &TrustedPolicy,
+    facts: ObservedFacts,
+    pull_request: u64,
+) -> ObservedFacts {
+    let mut facts = advance_to_reviewing(store, lease, policy, facts, pull_request).await;
+    facts.checks_passed = vec!["ci".to_owned()];
+    facts.reviewer_approved = true;
+    transition_task(store, lease, policy, &facts, State::Merging, |_| {}).await;
+    facts
+}
+
+async fn advance_to_reviewing(
+    store: &mut TaskStore,
+    lease: &Lease,
+    policy: &TrustedPolicy,
     mut facts: ObservedFacts,
     pull_request: u64,
 ) -> ObservedFacts {
@@ -2216,9 +2473,6 @@ async fn advance_to_merging(
     })
     .await;
 
-    facts.checks_passed = vec!["ci".to_owned()];
-    facts.reviewer_approved = true;
-    transition_task(store, lease, policy, &facts, State::Merging, |_| {}).await;
     facts
 }
 

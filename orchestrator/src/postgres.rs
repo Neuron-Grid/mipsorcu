@@ -577,6 +577,37 @@ impl TaskStore {
         policy: &TrustedPolicy,
         facts: &ObservedFacts,
     ) -> Result<Lease, StoreError> {
+        self.recover_inner(task_id, owner, ttl, verifier, policy, facts, false)
+            .await
+    }
+
+    /// Acquires a recovery lease for Reviewing/Merging without changing task
+    /// state or operation rows. The caller must perform local validation while
+    /// holding the new fenced lease before making durable task transitions.
+    pub async fn recover_for_local_validation(
+        &mut self,
+        task_id: Uuid,
+        owner: &str,
+        ttl: Duration,
+        verifier: &dyn RecoveryVerifier,
+        policy: &TrustedPolicy,
+        facts: &ObservedFacts,
+    ) -> Result<Lease, StoreError> {
+        self.recover_inner(task_id, owner, ttl, verifier, policy, facts, true)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn recover_inner(
+        &mut self,
+        task_id: Uuid,
+        owner: &str,
+        ttl: Duration,
+        verifier: &dyn RecoveryVerifier,
+        policy: &TrustedPolicy,
+        facts: &ObservedFacts,
+        local_validation_only: bool,
+    ) -> Result<Lease, StoreError> {
         if owner.is_empty() {
             return Err(StoreError::InvalidInput);
         }
@@ -616,11 +647,22 @@ impl TaskStore {
         ) {
             return Err(StoreError::InvalidRecord);
         }
-        if task.state == State::Merging && facts.pr_merged {
-            // A human may merge after the worker stopped; completion evidence permits a closed issue.
-            let mut completed = task.clone();
-            domain::transition(&mut completed, State::Completed, policy, facts)
-                .map_err(|_| StoreError::InvalidRecord)?;
+        let local_validation_state = matches!(task.state, State::Reviewing | State::Merging);
+        let merged_handoff =
+            !local_validation_only && task.state == State::Merging && facts.pr_merged;
+        let lease_only = local_validation_only || merged_handoff;
+        if local_validation_only {
+            if !local_validation_state
+                || !crate::engine::recovery_remote_evidence_is_valid(&task, policy, facts)
+            {
+                return Err(StoreError::InvalidRecord);
+            }
+        } else if merged_handoff {
+            // Preserve the prior merged handoff: a human may merge after the
+            // worker stopped, but completion still needs authoritative evidence.
+            if !crate::engine::handoff_remote_evidence_is_valid(&task, policy, facts) {
+                return Err(StoreError::InvalidRecord);
+            }
         } else {
             let checkpoint_state = task.state;
             domain::transition(&mut task, State::Blocked, policy, facts)
@@ -642,7 +684,9 @@ impl TaskStore {
         if changed != 1 {
             return Err(StoreError::LeaseLost);
         }
-        persist_recovered(&tx, &task, owner, facts).await?;
+        if !lease_only {
+            persist_recovered(&tx, &task, owner, facts).await?;
+        }
         tx.commit().await?;
         Ok(Lease {
             task_id,

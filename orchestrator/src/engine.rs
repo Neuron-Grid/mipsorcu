@@ -324,6 +324,20 @@ pub trait EngineStore {
         policy: &TrustedPolicy,
         facts: &ObservedFacts,
     ) -> impl Future<Output = Result<Lease, StoreError>> + Send;
+    /// Takes a fenced recovery lease for real remote-authority states while
+    /// leaving task state and operation rows untouched until local validation.
+    /// Implementations must fail closed unless they support this exact path.
+    fn recover_for_local_validation(
+        &self,
+        _task_id: Uuid,
+        _owner: &str,
+        _ttl: Duration,
+        _verifier: &dyn RecoveryVerifier,
+        _policy: &TrustedPolicy,
+        _facts: &ObservedFacts,
+    ) -> impl Future<Output = Result<Lease, StoreError>> + Send {
+        async { Err(StoreError::RecoveryRejected) }
+    }
     /// Release only an expired BLOCKED lease after independent stop verification.
     fn release_expired_blocked_lease(
         &self,
@@ -509,6 +523,22 @@ impl EngineStore for PostgresEngineStore {
             .lock()
             .await
             .recover(task_id, owner, ttl, verifier, policy, facts)
+            .await
+    }
+
+    async fn recover_for_local_validation(
+        &self,
+        task_id: Uuid,
+        owner: &str,
+        ttl: Duration,
+        verifier: &dyn RecoveryVerifier,
+        policy: &TrustedPolicy,
+        facts: &ObservedFacts,
+    ) -> Result<Lease, StoreError> {
+        self.inner
+            .lock()
+            .await
+            .recover_for_local_validation(task_id, owner, ttl, verifier, policy, facts)
             .await
     }
 
@@ -941,7 +971,10 @@ impl<
     ) -> Result<ObservedFacts, ()> {
         let mut facts = self.evidence.observe(task, policy).await?;
         if self.mock_github.is_none()
-            && matches!(task.state, State::Reviewing | State::Merging | State::Completed)
+            && matches!(
+                task.state,
+                State::Reviewing | State::Merging | State::Completed
+            )
         {
             facts.validated_head_sha = None;
         }
@@ -1088,27 +1121,39 @@ impl<
             .observe_evidence(&snapshot, &policy)
             .await
             .map_err(|_| EngineError::EvidenceUnavailable)?;
-        if snapshot.state == State::Merging && facts.pr_merged {
-            let mut completed = snapshot.clone();
-            domain::transition_from(&snapshot, &mut completed, State::Completed, &policy, &facts)
-                .map_err(EngineError::InvalidTransition)?;
+        let local_validation_recovery =
+            requires_local_validation_recovery(self.mock_github.is_none(), snapshot.state);
+        if local_validation_recovery || (snapshot.state == State::Merging && facts.pr_merged) {
+            validate_remote_authority_evidence(&snapshot, &policy, &facts)?;
         } else if snapshot.state == State::Completed {
             domain::validate_completed(&snapshot, &policy, &facts)
                 .map_err(EngineError::InvalidTransition)?;
         } else {
             verify_base(&snapshot, &policy, &facts)?;
         }
-        let lease = self
-            .store
-            .recover(
-                prior.task_id,
-                owner,
-                self.lease_ttl,
-                &self.recovery,
-                &policy,
-                &facts,
-            )
-            .await?;
+        let lease = if local_validation_recovery {
+            self.store
+                .recover_for_local_validation(
+                    prior.task_id,
+                    owner,
+                    self.lease_ttl,
+                    &self.recovery,
+                    &policy,
+                    &facts,
+                )
+                .await?
+        } else {
+            self.store
+                .recover(
+                    prior.task_id,
+                    owner,
+                    self.lease_ttl,
+                    &self.recovery,
+                    &policy,
+                    &facts,
+                )
+                .await?
+        };
         self.run_claimed(&lease).await
     }
 
@@ -1902,6 +1947,7 @@ impl<
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_guarded(
         &self,
         stage: Stage,
@@ -1916,7 +1962,7 @@ impl<
             .observe_evidence(task, policy)
             .await
             .map_err(|_| StageFailure::EvidenceUnavailable)?;
-        let preflight = if stage == Stage::Review {
+        let preflight = if stage == Stage::Review && self.mock_github.is_none() {
             reattach_local_validation_proof(task, &preflight_remote, validation_proof)
                 .map_err(|_| StageFailure::InvalidInput)?
         } else {
@@ -1962,7 +2008,7 @@ impl<
                     Ok(facts) => facts,
                     Err(()) => return StageFailure::EvidenceUnavailable,
                 };
-                let facts = if stage == Stage::Review {
+                let facts = if stage == Stage::Review && self.mock_github.is_none() {
                     match reattach_local_validation_proof(task, &facts_remote, validation_proof) {
                         Ok(facts) => facts,
                         Err(_) => return StageFailure::InvalidInput,
@@ -2928,6 +2974,19 @@ pub(crate) fn handoff_remote_evidence_is_valid(
         && validate_remote_authority_evidence(task, policy, facts).is_ok()
 }
 
+pub(crate) fn recovery_remote_evidence_is_valid(
+    task: &TaskRecord,
+    policy: &TrustedPolicy,
+    facts: &ObservedFacts,
+) -> bool {
+    matches!(task.state, State::Reviewing | State::Merging)
+        && validate_remote_authority_evidence(task, policy, facts).is_ok()
+}
+
+fn requires_local_validation_recovery(real_github: bool, state: State) -> bool {
+    real_github && matches!(state, State::Reviewing | State::Merging)
+}
+
 fn validate_authority_evidence(
     task: &TaskRecord,
     policy: &TrustedPolicy,
@@ -3564,6 +3623,16 @@ mod tests {
         sync::{Arc, Mutex, atomic::Ordering},
     };
 
+    #[test]
+    fn local_validation_recovery_is_limited_to_real_reviewing_and_merging() {
+        assert!(requires_local_validation_recovery(true, State::Reviewing));
+        assert!(requires_local_validation_recovery(true, State::Merging));
+        assert!(!requires_local_validation_recovery(false, State::Reviewing));
+        assert!(!requires_local_validation_recovery(false, State::Merging));
+        assert!(!requires_local_validation_recovery(true, State::Planning));
+        assert!(!requires_local_validation_recovery(true, State::Completed));
+    }
+
     // These in-memory test runners own no external process tree.
     macro_rules! in_memory_cancellation {
         () => {
@@ -3692,6 +3761,13 @@ mod tests {
         configuration_valid: bool,
         roles: (Provider, Provider),
         releases: usize,
+        legacy_recovery_calls: usize,
+        local_validation_recovery_calls: usize,
+        last_recovery_validated_head: Option<Option<String>>,
+        enforce_recovery_proof: bool,
+        recovery_returns_lease: bool,
+        evidence_observations: usize,
+        ci_change_during_local_validation: Option<Arc<Mutex<ObservedFacts>>>,
     }
 
     impl EngineStore for MockStore {
@@ -3728,13 +3804,62 @@ mod tests {
         }
         async fn recover(
             &self,
-            _: Uuid,
-            _: &str,
+            task_id: Uuid,
+            owner: &str,
             _: Duration,
-            _: &dyn RecoveryVerifier,
+            verifier: &dyn RecoveryVerifier,
             _: &TrustedPolicy,
-            _: &ObservedFacts,
+            facts: &ObservedFacts,
         ) -> Result<Lease, StoreError> {
+            let mut db = self.0.lock().map_err(|_| StoreError::InvalidRecord)?;
+            db.legacy_recovery_calls += 1;
+            db.last_recovery_validated_head = Some(facts.validated_head_sha.clone());
+            let enforce = db.enforce_recovery_proof;
+            let recovery_returns_lease = db.recovery_returns_lease;
+            drop(db);
+            if enforce {
+                verifier
+                    .verify_stopped(task_id, owner, 1)
+                    .filter(serde_json::Value::is_object)
+                    .ok_or(StoreError::RecoveryRejected)?;
+            }
+            if recovery_returns_lease {
+                return Ok(Lease {
+                    task_id,
+                    owner: owner.to_owned(),
+                    fencing_token: 2,
+                });
+            }
+            Err(StoreError::LeaseLost)
+        }
+        async fn recover_for_local_validation(
+            &self,
+            task_id: Uuid,
+            owner: &str,
+            _: Duration,
+            verifier: &dyn RecoveryVerifier,
+            _: &TrustedPolicy,
+            facts: &ObservedFacts,
+        ) -> Result<Lease, StoreError> {
+            let mut db = self.0.lock().map_err(|_| StoreError::InvalidRecord)?;
+            db.local_validation_recovery_calls += 1;
+            db.last_recovery_validated_head = Some(facts.validated_head_sha.clone());
+            let enforce = db.enforce_recovery_proof;
+            let recovery_returns_lease = db.recovery_returns_lease;
+            drop(db);
+            if enforce {
+                verifier
+                    .verify_stopped(task_id, owner, 1)
+                    .filter(serde_json::Value::is_object)
+                    .ok_or(StoreError::RecoveryRejected)?;
+            }
+            if recovery_returns_lease {
+                return Ok(Lease {
+                    task_id,
+                    owner: owner.to_owned(),
+                    fencing_token: 2,
+                });
+            }
             Err(StoreError::LeaseLost)
         }
         async fn claim_handoff(
@@ -4010,6 +4135,7 @@ mod tests {
     impl EvidenceSource for MockEvidence {
         async fn observe(&self, task: &TaskRecord, _: &TrustedPolicy) -> Result<ObservedFacts, ()> {
             let mut db = self.0.lock().map_err(|_| ())?;
+            db.evidence_observations += 1;
             let executions = db.executions;
             db.observed
                 .push((task.state, task.head_sha.clone(), executions));
@@ -4256,6 +4382,17 @@ mod tests {
             {
                 return Err(());
             }
+            let facts_to_change = self
+                .db
+                .lock()
+                .map_err(|_| ())?
+                .ci_change_during_local_validation
+                .clone();
+            if let Some(facts) = facts_to_change
+                && let Some(ci) = facts.lock().map_err(|_| ())?.ci.as_mut()
+            {
+                ci.status = domain::CiStatus::Pending;
+            }
             self.verification_calls
                 .lock()
                 .map_err(|_| ())?
@@ -4400,6 +4537,152 @@ mod tests {
         }
     }
 
+    struct ConfiguredRecovery(Option<serde_json::Value>);
+    impl RecoveryVerifier for ConfiguredRecovery {
+        fn verify_stopped(&self, _: Uuid, _: &str, _: i64) -> Option<serde_json::Value> {
+            self.0.clone()
+        }
+    }
+
+    type ProofTestEngine =
+        Engine<MockStore, MockPolicy, MockEvidence, MockRunner, ConfiguredRecovery>;
+
+    fn with_recovery(engine: TestEngine, recovery: ConfiguredRecovery) -> ProofTestEngine {
+        Engine {
+            store: engine.store,
+            policies: engine.policies,
+            evidence: engine.evidence,
+            runner: engine.runner,
+            recovery,
+            mock_github: engine.mock_github,
+            lease_ttl: engine.lease_ttl,
+        }
+    }
+
+    fn configure_recovery_state(
+        db: &Arc<Mutex<MockDb>>,
+        facts: &Arc<Mutex<ObservedFacts>>,
+        state: State,
+        ci_status: domain::CiStatus,
+    ) {
+        {
+            let mut db = db.lock().unwrap();
+            db.task.state = state;
+            db.task.attempts = 1;
+            db.task.head_sha = Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into());
+            db.task.pull_request = Some(7);
+            db.task.validation_passed = true;
+            db.enforce_recovery_proof = true;
+        }
+        let mut facts = facts.lock().unwrap();
+        facts.ci.as_mut().unwrap().status = ci_status;
+        if ci_status == domain::CiStatus::Pending {
+            facts.checks_passed.clear();
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_dispatch_requires_supervisor_proof_and_never_promotes_remote_head() {
+        for (state, status, proof) in [
+            (State::Reviewing, domain::CiStatus::Pending, None),
+            (
+                State::Merging,
+                domain::CiStatus::Passed,
+                Some(serde_json::Value::String("not an object".into())),
+            ),
+        ] {
+            let (engine, db, id, facts) = fixture();
+            configure_recovery_state(&db, &facts, state, status);
+            let engine = with_recovery(engine, ConfiguredRecovery(proof));
+            let prior = Lease {
+                task_id: id,
+                owner: "expired-worker".into(),
+                fencing_token: 1,
+            };
+
+            assert!(matches!(
+                engine.recover_and_run(&prior, "recovery-worker").await,
+                Err(EngineError::Store(StoreError::RecoveryRejected))
+            ));
+            let db = db.lock().unwrap();
+            assert_eq!(db.local_validation_recovery_calls, 1);
+            assert_eq!(db.legacy_recovery_calls, 0);
+            assert_eq!(db.last_recovery_validated_head, Some(None));
+            assert_eq!(db.executions, 0);
+            assert!(db.ops.is_empty());
+            assert_eq!(db.task.state, state);
+        }
+    }
+
+    #[tokio::test]
+    async fn mock_recovery_keeps_using_the_legacy_store_path() {
+        let (mut engine, db, id, facts) = fixture();
+        configure_recovery_state(&db, &facts, State::Reviewing, domain::CiStatus::Pending);
+        engine.mock_github = Some(Arc::new(Mutex::new(MockGitHubAdapter::new(
+            MockGitHubPolicy::with_agents(
+                vec!["develop".into()],
+                vec!["ci".into()],
+                Provider::Codex,
+                Provider::Claude,
+            )
+            .unwrap(),
+        ))));
+        let engine = with_recovery(engine, ConfiguredRecovery(None));
+        let prior = Lease {
+            task_id: id,
+            owner: "expired-worker".into(),
+            fencing_token: 1,
+        };
+
+        assert!(matches!(
+            engine.recover_and_run(&prior, "recovery-worker").await,
+            Err(EngineError::Store(StoreError::RecoveryRejected))
+        ));
+        let db = db.lock().unwrap();
+        assert_eq!(db.legacy_recovery_calls, 1);
+        assert_eq!(db.local_validation_recovery_calls, 0);
+        assert_eq!(
+            db.last_recovery_validated_head,
+            Some(Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()))
+        );
+        assert_eq!(db.task.state, State::Reviewing);
+        assert_eq!(db.executions, 0);
+    }
+
+    #[tokio::test]
+    async fn ci_change_during_recovered_local_validation_prevents_merging_progress() {
+        let (mut engine, db, id, facts) = fixture();
+        configure_recovery_state(&db, &facts, State::Merging, domain::CiStatus::Passed);
+        {
+            let mut db = db.lock().unwrap();
+            db.recovery_returns_lease = true;
+            db.ci_change_during_local_validation = Some(facts.clone());
+        }
+        engine.runner.verified_local_validation = Some(true);
+        let engine = with_recovery(
+            engine,
+            ConfiguredRecovery(Some(serde_json::json!({"stopped": true}))),
+        );
+        let prior = Lease {
+            task_id: id,
+            owner: "expired-worker".into(),
+            fencing_token: 1,
+        };
+
+        let outcome = engine.recover_and_run(&prior, "recovery-worker").await;
+        assert!(matches!(
+            outcome,
+            Ok(StepResult::BlockedStageFailure(_)) | Err(EngineError::InvalidOperationResult)
+        ));
+        assert_eq!(engine.runner.verification_calls.lock().unwrap().len(), 1);
+        let db = db.lock().unwrap();
+        assert_eq!(db.local_validation_recovery_calls, 1);
+        assert_eq!(db.last_recovery_validated_head, Some(None));
+        assert!(db.evidence_observations >= 3);
+        assert_ne!(db.task.state, State::Completed);
+        assert!(db.ops.is_empty());
+    }
+
     fn test_task(id: Uuid) -> TaskRecord {
         let base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned();
         TaskRecord {
@@ -4481,6 +4764,13 @@ mod tests {
             configuration_valid: true,
             roles: (Provider::Codex, Provider::Claude),
             releases: 0,
+            legacy_recovery_calls: 0,
+            local_validation_recovery_calls: 0,
+            last_recovery_validated_head: None,
+            enforce_recovery_proof: false,
+            recovery_returns_lease: false,
+            evidence_observations: 0,
+            ci_change_during_local_validation: None,
         }));
         let observed = Arc::new(Mutex::new(facts));
         let engine = Engine {

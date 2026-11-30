@@ -24,9 +24,11 @@ const LOCK_FILE: &str = ".mipsorcu-supervisor.lock";
 #[cfg(target_os = "linux")]
 const INTENT_FILE: &str = ".mipsorcu-supervisor.intent";
 #[cfg(target_os = "linux")]
-const INTENT_MAGIC: &[u8; 8] = b"MIPINT01";
+const LEGACY_INTENT_MAGIC: &[u8; 8] = b"MIPINT01";
 #[cfg(target_os = "linux")]
-const INTENT_BYTES: usize = 52;
+const INTENT_MAGIC: &[u8; 8] = b"MIPINT02";
+#[cfg(target_os = "linux")]
+const INTENT_BYTES: usize = 53;
 #[cfg(target_os = "linux")]
 const BINDING_PREFIX: &str = ".mipsorcu-supervisor.binding-";
 #[cfg(target_os = "linux")]
@@ -35,6 +37,8 @@ const CONTAINER_BINDING_PREFIX: &str = ".mipsorcu-supervisor.container-";
 const WORKSPACE_TASK_PREFIX: &str = ".mipsorcu-supervisor.workspace-task-";
 #[cfg(target_os = "linux")]
 const RESOLVED_PREFIX: &str = ".mipsorcu-supervisor.resolved-";
+#[cfg(target_os = "linux")]
+const GATE_PREFIX: &str = ".mipsorcu-gate-";
 #[cfg(target_os = "linux")]
 const MAX_BINDING_BYTES: u64 = 2048;
 #[cfg(target_os = "linux")]
@@ -111,6 +115,27 @@ pub(crate) struct SupervisorContainerBinding {
 pub struct VerifiedContainerStop {
     intent: SupervisorIntent,
     container_id: String,
+}
+
+/// Opaque evidence that an operation is still in its durable pre-dispatch
+/// phase and has no recorded container identity.
+#[cfg(target_os = "linux")]
+pub(crate) struct VerifiedNeverDispatched {
+    intent: SupervisorIntent,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IntentPhase {
+    Prepared,
+    CreateMayHaveBeenSent,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct IntentRecord {
+    intent: SupervisorIntent,
+    phase: IntentPhase,
 }
 
 /// A held cross-process lock for one supervisor.
@@ -646,6 +671,12 @@ impl SupervisorLock {
     /// are outside this mechanism's protection boundary.
     #[cfg(target_os = "linux")]
     pub fn read_intent(&self) -> Result<Option<SupervisorIntent>, SupervisorLockError> {
+        self.read_intent_record()
+            .map(|record| record.map(|record| record.intent))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_intent_record(&self) -> Result<Option<IntentRecord>, SupervisorLockError> {
         let uid = current_uid().map_err(|_| SupervisorLockError::Io)?;
         let directory_opened = self
             .directory
@@ -665,7 +696,7 @@ impl SupervisorLock {
             Err(_) => return Err(SupervisorLockError::Io),
         };
         validate_intent_metadata(&before, uid)?;
-        if before.len() != INTENT_BYTES as u64 {
+        if before.len() != INTENT_BYTES as u64 && before.len() != 52 {
             return Err(SupervisorLockError::InvalidIntentRecord);
         }
 
@@ -679,7 +710,7 @@ impl SupervisorLock {
             return Err(SupervisorLockError::UnsafeIntentFile);
         }
 
-        let mut bytes = [0_u8; INTENT_BYTES];
+        let mut bytes = vec![0_u8; before.len() as usize];
         file.read_exact(&mut bytes)
             .map_err(|_| SupervisorLockError::InvalidIntentRecord)?;
         let mut trailing = [0_u8; 1];
@@ -710,11 +741,11 @@ impl SupervisorLock {
         Err(SupervisorLockError::UnsupportedPlatform)
     }
 
-    /// Persists a single operation intent before any child process is started.
+    /// Persists a single operation intent before Docker create dispatch.
     ///
-    /// Success means only that the intent record and containing directory were
-    /// synced. It does not authorize execution or prove process isolation or
-    /// shutdown. Existing records, including partial/corrupt records, remain
+    /// Success means only that a `Prepared` intent record and containing
+    /// directory were synced. It does not authorize execution or prove process
+    /// isolation or shutdown. Existing records, including partial/corrupt records, remain
     /// blocking across restarts and must not be manually removed as evidence of
     /// clean shutdown. Use a trusted local Linux filesystem; durability across
     /// power loss or storage failure is not established for other filesystems.
@@ -780,12 +811,126 @@ impl SupervisorLock {
             .and_then(|()| file.write_all(intent.operation_id.as_bytes()))
             .and_then(|()| file.write_all(&intent.attempt.to_be_bytes()))
             .and_then(|()| file.write_all(&intent.fencing_token.to_be_bytes()))
+            .and_then(|()| file.write_all(&[0]))
             .and_then(|()| file.sync_all())
             .map_err(|_| SupervisorLockError::Io)?;
         self.directory
             .sync_all()
             .map_err(|_| SupervisorLockError::Io)?;
         Ok(())
+    }
+
+    /// Durably records the point after which a Docker create request may have
+    /// reached the daemon. A failed or ambiguous transition must remain
+    /// unresolved; callers must not dispatch unless this returns `Ok(())`.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn mark_create_may_have_been_sent(
+        &self,
+        intent: SupervisorIntent,
+    ) -> Result<(), SupervisorLockError> {
+        let _operation = self
+            .operation_state
+            .lock()
+            .map_err(|_| SupervisorLockError::Io)?;
+        let current = self
+            .read_intent_record()?
+            .ok_or(SupervisorLockError::InvalidIntentRecord)?;
+        if current.intent != intent || current.phase != IntentPhase::Prepared {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        if self.read_binding(intent.operation_id)?.is_some()
+            || self.read_container_binding(intent.operation_id)?.is_some()
+        {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        let path = self.directory_path.join(INTENT_FILE);
+        let metadata = fs::symlink_metadata(&path).map_err(|_| SupervisorLockError::Io)?;
+        self.validate_owned_file(&path, &metadata)?;
+        if metadata.len() != INTENT_BYTES as u64 {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        let mut file = OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .map_err(|_| SupervisorLockError::Io)?;
+        let opened = file.metadata().map_err(|_| SupervisorLockError::Io)?;
+        self.validate_owned_file(&path, &opened)?;
+        if !same_file(&metadata, &opened) {
+            return Err(SupervisorLockError::UnsafeIntentFile);
+        }
+        use std::io::{Seek, SeekFrom};
+        file.seek(SeekFrom::Start((INTENT_BYTES - 1) as u64))
+            .and_then(|_| file.write_all(&[1]))
+            .and_then(|_| file.sync_all())
+            .map_err(|_| SupervisorLockError::Io)?;
+        self.directory
+            .sync_all()
+            .map_err(|_| SupervisorLockError::Io)?;
+        if self.read_intent_record()?
+            != Some(IntentRecord {
+                intent,
+                phase: IntentPhase::CreateMayHaveBeenSent,
+            })
+        {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        Ok(())
+    }
+
+    /// Resolves an operation only when durable state proves create dispatch
+    /// was never entered and no container binding was recorded.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn verify_never_dispatched(
+        &self,
+        intent: SupervisorIntent,
+    ) -> Result<VerifiedNeverDispatched, SupervisorLockError> {
+        let _operation = self
+            .operation_state
+            .lock()
+            .map_err(|_| SupervisorLockError::Io)?;
+        if self.read_intent_record()?
+            != Some(IntentRecord {
+                intent,
+                phase: IntentPhase::Prepared,
+            })
+            || self.read_binding(intent.operation_id)?.is_some()
+            || self.read_container_binding(intent.operation_id)?.is_some()
+        {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        self.reject_existing_gate(intent.operation_id)?;
+        self.reject_resolved_intent(intent.operation_id)?;
+        Ok(VerifiedNeverDispatched { intent })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn resolve_never_dispatched(
+        &self,
+        proof: VerifiedNeverDispatched,
+    ) -> Result<(), SupervisorLockError> {
+        let _operation = self
+            .operation_state
+            .lock()
+            .map_err(|_| SupervisorLockError::Io)?;
+        let intent = proof.intent;
+        if self.read_intent_record()?
+            != Some(IntentRecord {
+                intent,
+                phase: IntentPhase::Prepared,
+            })
+            || self.read_binding(intent.operation_id)?.is_some()
+            || self.read_container_binding(intent.operation_id)?.is_some()
+        {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        self.reject_existing_gate(intent.operation_id)?;
+        let active = self.directory_path.join(INTENT_FILE);
+        let resolved = self.resolved_path(intent.operation_id);
+        self.reject_resolved_intent(intent.operation_id)?;
+        fs::rename(&active, &resolved).map_err(|_| SupervisorLockError::Io)?;
+        self.directory
+            .sync_all()
+            .map_err(|_| SupervisorLockError::Io)
     }
 
     /// Persists the immutable container/cgroup binding before a bootstrap gate
@@ -1237,6 +1382,18 @@ impl SupervisorLock {
     }
 
     #[cfg(target_os = "linux")]
+    fn reject_existing_gate(&self, operation_id: Uuid) -> Result<(), SupervisorLockError> {
+        let path = self
+            .directory_path
+            .join(format!("{GATE_PREFIX}{operation_id}"));
+        match fs::symlink_metadata(path) {
+            Ok(_) => Err(SupervisorLockError::InvalidIntentRecord),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(SupervisorLockError::Io),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     fn validate_owned_file(
         &self,
         path: &Path,
@@ -1377,10 +1534,23 @@ fn verify_cgroup_empty(binding: &SupervisorBinding) -> Result<(), SupervisorLock
 }
 
 #[cfg(target_os = "linux")]
-fn decode_intent(bytes: &[u8; INTENT_BYTES]) -> Result<SupervisorIntent, SupervisorLockError> {
-    if bytes.get(..INTENT_MAGIC.len()) != Some(INTENT_MAGIC) {
+fn decode_intent(bytes: &[u8]) -> Result<IntentRecord, SupervisorLockError> {
+    let phase = if bytes.len() == 52
+        && bytes.get(..LEGACY_INTENT_MAGIC.len()) == Some(LEGACY_INTENT_MAGIC)
+    {
+        // Old records did not prove whether dispatch had started. Treat them
+        // as possibly sent so recovery never resolves or replays them.
+        IntentPhase::CreateMayHaveBeenSent
+    } else if bytes.len() == INTENT_BYTES && bytes.get(..INTENT_MAGIC.len()) == Some(INTENT_MAGIC) {
+        let phase = match bytes.get(52) {
+            Some(0) => IntentPhase::Prepared,
+            Some(1) => IntentPhase::CreateMayHaveBeenSent,
+            _ => return Err(SupervisorLockError::InvalidIntentRecord),
+        };
+        phase
+    } else {
         return Err(SupervisorLockError::InvalidIntentRecord);
-    }
+    };
     let task_id = Uuid::from_slice(
         bytes
             .get(8..24)
@@ -1410,11 +1580,14 @@ fn decode_intent(bytes: &[u8; INTENT_BYTES]) -> Result<SupervisorIntent, Supervi
     if task_id.is_nil() || operation_id.is_nil() || fencing_token == 0 {
         return Err(SupervisorLockError::InvalidIntentRecord);
     }
-    Ok(SupervisorIntent {
-        task_id,
-        operation_id,
-        attempt,
-        fencing_token,
+    Ok(IntentRecord {
+        intent: SupervisorIntent {
+            task_id,
+            operation_id,
+            attempt,
+            fencing_token,
+        },
+        phase,
     })
 }
 
@@ -2106,7 +2279,7 @@ mod tests {
             fs::metadata(directory.path().join(INTENT_FILE))
                 .unwrap()
                 .len(),
-            52
+            INTENT_BYTES as u64
         );
     }
 
@@ -2156,6 +2329,7 @@ mod tests {
         valid.extend_from_slice(Uuid::from_u128(2).as_bytes());
         valid.extend_from_slice(&1_u32.to_be_bytes());
         valid.extend_from_slice(&3_u64.to_be_bytes());
+        valid.push(0);
         assert_eq!(valid.len(), INTENT_BYTES);
 
         let mut bad_magic = valid.clone();
@@ -2189,6 +2363,137 @@ mod tests {
         let lock = acquire(directory.path()).expect("lock acquisition failed");
         assert_eq!(lock.read_intent(), Ok(None));
         assert!(!directory.path().join(INTENT_FILE).exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn prepared_intent_can_only_resolve_with_never_dispatched_evidence() {
+        let directory = TempDir::new();
+        let lock = acquire(directory.path()).expect("lock acquisition failed");
+        let intent = SupervisorIntent {
+            task_id: Uuid::from_u128(1),
+            operation_id: Uuid::from_u128(2),
+            attempt: 0,
+            fencing_token: 1,
+        };
+        lock.persist_intent(intent)
+            .expect("intent persistence failed");
+        drop(lock);
+        let lock = acquire(directory.path()).expect("lock reacquisition failed");
+
+        let gate = directory
+            .path()
+            .join(format!("{GATE_PREFIX}{}", intent.operation_id));
+        fs::write(&gate, b"").expect("create synthetic closed gate");
+        assert_eq!(
+            lock.verify_never_dispatched(intent)
+                .err()
+                .expect("existing gate must block pre-dispatch proof"),
+            SupervisorLockError::InvalidIntentRecord
+        );
+        fs::remove_file(gate).expect("remove synthetic closed gate");
+
+        let proof = lock
+            .verify_never_dispatched(intent)
+            .expect("prepared intent should prove no dispatch");
+        lock.resolve_never_dispatched(proof)
+            .expect("prepared intent resolution failed");
+        assert_eq!(lock.read_intent(), Ok(None));
+        assert!(lock.resolved_path(intent.operation_id).exists());
+        assert_eq!(
+            lock.persist_intent(intent),
+            Err(SupervisorLockError::IntentAlreadyExists)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn possibly_sent_and_legacy_intents_cannot_use_pre_dispatch_resolution() {
+        let directory = TempDir::new();
+        let lock = acquire(directory.path()).expect("lock acquisition failed");
+        let intent = SupervisorIntent {
+            task_id: Uuid::from_u128(1),
+            operation_id: Uuid::from_u128(2),
+            attempt: 0,
+            fencing_token: 1,
+        };
+        lock.persist_intent(intent)
+            .expect("intent persistence failed");
+        lock.mark_create_may_have_been_sent(intent)
+            .expect("dispatch phase persistence failed");
+        drop(lock);
+        let lock = acquire(directory.path()).expect("lock reacquisition failed");
+        assert_eq!(
+            lock.verify_never_dispatched(intent)
+                .err()
+                .expect("possibly sent intent must fail closed"),
+            SupervisorLockError::InvalidIntentRecord
+        );
+        assert_eq!(lock.read_intent(), Ok(Some(intent)));
+
+        let legacy_directory = TempDir::new();
+        let legacy_lock = acquire(legacy_directory.path()).expect("legacy lock acquisition failed");
+        let mut legacy = Vec::from(*LEGACY_INTENT_MAGIC);
+        legacy.extend_from_slice(intent.task_id.as_bytes());
+        legacy.extend_from_slice(intent.operation_id.as_bytes());
+        legacy.extend_from_slice(&intent.attempt.to_be_bytes());
+        legacy.extend_from_slice(&intent.fencing_token.to_be_bytes());
+        fs::write(legacy_directory.path().join(INTENT_FILE), legacy)
+            .expect("legacy intent write failed");
+        assert_eq!(legacy_lock.read_intent(), Ok(Some(intent)));
+        assert_eq!(
+            legacy_lock
+                .verify_never_dispatched(intent)
+                .err()
+                .expect("legacy intent must fail closed"),
+            SupervisorLockError::InvalidIntentRecord
+        );
+
+        let bound_directory = TempDir::new();
+        let bound_lock = acquire(bound_directory.path()).expect("bound lock acquisition failed");
+        bound_lock
+            .persist_intent(intent)
+            .expect("bound intent persistence failed");
+        bound_lock
+            .persist_container_binding(&SupervisorContainerBinding {
+                intent,
+                container_id: "a".repeat(64),
+            })
+            .expect("synthetic container binding persistence failed");
+        assert_eq!(
+            bound_lock
+                .verify_never_dispatched(intent)
+                .err()
+                .expect("container binding must block never-dispatched proof"),
+            SupervisorLockError::InvalidIntentRecord
+        );
+
+        let cgroup_directory = TempDir::new();
+        let cgroup_lock = acquire(cgroup_directory.path()).expect("cgroup lock acquisition failed");
+        cgroup_lock
+            .persist_intent(intent)
+            .expect("cgroup intent persistence failed");
+        let container_id = "b".repeat(64);
+        cgroup_lock
+            .persist_binding(&SupervisorBinding {
+                intent,
+                container_id: container_id.clone(),
+                cgroup_path: format!("/mipsorcu-{container_id}"),
+                cgroup_device: 1,
+                cgroup_inode: 1,
+                memory_bytes: 1,
+                cpu_quota_micros: 1,
+                cpu_period_micros: 1,
+                pids_limit: 1,
+            })
+            .expect("synthetic cgroup binding persistence failed");
+        assert_eq!(
+            cgroup_lock
+                .verify_never_dispatched(intent)
+                .err()
+                .expect("cgroup binding must block never-dispatched proof"),
+            SupervisorLockError::InvalidIntentRecord
+        );
     }
 
     #[test]

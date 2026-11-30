@@ -170,6 +170,8 @@ pub struct RootlessMockWorker {
     config: MockContainerConfig,
     lock: Arc<SupervisorLock>,
     client: Client,
+    #[cfg(test)]
+    pre_dispatch_cancel_after_gate: Option<Cancellation>,
 }
 
 struct RunState {
@@ -233,6 +235,8 @@ impl RootlessMockWorker {
             config,
             lock,
             client,
+            #[cfg(test)]
+            pre_dispatch_cancel_after_gate: None,
         })
     }
 
@@ -273,6 +277,8 @@ impl RootlessMockWorker {
             config: self.config.clone(),
             lock: Arc::clone(&self.lock),
             client: self.client.clone(),
+            #[cfg(test)]
+            pre_dispatch_cancel_after_gate: self.pre_dispatch_cancel_after_gate.clone(),
         };
         let owner_cancellation = cancellation.clone();
         run_owned_lifecycle(cancellation, async move {
@@ -339,16 +345,44 @@ impl RootlessMockWorker {
             container_was_removed: false,
         };
         self.lock.persist_intent(intent)?;
-        let mut gate = create_gate(&self.config.state_directory, operation_id)?;
-        let labels =
-            docker_intent_labels(&intent).map_err(|_| SupervisorError::InvalidConfiguration)?;
-        // A dropped create future can leave a container whose ID is unknown.
-        // Preserve the closed gate before sending the request for later inspection.
-        gate.keep();
-        self.verify_workspace(&run_state.workspace).await?;
+        let mut gate = match self.create_gate_owned(operation_id).await {
+            Ok(gate) => gate,
+            Err(failure) => {
+                if failure.safe_to_resolve {
+                    self.resolve_never_dispatched(intent).await?;
+                }
+                return Err(failure.error);
+            }
+        };
+        let labels = match docker_intent_labels(&intent) {
+            Ok(labels) => labels,
+            Err(_) => {
+                gate.allow_removal();
+                Self::drop_gate_blocking(gate, Arc::clone(&self.lock)).await?;
+                self.resolve_never_dispatched(intent).await?;
+                return Err(SupervisorError::InvalidConfiguration);
+            }
+        };
+        if let Err(error) = self.verify_workspace(&run_state.workspace).await {
+            gate.allow_removal();
+            Self::drop_gate_blocking(gate, Arc::clone(&self.lock)).await?;
+            self.resolve_never_dispatched(intent).await?;
+            return Err(error);
+        }
         if cancellation.cancelled() {
+            gate.allow_removal();
+            Self::drop_gate_blocking(gate, Arc::clone(&self.lock)).await?;
+            self.resolve_never_dispatched(intent).await?;
             return Err(SupervisorError::Cancelled);
         }
+        // Retain the closed gate before durably crossing the dispatch boundary.
+        // If the transition is ambiguous, no request is sent and recovery stays
+        // blocked with the gate intact.
+        gate.keep();
+        let lock = Arc::clone(&self.lock);
+        tokio::task::spawn_blocking(move || lock.mark_create_may_have_been_sent(intent))
+            .await
+            .map_err(|_| SupervisorError::Lock)??;
         let container_id = match self
             .create_container(
                 intent,
@@ -402,7 +436,72 @@ impl RootlessMockWorker {
         } else if result.is_ok() {
             gate.allow_removal();
         }
+        Self::drop_gate_blocking(gate, Arc::clone(&self.lock)).await?;
         result
+    }
+
+    async fn create_gate_owned(&self, operation_id: Uuid) -> Result<Gate, GateCreateFailure> {
+        let state_directory = self.config.state_directory.clone();
+        let lock_guard = Arc::clone(&self.lock);
+        #[cfg(test)]
+        let cancel_after_gate = self.pre_dispatch_cancel_after_gate.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = create_gate(&state_directory, operation_id);
+            match result {
+                Ok(mut gate) => {
+                    gate._lock_guard = Some(lock_guard);
+                    // Implicit async-future cancellation must retain the closed
+                    // gate without doing filesystem cleanup on the executor.
+                    gate.keep();
+                    #[cfg(test)]
+                    if let Some(cancellation) = cancel_after_gate {
+                        cancellation.cancel();
+                    }
+                    Ok(gate)
+                }
+                Err(failure) => Err(failure),
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(GateCreateFailure {
+                error: SupervisorError::Lock,
+                safe_to_resolve: false,
+            })
+        })
+    }
+
+    async fn drop_gate_blocking(
+        mut gate: Gate,
+        lock_guard: Arc<SupervisorLock>,
+    ) -> Result<(), SupervisorError> {
+        let cleanup_allowed = gate.removal_allowed || gate.released;
+        // If Tokio drops this queued blocking task during shutdown, Gate::drop
+        // only closes the descriptor and leaves the closed gate in place.
+        gate.keep();
+        tokio::task::spawn_blocking(move || {
+            let _lock_guard = lock_guard;
+            if cleanup_allowed {
+                gate.remove_checked();
+            }
+            drop(gate);
+        })
+        .await
+        .map_err(|_| SupervisorError::Lock)
+    }
+
+    async fn resolve_never_dispatched(
+        &self,
+        intent: SupervisorIntent,
+    ) -> Result<(), SupervisorError> {
+        let lock = Arc::clone(&self.lock);
+        tokio::task::spawn_blocking(move || {
+            let proof = lock.verify_never_dispatched(intent)?;
+            lock.resolve_never_dispatched(proof)
+        })
+        .await
+        .map_err(|_| SupervisorError::Lock)??;
+        Ok(())
     }
 
     async fn run_created(
@@ -1470,30 +1569,156 @@ fn libc_no_follow() -> i32 {
     0x20000
 }
 
-fn create_gate(state_directory: &Path, operation_id: Uuid) -> Result<Gate, SupervisorError> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct GateCreateFailure {
+    error: SupervisorError,
+    safe_to_resolve: bool,
+}
+
+fn create_gate(state_directory: &Path, operation_id: Uuid) -> Result<Gate, GateCreateFailure> {
+    create_gate_with_sync(
+        state_directory,
+        operation_id,
+        File::sync_all,
+        File::sync_all,
+    )
+}
+
+fn create_gate_with_sync<F, D>(
+    state_directory: &Path,
+    operation_id: Uuid,
+    mut sync_file: F,
+    mut sync_directory: D,
+) -> Result<Gate, GateCreateFailure>
+where
+    F: FnMut(&File) -> std::io::Result<()>,
+    D: FnMut(&File) -> std::io::Result<()>,
+{
+    let directory = File::open(state_directory).map_err(|_| GateCreateFailure {
+        error: SupervisorError::Io,
+        safe_to_resolve: false,
+    })?;
+    let directory_metadata = directory.metadata().map_err(|_| GateCreateFailure {
+        error: SupervisorError::Io,
+        safe_to_resolve: false,
+    })?;
+    let current_directory =
+        fs::symlink_metadata(state_directory).map_err(|_| GateCreateFailure {
+            error: SupervisorError::Io,
+            safe_to_resolve: false,
+        })?;
+    if !same_file(&directory_metadata, &current_directory) {
+        return Err(GateCreateFailure {
+            error: SupervisorError::Io,
+            safe_to_resolve: false,
+        });
+    }
     let path = state_directory.join(format!("{GATE_FILE_PREFIX}{operation_id}"));
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&path)
-        .map_err(|_| SupervisorError::Io)?;
-    file.sync_all().map_err(|_| SupervisorError::Io)?;
-    File::open(state_directory)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|_| SupervisorError::Io)?;
+        .map_err(|_| GateCreateFailure {
+            error: SupervisorError::Io,
+            safe_to_resolve: false,
+        })?;
+    let sync_result = sync_file(&file).and_then(|()| {
+        let current_directory = fs::symlink_metadata(state_directory)?;
+        if !same_file(&directory_metadata, &current_directory) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "state directory identity changed",
+            ));
+        }
+        sync_directory(&directory)
+    });
+    if sync_result.is_err() {
+        let safe_to_resolve = remove_created_gate_if_same(
+            &path,
+            &file,
+            state_directory,
+            &directory,
+            &directory_metadata,
+        );
+        return Err(GateCreateFailure {
+            error: SupervisorError::Io,
+            safe_to_resolve,
+        });
+    }
     Ok(Gate {
         path,
         file: Some(file),
-        remove_on_drop: true,
+        _lock_guard: None,
+        removal_allowed: true,
         released: false,
     })
+}
+
+fn remove_created_gate_if_same(
+    path: &Path,
+    file: &File,
+    state_directory: &Path,
+    directory: &File,
+    expected_directory: &fs::Metadata,
+) -> bool {
+    let Ok(opened_directory) = directory.metadata() else {
+        return false;
+    };
+    let Ok(current_directory) = fs::symlink_metadata(state_directory) else {
+        return false;
+    };
+    if !same_file(expected_directory, &opened_directory)
+        || !same_file(&opened_directory, &current_directory)
+    {
+        return false;
+    }
+    let Ok(before) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    let Ok(opened) = file.metadata() else {
+        return false;
+    };
+    if !before.is_file()
+        || before.file_type().is_symlink()
+        || before.nlink() != 1
+        || before.mode() & 0o7777 != 0o600
+        || !same_file(&before, &opened)
+    {
+        return false;
+    }
+    if fs::remove_file(path).is_err() {
+        return false;
+    }
+    let Ok(directory_after) = directory.metadata() else {
+        return false;
+    };
+    let Ok(path_directory_after) = fs::symlink_metadata(state_directory) else {
+        return false;
+    };
+    if !same_file(expected_directory, &directory_after)
+        || !same_file(&directory_after, &path_directory_after)
+        || !matches!(
+            fs::symlink_metadata(path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        )
+    {
+        return false;
+    }
+    directory.sync_all().is_ok()
+}
+
+fn same_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    (left.dev(), left.ino()) == (right.dev(), right.ino())
 }
 
 struct Gate {
     path: PathBuf,
     file: Option<File>,
-    remove_on_drop: bool,
+    // Keeps the cross-process supervisor lock alive through asynchronous
+    // gate ownership and any detached blocking cleanup.
+    _lock_guard: Option<Arc<SupervisorLock>>,
+    removal_allowed: bool,
     released: bool,
 }
 
@@ -1502,23 +1727,33 @@ impl Gate {
         &self.path
     }
     fn release(&mut self) -> Result<(), SupervisorError> {
-        let mut file = self.file.take().ok_or(SupervisorError::Io)?;
+        let file = self.file.as_mut().ok_or(SupervisorError::Io)?;
         self.released = true;
         file.write_all(b"1").map_err(|_| SupervisorError::Io)?;
         file.sync_all().map_err(|_| SupervisorError::Io)
     }
     fn keep(&mut self) {
-        self.remove_on_drop = false;
+        self.removal_allowed = false;
     }
     fn allow_removal(&mut self) {
-        self.remove_on_drop = true;
+        self.removal_allowed = true;
     }
-}
 
-impl Drop for Gate {
-    fn drop(&mut self) {
-        if self.remove_on_drop || self.released {
-            let _ = fs::remove_file(&self.path);
+    fn cleanup_if_allowed(&self) {
+        if self.removal_allowed || self.released {
+            self.remove_checked();
+        }
+    }
+
+    fn remove_checked(&self) {
+        if let (Some(file), Some(parent)) = (self.file.as_ref(), self.path.parent()) {
+            if let Ok(directory) = File::open(parent) {
+                if let Ok(metadata) = directory.metadata() {
+                    let _ = remove_created_gate_if_same(
+                        &self.path, file, parent, &directory, &metadata,
+                    );
+                }
+            }
         }
     }
 }
@@ -1628,8 +1863,115 @@ mod tests {
         gate.release().expect("release gate");
         assert!(path.is_file());
 
+        gate.cleanup_if_allowed();
         drop(gate);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn implicit_drop_of_a_retained_gate_performs_no_cleanup() {
+        let directory = std::env::temp_dir().join(format!("mipsorcu-gate-test-{}", Uuid::new_v4()));
+        fs::create_dir(&directory).expect("create unique temp directory");
+        let _directory = TempDirectory(directory.clone());
+        let operation_id = Uuid::new_v4();
+        let path = directory.join(format!("{GATE_FILE_PREFIX}{operation_id}"));
+
+        let mut gate = super::create_gate(&directory, operation_id).expect("create gate");
+        gate.keep();
+        drop(gate);
+
+        assert!(
+            path.is_file(),
+            "implicit drop must preserve a retained gate"
+        );
+    }
+
+    #[test]
+    fn gate_sync_failures_cleanup_only_the_created_file_before_safe_resolution() {
+        for fail_file_sync in [true, false] {
+            let directory =
+                std::env::temp_dir().join(format!("mipsorcu-gate-sync-test-{}", Uuid::new_v4()));
+            fs::create_dir(&directory).expect("create unique temp directory");
+            let _directory = TempDirectory(directory.clone());
+            let operation_id = Uuid::new_v4();
+            let path = directory.join(format!("{}{}", GATE_FILE_PREFIX, operation_id));
+            let result = super::create_gate_with_sync(
+                &directory,
+                operation_id,
+                |file| {
+                    if fail_file_sync {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::Other,
+                            "injected file sync failure",
+                        ))
+                    } else {
+                        file.sync_all()
+                    }
+                },
+                |directory| {
+                    if fail_file_sync {
+                        directory.sync_all()
+                    } else {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::Other,
+                            "injected directory sync failure",
+                        ))
+                    }
+                },
+            );
+            let failure = result
+                .err()
+                .expect("injected gate sync failure should be returned");
+            assert!(failure.safe_to_resolve);
+            assert!(
+                !path.exists(),
+                "created gate must be removed after verified cleanup"
+            );
+        }
+
+        let directory =
+            std::env::temp_dir().join(format!("mipsorcu-gate-existing-test-{}", Uuid::new_v4()));
+        fs::create_dir(&directory).expect("create unique temp directory");
+        let _directory = TempDirectory(directory.clone());
+        let operation_id = Uuid::new_v4();
+        let path = directory.join(format!("{}{}", GATE_FILE_PREFIX, operation_id));
+        fs::write(&path, b"preserve").expect("create preexisting gate");
+        let failure = super::create_gate(&directory, operation_id)
+            .err()
+            .expect("existing gate must block creation");
+        assert!(!failure.safe_to_resolve);
+        assert_eq!(fs::read(path).expect("read preserved gate"), b"preserve");
+    }
+
+    #[test]
+    fn gate_keeps_supervisor_lock_alive_through_detached_cleanup() {
+        let directory =
+            std::env::temp_dir().join(format!("mipsorcu-gate-lock-test-{}", Uuid::new_v4()));
+        fs::create_dir(&directory).expect("create unique temp directory");
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
+            .expect("protect test directory");
+        let _directory = TempDirectory(directory.clone());
+        let lock = Arc::new(acquire(&directory).expect("acquire test supervisor lock"));
+        let mut gate = super::create_gate(&directory, Uuid::new_v4()).expect("create gate");
+        gate._lock_guard = Some(Arc::clone(&lock));
+        drop(lock);
+
+        let (cleanup_started, wait_for_cleanup) = std::sync::mpsc::channel();
+        let (finish_cleanup, cleanup_finished) = std::sync::mpsc::channel();
+        let cleanup = thread::spawn(move || {
+            cleanup_started.send(()).expect("signal blocking cleanup");
+            cleanup_finished.recv().expect("await cleanup release");
+            gate.cleanup_if_allowed();
+            drop(gate);
+        });
+        wait_for_cleanup.recv().expect("wait for blocking cleanup");
+        assert_eq!(
+            acquire(&directory).err(),
+            Some(crate::supervisor_lock::SupervisorLockError::AlreadyHeld)
+        );
+        finish_cleanup.send(()).expect("release blocking cleanup");
+        cleanup.join().expect("join blocking cleanup");
+        let _reacquired = acquire(&directory).expect("cleanup should release supervisor lock");
     }
 
     fn workspace_test_worker(
@@ -1683,6 +2025,7 @@ mod tests {
             },
             lock,
             client,
+            pre_dispatch_cancel_after_gate: None,
         };
 
         (test_root, worker, listener)
@@ -1775,6 +2118,68 @@ mod tests {
         );
         assert_eq!(
             listener.accept().expect_err("no Docker request").kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellation_after_gate_creation_resolves_without_docker_dispatch() {
+        let task = Uuid::new_v4();
+        let (_root, mut worker, listener) = workspace_test_worker(task);
+        let operation_id = Uuid::new_v4();
+        let cancellation = Cancellation::default();
+        worker.pre_dispatch_cancel_after_gate = Some(cancellation.clone());
+
+        assert_eq!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                worker.run_mock_agent(task, operation_id, 0, 1, AgentStage::Plan, cancellation,),
+            )
+            .await,
+            Ok(Err(SupervisorError::Cancelled))
+        );
+        assert_eq!(worker.lock.read_intent(), Ok(None));
+        assert!(
+            worker
+                .config
+                .state_directory
+                .join(format!(".mipsorcu-supervisor.resolved-{operation_id}"))
+                .is_file()
+        );
+        assert!(
+            !worker
+                .config
+                .state_directory
+                .join(format!("{GATE_FILE_PREFIX}{operation_id}"))
+                .exists()
+        );
+        assert_eq!(
+            listener
+                .accept()
+                .expect_err("no Docker create request")
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        assert_eq!(
+            worker
+                .run_mock_agent(
+                    task,
+                    operation_id,
+                    0,
+                    1,
+                    AgentStage::Plan,
+                    Cancellation::default(),
+                )
+                .await,
+            Err(SupervisorError::Lock),
+            "resolved operation ID must not be replayed"
+        );
+        assert_eq!(
+            listener
+                .accept()
+                .expect_err("replay must not contact Docker")
+                .kind(),
             std::io::ErrorKind::WouldBlock
         );
     }
@@ -1938,6 +2343,7 @@ mod tests {
             Ok(42)
         );
         assert!(container_was_removed);
+        gate.cleanup_if_allowed();
         drop(gate);
         assert!(!path.exists(), "resolved success removes its gate");
 
@@ -1956,6 +2362,7 @@ mod tests {
             Err(SupervisorError::OutputInvalid)
         );
         assert!(container_was_removed);
+        gate.cleanup_if_allowed();
         drop(gate);
         assert!(!path.exists(), "resolved output failure removes its gate");
     }
@@ -1983,6 +2390,7 @@ mod tests {
                 Err(failure)
             );
             assert!(container_was_removed);
+            gate.cleanup_if_allowed();
             drop(gate);
             assert!(!path.exists(), "resolved operation removes its gate");
         }
@@ -2020,6 +2428,7 @@ mod tests {
                 );
                 assert!(resolution_attempted);
                 assert!(container_was_removed);
+                gate.cleanup_if_allowed();
                 drop(gate);
                 assert_eq!(
                     path.exists(),
@@ -2221,6 +2630,7 @@ mod tests {
                 },
                 lock: Arc::clone(&lock),
                 client,
+                pre_dispatch_cancel_after_gate: None,
             };
 
             let result = worker
@@ -2451,6 +2861,7 @@ mod tests {
                 },
                 lock: Arc::clone(&lock),
                 client,
+                pre_dispatch_cancel_after_gate: None,
             };
 
             assert_eq!(
@@ -2639,6 +3050,7 @@ mod tests {
             },
             lock: Arc::clone(&lock),
             client,
+            pre_dispatch_cancel_after_gate: None,
         };
         let run = tokio::spawn(async move {
             worker
