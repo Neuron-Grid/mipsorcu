@@ -1716,8 +1716,8 @@ fn same_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::DirBuilderExt;
     use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -2438,8 +2438,10 @@ mod tests {
         legacy.extend_from_slice(intent.operation_id.as_bytes());
         legacy.extend_from_slice(&intent.attempt.to_be_bytes());
         legacy.extend_from_slice(&intent.fencing_token.to_be_bytes());
-        fs::write(legacy_directory.path().join(INTENT_FILE), legacy)
-            .expect("legacy intent write failed");
+        let legacy_path = legacy_directory.path().join(INTENT_FILE);
+        fs::write(&legacy_path, legacy).expect("legacy intent write failed");
+        fs::set_permissions(&legacy_path, fs::Permissions::from_mode(0o600))
+            .expect("legacy intent permissions failed");
         assert_eq!(legacy_lock.read_intent(), Ok(Some(intent)));
         assert_eq!(
             legacy_lock

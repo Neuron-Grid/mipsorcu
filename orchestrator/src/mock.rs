@@ -1651,6 +1651,10 @@ mod tests {
             ))
             .await
             .expect("apply mock runtime fingerprint migration");
+        bootstrap
+            .batch_execute(include_str!("../migrations/0004_local_candidate_hints.sql"))
+            .await
+            .expect("apply local candidate hints migration");
         let task_id = Uuid::new_v4();
         let store = TaskStore::connect(&database_url)
             .await

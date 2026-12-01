@@ -4961,6 +4961,9 @@ mod tests {
         let root = format!("http://{}", listener.local_addr().unwrap());
         let worker = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
             let mut request = [0; 1024];
             let _ = stream.read(&mut request).unwrap();
             stream
@@ -9169,6 +9172,7 @@ mod tests {
             include_str!("../migrations/0001_orchestrator.sql"),
             include_str!("../migrations/0002_execution_metadata.sql"),
             include_str!("../migrations/0003_mock_runtime_fingerprint.sql"),
+            include_str!("../migrations/0004_local_candidate_hints.sql"),
         ] {
             bootstrap
                 .batch_execute(migration)

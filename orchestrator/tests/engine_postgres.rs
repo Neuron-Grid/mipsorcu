@@ -821,6 +821,10 @@ async fn real_engine_rejects_stale_base_and_does_not_reexecute_ambiguous_stage_a
         .await
         .expect("apply mock runtime fingerprint migration to throwaway database");
     bootstrap
+        .batch_execute(include_str!("../migrations/0004_local_candidate_hints.sql"))
+        .await
+        .expect("apply local candidate hints migration to throwaway database");
+    bootstrap
         .batch_execute(
             "CREATE TABLE orchestrator.test_external_effects (operation_key uuid PRIMARY KEY)",
         )
@@ -2048,6 +2052,10 @@ async fn postgres_active_server_crash() {
         ))
         .await
         .expect("apply runtime fingerprint migration");
+    bootstrap
+        .batch_execute(include_str!("../migrations/0004_local_candidate_hints.sql"))
+        .await
+        .expect("apply local candidate hints migration");
     bootstrap
         .batch_execute(
             "CREATE TABLE orchestrator.test_active_engine_crash_markers (\

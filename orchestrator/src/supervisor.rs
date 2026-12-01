@@ -172,6 +172,8 @@ pub struct RootlessMockWorker {
     client: Client,
     #[cfg(test)]
     pre_dispatch_cancel_after_gate: Option<Cancellation>,
+    #[cfg(test)]
+    cancel_after_create_intent: Option<Cancellation>,
 }
 
 struct RunState {
@@ -237,6 +239,8 @@ impl RootlessMockWorker {
             client,
             #[cfg(test)]
             pre_dispatch_cancel_after_gate: None,
+            #[cfg(test)]
+            cancel_after_create_intent: None,
         })
     }
 
@@ -279,6 +283,8 @@ impl RootlessMockWorker {
             client: self.client.clone(),
             #[cfg(test)]
             pre_dispatch_cancel_after_gate: self.pre_dispatch_cancel_after_gate.clone(),
+            #[cfg(test)]
+            cancel_after_create_intent: self.cancel_after_create_intent.clone(),
         };
         let owner_cancellation = cancellation.clone();
         run_owned_lifecycle(cancellation, async move {
@@ -383,6 +389,13 @@ impl RootlessMockWorker {
         tokio::task::spawn_blocking(move || lock.mark_create_may_have_been_sent(intent))
             .await
             .map_err(|_| SupervisorError::Lock)??;
+        #[cfg(test)]
+        if let Some(cancellation) = &self.cancel_after_create_intent {
+            cancellation.cancel();
+        }
+        if cancellation.cancelled() {
+            return Err(SupervisorError::Cancelled);
+        }
         let container_id = match self
             .create_container(
                 intent,
@@ -2026,6 +2039,7 @@ mod tests {
             lock,
             client,
             pre_dispatch_cancel_after_gate: None,
+            cancel_after_create_intent: None,
         };
 
         (test_root, worker, listener)
@@ -2174,6 +2188,82 @@ mod tests {
                 .await,
             Err(SupervisorError::Lock),
             "resolved operation ID must not be replayed"
+        );
+        assert_eq!(
+            listener
+                .accept()
+                .expect_err("replay must not contact Docker")
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellation_after_durable_create_marker_prevents_docker_dispatch() {
+        let task = Uuid::new_v4();
+        let (_root, mut worker, listener) = workspace_test_worker(task);
+        let operation_id = Uuid::new_v4();
+        let cancellation = Cancellation::default();
+        worker.cancel_after_create_intent = Some(cancellation.clone());
+
+        assert_eq!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                worker.run_mock_agent(task, operation_id, 0, 1, AgentStage::Plan, cancellation,),
+            )
+            .await,
+            Ok(Err(SupervisorError::Cancelled))
+        );
+        let intent = SupervisorIntent {
+            task_id: task,
+            operation_id,
+            attempt: 0,
+            fencing_token: 1,
+        };
+        assert_eq!(worker.lock.read_intent(), Ok(Some(intent)));
+        let intent_bytes = fs::read(
+            worker
+                .config
+                .state_directory
+                .join(".mipsorcu-supervisor.intent"),
+        )
+        .expect("read durable intent phase");
+        assert_eq!(
+            intent_bytes.last(),
+            Some(&1),
+            "the create-may-have-been-sent phase must remain unresolved"
+        );
+        let gate_path = worker
+            .config
+            .state_directory
+            .join(format!("{GATE_FILE_PREFIX}{operation_id}"));
+        assert_eq!(
+            fs::metadata(gate_path)
+                .expect("cancelled create retains its closed gate")
+                .len(),
+            0
+        );
+        assert_eq!(
+            listener
+                .accept()
+                .expect_err("cancelled create must not contact Docker")
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        assert_eq!(
+            worker
+                .run_mock_agent(
+                    task,
+                    operation_id,
+                    0,
+                    1,
+                    AgentStage::Plan,
+                    Cancellation::default(),
+                )
+                .await,
+            Err(SupervisorError::Lock),
+            "ambiguous operation ID must not be replayed"
         );
         assert_eq!(
             listener
@@ -2631,6 +2721,7 @@ mod tests {
                 lock: Arc::clone(&lock),
                 client,
                 pre_dispatch_cancel_after_gate: None,
+                cancel_after_create_intent: None,
             };
 
             let result = worker
@@ -2862,6 +2953,7 @@ mod tests {
                 lock: Arc::clone(&lock),
                 client,
                 pre_dispatch_cancel_after_gate: None,
+                cancel_after_create_intent: None,
             };
 
             assert_eq!(
@@ -3051,6 +3143,7 @@ mod tests {
             lock: Arc::clone(&lock),
             client,
             pre_dispatch_cancel_after_gate: None,
+            cancel_after_create_intent: None,
         };
         let run = tokio::spawn(async move {
             worker

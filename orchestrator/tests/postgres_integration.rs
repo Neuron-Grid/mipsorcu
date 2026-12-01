@@ -2,12 +2,14 @@ use std::{env, time::Duration};
 
 use mipsorcu_orchestrator::{
     domain::{self, ObservedFacts, State, TaskRecord, TrustedPolicy},
+    engine::{Stage, request_hash},
     mock_github::{MockGitHubAdapter, MockGitHubPolicy, MockGitHubRequest},
     postgres::{
         Lease, NewTask, OperationStatus, RecoveryVerifier, StoreError, TaskStore,
         issue_close_operation_key,
     },
 };
+use sha3::{Digest, Sha3_256};
 use tokio_postgres::NoTls;
 use uuid::Uuid;
 
@@ -17,6 +19,9 @@ const MAX_OPERATION_RESULT_BYTES: usize = 8 * 1024 * 1024;
 const CRASH_FIXTURE_TASK_ID: Uuid = Uuid::from_u128(0x20261121000100000000000000000001);
 const CRASH_FIXTURE_IDEMPOTENCY_KEY: Uuid = Uuid::from_u128(0x20261121000100000000000000000002);
 const CRASH_FIXTURE_OPERATION_KEY: Uuid = Uuid::from_u128(0x20261121000100000000000000000003);
+const LOCAL_CANDIDATE_FIXTURE_TASK_ID: Uuid = Uuid::from_u128(0x20261121000100000000000000000004);
+const LOCAL_CANDIDATE_FIXTURE_IDEMPOTENCY_KEY: Uuid =
+    Uuid::from_u128(0x20261121000100000000000000000005);
 const CRASH_FIXTURE_WORKER: &str = "postgres-crash-seed-worker";
 const CRASH_FIXTURE_OPERATION: &str = "create_pull_request";
 const CRASH_FIXTURE_REQUEST_HASH: [u8; 32] = [0x42; 32];
@@ -79,6 +84,12 @@ async fn postgres_server_crash_seed() {
         ))
         .await
         .expect("apply mock runtime fingerprint migration to throwaway database");
+    bootstrap
+        .batch_execute(include_str!("../migrations/0004_local_candidate_hints.sql"))
+        .await
+        .expect("apply local candidate hints migration to throwaway database");
+
+    exercise_local_candidate_completion(&bootstrap, &database_url).await;
 
     let (policy, facts) = crash_fixture_policy_and_facts();
     let mut task = new_task(9091, CRASH_FIXTURE_IDEMPOTENCY_KEY);
@@ -150,6 +161,7 @@ async fn postgres_server_crash_recover() {
     let mut store = TaskStore::connect(&database_url)
         .await
         .expect("connect fresh worker after PostgreSQL restart");
+    assert_local_candidate_hints_survived_restart(&bootstrap).await;
     let snapshot = store
         .get(CRASH_FIXTURE_TASK_ID)
         .await
@@ -244,6 +256,75 @@ async fn postgres_server_crash_recover() {
     );
 }
 
+async fn assert_local_candidate_hints_survived_restart(bootstrap: &tokio_postgres::Client) {
+    // These rows only show durable metadata survived restart; they are not execution,
+    // validation, authorization, or permission to replay an operation.
+    let rows = bootstrap
+        .query(
+            "SELECT h.operation_key,h.task_id,h.attempt,h.fencing_token,h.request_hash,h.base_sha,h.parent_sha,h.candidate_sha,o.operation,o.fencing_token,o.request_hash,o.result,t.model_usage FROM orchestrator.local_candidate_hints h JOIN orchestrator.task_operations o USING (operation_key) JOIN orchestrator.tasks t ON t.id=h.task_id WHERE h.task_id=$1 ORDER BY h.attempt",
+            &[&LOCAL_CANDIDATE_FIXTURE_TASK_ID],
+        )
+        .await
+        .expect("read candidate hints committed before PostgreSQL restart");
+    assert_eq!(rows.len(), 2, "both initial and repair hints must persist");
+
+    let candidates = [
+        (
+            0_i32,
+            "implementing",
+            None,
+            BASE_SHA,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            19_u64,
+        ),
+        (
+            1_i32,
+            "repairing",
+            Some("cccccccccccccccccccccccccccccccccccccccc"),
+            "cccccccccccccccccccccccccccccccccccccccc",
+            "dddddddddddddddddddddddddddddddddddddddd",
+            7_u64,
+        ),
+    ];
+    let mut expected_fence = None;
+    for (row, (attempt, state, parent_sha, policy_base_sha, candidate_sha, model_tokens)) in
+        rows.iter().zip(candidates)
+    {
+        let operation_key = test_implementation_operation_key(
+            LOCAL_CANDIDATE_FIXTURE_TASK_ID,
+            u32::try_from(attempt).expect("fixture attempt is nonnegative"),
+            state,
+        );
+        assert_eq!(row.get::<_, Uuid>(0), operation_key);
+        assert_eq!(row.get::<_, Uuid>(1), LOCAL_CANDIDATE_FIXTURE_TASK_ID);
+        assert_eq!(row.get::<_, i32>(2), attempt);
+        let fencing_token: i64 = row.get(3);
+        assert!(fencing_token > 0);
+        assert_eq!(row.get::<_, String>(8), "implement");
+        assert_eq!(row.get::<_, i64>(9), fencing_token);
+        if let Some(previous_fence) = expected_fence {
+            assert_eq!(fencing_token, previous_fence);
+        } else {
+            expected_fence = Some(fencing_token);
+        }
+
+        let request_hash: Vec<u8> = row.get(4);
+        assert_eq!(request_hash.len(), 32);
+        assert_eq!(request_hash, row.get::<_, Vec<u8>>(10));
+        assert_eq!(row.get::<_, String>(5), policy_base_sha);
+        assert_eq!(
+            row.get::<_, Option<String>>(6).as_deref(),
+            Some(parent_sha.unwrap_or(policy_base_sha))
+        );
+        assert_eq!(row.get::<_, String>(7), candidate_sha);
+        let result: serde_json::Value = row.get(11);
+        assert_eq!(result["result_type"], "stage_result");
+        assert_eq!(result["metadata"]["head_sha"], candidate_sha);
+        assert_eq!(result["model_tokens"], model_tokens);
+        assert_eq!(row.get::<_, i64>(12), 26, "usage includes both candidates");
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires a fresh local orchestrator_test_* PostgreSQL database"]
 async fn postgres_claim_idempotency_expiry_fencing_and_recovery() {
@@ -300,6 +381,10 @@ async fn postgres_claim_idempotency_expiry_fencing_and_recovery() {
         ))
         .await
         .expect("apply mock runtime fingerprint migration to throwaway database");
+    bootstrap
+        .batch_execute(include_str!("../migrations/0004_local_candidate_hints.sql"))
+        .await
+        .expect("apply local candidate hints migration to throwaway database");
 
     let policy = TrustedPolicy {
         base_ref: "develop".to_owned(),
@@ -1688,10 +1773,18 @@ async fn postgres_claim_idempotency_expiry_fencing_and_recovery() {
         &before_review_recovery,
     )
     .await;
-    restarted
-        .release(&recovered_review)
-        .await
-        .expect("release review lease");
+    // Fixture-only cleanup: local validation recovery starts no worker and leaves Reviewing intact.
+    assert_eq!(
+        bootstrap
+            .execute(
+                "UPDATE orchestrator.execution_lease SET task_id=NULL, owner=NULL, expires_at=NULL WHERE singleton AND task_id=$1 AND owner=$2 AND fencing_token=$3",
+                &[&review_task.task_id, &recovered_review.owner, &recovered_review.fencing_token],
+            )
+            .await
+            .expect("clear review lease after local validation-only recovery"),
+        1,
+        "clear only the review lease acquired for local validation"
+    );
 
     let task_c = new_task(104, Uuid::new_v4());
     restarted
@@ -2377,6 +2470,445 @@ async fn assert_handoff_claim_only_changed_lease(
         ),
         "claim_handoff must persist the returned lease and fencing token"
     );
+}
+
+async fn exercise_local_candidate_completion(
+    bootstrap: &tokio_postgres::Client,
+    database_url: &str,
+) {
+    let policy = TrustedPolicy {
+        base_ref: "develop".to_owned(),
+        base_sha: BASE_SHA.to_owned(),
+        allowed_assignee: "worker-a".to_owned(),
+        required_checks: vec!["ci".to_owned()],
+        max_attempts: 4,
+        max_runtime: Duration::from_secs(600),
+        max_model_tokens: 100_000,
+    };
+    let facts = ObservedFacts {
+        policy_base_ref: "develop".to_owned(),
+        policy_base_sha: BASE_SHA.to_owned(),
+        approved_assignee: "worker-a".to_owned(),
+        issue_open: true,
+        base_sha: BASE_SHA.to_owned(),
+        ..ObservedFacts::default()
+    };
+    let mut task = new_task(9092, LOCAL_CANDIDATE_FIXTURE_IDEMPOTENCY_KEY);
+    task.task_id = LOCAL_CANDIDATE_FIXTURE_TASK_ID;
+    let task_id = task.task_id;
+    let mut store = TaskStore::connect(database_url)
+        .await
+        .expect("connect local candidate test store");
+    store.create(&task).await.expect("create candidate task");
+    let lease = store
+        .claim(
+            task_id,
+            "worker-a",
+            Duration::from_secs(30),
+            &policy,
+            &facts,
+        )
+        .await
+        .expect("claim candidate task");
+    transition_task(
+        &mut store,
+        &lease,
+        &policy,
+        &facts,
+        State::Implementing,
+        |record| record.assignee = Some("worker-a".to_owned()),
+    )
+    .await;
+    let task_record = store.get(task_id).await.expect("read implementing task");
+    let key = test_implementation_operation_key(task_id, task_record.attempts, "implementing");
+    let request_hash = request_hash(&task_record, Stage::Implement);
+    assert_eq!(
+        store
+            .prepare_operation(&lease, key, "implement", &request_hash)
+            .await
+            .expect("prepare candidate operation"),
+        OperationStatus::NewlyPrepared
+    );
+
+    let candidate_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let result = serde_json::json!({
+        "result_type": "stage_result",
+        "format_version": 1,
+        "stage": "implement",
+        "metadata": {
+            "assignee": null,
+            "implementer": null,
+            "reviewer": null,
+            "session_id": null,
+            "head_sha": candidate_sha,
+            "pull_request": null,
+            "validation_passed": false,
+            "local_validation_passed": null
+        },
+        "model_tokens": 19
+    });
+    let mismatched_result = serde_json::json!({
+        "result_type": "stage_result",
+        "format_version": 1,
+        "stage": "implement",
+        "metadata": {
+            "assignee": null,
+            "implementer": null,
+            "reviewer": null,
+            "session_id": null,
+            "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "pull_request": null,
+            "validation_passed": false,
+            "local_validation_passed": null
+        },
+        "model_tokens": 19
+    });
+    let mut validation_claim_result = result.clone();
+    validation_claim_result["metadata"]["validation_passed"] = serde_json::Value::Bool(true);
+    let mut mismatched_usage_result = result.clone();
+    mismatched_usage_result["model_tokens"] = serde_json::Value::from(20);
+    let mut mismatched_metadata_result = result.clone();
+    mismatched_metadata_result["metadata"]["implementer"] =
+        serde_json::Value::String("unbound-implementer".to_owned());
+    let oversized_result = serde_json::json!({"value": "x".repeat(1_048_576)});
+    assert!(matches!(
+        store
+            .complete_implementation_with_candidate(
+                &lease,
+                key,
+                candidate_sha,
+                &mismatched_result,
+                19
+            )
+            .await,
+        Err(StoreError::InvalidInput)
+    ));
+    assert!(matches!(
+        store
+            .complete_implementation_with_candidate(
+                &lease,
+                key,
+                candidate_sha,
+                &validation_claim_result,
+                19
+            )
+            .await,
+        Err(StoreError::InvalidInput)
+    ));
+    assert!(matches!(
+        store
+            .complete_implementation_with_candidate(
+                &lease,
+                key,
+                candidate_sha,
+                &mismatched_usage_result,
+                19
+            )
+            .await,
+        Err(StoreError::InvalidInput)
+    ));
+    assert!(matches!(
+        store
+            .complete_implementation_with_candidate(
+                &lease,
+                key,
+                candidate_sha,
+                &mismatched_metadata_result,
+                19
+            )
+            .await,
+        Err(StoreError::InvalidInput)
+    ));
+    assert!(matches!(
+        store
+            .complete_implementation_with_candidate(
+                &lease,
+                key,
+                candidate_sha,
+                &oversized_result,
+                19
+            )
+            .await,
+        Err(StoreError::InvalidInput)
+    ));
+    assert!(matches!(
+        store
+            .complete_implementation_with_candidate(
+                &lease,
+                key,
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                &result,
+                19
+            )
+            .await,
+        Err(StoreError::InvalidInput)
+    ));
+    let stale_lease = Lease {
+        fencing_token: lease.fencing_token + 1,
+        ..lease.clone()
+    };
+    assert!(matches!(
+        store
+            .complete_implementation_with_candidate(&stale_lease, key, candidate_sha, &result, 19)
+            .await,
+        Err(StoreError::LeaseLost)
+    ));
+
+    let privileges_before = bootstrap
+        .query_one(
+            "SELECT has_table_privilege(current_user, 'orchestrator.local_candidate_hints', 'SELECT'), has_table_privilege(current_user, 'orchestrator.local_candidate_hints', 'INSERT'), has_table_privilege(current_user, 'orchestrator.local_candidate_hints', 'UPDATE'), has_table_privilege(current_user, 'orchestrator.local_candidate_hints', 'DELETE'), has_table_privilege(current_user, 'orchestrator.local_candidate_hints', 'TRIGGER')",
+            &[],
+        )
+        .await
+        .expect("inspect migration table privileges");
+    let privileges_before = [
+        privileges_before.get::<_, bool>(0),
+        privileges_before.get::<_, bool>(1),
+        privileges_before.get::<_, bool>(2),
+        privileges_before.get::<_, bool>(3),
+        privileges_before.get::<_, bool>(4),
+    ];
+    assert_eq!(privileges_before, [true, true, false, false, false]);
+    bootstrap
+        .batch_execute("GRANT TRIGGER ON TABLE orchestrator.local_candidate_hints TO CURRENT_USER")
+        .await
+        .expect("temporarily grant trigger privilege for disposable failure injection");
+
+    bootstrap
+        .batch_execute(
+            "CREATE FUNCTION orchestrator.reject_local_candidate_hint() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected candidate hint rejection'; END $$; CREATE TRIGGER reject_local_candidate_hint BEFORE INSERT ON orchestrator.local_candidate_hints FOR EACH ROW EXECUTE FUNCTION orchestrator.reject_local_candidate_hint()",
+        )
+        .await
+        .expect("install local rollback failure injection in disposable database");
+    assert!(matches!(
+        store
+            .complete_implementation_with_candidate(&lease, key, candidate_sha, &result, 19)
+            .await,
+        Err(StoreError::Database(_))
+    ));
+    bootstrap
+        .batch_execute(
+            "DROP TRIGGER reject_local_candidate_hint ON orchestrator.local_candidate_hints; DROP FUNCTION orchestrator.reject_local_candidate_hint()",
+        )
+        .await
+        .expect("remove local candidate failure injection");
+    let rolled_back = bootstrap
+        .query_one(
+            "SELECT o.result IS NULL, t.model_usage, (SELECT count(*) FROM orchestrator.local_candidate_hints h WHERE h.operation_key=o.operation_key) FROM orchestrator.task_operations o JOIN orchestrator.tasks t ON t.id=o.task_id WHERE o.operation_key=$1",
+            &[&key],
+        )
+        .await
+        .expect("inspect rollback after candidate insertion failure");
+    assert!(rolled_back.get::<_, bool>(0));
+    assert_eq!(rolled_back.get::<_, i64>(1), 0);
+    assert_eq!(rolled_back.get::<_, i64>(2), 0);
+
+    bootstrap
+        .batch_execute(
+            "CREATE FUNCTION orchestrator.expire_candidate_lease() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE orchestrator.execution_lease SET expires_at=clock_timestamp() - interval '1 second' WHERE singleton AND task_id=NEW.task_id; RETURN NEW; END $$; CREATE TRIGGER expire_candidate_lease AFTER INSERT ON orchestrator.local_candidate_hints FOR EACH ROW EXECUTE FUNCTION orchestrator.expire_candidate_lease()",
+        )
+        .await
+        .expect("install lease expiry injection in disposable database");
+    assert!(matches!(
+        store
+            .complete_implementation_with_candidate(&lease, key, candidate_sha, &result, 19)
+            .await,
+        Err(StoreError::LeaseLost)
+    ));
+    bootstrap
+        .batch_execute(
+            "DROP TRIGGER expire_candidate_lease ON orchestrator.local_candidate_hints; DROP FUNCTION orchestrator.expire_candidate_lease()",
+        )
+        .await
+        .expect("remove lease expiry injection");
+    bootstrap
+        .batch_execute(
+            "REVOKE TRIGGER ON TABLE orchestrator.local_candidate_hints FROM CURRENT_USER",
+        )
+        .await
+        .expect("restore migration trigger privilege after disposable failure injection");
+    let privileges_after = bootstrap
+        .query_one(
+            "SELECT has_table_privilege(current_user, 'orchestrator.local_candidate_hints', 'SELECT'), has_table_privilege(current_user, 'orchestrator.local_candidate_hints', 'INSERT'), has_table_privilege(current_user, 'orchestrator.local_candidate_hints', 'UPDATE'), has_table_privilege(current_user, 'orchestrator.local_candidate_hints', 'DELETE'), has_table_privilege(current_user, 'orchestrator.local_candidate_hints', 'TRIGGER')",
+            &[],
+        )
+        .await
+        .expect("verify migration table privileges are restored");
+    let privileges_after = [
+        privileges_after.get::<_, bool>(0),
+        privileges_after.get::<_, bool>(1),
+        privileges_after.get::<_, bool>(2),
+        privileges_after.get::<_, bool>(3),
+        privileges_after.get::<_, bool>(4),
+    ];
+    assert_eq!(privileges_after, privileges_before);
+    let expired_rollback = bootstrap
+        .query_one(
+            "SELECT o.result IS NULL, t.model_usage, (SELECT count(*) FROM orchestrator.local_candidate_hints h WHERE h.operation_key=o.operation_key) FROM orchestrator.task_operations o JOIN orchestrator.tasks t ON t.id=o.task_id WHERE o.operation_key=$1",
+            &[&key],
+        )
+        .await
+        .expect("inspect rollback after post-insert lease expiry");
+    assert!(expired_rollback.get::<_, bool>(0));
+    assert_eq!(expired_rollback.get::<_, i64>(1), 0);
+    assert_eq!(expired_rollback.get::<_, i64>(2), 0);
+
+    store
+        .complete_implementation_with_candidate(&lease, key, candidate_sha, &result, 19)
+        .await
+        .expect("atomically complete implementation and persist candidate hint");
+    let persisted = bootstrap
+        .query_one(
+            "SELECT h.attempt, h.fencing_token, h.request_hash, h.base_sha, h.parent_sha, h.candidate_sha, o.result, t.model_usage FROM orchestrator.local_candidate_hints h JOIN orchestrator.task_operations o USING (operation_key) JOIN orchestrator.tasks t ON t.id=h.task_id WHERE h.operation_key=$1",
+            &[&key],
+        )
+        .await
+        .expect("inspect candidate result and hint");
+    assert_eq!(persisted.get::<_, i32>(0), 0);
+    assert_eq!(persisted.get::<_, i64>(1), lease.fencing_token);
+    assert_eq!(persisted.get::<_, Vec<u8>>(2).as_slice(), request_hash);
+    assert_eq!(persisted.get::<_, String>(3), BASE_SHA);
+    assert_eq!(persisted.get::<_, String>(4), BASE_SHA);
+    assert_eq!(persisted.get::<_, String>(5), candidate_sha);
+    assert_eq!(persisted.get::<_, serde_json::Value>(6), result);
+    assert_eq!(persisted.get::<_, i64>(7), 19);
+    assert!(matches!(
+        store
+            .complete_implementation_with_candidate(&lease, key, candidate_sha, &result, 19)
+            .await,
+        Err(StoreError::OperationConflict)
+    ));
+    assert_eq!(
+        store
+            .get(task_id)
+            .await
+            .expect("read usage after replay")
+            .model_tokens,
+        19,
+        "a completed operation must not add model usage twice"
+    );
+
+    let repair_parent_sha = "cccccccccccccccccccccccccccccccccccccccc";
+    bootstrap
+        .execute(
+            "UPDATE orchestrator.tasks SET status='repairing', head_sha=$2, repair_count=1 WHERE id=$1",
+            &[&task_id, &repair_parent_sha],
+        )
+        .await
+        .expect("seed repairing task with the previous candidate as direct parent");
+    let repair_task = store.get(task_id).await.expect("read repair task");
+    let repair_key = test_implementation_operation_key(task_id, repair_task.attempts, "repairing");
+    let repair_request_hash =
+        mipsorcu_orchestrator::engine::request_hash(&repair_task, Stage::Implement);
+    assert_eq!(
+        store
+            .prepare_operation(&lease, repair_key, "implement", &repair_request_hash)
+            .await
+            .expect("prepare repair implementation operation"),
+        OperationStatus::NewlyPrepared
+    );
+    let repair_candidate_sha = "dddddddddddddddddddddddddddddddddddddddd";
+    let mut repair_result = result.clone();
+    repair_result["metadata"]["head_sha"] =
+        serde_json::Value::String(repair_candidate_sha.to_owned());
+    repair_result["model_tokens"] = serde_json::Value::from(7);
+    store
+        .complete_implementation_with_candidate(
+            &lease,
+            repair_key,
+            repair_candidate_sha,
+            &repair_result,
+            7,
+        )
+        .await
+        .expect("persist repair candidate with its direct parent hint");
+    let repair_hint = bootstrap
+        .query_one(
+            "SELECT base_sha, parent_sha, candidate_sha, attempt FROM orchestrator.local_candidate_hints WHERE operation_key=$1",
+            &[&repair_key],
+        )
+        .await
+        .expect("inspect direct parent for repair candidate");
+    assert_eq!(repair_hint.get::<_, String>(0), BASE_SHA);
+    assert_eq!(repair_hint.get::<_, String>(1), repair_parent_sha);
+    assert_eq!(repair_hint.get::<_, String>(2), repair_candidate_sha);
+    assert_eq!(repair_hint.get::<_, i32>(3), 1);
+
+    let row_security = bootstrap
+        .query_one(
+            "SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE oid='orchestrator.local_candidate_hints'::regclass",
+            &[],
+        )
+        .await
+        .expect("inspect local candidate RLS flags");
+    assert!(row_security.get::<_, bool>(0));
+    assert_dml_denied(
+        bootstrap
+            .execute(
+                "UPDATE orchestrator.local_candidate_hints SET candidate_sha=$2 WHERE operation_key=$1",
+                &[&key, &"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"],
+            )
+            .await,
+        "UPDATE",
+    );
+    assert_dml_denied(
+        bootstrap
+            .execute(
+                "DELETE FROM orchestrator.local_candidate_hints WHERE operation_key=$1",
+                &[&key],
+            )
+            .await,
+        "DELETE",
+    );
+    let immutable_hint = bootstrap
+        .query_one(
+            "SELECT count(*), min(candidate_sha) FROM orchestrator.local_candidate_hints WHERE operation_key=$1",
+            &[&key],
+        )
+        .await
+        .expect("verify rejected UPDATE/DELETE left candidate hint unchanged");
+    assert_eq!(immutable_hint.get::<_, i64>(0), 1);
+    assert_eq!(
+        immutable_hint.get::<_, Option<String>>(1).as_deref(),
+        Some(candidate_sha)
+    );
+    let paused = transition_task(
+        &mut store,
+        &lease,
+        &policy,
+        &facts,
+        State::Paused,
+        |record| record.checkpoint = Some(State::Repairing),
+    )
+    .await;
+    assert_eq!(paused.state, State::Paused);
+    store
+        .release(&lease)
+        .await
+        .expect("release candidate test lease");
+}
+
+fn test_implementation_operation_key(task_id: Uuid, attempt: u32, state: &str) -> Uuid {
+    let mut digest = Sha3_256::new();
+    digest.update(task_id.as_bytes());
+    digest.update(attempt.to_be_bytes());
+    digest.update(state.as_bytes());
+    digest.update(b"implement");
+    Uuid::from_bytes(
+        digest.finalize()[..16]
+            .try_into()
+            .expect("operation digest has at least 16 bytes"),
+    )
+}
+
+fn assert_dml_denied(result: Result<u64, tokio_postgres::Error>, operation: &str) {
+    match result {
+        Ok(0) => {}
+        Err(error)
+            if error.code() == Some(&tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE) => {}
+        Ok(changed) => panic!("candidate hint {operation} changed {changed} rows"),
+        Err(error) => panic!("candidate hint {operation} failed unexpectedly: {error}"),
+    }
 }
 
 async fn transition_task(

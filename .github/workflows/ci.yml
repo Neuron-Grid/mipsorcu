@@ -123,6 +123,7 @@ jobs:
       - run: python3 scripts/tests/test-cargo-vet-exemptions.py
       - run: python3 scripts/tests/test_ci_policy.py
       - run: bash scripts/tests/failure-injection-contract-test.sh
+      - run: bash scripts/tests/e2e-request-json-test.sh
       - run: ruby scripts/tests/security-workflow-test.rb
       - run: ruby scripts/tests/offline_container_policy_test.rb
       - run: python3 -B scripts/tests/test_receive_orchestrator_artifacts.py

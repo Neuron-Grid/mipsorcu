@@ -26,6 +26,7 @@ use std::{
 use uuid::Uuid;
 
 const MAX_TREE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_COMMIT_OBJECT_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_FILES: usize = 10_000;
 pub(crate) const MAX_PATH_BYTES: usize = 4_096;
 pub(crate) const MAX_PATH_COMPONENTS: usize = 128;
@@ -183,6 +184,246 @@ pub struct SourceSnapshot {
     task_id: Uuid,
     identity: DirectoryIdentity,
     parent_identity: DirectoryIdentity,
+}
+
+/// Read-only observation that a candidate commit has exactly one direct parent
+/// and that parent is the supplied base commit.
+///
+/// This records the parent header returned for the exact commit object ID. It
+/// does not independently hash the commit object or verify its signature, and
+/// does not prove authorization, worker termination, successful execution, or
+/// permission to perform another operation.
+#[derive(Clone, Eq, PartialEq)]
+pub struct DirectParentObservation {
+    base_commit: String,
+    candidate_commit: String,
+}
+
+impl DirectParentObservation {
+    pub fn base_commit(&self) -> &str {
+        &self.base_commit
+    }
+
+    pub fn candidate_commit(&self) -> &str {
+        &self.candidate_commit
+    }
+}
+
+impl std::fmt::Debug for DirectParentObservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectParentObservation")
+            .field("base_commit", &self.base_commit)
+            .field("candidate_commit", &self.candidate_commit)
+            .field("meaning", &"candidate has exactly this direct parent")
+            .finish()
+    }
+}
+
+/// Observe the direct-parent relationship between two exact commit object IDs.
+///
+/// The repository is canonicalized and checked as a Git worktree. Both IDs must
+/// be full SHA-1 or SHA-256 IDs matching the repository's object format. Git is
+/// invoked through the bounded, environment-scrubbed read-only helper with
+/// replace objects disabled. Parent data is parsed from the candidate's raw
+/// commit object, so revision-walker settings such as grafts and shallow history
+/// do not determine this relationship. A merge commit, root commit, malformed
+/// commit header, missing object, or non-direct parent is rejected.
+///
+/// The result is only an observation of the commit header. This function does
+/// not independently recompute the commit object's ID, verify signatures,
+/// establish authorization, or prove that a producer stopped or an operation
+/// succeeded. The caller remains responsible for the repository and object
+/// store trust boundary.
+pub fn observe_direct_commit_parent(
+    repository: &Path,
+    base_commit: &str,
+    candidate_commit: &str,
+) -> Result<DirectParentObservation, SnapshotError> {
+    if !cfg!(unix) {
+        return Err(SnapshotError::UnsupportedPlatform);
+    }
+    if !valid_oid(base_commit) || !valid_oid(candidate_commit) {
+        return Err(SnapshotError::InvalidCommit);
+    }
+    let repository = fs::canonicalize(repository).map_err(|_| SnapshotError::InvalidRepository)?;
+    if !repository.is_dir() {
+        return Err(SnapshotError::InvalidRepository);
+    }
+    let root_output = git(
+        &repository,
+        &["rev-parse", "--show-toplevel"],
+        None,
+        8 * 1024,
+    )?;
+    let reported_root = std::str::from_utf8(&root_output)
+        .map_err(|_| SnapshotError::InvalidRepository)?
+        .strip_suffix('\n')
+        .ok_or(SnapshotError::InvalidRepository)?;
+    if Path::new(reported_root) != repository {
+        return Err(SnapshotError::InvalidRepository);
+    }
+
+    let object_format = ObjectFormat::parse(&git(
+        &repository,
+        &["rev-parse", "--show-object-format"],
+        None,
+        128,
+    )?)?;
+    if base_commit.len() != object_format.oid_bytes()
+        || candidate_commit.len() != object_format.oid_bytes()
+    {
+        return Err(SnapshotError::InvalidCommit);
+    }
+
+    let base = resolve_exact_commit(&repository, base_commit)?;
+    let candidate = resolve_exact_commit(&repository, candidate_commit)?;
+    let commit_object = git(
+        &repository,
+        &["cat-file", "commit", candidate.as_str()],
+        None,
+        MAX_COMMIT_OBJECT_BYTES,
+    )?;
+    verify_single_direct_parent(&commit_object, object_format, &base)?;
+
+    Ok(DirectParentObservation {
+        base_commit: base,
+        candidate_commit: candidate,
+    })
+}
+
+fn resolve_exact_commit(repository: &Path, commit: &str) -> Result<String, SnapshotError> {
+    let expression = format!("{commit}^{{commit}}");
+    let resolved = git(
+        repository,
+        &["rev-parse", "--verify", "--end-of-options", &expression],
+        None,
+        128,
+    )?;
+    let resolved = std::str::from_utf8(&resolved)
+        .map_err(|_| SnapshotError::InvalidCommit)?
+        .strip_suffix('\n')
+        .ok_or(SnapshotError::InvalidCommit)?
+        .to_ascii_lowercase();
+    if resolved != commit.to_ascii_lowercase() {
+        return Err(SnapshotError::InvalidCommit);
+    }
+    Ok(resolved)
+}
+
+fn parse_commit_parents(
+    commit: &[u8],
+    object_format: ObjectFormat,
+) -> Result<Vec<String>, SnapshotError> {
+    let delimiter = commit
+        .windows(2)
+        .position(|window| window == b"\n\n")
+        .ok_or(SnapshotError::InvalidCommit)?;
+    let headers = &commit[..delimiter];
+    if headers.is_empty() || headers.contains(&0) || headers.contains(&b'\r') {
+        return Err(SnapshotError::InvalidCommit);
+    }
+
+    let mut lines = headers.split(|byte| *byte == b'\n');
+    let first = lines.next().ok_or(SnapshotError::InvalidCommit)?;
+    let (key, value) = parse_commit_header(first)?;
+    if key != b"tree" || !valid_commit_header_oid(value, object_format) {
+        return Err(SnapshotError::InvalidCommit);
+    }
+
+    let mut author_count = 0usize;
+    let mut committer_count = 0usize;
+    let mut parents = Vec::new();
+    let mut previous_key: Option<&[u8]> = Some(b"tree");
+    for line in lines {
+        if line.first() == Some(&b' ') {
+            if previous_key.is_none() || previous_key == Some(b"parent") {
+                return Err(SnapshotError::InvalidCommit);
+            }
+            continue;
+        }
+        let (key, value) = parse_commit_header(line)?;
+        if key == b"tree" || value.is_empty() {
+            return Err(SnapshotError::InvalidCommit);
+        }
+        match key {
+            b"parent" => {
+                if author_count != 0
+                    || committer_count != 0
+                    || (previous_key != Some(b"tree") && previous_key != Some(b"parent"))
+                    || !valid_commit_header_oid(value, object_format)
+                {
+                    return Err(SnapshotError::InvalidCommit);
+                }
+                parents.push(
+                    std::str::from_utf8(value)
+                        .map_err(|_| SnapshotError::InvalidCommit)?
+                        .to_ascii_lowercase(),
+                );
+            }
+            b"author" => {
+                if author_count != 0
+                    || committer_count != 0
+                    || (previous_key != Some(b"tree") && previous_key != Some(b"parent"))
+                {
+                    return Err(SnapshotError::InvalidCommit);
+                }
+                author_count = 1;
+            }
+            b"committer" => {
+                if author_count != 1 || committer_count != 0 || previous_key != Some(b"author") {
+                    return Err(SnapshotError::InvalidCommit);
+                }
+                committer_count = 1;
+            }
+            _ => {
+                if committer_count != 1 {
+                    return Err(SnapshotError::InvalidCommit);
+                }
+            }
+        }
+        previous_key = Some(key);
+    }
+    if author_count != 1 || committer_count != 1 {
+        return Err(SnapshotError::InvalidCommit);
+    }
+    Ok(parents)
+}
+
+fn verify_single_direct_parent(
+    commit: &[u8],
+    object_format: ObjectFormat,
+    expected_parent: &str,
+) -> Result<(), SnapshotError> {
+    if expected_parent.len() != object_format.oid_bytes() || !valid_oid(expected_parent) {
+        return Err(SnapshotError::InvalidCommit);
+    }
+    let parents = parse_commit_parents(commit, object_format)?;
+    let expected_parent = expected_parent.to_ascii_lowercase();
+    if parents.len() != 1 || parents.first().map(String::as_str) != Some(expected_parent.as_str()) {
+        return Err(SnapshotError::InvalidCommit);
+    }
+    Ok(())
+}
+
+fn parse_commit_header(line: &[u8]) -> Result<(&[u8], &[u8]), SnapshotError> {
+    let separator = line
+        .iter()
+        .position(|byte| *byte == b' ')
+        .ok_or(SnapshotError::InvalidCommit)?;
+    let key = &line[..separator];
+    let value = &line[separator + 1..];
+    if key.is_empty()
+        || !key
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+    {
+        return Err(SnapshotError::InvalidCommit);
+    }
+    Ok((key, value))
+}
+
+fn valid_commit_header_oid(value: &[u8], object_format: ObjectFormat) -> bool {
+    value.len() == object_format.oid_bytes() && value.iter().all(u8::is_ascii_hexdigit)
 }
 
 impl SourceSnapshot {
@@ -1027,6 +1268,193 @@ pub(crate) fn synthetic_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn commit_header(object_format: ObjectFormat, parents: &[&str]) -> Vec<u8> {
+        let tree = "a".repeat(object_format.oid_bytes());
+        let mut commit = format!("tree {tree}\n");
+        for parent in parents {
+            commit.push_str(&format!("parent {parent}\n"));
+        }
+        commit.push_str(
+            "author Test Author <test@example.invalid> 1 +0000\n\
+             committer Test Committer <test@example.invalid> 1 +0000\n\nmessage\n",
+        );
+        commit.into_bytes()
+    }
+
+    #[test]
+    fn parses_sha1_and_sha256_single_parent_headers() {
+        let sha1_parent = "b".repeat(40);
+        let sha1 = commit_header(ObjectFormat::Sha1, &[&sha1_parent]);
+        assert_eq!(
+            parse_commit_parents(&sha1, ObjectFormat::Sha1).unwrap(),
+            vec![sha1_parent]
+        );
+
+        let sha256_parent = "C".repeat(64);
+        let sha256 = commit_header(ObjectFormat::Sha256, &[&sha256_parent]);
+        assert_eq!(
+            parse_commit_parents(&sha256, ObjectFormat::Sha256).unwrap(),
+            vec![sha256_parent.to_ascii_lowercase()]
+        );
+        assert!(
+            verify_single_direct_parent(
+                &sha256,
+                ObjectFormat::Sha256,
+                &sha256_parent.to_ascii_lowercase()
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn rejects_root_merge_and_non_matching_parent_commits() {
+        let first = "b".repeat(40);
+        let second = "c".repeat(40);
+        assert_eq!(
+            verify_single_direct_parent(
+                &commit_header(ObjectFormat::Sha1, &[]),
+                ObjectFormat::Sha1,
+                &first
+            ),
+            Err(SnapshotError::InvalidCommit)
+        );
+        assert_eq!(
+            verify_single_direct_parent(
+                &commit_header(ObjectFormat::Sha1, &[&first, &second]),
+                ObjectFormat::Sha1,
+                &first
+            ),
+            Err(SnapshotError::InvalidCommit)
+        );
+        assert_eq!(
+            verify_single_direct_parent(
+                &commit_header(ObjectFormat::Sha1, &[&second]),
+                ObjectFormat::Sha1,
+                &first
+            ),
+            Err(SnapshotError::InvalidCommit)
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_commit_headers() {
+        let oid = "b".repeat(40);
+        let valid = commit_header(ObjectFormat::Sha1, &[&oid]);
+        let valid_headers = std::str::from_utf8(&valid)
+            .unwrap()
+            .split_once("\n\n")
+            .unwrap()
+            .0;
+        let cases = [
+            b"tree aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n".to_vec(),
+            format!("{valid_headers}\nextra",).into_bytes(),
+            {
+                let duplicate_author =
+                    format!("{valid_headers}\nauthor Duplicate <x> 2 +0000\n\nmessage\n");
+                duplicate_author.into_bytes()
+            },
+            {
+                let duplicate_committer =
+                    format!("{valid_headers}\ncommitter Duplicate <x> 2 +0000\n\nmessage\n");
+                duplicate_committer.into_bytes()
+            },
+            {
+                let malformed_parent = valid_headers.replace(&format!("parent {oid}"), "parent z");
+                format!("{malformed_parent}\n\nmessage\n").into_bytes()
+            },
+            {
+                let mut bytes = valid.clone();
+                let delimiter = bytes
+                    .windows(2)
+                    .position(|window| window == b"\n\n")
+                    .unwrap();
+                bytes.remove(delimiter + 1);
+                bytes
+            },
+            {
+                let mut bytes = valid.clone();
+                bytes[0] = b'\r';
+                bytes
+            },
+            {
+                let mut bytes = valid.clone();
+                bytes[0] = 0;
+                bytes
+            },
+        ];
+        for commit in cases {
+            assert_eq!(
+                parse_commit_parents(&commit, ObjectFormat::Sha1),
+                Err(SnapshotError::InvalidCommit)
+            );
+        }
+    }
+
+    #[test]
+    fn requires_parent_group_before_ordered_author_and_committer_headers() {
+        let tree = "a".repeat(40);
+        let parent = "b".repeat(40);
+        for commit in [
+            format!(
+                "tree {tree}\nauthor Test <test@example.invalid> 1 +0000\nparent {parent}\ncommitter Test <test@example.invalid> 1 +0000\n\nmessage\n"
+            ),
+            format!(
+                "tree {tree}\nparent {parent}\nauthor Test <test@example.invalid> 1 +0000\ncommitter Test <test@example.invalid> 1 +0000\nencoding UTF-8\nparent {parent}\n\nmessage\n"
+            ),
+            format!(
+                "tree {tree}\nparent {parent}\ncommitter Test <test@example.invalid> 1 +0000\nauthor Test <test@example.invalid> 1 +0000\n\nmessage\n"
+            ),
+        ] {
+            assert_eq!(
+                verify_single_direct_parent(commit.as_bytes(), ObjectFormat::Sha1, &parent),
+                Err(SnapshotError::InvalidCommit)
+            );
+        }
+    }
+
+    /// Requires an explicitly supplied trusted repository and full exact OIDs.
+    /// The assertion observes only the raw commit's direct-parent header; it is
+    /// not independent hash/signature verification, authorization, or proof of
+    /// execution success or producer termination.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires an explicitly selected trusted repository and exact commit OIDs"]
+    fn observes_direct_parent_in_an_explicit_existing_repository() {
+        let repository = std::env::var("MIPSORCU_PARENT_TEST_REPOSITORY")
+            .expect("MIPSORCU_PARENT_TEST_REPOSITORY must name a trusted existing repository");
+        let base = std::env::var("MIPSORCU_PARENT_TEST_BASE")
+            .expect("MIPSORCU_PARENT_TEST_BASE must be a full base commit OID");
+        let candidate = std::env::var("MIPSORCU_PARENT_TEST_CANDIDATE")
+            .expect("MIPSORCU_PARENT_TEST_CANDIDATE must be a full candidate commit OID");
+
+        let observation = observe_direct_commit_parent(Path::new(&repository), &base, &candidate)
+            .expect("candidate must have exactly the supplied base as its direct parent");
+        assert_eq!(observation.base_commit(), base.to_ascii_lowercase());
+        assert_eq!(
+            observation.candidate_commit(),
+            candidate.to_ascii_lowercase()
+        );
+    }
+
+    #[test]
+    fn permits_multiline_non_parent_headers_but_rejects_parent_continuations() {
+        let oid = "b".repeat(40);
+        let commit = format!(
+            "tree {}\nparent {oid}\nauthor Test <test@example.invalid> 1 +0000\ncommitter Test <test@example.invalid> 1 +0000\ngpgsig signature\n continuation\n\nmessage\n",
+            "a".repeat(40)
+        );
+        assert!(parse_commit_parents(commit.as_bytes(), ObjectFormat::Sha1).is_ok());
+
+        let invalid = commit.replace(
+            &format!("parent {oid}\n"),
+            &format!("parent {oid}\n continuation\n"),
+        );
+        assert_eq!(
+            parse_commit_parents(invalid.as_bytes(), ObjectFormat::Sha1),
+            Err(SnapshotError::InvalidCommit)
+        );
+    }
 
     #[test]
     fn validates_relative_paths_and_rejects_metadata_or_escape_names() {

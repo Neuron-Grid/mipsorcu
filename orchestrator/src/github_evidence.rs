@@ -487,18 +487,215 @@ mod tests {
     };
     use crate::{
         domain::{State, TaskRecord, TrustedPolicy},
-        engine::EvidenceSource,
+        engine::{
+            Engine, EngineError, EngineStore, EvidenceSource, ExecutionBudget, OperationLookup,
+            Stage, StageFailure, StageOutput, TrustedPolicySource,
+        },
         github::{
             CiStatus, GitHubAdapter, GitHubPolicy, GitHubUserId, IssueExpectation,
             ObservedPullRequest, PullStatus, RequiredCheck, VerifiedIssue, VerifiedIssueAssignees,
         },
+        postgres::{Lease, RecoveryVerifier, StoreError},
     };
     use std::{
         io::{Read, Write},
         net::TcpListener,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
         thread,
-        time::Duration,
+        time::{Duration, Instant},
     };
+
+    const BASE_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const WRONG_BASE_SHA: &str = "cccccccccccccccccccccccccccccccccccccccc";
+
+    const ENGINE_POLICY: &str = r#"{
+        "version": 1,
+        "repository": "org/repo",
+        "base_branch": "develop",
+        "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "head_repository": "org/repo",
+        "head_ref_prefix": "orchestrator",
+        "pull_author": "orchestrator-bot",
+        "allowed_assignee": "worker",
+        "required_checks": [{"name":"ci", "app_id": 42}],
+        "minimum_approvals": 1,
+        "validation_check": "ci",
+        "limits": {"max_attempts": 3, "max_runtime_seconds": 600, "max_model_tokens": 10000}
+    }"#;
+
+    struct PreflightStore {
+        task: TaskRecord,
+        claims: Arc<AtomicUsize>,
+        operations: Arc<AtomicUsize>,
+    }
+
+    impl EngineStore for PreflightStore {
+        async fn get(&self, task_id: uuid::Uuid) -> Result<TaskRecord, StoreError> {
+            if self.task.task_id != task_id.to_string() {
+                return Err(StoreError::TaskMissing);
+            }
+            Ok(self.task.clone())
+        }
+
+        async fn claim(
+            &self,
+            _: uuid::Uuid,
+            _: &str,
+            _: Duration,
+            _: &TrustedPolicy,
+            _: &crate::domain::ObservedFacts,
+        ) -> Result<Lease, StoreError> {
+            self.claims.fetch_add(1, Ordering::SeqCst);
+            Err(StoreError::LeaseOccupied)
+        }
+
+        async fn recover(
+            &self,
+            _: uuid::Uuid,
+            _: &str,
+            _: Duration,
+            _: &dyn RecoveryVerifier,
+            _: &TrustedPolicy,
+            _: &crate::domain::ObservedFacts,
+        ) -> Result<Lease, StoreError> {
+            Err(StoreError::RecoveryRejected)
+        }
+
+        async fn claim_handoff(
+            &self,
+            _: uuid::Uuid,
+            _: &str,
+            _: Duration,
+            _: &TrustedPolicy,
+            _: &crate::domain::ObservedFacts,
+        ) -> Result<Lease, StoreError> {
+            Err(StoreError::RecoveryRejected)
+        }
+
+        async fn claim_resume(
+            &self,
+            _: uuid::Uuid,
+            _: &str,
+            _: Duration,
+            _: &TrustedPolicy,
+            _: &crate::domain::ObservedFacts,
+        ) -> Result<Lease, StoreError> {
+            Err(StoreError::RecoveryRejected)
+        }
+
+        async fn renew(&self, _: &Lease, _: Duration) -> Result<(), StoreError> {
+            Err(StoreError::RecoveryRejected)
+        }
+
+        async fn load(&self, _: &Lease) -> Result<TaskRecord, StoreError> {
+            Err(StoreError::RecoveryRejected)
+        }
+
+        async fn prepare_operation(
+            &self,
+            _: &Lease,
+            _: uuid::Uuid,
+            _: &str,
+            _: &[u8; 32],
+        ) -> Result<OperationLookup, StoreError> {
+            self.operations.fetch_add(1, Ordering::SeqCst);
+            Err(StoreError::RecoveryRejected)
+        }
+
+        async fn complete_operation(
+            &self,
+            _: &Lease,
+            _: uuid::Uuid,
+            _: &serde_json::Value,
+            _: u64,
+        ) -> Result<(), StoreError> {
+            Err(StoreError::RecoveryRejected)
+        }
+
+        async fn save(
+            &self,
+            _: &Lease,
+            _: State,
+            _: &TaskRecord,
+            _: &TrustedPolicy,
+            _: &crate::domain::ObservedFacts,
+        ) -> Result<(), StoreError> {
+            Err(StoreError::RecoveryRejected)
+        }
+
+        async fn release(&self, _: &Lease) -> Result<(), StoreError> {
+            Err(StoreError::RecoveryRejected)
+        }
+    }
+
+    struct FixedPolicy(TrustedPolicy);
+
+    impl TrustedPolicySource for FixedPolicy {
+        async fn load_policy(&self, _: &TaskRecord) -> Result<TrustedPolicy, ()> {
+            Ok(self.0.clone())
+        }
+    }
+
+    struct CountingRunner(Arc<AtomicUsize>);
+
+    impl crate::engine::StageRunner for CountingRunner {
+        fn validate_configuration(&self) -> Result<(), crate::agent::ConfigError> {
+            Ok(())
+        }
+
+        fn agent_roles(&self) -> (crate::agent::Provider, crate::agent::Provider) {
+            (
+                crate::agent::Provider::Codex,
+                crate::agent::Provider::Claude,
+            )
+        }
+
+        fn supports_cancellation(&self) -> bool {
+            true
+        }
+
+        async fn execute_with_cancellation(
+            &self,
+            _: &Lease,
+            _: uuid::Uuid,
+            _: Stage,
+            _: &TaskRecord,
+            _: &TrustedPolicy,
+            _: ExecutionBudget,
+            _: crate::agent::Cancellation,
+        ) -> Result<StageOutput, StageFailure> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(StageFailure::InvalidConfiguration)
+        }
+
+        async fn execute(
+            &self,
+            _: &Lease,
+            _: uuid::Uuid,
+            _: Stage,
+            _: &TaskRecord,
+            _: &TrustedPolicy,
+            _: ExecutionBudget,
+        ) -> Result<StageOutput, StageFailure> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(StageFailure::InvalidConfiguration)
+        }
+
+        async fn stop_and_verify(&self, _: &Lease, _: uuid::Uuid) -> Result<(), ()> {
+            Ok(())
+        }
+    }
+
+    struct NoRecovery;
+
+    impl RecoveryVerifier for NoRecovery {
+        fn verify_stopped(&self, _: uuid::Uuid, _: &str, _: i64) -> Option<serde_json::Value> {
+            None
+        }
+    }
 
     fn policy() -> TrustedPolicy {
         TrustedPolicy {
@@ -543,6 +740,161 @@ mod tests {
             model_tokens: 1,
             model_budget: 100,
         }
+    }
+
+    fn queued_task(task_id: uuid::Uuid) -> TaskRecord {
+        TaskRecord {
+            task_id: task_id.to_string(),
+            issue_number: 7,
+            base_sha: BASE_SHA.into(),
+            max_attempts: 3,
+            head_sha: None,
+            state: State::Queued,
+            attempts: 0,
+            assignee: None,
+            implementer: None,
+            reviewer: None,
+            session_id: None,
+            mock_github_journal: None,
+            mock_runtime_fingerprint: None,
+            validation_passed: false,
+            pull_request: None,
+            checkpoint: None,
+            elapsed: Duration::ZERO,
+            model_tokens: 0,
+            model_budget: 10_000,
+        }
+    }
+
+    fn fake_preflight_server(
+        base_sha: &'static str,
+        assignee_id: u64,
+        expected_requests: usize,
+    ) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for _ in 0..expected_requests {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let (mut stream, _) = loop {
+                    match listener.accept() {
+                        Ok(connection) => break connection,
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => {
+                            panic!("timed out waiting for expected GitHub request: {error}")
+                        }
+                    }
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0_u8; 2048];
+                loop {
+                    let count = stream.read(&mut chunk).unwrap();
+                    request.extend_from_slice(&chunk[..count]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let request = String::from_utf8(request).unwrap();
+                let path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .expect("HTTP request target");
+                let body = if path == "/repos/org/repo/commits/develop" {
+                    format!(r#"{{"sha":"{base_sha}"}}"#)
+                } else {
+                    assert_eq!(path, "/repos/org/repo/issues/7");
+                    format!(
+                        r#"{{"number":7,"state":"open","assignees":[{{"id":{assignee_id},"login":"worker"}}]}}"#
+                    )
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            }
+        });
+        (format!("http://{address}"), server)
+    }
+
+    async fn assert_engine_rejects_bad_preflight(
+        remote_base_sha: &'static str,
+        assignee_id: u64,
+        expected_requests: usize,
+    ) {
+        let bundle = crate::policy::PolicyBundle::parse(ENGINE_POLICY.as_bytes()).unwrap();
+        let trusted_policy = bundle.task_policy().clone();
+        let (api_root, server) =
+            fake_preflight_server(remote_base_sha, assignee_id, expected_requests);
+        let github_policy = bundle.github_policy().clone();
+        let root = std::env::temp_dir().join(format!(
+            "mipsorcu-engine-github-preflight-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let repository_root = root.join("repository");
+        let workspace_root = root.join("workspaces");
+        std::fs::create_dir_all(&repository_root).unwrap();
+        std::fs::create_dir_all(&workspace_root).unwrap();
+        let task = queued_task(uuid::Uuid::new_v4());
+        let original_task = task.clone();
+        let claims = Arc::new(AtomicUsize::new(0));
+        let operations = Arc::new(AtomicUsize::new(0));
+        let executions = Arc::new(AtomicUsize::new(0));
+        let source = GitHubEvidenceSource {
+            adapter: GitHubAdapter::new_for_test(github_policy, "synthetic-token", &api_root)
+                .unwrap(),
+            trusted_policy: trusted_policy.clone(),
+            validation_check: bundle.validation_check().to_owned(),
+            repository_root: std::fs::canonicalize(&repository_root).unwrap(),
+            workspace_root: std::fs::canonicalize(&workspace_root).unwrap(),
+            repository: "org/repo".into(),
+            expected_assignee_id: Some(GitHubUserId::new(42).unwrap()),
+        };
+        let engine = Engine {
+            store: PreflightStore {
+                task,
+                claims: Arc::clone(&claims),
+                operations: Arc::clone(&operations),
+            },
+            policies: FixedPolicy(trusted_policy),
+            evidence: source,
+            runner: CountingRunner(Arc::clone(&executions)),
+            recovery: NoRecovery,
+            mock_github: None,
+            lease_ttl: Duration::from_secs(60),
+        };
+
+        assert!(matches!(
+            engine
+                .run_one(original_task.task_id.parse().unwrap(), "test-worker")
+                .await,
+            Err(EngineError::EvidenceUnavailable)
+        ));
+        server.join().unwrap();
+        assert_eq!(claims.load(Ordering::SeqCst), 0);
+        assert_eq!(operations.load(Ordering::SeqCst), 0);
+        assert_eq!(executions.load(Ordering::SeqCst), 0);
+        assert_eq!(engine.store.task, original_task);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn engine_preflight_rejects_untrusted_base_and_assignee_before_claim_or_stage() {
+        assert_engine_rejects_bad_preflight(WRONG_BASE_SHA, 42, 2).await;
+        assert_engine_rejects_bad_preflight(BASE_SHA, 99, 5).await;
     }
 
     fn pull() -> ObservedPullRequest {

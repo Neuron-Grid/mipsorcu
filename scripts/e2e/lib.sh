@@ -97,46 +97,86 @@ read_state() {
     cat "${path}"
 }
 
-request_json() {
+request_json() (
+    set -euo pipefail
+
     local method="$1"
     local url="$2"
     local bearer_token="$3"
     local data="${4:-}"
+    local response_dir=''
     local response_file
     local status
+    local curl_status=0
+    local cleanup_complete=0
 
-    response_file="$(mktemp "${TMPDIR:-/tmp}/mipsorcu-e2e-response.XXXXXX")"
+    cleanup_request() {
+        (( cleanup_complete == 0 )) || return 0
+        cleanup_complete=1
+        if [[ -n "${response_dir}" ]]; then
+            rm -rf -- "${response_dir}"
+        fi
+    }
+    handle_request_signal() {
+        local exit_status="$1"
+        trap - EXIT INT TERM
+        cleanup_request
+        exit "${exit_status}"
+    }
+    trap cleanup_request EXIT
+    trap 'handle_request_signal 130' INT
+    trap 'handle_request_signal 143' TERM
 
-    if [[ -n "${data}" ]]; then
-        status="$(
-            curl -sS \
-                -o "${response_file}" \
-                -w '%{http_code}' \
-                -X "${method}" \
-                -H "Authorization: Bearer ${bearer_token}" \
-                -H "Content-Type: application/json" \
-                --data "${data}" \
-                "${url}"
-        )"
-    else
-        status="$(
-            curl -sS \
-                -o "${response_file}" \
-                -w '%{http_code}' \
-                -X "${method}" \
-                -H "Authorization: Bearer ${bearer_token}" \
-                "${url}"
-        )"
+    response_dir="$(mktemp -d "${TMPDIR:-/tmp}/mipsorcu-e2e-response.XXXXXX")" \
+        || fail "could not create private HTTP response directory"
+    response_file="${response_dir}/body"
+
+    if ! command -v curl >/dev/null 2>&1; then
+        fail "required command not found: curl"
     fi
 
-    if [[ "${status}" -lt 200 || "${status}" -ge 300 ]]; then
-        rm -f "${response_file}"
-        fail "HTTP ${method} ${url} returned status ${status}"
+    if [[ -n "${data}" ]]; then
+        if status="$(curl -sS \
+            --connect-timeout 5 \
+            --max-time 30 \
+            -o "${response_file}" \
+            -w '%{http_code}' \
+            -X "${method}" \
+            -H "Authorization: Bearer ${bearer_token}" \
+            -H "Content-Type: application/json" \
+            --data "${data}" \
+            "${url}" 2>/dev/null)"; then
+            :
+        else
+            curl_status=$?
+        fi
+    else
+        if status="$(curl -sS \
+            --connect-timeout 5 \
+            --max-time 30 \
+            -o "${response_file}" \
+            -w '%{http_code}' \
+            -X "${method}" \
+            -H "Authorization: Bearer ${bearer_token}" \
+            "${url}" 2>/dev/null)"; then
+            :
+        else
+            curl_status=$?
+        fi
+    fi
+
+    if (( curl_status != 0 )); then
+        fail "HTTP ${method} request failed (curl exit ${curl_status})"
+    fi
+    if [[ ! "${status}" =~ ^[0-9]{3}$ ]]; then
+        fail "HTTP ${method} request returned an invalid status"
+    fi
+    if [[ ! "${status}" =~ ^2[0-9]{2}$ ]]; then
+        fail "HTTP ${method} request returned status ${status}"
     fi
 
     cat "${response_file}"
-    rm -f "${response_file}"
-}
+)
 
 run_mipsorcu_cli() {
     case "${E2E_MODE}" in

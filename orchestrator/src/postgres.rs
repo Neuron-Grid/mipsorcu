@@ -3,6 +3,7 @@ use std::{fmt, net::IpAddr, str::FromStr, time::Duration};
 use crate::domain::{
     self, CiObservation, CiStatus, ObservedFacts, State, TaskRecord, TrustedPolicy,
 };
+use crate::engine::Stage;
 use crate::mock_github::MockGitHubJournalEntry;
 use sha3::{Digest, Sha3_256};
 use tokio_postgres::{Client, Config, NoTls, Row, Transaction, config::Host};
@@ -10,6 +11,30 @@ use uuid::Uuid;
 
 const MAX_OPERATION_RESULT_BYTES: i32 = 8 * 1024 * 1024;
 const ISSUE_CLOSE_OPERATION: &str = "github_issue_close";
+const IMPLEMENT_OPERATION: &str = "implement";
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImplementationResultV1 {
+    result_type: String,
+    format_version: u8,
+    stage: Stage,
+    metadata: ImplementationMetadataV1,
+    model_tokens: u64,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImplementationMetadataV1 {
+    assignee: Option<String>,
+    implementer: Option<String>,
+    reviewer: Option<String>,
+    session_id: Option<String>,
+    head_sha: Option<String>,
+    pull_request: Option<u64>,
+    validation_passed: bool,
+    local_validation_passed: Option<bool>,
+}
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -884,6 +909,143 @@ impl TaskStore {
         if changed != 1 {
             return Err(StoreError::OperationConflict);
         }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Atomically completes an implementation operation and records its local
+    /// candidate as an untrusted hint. The hint is not proof of execution,
+    /// authorization, or validator approval; callers must independently run
+    /// local validation before using it to advance the task.
+    pub async fn complete_implementation_with_candidate(
+        &mut self,
+        lease: &Lease,
+        key: Uuid,
+        candidate_sha: &str,
+        result: &serde_json::Value,
+        model_tokens: u64,
+    ) -> Result<(), StoreError> {
+        if !is_sha(candidate_sha)
+            || candidate_sha.bytes().any(|byte| byte.is_ascii_uppercase())
+            || !result.is_object()
+            || crate::engine::repair_result_digest(result).is_none()
+        {
+            return Err(StoreError::InvalidInput);
+        }
+        let tx = self.client.transaction().await?;
+        require_live_work_lease(&tx, lease).await?;
+        let within_result_limit: bool = tx
+            .query_one(
+                "SELECT octet_length($1::jsonb::text) <= $2",
+                &[result, &MAX_OPERATION_RESULT_BYTES],
+            )
+            .await?
+            .get(0);
+        if !within_result_limit {
+            return Err(StoreError::InvalidInput);
+        }
+        let parsed: ImplementationResultV1 =
+            serde_json::from_value(result.clone()).map_err(|_| StoreError::InvalidInput)?;
+        let metadata = parsed.metadata;
+        let tokens = i64::try_from(model_tokens).map_err(|_| StoreError::InvalidInput)?;
+        if parsed.result_type != "stage_result"
+            || parsed.format_version != 1
+            || parsed.stage != Stage::Implement
+            || parsed.model_tokens != model_tokens
+            || metadata.head_sha.as_deref() != Some(candidate_sha)
+            || metadata.validation_passed
+            || metadata.local_validation_passed.is_some()
+        {
+            return Err(StoreError::InvalidInput);
+        }
+
+        let task_row = tx
+            .query_opt(
+                "SELECT id, issue_number, base_sha, head_sha, status::text, repair_count, issue_assignee, COALESCE((validation_result->>'passed')::boolean, false), pr_number, checkpoint, COALESCE(extract(epoch from clock_timestamp() - execution_started_at)::bigint, 0), model_usage, resume_state::text, implementer, reviewer, session_id, mock_github_journal, repair_count, mock_runtime_fingerprint, max_attempts, model_budget FROM orchestrator.tasks WHERE id=$1 FOR UPDATE",
+                &[&lease.task_id],
+            )
+            .await?
+            .ok_or(StoreError::TaskMissing)?;
+        let task = decode_task(&task_row)?;
+        if !matches!(task.state, State::Implementing | State::Repairing) {
+            return Err(StoreError::InvalidRecord);
+        }
+        let metadata_matches_task = metadata
+            .assignee
+            .as_ref()
+            .is_none_or(|value| task.assignee.as_ref() == Some(value))
+            && metadata
+                .implementer
+                .as_ref()
+                .is_none_or(|value| task.implementer.as_ref() == Some(value))
+            && metadata
+                .reviewer
+                .as_ref()
+                .is_none_or(|value| task.reviewer.as_ref() == Some(value))
+            && metadata
+                .session_id
+                .as_ref()
+                .is_none_or(|value| task.session_id.as_ref() == Some(value))
+            && metadata
+                .pull_request
+                .is_none_or(|number| task.pull_request == Some(number));
+        if !metadata_matches_task {
+            return Err(StoreError::InvalidInput);
+        }
+        let expected_key = crate::engine::operation_key(
+            lease.task_id,
+            task.attempts,
+            task.state,
+            Stage::Implement,
+        );
+        let request_hash = crate::engine::request_hash(&task, Stage::Implement);
+        if key != expected_key {
+            return Err(StoreError::OperationConflict);
+        }
+
+        let operation = tx
+            .query_opt(
+                "SELECT task_id,fencing_token,operation,request_hash,result IS NOT NULL FROM orchestrator.task_operations WHERE operation_key=$1 FOR UPDATE",
+                &[&key],
+            )
+            .await?
+            .ok_or(StoreError::OperationConflict)?;
+        let stored_hash: Vec<u8> = operation.get(3);
+        if operation.get::<_, Uuid>(0) != lease.task_id
+            || operation.get::<_, i64>(1) != lease.fencing_token
+            || operation.get::<_, String>(2) != IMPLEMENT_OPERATION
+            || stored_hash.as_slice() != request_hash
+            || operation.get::<_, bool>(4)
+        {
+            return Err(StoreError::OperationConflict);
+        }
+
+        let changed = tx
+            .execute(
+                "UPDATE orchestrator.task_operations SET result=$2 WHERE operation_key=$1 AND task_id=$3 AND fencing_token=$4 AND operation=$5 AND result IS NULL",
+                &[&key, result, &lease.task_id, &lease.fencing_token, &IMPLEMENT_OPERATION],
+            )
+            .await?;
+        if changed != 1 {
+            return Err(StoreError::OperationConflict);
+        }
+        let usage_changed = tx
+            .execute(
+                "UPDATE orchestrator.tasks SET model_usage=model_usage+$2, updated_at=clock_timestamp() WHERE id=$1",
+                &[&lease.task_id, &tokens],
+            )
+            .await?;
+        if usage_changed != 1 {
+            return Err(StoreError::TaskMissing);
+        }
+        let attempt = i32::try_from(task.attempts).map_err(|_| StoreError::InvalidRecord)?;
+        let parent_sha = task.head_sha.as_deref().unwrap_or(&task.base_sha);
+        tx.execute(
+            "INSERT INTO orchestrator.local_candidate_hints(operation_key,task_id,attempt,fencing_token,request_hash,base_sha,parent_sha,candidate_sha) VALUES($1,$2,$3,$4,$5,$6,$7,$8)",
+            &[&key, &lease.task_id, &attempt, &lease.fencing_token, &&request_hash[..], &task.base_sha, &parent_sha, &candidate_sha],
+        )
+        .await?;
+        require_live_work_lease(&tx, lease).await?;
         tx.commit().await?;
         Ok(())
     }

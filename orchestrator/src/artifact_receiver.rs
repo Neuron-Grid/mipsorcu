@@ -57,6 +57,7 @@ impl From<SnapshotError> for ArtifactError {
             SnapshotError::InvalidPath => Self::InvalidPath,
             SnapshotError::InvalidTree | SnapshotError::UnsupportedEntry => Self::InvalidTree,
             SnapshotError::LimitExceeded => Self::LimitExceeded,
+            SnapshotError::CleanupFailed => Self::CleanupFailed,
             SnapshotError::RootChanged => Self::Changed,
             _ => Self::UnsafeSnapshot,
         }
@@ -176,6 +177,308 @@ impl StagedArtifacts {
         verify_private_directory(&self.root, self.root_identity, self.owner_uid)?;
         verify_private_directory(&self.data_root, self.data_root_identity, self.owner_uid)
     }
+}
+
+/// Result of checking that a staged artifact manifest describes the complete
+/// tree materialized for a candidate commit.
+///
+/// This match is only a consistency observation. It does not prove that the
+/// candidate commit descends from `base_commit`, that the producer stopped,
+/// that the operation was authorized, or that a stage executed successfully.
+/// The caller must create `candidate` with `create_snapshot` and keep its
+/// private parent exclusive and all writers stopped for the snapshot's lifetime.
+#[derive(Clone, Eq, PartialEq)]
+pub struct StagedCommitMatch {
+    task_id: Uuid,
+    operation_id: Uuid,
+    base_commit: String,
+    candidate_commit: String,
+}
+
+impl StagedCommitMatch {
+    pub fn task_id(&self) -> Uuid {
+        self.task_id
+    }
+
+    pub fn operation_id(&self) -> Uuid {
+        self.operation_id
+    }
+
+    pub fn base_commit(&self) -> &str {
+        &self.base_commit
+    }
+
+    pub fn candidate_commit(&self) -> &str {
+        &self.candidate_commit
+    }
+}
+
+impl std::fmt::Debug for StagedCommitMatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StagedCommitMatch")
+            .field("task_id", &self.task_id)
+            .field("operation_id", &self.operation_id)
+            .field("base_commit", &self.base_commit)
+            .field("candidate_commit", &self.candidate_commit)
+            .field("meaning", &"tree consistency only; no execution authority")
+            .finish()
+    }
+}
+
+/// Check that every staged file and directory exactly matches a separately
+/// materialized candidate snapshot, and that the manifest's changes are exactly
+/// the difference from the trusted base snapshot.
+///
+/// Both snapshots must be independently created from Git objects by
+/// `source_snapshot::create_snapshot`; this function does not inspect commit
+/// ancestry or create Git objects. The snapshots retain root identity, not a
+/// cryptographic seal over later filesystem mutations, so the caller must keep
+/// both snapshot parents and the staging parent private, exclude same-UID
+/// writers, stop all writers, and verify the snapshots before they are exposed.
+/// The candidate snapshot alone is insufficient evidence of authorization,
+/// worker termination, successful execution, a valid parent relationship, or
+/// permission to continue an operation. This API is not connected to Engine
+/// stage completion or recovery.
+pub fn verify_staged_commit_match(
+    base: &SourceSnapshot,
+    candidate: &SourceSnapshot,
+    staged: &StagedArtifacts,
+    expected_task_id: Uuid,
+    expected_operation_id: Uuid,
+) -> Result<StagedCommitMatch, ArtifactError> {
+    if !cfg!(target_os = "linux") {
+        return Err(ArtifactError::UnsupportedPlatform);
+    }
+    if expected_task_id.is_nil()
+        || expected_operation_id.is_nil()
+        || base.task_id() != expected_task_id
+        || candidate.task_id() != expected_task_id
+        || staged.manifest.task_id != expected_task_id.to_string()
+        || staged.manifest.operation_id != expected_operation_id.to_string()
+        || staged.manifest.base_commit != base.commit_sha().to_ascii_lowercase()
+    {
+        return Err(ArtifactError::InvalidIdentity);
+    }
+
+    base.verify_identity()?;
+    candidate.verify_identity()?;
+    staged.verify_roots()?;
+    verify_root_children(&staged.root)?;
+    if read_persisted_manifest(&staged.root, staged.owner_uid)? != staged.manifest {
+        return Err(ArtifactError::Changed);
+    }
+    if staged.manifest.format_version != 1
+        || (
+            staged.manifest.staging_root_device,
+            staged.manifest.staging_root_inode,
+        ) != staged.root_identity
+    {
+        return Err(ArtifactError::ManifestInvalid);
+    }
+
+    let (baseline, baseline_dirs) = read_tree(base.path())?;
+    let (candidate_files, candidate_dirs) = read_tree(candidate.path())?;
+    let candidate_parent_dirs = parent_directories(candidate_files.keys().map(String::as_str))?;
+    let candidate_dir_set = candidate_dirs
+        .iter()
+        .map(|path| {
+            path.to_str()
+                .map(|path| path.replace(std::path::MAIN_SEPARATOR, "/"))
+                .ok_or(ArtifactError::InvalidPath)
+        })
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    // Git trees contain directories only when they contain tracked entries.
+    // This rejects empty directories, which cannot be represented by a commit.
+    if candidate_dir_set != candidate_parent_dirs {
+        return Err(ArtifactError::InvalidTree);
+    }
+
+    let mut candidate_tree = candidate_files
+        .into_iter()
+        .map(|(path, file)| {
+            (
+                path,
+                StreamEntry::File {
+                    bytes: file.bytes,
+                    executable: file.executable,
+                },
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    for directory in candidate_dir_set {
+        candidate_tree.insert(directory, StreamEntry::Directory);
+    }
+    let expected = compare_trees(
+        expected_task_id,
+        expected_operation_id,
+        base.commit_sha(),
+        &baseline,
+        &baseline_dirs,
+        &candidate_tree,
+    )?;
+    let mut expected = expected;
+    expected.staging_root_device = staged.root_identity.0;
+    expected.staging_root_inode = staged.root_identity.1;
+    if expected != staged.manifest {
+        return Err(ArtifactError::Changed);
+    }
+
+    let (staged_files, staged_dirs) = read_tree(&staged.data_root)?;
+    verify_staged_tree_metadata(
+        &staged.data_root,
+        staged.owner_uid,
+        &staged_files,
+        &staged_dirs,
+    )?;
+    let staged_dir_set = staged_dirs
+        .iter()
+        .map(|path| {
+            path.to_str()
+                .map(|path| path.replace(std::path::MAIN_SEPARATOR, "/"))
+                .ok_or(ArtifactError::InvalidPath)
+        })
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    if staged_files.keys().ne(candidate_tree
+        .iter()
+        .filter_map(|(path, entry)| matches!(entry, StreamEntry::File { .. }).then_some(path)))
+        || staged_dir_set
+            != candidate_tree
+                .iter()
+                .filter_map(|(path, entry)| {
+                    matches!(entry, StreamEntry::Directory).then_some(path.clone())
+                })
+                .collect()
+    {
+        return Err(ArtifactError::Changed);
+    }
+
+    for (path, candidate_entry) in &candidate_tree {
+        if let StreamEntry::File { bytes, .. } = candidate_entry
+            && staged.read_file(path)?.as_slice() != bytes.as_slice()
+        {
+            return Err(ArtifactError::Changed);
+        }
+    }
+
+    base.verify_identity()?;
+    candidate.verify_identity()?;
+    staged.verify_roots()?;
+    verify_root_children(&staged.root)?;
+    if read_persisted_manifest(&staged.root, staged.owner_uid)? != staged.manifest {
+        return Err(ArtifactError::Changed);
+    }
+    Ok(StagedCommitMatch {
+        task_id: expected_task_id,
+        operation_id: expected_operation_id,
+        base_commit: base.commit_sha().to_ascii_lowercase(),
+        candidate_commit: candidate.commit_sha().to_ascii_lowercase(),
+    })
+}
+
+/// Re-materialize the staged base and candidate from exact Git commit IDs, then
+/// compare the complete candidate tree with the staged artifact.
+///
+/// This uses Git read-only object queries through `source_snapshot::create_snapshot`;
+/// it does not create commits, update refs, inspect ancestry, or contact a remote.
+/// The caller must provide two distinct private parent directories and exclude
+/// same-UID writers for the duration of this call. Neither parent may overlap the
+/// repository or staged artifact tree. This performs blocking filesystem and Git
+/// work; async callers must run it through `spawn_blocking`. The returned match
+/// proves only that the staged tree agrees with the selected commit trees at
+/// observation time.
+/// It does not prove that `candidate_commit` descends from `base_commit`, that a
+/// worker stopped, that the commit came from this operation, or that any operation
+/// was authorized or executed successfully. This API is not connected to Engine
+/// completion, recovery, or merge authority.
+/// Parent directories used to materialize exact base and candidate Git commits.
+#[derive(Clone, Copy, Debug)]
+pub struct CommitSnapshotParents<'a> {
+    /// Private parent for the selected base commit snapshot.
+    pub base: &'a Path,
+    /// Distinct private parent for the selected candidate commit snapshot.
+    pub candidate: &'a Path,
+}
+
+pub fn verify_staged_commit_from_git(
+    repository: &Path,
+    base_commit: &str,
+    candidate_commit: &str,
+    snapshot_parents: CommitSnapshotParents<'_>,
+    staged: &StagedArtifacts,
+    expected_task_id: Uuid,
+    expected_operation_id: Uuid,
+) -> Result<StagedCommitMatch, ArtifactError> {
+    if !cfg!(target_os = "linux") {
+        return Err(ArtifactError::UnsupportedPlatform);
+    }
+    if expected_task_id.is_nil()
+        || expected_operation_id.is_nil()
+        || !valid_oid(base_commit)
+        || !valid_oid(candidate_commit)
+        || staged.manifest.task_id != expected_task_id.to_string()
+        || staged.manifest.operation_id != expected_operation_id.to_string()
+        || staged.manifest.base_commit != base_commit.to_ascii_lowercase()
+    {
+        return Err(ArtifactError::InvalidIdentity);
+    }
+
+    let repository = canonical_directory(repository)?;
+    let base_parent = canonical_directory(snapshot_parents.base)?;
+    let candidate_parent = canonical_directory(snapshot_parents.candidate)?;
+    staged.verify_roots()?;
+    let staged_root = canonical_directory(&staged.root)?;
+    if base_parent == candidate_parent
+        || base_parent.starts_with(&candidate_parent)
+        || candidate_parent.starts_with(&base_parent)
+        || base_parent.starts_with(&staged_root)
+        || staged_root.starts_with(&base_parent)
+        || candidate_parent.starts_with(&staged_root)
+        || staged_root.starts_with(&candidate_parent)
+        || repository.starts_with(&base_parent)
+        || base_parent.starts_with(&repository)
+        || repository.starts_with(&candidate_parent)
+        || candidate_parent.starts_with(&repository)
+    {
+        return Err(ArtifactError::UnsafeParent);
+    }
+    let uid = effective_uid()?;
+    verify_private_directory(&base_parent, directory_meta(&base_parent)?, uid)?;
+    verify_private_directory(&candidate_parent, directory_meta(&candidate_parent)?, uid)?;
+
+    let base = crate::source_snapshot::create_snapshot(
+        &repository,
+        &base_parent,
+        expected_task_id,
+        base_commit,
+    )?;
+    let candidate = match crate::source_snapshot::create_snapshot(
+        &repository,
+        &candidate_parent,
+        expected_task_id,
+        candidate_commit,
+    ) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            if base.cleanup().is_err() {
+                return Err(ArtifactError::CleanupFailed);
+            }
+            return Err(error.into());
+        }
+    };
+
+    let result = verify_staged_commit_match(
+        &base,
+        &candidate,
+        staged,
+        expected_task_id,
+        expected_operation_id,
+    );
+    let candidate_cleanup = candidate.cleanup();
+    let base_cleanup = base.cleanup();
+    if candidate_cleanup.is_err() || base_cleanup.is_err() {
+        return Err(ArtifactError::CleanupFailed);
+    }
+    result
 }
 
 /// Create the specified stream from a stopped task worktree. Task, operation,
@@ -1363,6 +1666,14 @@ mod tests {
     type MalformedTreeRecord = (u8, &'static str, u32, &'static [u8]);
     type MalformedTreeCase = (&'static str, &'static [MalformedTreeRecord]);
 
+    #[test]
+    fn snapshot_cleanup_failure_remains_a_cleanup_failure() {
+        assert_eq!(
+            ArtifactError::from(SnapshotError::CleanupFailed),
+            ArtifactError::CleanupFailed
+        );
+    }
+
     struct Fixture {
         parent: PathBuf,
         snapshot: SourceSnapshot,
@@ -1464,6 +1775,552 @@ mod tests {
             .iter()
             .find(|entry| entry.path == path)
             .unwrap()
+    }
+
+    #[test]
+    fn staged_commit_match_covers_add_modify_delete_and_executable_mode() {
+        let fixture = Fixture::new();
+        let operation_id = Uuid::new_v4();
+        let worktree = changed_worktree(&fixture);
+        let (staging, staged) = receive_worktree(&fixture, operation_id, &worktree);
+        assert_eq!(
+            entry(staged.manifest(), "existing.txt").change,
+            ArtifactChange::Modified
+        );
+        assert_eq!(
+            entry(staged.manifest(), "deleted.txt").change,
+            ArtifactChange::Deleted
+        );
+        assert_eq!(
+            entry(staged.manifest(), "added.txt").change,
+            ArtifactChange::Added
+        );
+        assert!(!entry(staged.manifest(), "executable.sh").executable);
+
+        let candidate = snapshot_tree(&fixture, "candidate-tree", &worktree, &"b".repeat(40));
+        let matched = verify_staged_commit_match(
+            &fixture.snapshot,
+            &candidate,
+            &staged,
+            fixture.task_id,
+            operation_id,
+        )
+        .unwrap();
+        assert_eq!(matched.task_id(), fixture.task_id);
+        assert_eq!(matched.operation_id(), operation_id);
+        assert_eq!(matched.base_commit(), fixture.snapshot.commit_sha());
+        assert_eq!(matched.candidate_commit(), &"b".repeat(40));
+        assert!(format!("{matched:?}").contains("no execution authority"));
+
+        staged.cleanup().unwrap();
+        candidate.cleanup().unwrap();
+        fs::remove_dir_all(staging).unwrap();
+        fs::remove_dir_all(worktree).unwrap();
+        fixture.finish();
+    }
+
+    #[test]
+    fn staged_commit_match_rejects_content_mode_path_empty_dir_and_identity_mismatch() {
+        let fixture = Fixture::new();
+        let operation_id = Uuid::new_v4();
+        let worktree = changed_worktree(&fixture);
+        let (staging, staged) = receive_worktree(&fixture, operation_id, &worktree);
+
+        assert_candidate_mismatch(
+            &fixture,
+            &worktree,
+            &staged,
+            operation_id,
+            "candidate-content-mismatch",
+            |path| fs::write(path.join("existing.txt"), b"different bytes\n").unwrap(),
+            ArtifactError::Changed,
+        );
+        assert_candidate_mismatch(
+            &fixture,
+            &worktree,
+            &staged,
+            operation_id,
+            "candidate-mode-mismatch",
+            |path| {
+                fs::set_permissions(path.join("existing.txt"), fs::Permissions::from_mode(0o700))
+                    .unwrap();
+            },
+            ArtifactError::Changed,
+        );
+        assert_candidate_mismatch(
+            &fixture,
+            &worktree,
+            &staged,
+            operation_id,
+            "candidate-path-mismatch",
+            |path| {
+                fs::rename(path.join("added.txt"), path.join("renamed.txt")).unwrap();
+            },
+            ArtifactError::Changed,
+        );
+        assert_candidate_mismatch(
+            &fixture,
+            &worktree,
+            &staged,
+            operation_id,
+            "candidate-empty-directory",
+            |path| {
+                fs::create_dir(path.join("empty-directory")).unwrap();
+            },
+            ArtifactError::InvalidTree,
+        );
+
+        let wrong_operation_candidate =
+            snapshot_tree(&fixture, "identity-candidate", &worktree, &"b".repeat(40));
+        assert_eq!(
+            verify_staged_commit_match(
+                &fixture.snapshot,
+                &wrong_operation_candidate,
+                &staged,
+                fixture.task_id,
+                Uuid::new_v4(),
+            )
+            .err(),
+            Some(ArtifactError::InvalidIdentity)
+        );
+        let wrong_task_path = fixture.parent.join("wrong-task-candidate");
+        copy_tree(&worktree, &wrong_task_path);
+        let wrong_task_candidate = crate::source_snapshot::synthetic_snapshot(
+            wrong_task_path,
+            Uuid::new_v4(),
+            &"b".repeat(40),
+        )
+        .unwrap();
+        assert_eq!(
+            verify_staged_commit_match(
+                &fixture.snapshot,
+                &wrong_task_candidate,
+                &staged,
+                fixture.task_id,
+                operation_id,
+            )
+            .err(),
+            Some(ArtifactError::InvalidIdentity)
+        );
+
+        staged.cleanup().unwrap();
+        wrong_operation_candidate.cleanup().unwrap();
+        wrong_task_candidate.cleanup().unwrap();
+        fs::remove_dir_all(staging).unwrap();
+        fs::remove_dir_all(worktree).unwrap();
+        fixture.finish();
+    }
+
+    #[test]
+    fn staged_commit_match_rejects_staging_tree_extras_and_tampered_files() {
+        let fixture = Fixture::new();
+        let operation_id = Uuid::new_v4();
+        let worktree = changed_worktree(&fixture);
+        let (staging, staged) = receive_worktree(&fixture, operation_id, &worktree);
+        let candidate = snapshot_tree(&fixture, "candidate-tree", &worktree, &"b".repeat(40));
+
+        fs::write(staged.data_root.join("unlisted.txt"), b"extra\n").unwrap();
+        fs::set_permissions(
+            staged.data_root.join("unlisted.txt"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        assert_eq!(
+            verify_staged_commit_match(
+                &fixture.snapshot,
+                &candidate,
+                &staged,
+                fixture.task_id,
+                operation_id,
+            )
+            .err(),
+            Some(ArtifactError::Changed)
+        );
+        fs::remove_file(staged.data_root.join("unlisted.txt")).unwrap();
+        fs::create_dir(staged.data_root.join("unlisted-empty-directory")).unwrap();
+        fs::set_permissions(
+            staged.data_root.join("unlisted-empty-directory"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        assert_eq!(
+            verify_staged_commit_match(
+                &fixture.snapshot,
+                &candidate,
+                &staged,
+                fixture.task_id,
+                operation_id,
+            )
+            .err(),
+            Some(ArtifactError::Changed)
+        );
+        fs::remove_dir(staged.data_root.join("unlisted-empty-directory")).unwrap();
+        fs::set_permissions(
+            staged.data_root.join("existing.txt"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        assert_eq!(
+            verify_staged_commit_match(
+                &fixture.snapshot,
+                &candidate,
+                &staged,
+                fixture.task_id,
+                operation_id,
+            )
+            .err(),
+            Some(ArtifactError::Changed),
+            "staged data must retain private 0600 file modes"
+        );
+        fs::set_permissions(
+            staged.data_root.join("existing.txt"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        fs::write(staged.data_root.join("existing.txt"), b"tampered\n").unwrap();
+        assert_eq!(
+            verify_staged_commit_match(
+                &fixture.snapshot,
+                &candidate,
+                &staged,
+                fixture.task_id,
+                operation_id,
+            )
+            .err(),
+            Some(ArtifactError::Changed)
+        );
+
+        staged.cleanup().unwrap();
+        candidate.cleanup().unwrap();
+        fs::remove_dir_all(staging).unwrap();
+        fs::remove_dir_all(worktree).unwrap();
+        fixture.finish();
+    }
+
+    #[test]
+    fn git_commit_match_rejects_identity_and_parent_errors_before_git_access() {
+        let fixture = Fixture::new();
+        let operation_id = Uuid::new_v4();
+        let worktree = changed_worktree(&fixture);
+        let (staging, staged) = receive_worktree(&fixture, operation_id, &worktree);
+        let invalid_repo = fixture.parent.join("missing-repository");
+        let base_parent = temp_dir("invalid-base-parent");
+        let candidate_parent = temp_dir("invalid-candidate-parent");
+
+        assert_eq!(
+            verify_staged_commit_from_git(
+                &invalid_repo,
+                &"a".repeat(40),
+                &"b".repeat(40),
+                CommitSnapshotParents {
+                    base: &base_parent,
+                    candidate: &candidate_parent,
+                },
+                &staged,
+                fixture.task_id,
+                Uuid::new_v4(),
+            )
+            .err(),
+            Some(ArtifactError::InvalidIdentity),
+            "operation mismatch must be rejected before opening the repository"
+        );
+
+        let overlapping_parent = base_parent.join("nested");
+        fs::create_dir(&overlapping_parent).unwrap();
+        fs::set_permissions(&overlapping_parent, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            verify_staged_commit_from_git(
+                &fixture.parent,
+                &"a".repeat(40),
+                &"b".repeat(40),
+                CommitSnapshotParents {
+                    base: &base_parent,
+                    candidate: &overlapping_parent,
+                },
+                &staged,
+                fixture.task_id,
+                operation_id,
+            )
+            .err(),
+            Some(ArtifactError::UnsafeParent),
+            "overlapping snapshot parents must be rejected before Git access"
+        );
+        assert_eq!(fs::read_dir(&base_parent).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&candidate_parent).unwrap().count(), 0);
+
+        let staged_names_before = fs::read_dir(&staged.data_root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>();
+        let staged_file_before = fs::read(staged.data_root.join("existing.txt")).unwrap();
+        assert_eq!(
+            verify_staged_commit_from_git(
+                &fixture.parent,
+                &"a".repeat(40),
+                &"b".repeat(40),
+                CommitSnapshotParents {
+                    base: &staged.data_root,
+                    candidate: &candidate_parent,
+                },
+                &staged,
+                fixture.task_id,
+                operation_id,
+            )
+            .err(),
+            Some(ArtifactError::UnsafeParent),
+            "a staging data directory cannot be used as a snapshot parent"
+        );
+        assert_eq!(
+            fs::read_dir(&staged.data_root)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<std::collections::BTreeSet<_>>(),
+            staged_names_before
+        );
+        assert_eq!(
+            fs::read(staged.data_root.join("existing.txt")).unwrap(),
+            staged_file_before
+        );
+
+        staged.cleanup().unwrap();
+        fs::remove_dir_all(staging).unwrap();
+        fs::remove_dir_all(worktree).unwrap();
+        fs::remove_dir_all(base_parent).unwrap();
+        fs::remove_dir_all(candidate_parent).unwrap();
+        fixture.finish();
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly selected existing Git checkout and commit"]
+    fn git_commit_match_uses_existing_commit_and_cleans_snapshots_on_all_results() {
+        let repository = std::env::var_os("MIPSORCU_ARTIFACT_MATCH_REPOSITORY")
+            .expect("set MIPSORCU_ARTIFACT_MATCH_REPOSITORY to an existing checkout");
+        let commit = std::env::var("MIPSORCU_ARTIFACT_MATCH_COMMIT")
+            .expect("set MIPSORCU_ARTIFACT_MATCH_COMMIT to an existing commit SHA");
+        assert!(
+            valid_oid(&commit),
+            "commit must be an exact SHA-1 or SHA-256 object ID"
+        );
+        let repository = PathBuf::from(repository);
+        let canonical_repository = fs::canonicalize(&repository).unwrap();
+        assert!(canonical_repository.is_dir());
+
+        let root = temp_dir("git-backed-match");
+        let source_parent = root.join("source");
+        let base_parent = root.join("verification-base");
+        let candidate_parent = root.join("verification-candidate");
+        let staging_parent = root.join("staging");
+        for parent in [
+            &source_parent,
+            &base_parent,
+            &candidate_parent,
+            &staging_parent,
+        ] {
+            fs::create_dir(parent).unwrap();
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let task_id = Uuid::new_v4();
+        let operation_id = Uuid::new_v4();
+        let source = crate::source_snapshot::create_snapshot(
+            &canonical_repository,
+            &source_parent,
+            task_id,
+            &commit,
+        )
+        .expect("read and materialize only the explicitly selected existing commit");
+        let worktree = root.join("worktree");
+        copy_tree(source.path(), &worktree);
+        let mut stream = Vec::new();
+        write_artifact_stream(
+            task_id,
+            operation_id,
+            source.commit_sha(),
+            &worktree,
+            &mut stream,
+        )
+        .unwrap();
+        let staged = receive_artifacts(
+            &source,
+            task_id,
+            operation_id,
+            &staging_parent,
+            &mut io::Cursor::new(stream),
+        )
+        .unwrap();
+
+        let matched = verify_staged_commit_from_git(
+            &canonical_repository,
+            source.commit_sha(),
+            source.commit_sha(),
+            CommitSnapshotParents {
+                base: &base_parent,
+                candidate: &candidate_parent,
+            },
+            &staged,
+            task_id,
+            operation_id,
+        )
+        .expect("staged tree should match the selected existing commit");
+        assert_eq!(matched.task_id(), task_id);
+        assert_eq!(matched.operation_id(), operation_id);
+        assert_eq!(matched.base_commit(), source.commit_sha());
+        assert_eq!(matched.candidate_commit(), source.commit_sha());
+        assert_eq!(fs::read_dir(&base_parent).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&candidate_parent).unwrap().count(), 0);
+
+        let extra = staged.data_root.join("unlisted-match-test.txt");
+        fs::write(&extra, b"extra\n").unwrap();
+        fs::set_permissions(&extra, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            verify_staged_commit_from_git(
+                &canonical_repository,
+                source.commit_sha(),
+                source.commit_sha(),
+                CommitSnapshotParents {
+                    base: &base_parent,
+                    candidate: &candidate_parent,
+                },
+                &staged,
+                task_id,
+                operation_id,
+            )
+            .err(),
+            Some(ArtifactError::Changed)
+        );
+        assert_eq!(fs::read_dir(&base_parent).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&candidate_parent).unwrap().count(), 0);
+
+        let missing_commit = "0".repeat(source.commit_sha().len());
+        assert_ne!(missing_commit, source.commit_sha());
+        let existing_object = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&canonical_repository)
+            .arg("cat-file")
+            .arg("-e")
+            .arg(source.commit_sha())
+            .output()
+            .expect("git must be available for the explicitly selected checkout");
+        assert!(
+            existing_object.status.success(),
+            "the selected existing commit must be readable with git cat-file -e"
+        );
+        let missing_object = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&canonical_repository)
+            .arg("cat-file")
+            .arg("-e")
+            .arg(&missing_commit)
+            .output()
+            .expect("git must be available for the explicitly selected checkout");
+        assert!(
+            !missing_object.status.success(),
+            "the full zero OID must be absent before testing candidate creation failure"
+        );
+        assert_eq!(
+            verify_staged_commit_from_git(
+                &canonical_repository,
+                source.commit_sha(),
+                &missing_commit,
+                CommitSnapshotParents {
+                    base: &base_parent,
+                    candidate: &candidate_parent,
+                },
+                &staged,
+                task_id,
+                operation_id,
+            )
+            .err(),
+            Some(ArtifactError::UnsafeSnapshot),
+            "an absent candidate object must fail snapshot creation as an unsafe snapshot"
+        );
+        assert_eq!(fs::read_dir(&base_parent).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&candidate_parent).unwrap().count(), 0);
+
+        fs::remove_file(extra).unwrap();
+        staged.cleanup().unwrap();
+        source.cleanup().unwrap();
+        fs::remove_dir_all(worktree).unwrap();
+        fs::remove_dir_all(staging_parent).unwrap();
+        fs::remove_dir_all(source_parent).unwrap();
+        fs::remove_dir_all(base_parent).unwrap();
+        fs::remove_dir_all(candidate_parent).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn receive_worktree(
+        fixture: &Fixture,
+        operation_id: Uuid,
+        worktree: &Path,
+    ) -> (PathBuf, StagedArtifacts) {
+        let mut stream = Vec::new();
+        write_artifact_stream(
+            fixture.task_id,
+            operation_id,
+            fixture.snapshot.commit_sha(),
+            worktree,
+            &mut stream,
+        )
+        .unwrap();
+        let staging = fixture.staging_parent();
+        let staged = receive_artifacts(
+            &fixture.snapshot,
+            fixture.task_id,
+            operation_id,
+            &staging,
+            &mut io::Cursor::new(stream),
+        )
+        .unwrap();
+        (staging, staged)
+    }
+
+    /// Synthetic content fixture only; the supplied identifier is not a Git object proof.
+    fn snapshot_tree(fixture: &Fixture, label: &str, tree: &Path, commit: &str) -> SourceSnapshot {
+        let path = fixture.parent.join(label);
+        copy_tree(tree, &path);
+        crate::source_snapshot::synthetic_snapshot(path, fixture.task_id, commit).unwrap()
+    }
+
+    fn changed_worktree(fixture: &Fixture) -> PathBuf {
+        let worktree = fixture.worktree();
+        fs::write(worktree.join("existing.txt"), b"after\n").unwrap();
+        fs::remove_file(worktree.join("deleted.txt")).unwrap();
+        fs::write(worktree.join("added.txt"), b"new file\n").unwrap();
+        fs::set_permissions(
+            worktree.join("executable.sh"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        worktree
+    }
+
+    fn assert_candidate_mismatch(
+        fixture: &Fixture,
+        expected_tree: &Path,
+        staged: &StagedArtifacts,
+        operation_id: Uuid,
+        label: &str,
+        mutate: impl FnOnce(&Path),
+        expected: ArtifactError,
+    ) {
+        let worktree = fixture.parent.join("candidate-worktree");
+        copy_tree(expected_tree, &worktree);
+        let candidate = snapshot_tree(fixture, label, &worktree, &"b".repeat(40));
+        mutate(candidate.path());
+        assert_eq!(
+            verify_staged_commit_match(
+                &fixture.snapshot,
+                &candidate,
+                staged,
+                fixture.task_id,
+                operation_id,
+            )
+            .err(),
+            Some(expected),
+            "candidate mismatch case {label}"
+        );
+        candidate.cleanup().unwrap();
+        fs::remove_dir_all(worktree).unwrap();
     }
 
     fn run_restart_child(
