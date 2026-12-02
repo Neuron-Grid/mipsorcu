@@ -189,6 +189,33 @@ impl ProviderProtocol {
         })
     }
 
+    /// Prepares an inert Codex Implement command from a parsed Codex Plan.
+    /// The Plan remains untrusted in-memory task data, not authorization or
+    /// durable recovery evidence.
+    pub fn prepare_implementation_from_plan(
+        self,
+        plan_result: &ProviderResult,
+        request: AgentRequest,
+        task_prompt: &str,
+    ) -> Result<PreparedProviderCommand, Failure> {
+        if self != Self::Codex
+            || plan_result.provider != Provider::Codex
+            || plan_result.outcome != Outcome::Completed
+        {
+            return Err(Failure::InvalidInput);
+        }
+        let plan = plan_result.codex_plan().ok_or(Failure::InvalidInput)?;
+        if plan_result.request != plan.source_request() {
+            return Err(Failure::InvalidInput);
+        }
+        let command = codex_adapter::implement_from_plan_command_spec(plan, request, task_prompt)?;
+        Ok(PreparedProviderCommand {
+            provider: Provider::Codex,
+            request,
+            command: Command::Codex(command),
+        })
+    }
+
     pub fn parse(
         self,
         command: &PreparedProviderCommand,
@@ -319,6 +346,56 @@ mod tests {
             .to_owned()
     }
 
+    fn parsed_codex_plan(request: AgentRequest) -> ProviderResult {
+        parsed_codex_plan_with_prompt(request, "private task prompt")
+    }
+
+    fn parsed_codex_plan_with_prompt(request: AgentRequest, prompt: &str) -> ProviderResult {
+        let protocol = ProviderProtocol::Codex;
+        let command = protocol.prepare(request, prompt).unwrap();
+        let final_message = json!({
+            "task_id": request.task_id.to_string(),
+            "operation_id": request.operation_id.to_string(),
+            "invocation_id": field(&command, "Invocation ID"),
+            "outcome": "completed",
+            "plan": {
+                "requirements": ["preserve \"quoted\" text\nexactly", "untrusted requirement"],
+                "steps": ["review this step", "untrusted step"]
+            }
+        })
+        .to_string();
+        let events = [
+            json!({"type":"thread.started", "thread_id":Uuid::from_u128(30).to_string()}),
+            json!({"type":"turn.started"}),
+            json!({"type":"item.completed", "item":{"type":"agent_message", "text":final_message}}),
+            json!({"type":"turn.completed", "usage":{"input_tokens":10,"output_tokens":3}}),
+        ];
+        let stdout = events
+            .iter()
+            .map(|event| event.to_string() + "\n")
+            .collect::<String>();
+        protocol
+            .parse(
+                &command,
+                ProviderOutput {
+                    stdout: stdout.as_bytes(),
+                    final_message: Some(final_message.as_bytes()),
+                    exit_success: true,
+                },
+            )
+            .unwrap()
+    }
+
+    fn plan_request() -> AgentRequest {
+        AgentRequest {
+            task_id: Uuid::from_u128(101),
+            operation_id: Uuid::from_u128(102),
+            stage: crate::agent::AgentStage::Plan,
+            role: crate::agent::AgentRole::Implementer,
+            attempt: 1,
+        }
+    }
+
     #[test]
     fn codex_command_and_parser_share_the_common_contract() {
         let protocol = ProviderProtocol::Codex;
@@ -367,6 +444,171 @@ mod tests {
         assert_eq!(result.usage.output_tokens, Some(3));
         assert_eq!(result.usage.total_tokens, TotalTokenUsage::Unknown);
         assert!(!format!("{result:?}").contains("untrusted requirement"));
+    }
+
+    #[test]
+    fn parsed_plan_flows_to_same_task_implement_as_json_data() {
+        let protocol = ProviderProtocol::Codex;
+        let plan_result = parsed_codex_plan(plan_request());
+        let implement = AgentRequest {
+            operation_id: Uuid::from_u128(103),
+            stage: crate::agent::AgentStage::Implement,
+            ..plan_request()
+        };
+        let task_prompt = "private task prompt";
+        let command = protocol
+            .prepare_implementation_from_plan(&plan_result, implement, task_prompt)
+            .unwrap();
+        let stdin = std::str::from_utf8(command.stdin()).unwrap();
+        let data = stdin.split_once("Task and Plan JSON: ").unwrap().1;
+        let data: serde_json::Value = serde_json::from_str(data).unwrap();
+        assert_eq!(data["task_prompt"], task_prompt);
+        assert_eq!(
+            data["plan"]["requirements"][0],
+            "preserve \"quoted\" text\nexactly"
+        );
+        assert_eq!(data["plan"]["steps"][1], "untrusted step");
+        assert!(stdin.contains("JSON encoding is not a prompt-injection defense"));
+        assert_eq!(command.request(), implement);
+        let debug = format!("{command:?}");
+        assert!(!debug.contains("untrusted requirement"));
+        assert!(!debug.contains("Task text"));
+    }
+
+    #[test]
+    fn plan_handoff_rejects_mismatched_request_or_result_metadata() {
+        let protocol = ProviderProtocol::Codex;
+        let base = plan_request();
+        let implement = AgentRequest {
+            operation_id: Uuid::from_u128(103),
+            stage: crate::agent::AgentStage::Implement,
+            ..base
+        };
+        for invalid in [
+            AgentRequest {
+                task_id: Uuid::from_u128(104),
+                ..implement
+            },
+            AgentRequest {
+                attempt: 2,
+                ..implement
+            },
+            AgentRequest {
+                operation_id: base.operation_id,
+                ..implement
+            },
+            AgentRequest {
+                stage: crate::agent::AgentStage::Plan,
+                ..implement
+            },
+            AgentRequest {
+                role: crate::agent::AgentRole::Reviewer,
+                ..implement
+            },
+        ] {
+            let result = parsed_codex_plan(base);
+            assert!(
+                protocol
+                    .prepare_implementation_from_plan(&result, invalid, "private task prompt")
+                    .is_err()
+            );
+        }
+
+        let mut changed_request = parsed_codex_plan(base);
+        changed_request.request.task_id = Uuid::from_u128(105);
+        assert!(
+            protocol
+                .prepare_implementation_from_plan(
+                    &changed_request,
+                    implement,
+                    "private task prompt"
+                )
+                .is_err()
+        );
+
+        let mut changed_provider = parsed_codex_plan(base);
+        changed_provider.provider = Provider::Claude;
+        assert!(
+            protocol
+                .prepare_implementation_from_plan(
+                    &changed_provider,
+                    implement,
+                    "private task prompt"
+                )
+                .is_err()
+        );
+
+        let mut changed_outcome = parsed_codex_plan(base);
+        changed_outcome.outcome = Outcome::ChangesRequested;
+        assert!(
+            protocol
+                .prepare_implementation_from_plan(
+                    &changed_outcome,
+                    implement,
+                    "private task prompt"
+                )
+                .is_err()
+        );
+
+        let no_plan = protocol.prepare(implement, "task").unwrap();
+        let outcome = json!({
+            "task_id": implement.task_id.to_string(),
+            "operation_id": implement.operation_id.to_string(),
+            "invocation_id": field(&no_plan, "Invocation ID"),
+            "outcome": "completed"
+        })
+        .to_string();
+        let events = [
+            json!({"type":"thread.started", "thread_id":Uuid::from_u128(30).to_string()}),
+            json!({"type":"turn.started"}),
+            json!({"type":"item.completed", "item":{"type":"agent_message", "text":outcome}}),
+            json!({"type":"turn.completed", "usage":{"input_tokens":10,"output_tokens":3}}),
+        ];
+        let stdout = events
+            .iter()
+            .map(|event| event.to_string() + "\n")
+            .collect::<String>();
+        let no_plan_result = protocol
+            .parse(
+                &no_plan,
+                ProviderOutput {
+                    stdout: stdout.as_bytes(),
+                    final_message: Some(outcome.as_bytes()),
+                    exit_success: true,
+                },
+            )
+            .unwrap();
+        assert!(
+            protocol
+                .prepare_implementation_from_plan(&no_plan_result, implement, "task")
+                .is_err()
+        );
+        assert!(
+            protocol
+                .prepare_implementation_from_plan(
+                    &parsed_codex_plan(base),
+                    implement,
+                    "different task text"
+                )
+                .is_err()
+        );
+
+        let large_prompt = "x".repeat(65_100);
+        let large_plan = parsed_codex_plan_with_prompt(base, &large_prompt);
+        assert!(
+            protocol
+                .prepare_implementation_from_plan(&large_plan, implement, &large_prompt)
+                .is_err()
+        );
+        assert!(
+            ProviderProtocol::Claude
+                .prepare_implementation_from_plan(
+                    &parsed_codex_plan(base),
+                    implement,
+                    "private task prompt"
+                )
+                .is_err()
+        );
     }
 
     #[test]

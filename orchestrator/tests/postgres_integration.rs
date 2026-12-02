@@ -5,8 +5,8 @@ use mipsorcu_orchestrator::{
     engine::{Stage, request_hash},
     mock_github::{MockGitHubAdapter, MockGitHubPolicy, MockGitHubRequest},
     postgres::{
-        Lease, NewTask, OperationStatus, RecoveryVerifier, StoreError, TaskStore,
-        issue_close_operation_key,
+        Lease, LocalCandidateHintExpectation, NewTask, OperationStatus, RecoveryVerifier,
+        StoreError, TaskStore, issue_close_operation_key,
     },
 };
 use sha3::{Digest, Sha3_256};
@@ -89,6 +89,7 @@ async fn postgres_server_crash_seed() {
         .await
         .expect("apply local candidate hints migration to throwaway database");
 
+    exercise_operation_expiry_after_lock_wait(&bootstrap, &database_url).await;
     exercise_local_candidate_completion(&bootstrap, &database_url).await;
 
     let (policy, facts) = crash_fixture_policy_and_facts();
@@ -141,6 +142,173 @@ async fn postgres_server_crash_seed() {
     );
     assert_eq!(persisted.get::<_, i64>(2), lease.fencing_token);
     drop(store);
+}
+
+async fn exercise_operation_expiry_after_lock_wait(
+    bootstrap: &tokio_postgres::Client,
+    database_url: &str,
+) {
+    let (policy, facts) = crash_fixture_policy_and_facts();
+    for (test_number, complete) in [(9094, false), (9095, true)] {
+        let task = new_task(test_number, Uuid::new_v4());
+        let task_id = task.task_id;
+        let operation_key = Uuid::new_v4();
+        let request_hash = [test_number as u8; 32];
+        let result = serde_json::json!({"stage": "lease_expiry_lock_wait"});
+        let mut store = TaskStore::connect(database_url)
+            .await
+            .expect("connect worker for lease expiry lock wait test");
+        store.create(&task).await.expect("create lock wait task");
+        let lease = store
+            .claim(
+                task_id,
+                "operation-expiry-lock-worker",
+                Duration::from_secs(10),
+                &policy,
+                &facts,
+            )
+            .await
+            .expect("claim lock wait task");
+        assert_eq!(
+            store
+                .prepare_operation(&lease, operation_key, "lock_wait", &request_hash)
+                .await
+                .expect("prepare operation before blocking lock"),
+            OperationStatus::NewlyPrepared
+        );
+        store
+            .renew(&lease, Duration::from_secs(5))
+            .await
+            .expect("shorten lease before blocked operation");
+
+        bootstrap
+            .batch_execute("BEGIN")
+            .await
+            .expect("start disposable operation row lock transaction");
+        bootstrap
+            .query_one(
+                "SELECT operation_key FROM orchestrator.task_operations WHERE operation_key=$1 FOR UPDATE",
+                &[&operation_key],
+            )
+            .await
+            .expect("lock operation row before worker request");
+
+        let worker_database_url = database_url.to_owned();
+        let worker_lease = lease.clone();
+        let worker = tokio::spawn(async move {
+            let mut worker_store = TaskStore::connect(&worker_database_url)
+                .await
+                .expect("connect blocked operation worker");
+            if complete {
+                worker_store
+                    .complete_operation(&worker_lease, operation_key, &result, 7)
+                    .await
+                    .map(|()| OperationStatus::Completed {
+                        result,
+                        fencing_token: worker_lease.fencing_token,
+                    })
+            } else {
+                worker_store
+                    .prepare_operation(&worker_lease, operation_key, "lock_wait", &request_hash)
+                    .await
+            }
+        });
+        wait_for_operation_row_lock_wait(bootstrap).await;
+
+        // Keep the blocker transaction open while PostgreSQL's own clock moves
+        // beyond the lease expiry observed by the operation worker.
+        bootstrap
+            .query_one("SELECT pg_sleep(6)", &[])
+            .await
+            .expect("wait past operation worker lease expiry");
+        bootstrap
+            .batch_execute("COMMIT")
+            .await
+            .expect("release operation row after lease expiry");
+
+        let outcome = worker
+            .await
+            .expect("join blocked operation worker")
+            .expect_err("operation must fail after its lease expires while waiting");
+        assert!(matches!(outcome, StoreError::LeaseLost));
+        let persisted = bootstrap
+            .query_one(
+                "SELECT o.result,t.model_usage FROM orchestrator.task_operations o JOIN orchestrator.tasks t ON t.id=o.task_id WHERE o.operation_key=$1",
+                &[&operation_key],
+            )
+            .await
+            .expect("inspect operation after expired lock wait");
+        assert_eq!(
+            persisted.get::<_, Option<serde_json::Value>>(0),
+            None,
+            "expired operation must not persist a result"
+        );
+        assert_eq!(
+            persisted.get::<_, i64>(1),
+            0,
+            "expired completion must roll back token usage"
+        );
+
+        let recovered_lease = store
+            .recover(
+                task_id,
+                "operation-expiry-cleanup",
+                Duration::from_secs(30),
+                &MockRecoveryVerifier {
+                    task_id,
+                    owner: lease.owner.clone(),
+                    fencing_token: lease.fencing_token,
+                },
+                &policy,
+                &facts,
+            )
+            .await
+            .expect("recover expired test lease after observing rollback");
+        let paused = transition_task(
+            &mut store,
+            &recovered_lease,
+            &policy,
+            &facts,
+            State::Paused,
+            |record| record.checkpoint = Some(State::Planning),
+        )
+        .await;
+        assert_eq!(paused.state, State::Paused);
+        store
+            .release(&recovered_lease)
+            .await
+            .expect("release recovered lock wait fixture");
+    }
+}
+
+async fn wait_for_operation_row_lock_wait(bootstrap: &tokio_postgres::Client) {
+    let blocker_pid: i32 = bootstrap
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .expect("read blocker backend PID")
+        .get(0);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            bootstrap
+                .query_one("SELECT pg_stat_clear_snapshot() IS NULL", &[])
+                .await
+                .expect("refresh PostgreSQL activity statistics");
+            let waiting = bootstrap
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND usename=current_user AND pid <> pg_backend_pid() AND wait_event_type='Lock' AND $1 = ANY(pg_blocking_pids(pid)))",
+                    &[&blocker_pid],
+                )
+                .await
+                .expect("observe blocked operation worker")
+                .get::<_, bool>(0);
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("operation worker is blocked by the observed transaction");
 }
 
 #[tokio::test]
@@ -281,7 +449,7 @@ async fn assert_local_candidate_hints_survived_restart(bootstrap: &tokio_postgre
             1_i32,
             "repairing",
             Some("cccccccccccccccccccccccccccccccccccccccc"),
-            "cccccccccccccccccccccccccccccccccccccccc",
+            BASE_SHA,
             "dddddddddddddddddddddddddddddddddddddddd",
             7_u64,
         ),
@@ -1974,6 +2142,98 @@ async fn postgres_claim_idempotency_expiry_fencing_and_recovery() {
             .await,
         Err(StoreError::LeaseLost)
     ));
+    bootstrap
+        .execute(
+            "UPDATE orchestrator.execution_lease SET expires_at=clock_timestamp() + interval '5 seconds' WHERE singleton AND task_id=$1 AND owner=$2 AND fencing_token=$3",
+            &[&task_c.task_id, &finalized.owner, &finalized.fencing_token],
+        )
+        .await
+        .expect("shorten the disposable merged handoff lease");
+    bootstrap
+        .batch_execute("BEGIN")
+        .await
+        .expect("begin disposable issue-close lock transaction");
+    bootstrap
+        .query_one(
+            "SELECT operation_key FROM orchestrator.task_operations WHERE operation_key=$1 FOR UPDATE",
+            &[&close_key],
+        )
+        .await
+        .expect("lock unresolved issue-close intent");
+    let before_expired_reconciliation: (Option<serde_json::Value>, String, i64) = bootstrap
+        .query_one(
+            "SELECT o.result,t.status::text,o.fencing_token FROM orchestrator.task_operations o JOIN orchestrator.tasks t ON t.id=o.task_id WHERE o.operation_key=$1",
+            &[&close_key],
+        )
+        .await
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .expect("snapshot unresolved issue-close intent");
+    assert_eq!(before_expired_reconciliation.0, None);
+    assert_eq!(before_expired_reconciliation.1, "merging");
+    assert_eq!(before_expired_reconciliation.2, merge_lease.fencing_token);
+    let worker_database_url = database_url.to_owned();
+    let worker_lease = finalized.clone();
+    let worker_policy = close_policy.clone();
+    let worker_facts = closed_merged_facts.clone();
+    let reconcile_worker = tokio::spawn(async move {
+        let mut worker = TaskStore::connect(&worker_database_url)
+            .await
+            .expect("connect isolated issue-close reconciliation worker");
+        worker
+            .reconcile_issue_close(&worker_lease, &worker_policy, &worker_facts)
+            .await
+    });
+    wait_for_operation_row_lock_wait(&bootstrap).await;
+    bootstrap
+        .query_one("SELECT pg_sleep(6)", &[])
+        .await
+        .expect("wait past lease expiry while reconciliation waits on its intent");
+    bootstrap
+        .batch_execute("COMMIT")
+        .await
+        .expect("release unresolved issue-close intent after lease expiry");
+    assert!(matches!(
+        reconcile_worker
+            .await
+            .expect("join blocked reconciliation worker"),
+        Err(StoreError::LeaseLost)
+    ));
+    let after_expired_reconciliation = bootstrap
+        .query_one(
+            "SELECT o.result,t.status::text,o.fencing_token FROM orchestrator.task_operations o JOIN orchestrator.tasks t ON t.id=o.task_id WHERE o.operation_key=$1",
+            &[&close_key],
+        )
+        .await
+        .expect("inspect intent after failed reconciliation");
+    assert_eq!(
+        after_expired_reconciliation.get::<_, Option<serde_json::Value>>(0),
+        before_expired_reconciliation.0,
+        "expired reconciliation must roll back its result update"
+    );
+    assert_eq!(
+        after_expired_reconciliation.get::<_, String>(1),
+        before_expired_reconciliation.1
+    );
+    assert_eq!(
+        after_expired_reconciliation.get::<_, i64>(2),
+        before_expired_reconciliation.2
+    );
+    let finalized = restarted
+        .recover(
+            task_c.task_id,
+            "worker-close-reconcile-recovery",
+            Duration::from_secs(30),
+            &MockRecoveryVerifier {
+                task_id: task_c.task_id,
+                owner: finalized.owner.clone(),
+                fencing_token: finalized.fencing_token,
+            },
+            &close_policy,
+            &closed_merged_facts,
+        )
+        .await
+        .expect("recover expired lease after rolled back reconciliation");
+    assert!(finalized.fencing_token > merge_lease.fencing_token);
     assert_eq!(
         restarted
             .reconcile_issue_close(&finalized, &close_policy, &closed_merged_facts)
@@ -2024,6 +2284,90 @@ async fn postgres_claim_idempotency_expiry_fencing_and_recovery() {
             fencing_token: merge_lease.fencing_token,
         }
     );
+    bootstrap
+        .execute(
+            "UPDATE orchestrator.execution_lease SET expires_at=clock_timestamp() + interval '5 seconds' WHERE singleton AND task_id=$1 AND owner=$2 AND fencing_token=$3",
+            &[&task_c.task_id, &finalized.owner, &finalized.fencing_token],
+        )
+        .await
+        .expect("shorten lease before settled issue-close prepare read");
+    bootstrap
+        .batch_execute("BEGIN")
+        .await
+        .expect("begin settled issue-close prepare lock transaction");
+    bootstrap
+        .query_one(
+            "SELECT operation_key FROM orchestrator.task_operations WHERE operation_key=$1 FOR UPDATE",
+            &[&close_key],
+        )
+        .await
+        .expect("lock settled issue-close intent");
+    let before_expired_prepare = bootstrap
+        .query_one(
+            "SELECT o.result,t.status::text,o.fencing_token FROM orchestrator.task_operations o JOIN orchestrator.tasks t ON t.id=o.task_id WHERE o.operation_key=$1",
+            &[&close_key],
+        )
+        .await
+        .expect("snapshot settled issue-close intent");
+    let worker_database_url = database_url.to_owned();
+    let worker_lease = finalized.clone();
+    let worker_policy = close_policy.clone();
+    let worker_facts = merged_open_facts.clone();
+    let prepare_worker = tokio::spawn(async move {
+        let mut worker = TaskStore::connect(&worker_database_url)
+            .await
+            .expect("connect isolated issue-close prepare worker");
+        worker
+            .prepare_issue_close(&worker_lease, &worker_policy, &worker_facts)
+            .await
+    });
+    wait_for_operation_row_lock_wait(&bootstrap).await;
+    bootstrap
+        .query_one("SELECT pg_sleep(6)", &[])
+        .await
+        .expect("wait past lease expiry while prepare reads its settled intent");
+    bootstrap
+        .batch_execute("COMMIT")
+        .await
+        .expect("release settled issue-close intent after lease expiry");
+    assert!(matches!(
+        prepare_worker.await.expect("join blocked prepare worker"),
+        Err(StoreError::LeaseLost)
+    ));
+    let after_expired_prepare = bootstrap
+        .query_one(
+            "SELECT o.result,t.status::text,o.fencing_token FROM orchestrator.task_operations o JOIN orchestrator.tasks t ON t.id=o.task_id WHERE o.operation_key=$1",
+            &[&close_key],
+        )
+        .await
+        .expect("inspect settled intent after failed prepare read");
+    assert_eq!(
+        after_expired_prepare.get::<_, Option<serde_json::Value>>(0),
+        before_expired_prepare.get::<_, Option<serde_json::Value>>(0)
+    );
+    assert_eq!(
+        after_expired_prepare.get::<_, String>(1),
+        before_expired_prepare.get::<_, String>(1)
+    );
+    assert_eq!(
+        after_expired_prepare.get::<_, i64>(2),
+        before_expired_prepare.get::<_, i64>(2)
+    );
+    let finalized = restarted
+        .recover(
+            task_c.task_id,
+            "worker-close-prepare-recovery",
+            Duration::from_secs(30),
+            &MockRecoveryVerifier {
+                task_id: task_c.task_id,
+                owner: finalized.owner.clone(),
+                fencing_token: finalized.fencing_token,
+            },
+            &close_policy,
+            &closed_merged_facts,
+        )
+        .await
+        .expect("recover expired lease after read-only prepare");
     bootstrap
         .execute(
             "UPDATE orchestrator.task_operations SET result=$2 WHERE operation_key=$1",
@@ -2772,6 +3116,71 @@ async fn exercise_local_candidate_completion(
     assert_eq!(persisted.get::<_, String>(5), candidate_sha);
     assert_eq!(persisted.get::<_, serde_json::Value>(6), result);
     assert_eq!(persisted.get::<_, i64>(7), 19);
+    let expectation = LocalCandidateHintExpectation {
+        operation_key: key,
+        attempt: task_record.attempts,
+        request_hash,
+        base_sha: BASE_SHA.to_owned(),
+        parent_sha: BASE_SHA.to_owned(),
+    };
+    let before_candidate_read: serde_json::Value = bootstrap
+        .query_one(
+            "SELECT jsonb_build_object('status',t.status::text,'head_sha',t.head_sha,'repair_count',t.repair_count,'model_usage',t.model_usage,'result',o.result,'hint_count',(SELECT count(*) FROM orchestrator.local_candidate_hints h WHERE h.operation_key=o.operation_key)) FROM orchestrator.tasks t JOIN orchestrator.task_operations o ON o.task_id=t.id WHERE t.id=$1 AND o.operation_key=$2",
+            &[&task_id, &key],
+        )
+        .await
+        .expect("snapshot task and operation before candidate read")
+        .get(0);
+    let loaded = store
+        .load_local_candidate_hint(&lease, &expectation)
+        .await
+        .expect("load candidate hint bound to the expected operation")
+        .expect("completed candidate operation has a hint");
+    assert_eq!(loaded.operation_key, key);
+    assert_eq!(loaded.task_id, task_id);
+    assert_eq!(loaded.attempt, 0);
+    assert_eq!(loaded.original_fencing_token, lease.fencing_token);
+    assert_eq!(loaded.request_hash, request_hash);
+    assert_eq!(loaded.base_sha, BASE_SHA);
+    assert_eq!(loaded.parent_sha, BASE_SHA);
+    assert_eq!(loaded.candidate_sha, candidate_sha);
+    assert_eq!(loaded.model_tokens, 19);
+    for mismatch in [
+        {
+            let mut value = expectation.clone();
+            value.attempt = 1;
+            value
+        },
+        {
+            let mut value = expectation.clone();
+            value.request_hash[0] ^= 1;
+            value
+        },
+        {
+            let mut value = expectation.clone();
+            value.base_sha = "1111111111111111111111111111111111111111".to_owned();
+            value
+        },
+        {
+            let mut value = expectation.clone();
+            value.parent_sha = "2222222222222222222222222222222222222222".to_owned();
+            value
+        },
+    ] {
+        assert!(matches!(
+            store.load_local_candidate_hint(&lease, &mismatch).await,
+            Err(StoreError::OperationConflict)
+        ));
+    }
+    let after_candidate_read: serde_json::Value = bootstrap
+        .query_one(
+            "SELECT jsonb_build_object('status',t.status::text,'head_sha',t.head_sha,'repair_count',t.repair_count,'model_usage',t.model_usage,'result',o.result,'hint_count',(SELECT count(*) FROM orchestrator.local_candidate_hints h WHERE h.operation_key=o.operation_key)) FROM orchestrator.tasks t JOIN orchestrator.task_operations o ON o.task_id=t.id WHERE t.id=$1 AND o.operation_key=$2",
+            &[&task_id, &key],
+        )
+        .await
+        .expect("snapshot task and operation after candidate read")
+        .get(0);
+    assert_eq!(after_candidate_read, before_candidate_read);
     assert!(matches!(
         store
             .complete_implementation_with_candidate(&lease, key, candidate_sha, &result, 19)
@@ -2833,6 +3242,90 @@ async fn exercise_local_candidate_completion(
     assert_eq!(repair_hint.get::<_, String>(1), repair_parent_sha);
     assert_eq!(repair_hint.get::<_, String>(2), repair_candidate_sha);
     assert_eq!(repair_hint.get::<_, i32>(3), 1);
+    let repair_expectation = LocalCandidateHintExpectation {
+        operation_key: repair_key,
+        attempt: repair_task.attempts,
+        request_hash: repair_request_hash,
+        base_sha: BASE_SHA.to_owned(),
+        parent_sha: repair_parent_sha.to_owned(),
+    };
+    let repair_hint_before_recovery = store
+        .load_local_candidate_hint(&lease, &repair_expectation)
+        .await
+        .expect("read repair candidate before recovery")
+        .expect("repair operation has a candidate hint");
+    assert_eq!(
+        repair_hint_before_recovery.candidate_sha,
+        repair_candidate_sha
+    );
+    assert_eq!(
+        repair_hint_before_recovery.original_fencing_token,
+        lease.fencing_token
+    );
+    bootstrap
+        .execute(
+            "UPDATE orchestrator.execution_lease SET expires_at=clock_timestamp() - interval '1 second' WHERE singleton AND task_id=$1 AND fencing_token=$2",
+            &[&task_id, &lease.fencing_token],
+        )
+        .await
+        .expect("expire current candidate lease for recovery-bound read test");
+    assert!(matches!(
+        store
+            .load_local_candidate_hint(&lease, &repair_expectation)
+            .await,
+        Err(StoreError::LeaseLost)
+    ));
+    let recovered_lease = store
+        .recover(
+            task_id,
+            "candidate-recovery-worker",
+            Duration::from_secs(30),
+            &MockRecoveryVerifier {
+                task_id,
+                owner: lease.owner.clone(),
+                fencing_token: lease.fencing_token,
+            },
+            &policy,
+            &facts,
+        )
+        .await
+        .expect("recover candidate task with a later fencing token");
+    assert!(recovered_lease.fencing_token > lease.fencing_token);
+    let state_before_recovered_read: serde_json::Value = bootstrap
+        .query_one(
+            "SELECT jsonb_build_object('status',t.status::text,'head_sha',t.head_sha,'repair_count',t.repair_count,'model_usage',t.model_usage,'result',o.result,'hint_count',(SELECT count(*) FROM orchestrator.local_candidate_hints h WHERE h.operation_key=o.operation_key)) FROM orchestrator.tasks t JOIN orchestrator.task_operations o ON o.task_id=t.id WHERE t.id=$1 AND o.operation_key=$2",
+            &[&task_id, &repair_key],
+        )
+        .await
+        .expect("snapshot recovered task before candidate read")
+        .get(0);
+    let repair_hint_after_recovery = store
+        .load_local_candidate_hint(&recovered_lease, &repair_expectation)
+        .await
+        .expect("read old candidate under recovered lease")
+        .expect("candidate hint remains available after recovery");
+    assert_eq!(repair_hint_after_recovery, repair_hint_before_recovery);
+    assert!(matches!(
+        store
+            .load_local_candidate_hint(&lease, &repair_expectation)
+            .await,
+        Err(StoreError::LeaseLost)
+    ));
+    let read_only_state: serde_json::Value = bootstrap
+        .query_one(
+            "SELECT jsonb_build_object('status',t.status::text,'head_sha',t.head_sha,'repair_count',t.repair_count,'model_usage',t.model_usage,'result',o.result,'hint_count',(SELECT count(*) FROM orchestrator.local_candidate_hints h WHERE h.operation_key=o.operation_key)) FROM orchestrator.tasks t JOIN orchestrator.task_operations o ON o.task_id=t.id WHERE t.id=$1 AND o.operation_key=$2",
+            &[&task_id, &repair_key],
+        )
+        .await
+        .expect("inspect state after reading recovered candidate hint")
+        .get(0);
+    assert_eq!(read_only_state, state_before_recovered_read);
+    assert_eq!(read_only_state["status"], "repairing");
+    assert_eq!(read_only_state["head_sha"], repair_parent_sha);
+    assert_eq!(read_only_state["repair_count"], 1);
+    assert_eq!(read_only_state["model_usage"], 26);
+    assert_eq!(read_only_state["result"], repair_result);
+    assert_eq!(read_only_state["hint_count"], 1);
 
     let row_security = bootstrap
         .query_one(
@@ -2874,7 +3367,7 @@ async fn exercise_local_candidate_completion(
     );
     let paused = transition_task(
         &mut store,
-        &lease,
+        &recovered_lease,
         &policy,
         &facts,
         State::Paused,
@@ -2883,9 +3376,115 @@ async fn exercise_local_candidate_completion(
     .await;
     assert_eq!(paused.state, State::Paused);
     store
-        .release(&lease)
+        .release(&recovered_lease)
         .await
         .expect("release candidate test lease");
+    exercise_oversized_candidate_read(bootstrap, database_url, &policy, &facts).await;
+}
+
+async fn exercise_oversized_candidate_read(
+    bootstrap: &tokio_postgres::Client,
+    database_url: &str,
+    policy: &TrustedPolicy,
+    facts: &ObservedFacts,
+) {
+    let task = new_task(9093, Uuid::new_v4());
+    let task_id = task.task_id;
+    let mut store = TaskStore::connect(database_url)
+        .await
+        .expect("connect oversized candidate test store");
+    store
+        .create(&task)
+        .await
+        .expect("create oversized candidate task");
+    let lease = store
+        .claim(
+            task_id,
+            "oversized-candidate-worker",
+            Duration::from_secs(30),
+            policy,
+            facts,
+        )
+        .await
+        .expect("claim oversized candidate task");
+    transition_task(
+        &mut store,
+        &lease,
+        policy,
+        facts,
+        State::Implementing,
+        |record| record.assignee = Some("worker-a".to_owned()),
+    )
+    .await;
+    let task_record = store.get(task_id).await.expect("read oversized test task");
+    let key = test_implementation_operation_key(task_id, task_record.attempts, "implementing");
+    let request_hash = request_hash(&task_record, Stage::Implement);
+    let candidate_sha = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    bootstrap
+        .execute(
+            "INSERT INTO orchestrator.task_operations(operation_key,task_id,fencing_token,operation,request_hash,result) VALUES($1,$2,$3,'implement',$4,jsonb_build_object('padding',repeat('x',$5)))",
+            &[
+                &key,
+                &task_id,
+                &lease.fencing_token,
+                &&request_hash[..],
+                &i32::try_from(MAX_OPERATION_RESULT_BYTES + 128)
+                    .expect("oversized fixture length fits PostgreSQL integer"),
+            ],
+        )
+        .await
+        .expect("seed oversized completed implementation result");
+    bootstrap
+        .execute(
+            "INSERT INTO orchestrator.local_candidate_hints(operation_key,task_id,attempt,fencing_token,request_hash,base_sha,parent_sha,candidate_sha) VALUES($1,$2,$3,$4,$5,$6,$7,$8)",
+            &[
+                &key,
+                &task_id,
+                &i32::try_from(task_record.attempts)
+                    .expect("candidate attempt fits PostgreSQL integer"),
+                &lease.fencing_token,
+                &&request_hash[..],
+                &task_record.base_sha,
+                &task_record.base_sha,
+                &candidate_sha,
+            ],
+        )
+        .await
+        .expect("seed oversized candidate hint");
+
+    let bounded_row = bootstrap
+        .query_one(
+            "SELECT COALESCE(octet_length(result::text),0) > $2, CASE WHEN result IS NULL OR octet_length(result::text) <= $2 THEN result END FROM orchestrator.task_operations WHERE operation_key=$1",
+            &[&key, &i32::try_from(MAX_OPERATION_RESULT_BYTES).expect("limit fits PostgreSQL integer")],
+        )
+        .await
+        .expect("inspect bounded transfer for oversized result");
+    assert!(bounded_row.get::<_, bool>(0));
+    assert_eq!(bounded_row.get::<_, Option<serde_json::Value>>(1), None);
+    assert!(matches!(
+        store
+            .load_local_candidate_hint(
+                &lease,
+                &LocalCandidateHintExpectation {
+                    operation_key: key,
+                    attempt: task_record.attempts,
+                    request_hash,
+                    base_sha: task_record.base_sha.clone(),
+                    parent_sha: task_record.base_sha,
+                },
+            )
+            .await,
+        Err(StoreError::InvalidRecord)
+    ));
+    let paused = transition_task(&mut store, &lease, policy, facts, State::Paused, |record| {
+        record.checkpoint = Some(State::Implementing)
+    })
+    .await;
+    assert_eq!(paused.state, State::Paused);
+    store
+        .release(&lease)
+        .await
+        .expect("release oversized candidate lease");
 }
 
 fn test_implementation_operation_key(task_id: Uuid, attempt: u32, state: &str) -> Uuid {

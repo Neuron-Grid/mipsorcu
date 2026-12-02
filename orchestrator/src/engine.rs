@@ -145,7 +145,7 @@ pub fn persisted_stage_result_v1(
     stage: Stage,
     output: &StageOutput,
 ) -> Result<serde_json::Value, StageFailure> {
-    if !valid_stage_output(stage, output)
+    if !valid_stage_output_for_persistence(stage, output)
         || output
             .session_id
             .as_deref()
@@ -171,6 +171,16 @@ pub fn persisted_stage_result_v1(
         model_tokens: output.model_tokens,
     };
     serde_json::to_value(result).map_err(|_| StageFailure::InvalidOperationResult)
+}
+
+/// Accepts metadata-only real results and strictly validates any legacy
+/// Mock-shaped plan or code-change artifact that is still present.
+fn valid_stage_output_for_persistence(stage: Stage, output: &StageOutput) -> bool {
+    valid_stage_output(stage, output)
+        || (valid_stage_output_metadata(stage, output)
+            && output.mock_github_journal.is_none()
+            && output.plan.is_none()
+            && output.code_change.is_none())
 }
 
 fn is_canonical_uuid(value: &str) -> bool {
@@ -1567,7 +1577,7 @@ impl<
                                 .await;
                         }
                     };
-                    if !valid_stage_output_for_task(
+                    if !valid_new_stage_output_for_task(
                         stage,
                         &output,
                         &task,
@@ -2476,31 +2486,7 @@ fn validate_repair_evidence(
 }
 
 fn valid_stage_output(stage: Stage, output: &StageOutput) -> bool {
-    let valid_assignee = output
-        .assignee
-        .as_deref()
-        .is_none_or(|value| !value.trim().is_empty() && value.chars().count() <= 255);
-    let valid_metadata = [
-        output.implementer.as_deref(),
-        output.reviewer.as_deref(),
-        output.session_id.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    .all(|value| !value.trim().is_empty() && value.len() <= 255);
-    let valid_head = output.head_sha.as_deref().is_none_or(valid_git_sha);
-    let valid_pull_request = output
-        .pull_request
-        .is_none_or(|number| number > 0 && i64::try_from(number).is_ok());
-    if !valid_assignee
-        || !valid_metadata
-        || !valid_head
-        || !valid_pull_request
-        || i64::try_from(output.model_tokens).is_err()
-        || (stage != Stage::Validate && output.local_validation_passed.is_some())
-        || (matches!(stage, Stage::Plan | Stage::Implement) && output.validation_passed)
-        || (stage == Stage::Merge && !output.validation_passed)
-    {
+    if !valid_stage_output_metadata(stage, output) {
         return false;
     }
     match stage {
@@ -2537,6 +2523,68 @@ fn valid_stage_output(stage: Stage, output: &StageOutput) -> bool {
             output.plan.is_none() && output.code_change.is_none()
         }
     }
+}
+
+fn valid_stage_output_metadata(stage: Stage, output: &StageOutput) -> bool {
+    let valid_assignee = output
+        .assignee
+        .as_deref()
+        .is_none_or(|value| !value.trim().is_empty() && value.chars().count() <= 255);
+    let valid_metadata = [
+        output.implementer.as_deref(),
+        output.reviewer.as_deref(),
+        output.session_id.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .all(|value| !value.trim().is_empty() && value.len() <= 255);
+    let valid_head = output.head_sha.as_deref().is_none_or(valid_git_sha);
+    let valid_pull_request = output
+        .pull_request
+        .is_none_or(|number| number > 0 && i64::try_from(number).is_ok());
+    valid_assignee
+        && valid_metadata
+        && valid_head
+        && valid_pull_request
+        && i64::try_from(output.model_tokens).is_ok()
+        && (stage == Stage::Validate || output.local_validation_passed.is_none())
+        && (!matches!(stage, Stage::Plan | Stage::Implement) || !output.validation_passed)
+        && (stage != Stage::Merge || output.validation_passed)
+}
+
+/// Validates a newly produced stage result using the selected execution mode.
+/// Real providers may omit Mock-only artifacts; when an older runner supplies
+/// them, retain the strict legacy shape and digest checks.
+fn valid_new_stage_output(stage: Stage, output: &StageOutput, mock_mode: bool) -> bool {
+    if mock_mode {
+        return valid_stage_output(stage, output);
+    }
+
+    valid_stage_output_for_persistence(stage, output) && output.mock_github_journal.is_none()
+}
+
+fn valid_new_stage_output_for_task(
+    stage: Stage,
+    output: &StageOutput,
+    task: &TaskRecord,
+    policy: &TrustedPolicy,
+    roles: (Provider, Provider),
+    mock_mode: bool,
+) -> bool {
+    valid_new_stage_output(stage, output, mock_mode)
+        && valid_stage_metadata_for_task(
+            stage,
+            output.assignee.as_ref(),
+            output.implementer.as_ref(),
+            output.reviewer.as_ref(),
+            output.session_id.as_ref(),
+            output.head_sha.as_ref(),
+            output.pull_request,
+            task,
+            policy,
+            roles,
+            mock_mode,
+        )
 }
 
 fn valid_stage_output_for_task(
@@ -8564,6 +8612,202 @@ mod tests {
             ..change
         };
         assert!(!valid_stage_output(Stage::Implement, &unsafe_change));
+    }
+
+    #[test]
+    fn provider_execution_accepts_metadata_only_plan_and_implementation_results() {
+        let plan = StageOutput {
+            assignee: Some("bot".into()),
+            implementer: Some("codex".into()),
+            reviewer: Some("claude".into()),
+            session_id: Some(Uuid::new_v4().to_string()),
+            head_sha: None,
+            pull_request: None,
+            validation_passed: false,
+            local_validation_passed: None,
+            model_tokens: 12,
+            mock_github_journal: None,
+            plan: None,
+            code_change: None,
+        };
+        assert!(valid_new_stage_output(Stage::Plan, &plan, false));
+        assert!(valid_stage_output_for_persistence(Stage::Plan, &plan));
+        let persisted_plan = persisted_stage_result_v1(Stage::Plan, &plan).unwrap();
+        assert_eq!(persisted_plan["stage"], "plan");
+        assert_eq!(
+            persisted_plan["metadata"]["session_id"].as_str(),
+            plan.session_id.as_deref()
+        );
+        assert!(persisted_plan.get("plan").is_none());
+        assert!(persisted_plan.get("code_change").is_none());
+
+        let implementation = StageOutput {
+            head_sha: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()),
+            model_tokens: 20,
+            ..plan.clone()
+        };
+        assert!(valid_new_stage_output(
+            Stage::Implement,
+            &implementation,
+            false
+        ));
+        assert!(!valid_new_stage_output(
+            Stage::Implement,
+            &implementation,
+            true
+        ));
+        let persisted_implementation =
+            persisted_stage_result_v1(Stage::Implement, &implementation).unwrap();
+        assert_eq!(
+            persisted_implementation["metadata"]["head_sha"].as_str(),
+            implementation.head_sha.as_deref()
+        );
+        assert!(persisted_implementation.get("code_change").is_none());
+
+        assert!(!valid_new_stage_output(Stage::Plan, &plan, true));
+        let mock_plan = StageOutput {
+            plan: Some(MockPlan {
+                requirements: vec!["keep the Mock contract".into()],
+                steps: vec!["apply deterministic fixture".into()],
+            }),
+            ..plan
+        };
+        assert!(valid_new_stage_output(Stage::Plan, &mock_plan, true));
+        assert!(valid_new_stage_output(Stage::Plan, &mock_plan, false));
+        assert!(valid_stage_output_for_persistence(Stage::Plan, &mock_plan));
+    }
+
+    #[tokio::test]
+    async fn run_one_persists_metadata_only_real_outputs_before_validation_failure() {
+        struct MetadataRunner {
+            stages: Arc<Mutex<Vec<Stage>>>,
+        }
+
+        impl StageRunner for MetadataRunner {
+            fn validate_configuration(&self) -> Result<(), crate::agent::ConfigError> {
+                Ok(())
+            }
+
+            fn agent_roles(&self) -> (Provider, Provider) {
+                (Provider::Codex, Provider::Claude)
+            }
+
+            fn supports_cancellation(&self) -> bool {
+                true
+            }
+
+            async fn execute(
+                &self,
+                _: &Lease,
+                _: Uuid,
+                stage: Stage,
+                task: &TaskRecord,
+                _: &TrustedPolicy,
+                _: ExecutionBudget,
+            ) -> Result<StageOutput, StageFailure> {
+                self.stages
+                    .lock()
+                    .map_err(|_| StageFailure::Internal)?
+                    .push(stage);
+                match stage {
+                    Stage::Plan => Ok(StageOutput {
+                        assignee: Some("bot".into()),
+                        implementer: Some("codex".into()),
+                        reviewer: Some("claude".into()),
+                        session_id: Some(task.task_id.clone()),
+                        head_sha: None,
+                        pull_request: None,
+                        validation_passed: false,
+                        local_validation_passed: None,
+                        model_tokens: 12,
+                        mock_github_journal: None,
+                        plan: None,
+                        code_change: None,
+                    }),
+                    Stage::Implement => Ok(StageOutput {
+                        assignee: None,
+                        implementer: None,
+                        reviewer: None,
+                        session_id: None,
+                        head_sha: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()),
+                        pull_request: None,
+                        validation_passed: false,
+                        local_validation_passed: None,
+                        model_tokens: 20,
+                        mock_github_journal: None,
+                        plan: None,
+                        code_change: None,
+                    }),
+                    Stage::Validate => Err(StageFailure::Agent(Failure::Unavailable)),
+                    Stage::Review | Stage::Merge => Err(StageFailure::InvalidInput),
+                }
+            }
+
+            async fn execute_with_cancellation(
+                &self,
+                lease: &Lease,
+                key: Uuid,
+                stage: Stage,
+                task: &TaskRecord,
+                policy: &TrustedPolicy,
+                budget: ExecutionBudget,
+                _: Cancellation,
+            ) -> Result<StageOutput, StageFailure> {
+                self.execute(lease, key, stage, task, policy, budget).await
+            }
+
+            async fn stop_and_verify(&self, _: &Lease, _: Uuid) -> Result<(), ()> {
+                Ok(())
+            }
+        }
+
+        let (base_engine, db, task_id, _) = fixture();
+        let stages = Arc::new(Mutex::new(Vec::new()));
+        let engine = Engine {
+            store: base_engine.store,
+            policies: base_engine.policies,
+            evidence: base_engine.evidence,
+            runner: MetadataRunner {
+                stages: stages.clone(),
+            },
+            recovery: base_engine.recovery,
+            mock_github: None,
+            lease_ttl: base_engine.lease_ttl,
+        };
+
+        assert_eq!(
+            engine.run_one(task_id, "test-owner").await.unwrap(),
+            StepResult::BlockedStageFailure(StageFailure::Agent(Failure::Unavailable))
+        );
+        assert_eq!(
+            *stages.lock().unwrap(),
+            vec![Stage::Plan, Stage::Implement, Stage::Validate]
+        );
+
+        let key = operation_key(task_id, 0, State::Planning, Stage::Plan);
+        let db = db.lock().unwrap();
+        let Some(OperationLookup::Completed { result, .. }) = db.ops.get(&key) else {
+            panic!("metadata-only plan operation was not persisted");
+        };
+        assert_eq!(result["stage"], "plan");
+        assert_eq!(result["metadata"]["session_id"], task_id.to_string());
+        assert_eq!(result["model_tokens"], 12);
+        assert!(result.get("plan").is_none());
+        assert!(result.get("code_change").is_none());
+        let key = operation_key(task_id, 0, State::Implementing, Stage::Implement);
+        let Some(OperationLookup::Completed { result, .. }) = db.ops.get(&key) else {
+            panic!("metadata-only implementation operation was not persisted");
+        };
+        assert_eq!(result["stage"], "implement");
+        assert_eq!(
+            result["metadata"]["head_sha"],
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        );
+        assert_eq!(result["model_tokens"], 20);
+        assert!(result.get("code_change").is_none());
+        assert_eq!(db.task.model_tokens, 32);
+        assert_eq!(db.task.state, State::Blocked);
+        assert_eq!(db.task.checkpoint, Some(State::Validating));
     }
 
     #[test]

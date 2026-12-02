@@ -62,6 +62,49 @@ pub struct Lease {
     pub fencing_token: i64,
 }
 
+/// Caller-supplied identity expected for a local implementation candidate.
+/// These values must come from trusted current task and policy context.
+/// Matching database values do not prove that an implementation ran or is valid.
+#[derive(Clone)]
+pub struct LocalCandidateHintExpectation {
+    pub operation_key: Uuid,
+    pub attempt: u32,
+    pub request_hash: [u8; 32],
+    pub base_sha: String,
+    pub parent_sha: String,
+}
+
+/// Cross-checked database metadata for a local candidate. This is only an
+/// untrusted hint: it is not evidence of execution, authorization, commit
+/// existence, ancestry, or validator approval, and it must not authorize a
+/// state transition or operation replay.
+#[derive(Clone, Eq, PartialEq)]
+pub struct LocalCandidateHint {
+    pub operation_key: Uuid,
+    pub task_id: Uuid,
+    pub attempt: u32,
+    pub original_fencing_token: i64,
+    pub request_hash: [u8; 32],
+    pub base_sha: String,
+    pub parent_sha: String,
+    pub candidate_sha: String,
+    pub result_digest: [u8; 32],
+    pub model_tokens: u64,
+}
+
+impl fmt::Debug for LocalCandidateHint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocalCandidateHint")
+            .field("operation_key", &self.operation_key)
+            .field("task_id", &self.task_id)
+            .field("attempt", &self.attempt)
+            .field("original_fencing_token", &self.original_fencing_token)
+            .field("candidate_sha", &"[UNTRUSTED]")
+            .field("result_digest", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone, Eq, PartialEq)]
 pub enum OperationStatus {
     NewlyPrepared,
@@ -839,6 +882,7 @@ impl TaskStore {
         require_live_work_lease(&tx, lease).await?;
         let inserted = tx.execute("INSERT INTO orchestrator.task_operations(operation_key,task_id,fencing_token,operation,request_hash,result) VALUES($1,$2,$3,$4,$5,NULL) ON CONFLICT(operation_key) DO NOTHING", &[&key,&lease.task_id,&lease.fencing_token,&operation,&&request_hash[..]]).await? == 1;
         if inserted {
+            require_live_work_lease(&tx, lease).await?;
             tx.commit().await?;
             return Ok(OperationStatus::NewlyPrepared);
         }
@@ -859,6 +903,7 @@ impl TaskStore {
         }
         let has_result: bool = row.get(4);
         let result: Option<serde_json::Value> = row.get(6);
+        require_live_work_lease(&tx, lease).await?;
         tx.commit().await?;
         match (has_result, result) {
             (false, None) => Ok(OperationStatus::Ambiguous),
@@ -909,8 +954,187 @@ impl TaskStore {
         if changed != 1 {
             return Err(StoreError::OperationConflict);
         }
+        require_live_work_lease(&tx, lease).await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Reads an implementation candidate hint only when its durable task,
+    /// operation, result, and caller-supplied identity still agree. This method
+    /// does not update task or operation state and never makes an ambiguous
+    /// operation safe to replay. The returned hint is not execution or
+    /// validation evidence; callers must independently inspect and validate the
+    /// candidate before relying on it.
+    pub async fn load_local_candidate_hint(
+        &mut self,
+        lease: &Lease,
+        expected: &LocalCandidateHintExpectation,
+    ) -> Result<Option<LocalCandidateHint>, StoreError> {
+        let expected_attempt =
+            i32::try_from(expected.attempt).map_err(|_| StoreError::InvalidInput)?;
+        if !is_sha(&expected.base_sha)
+            || expected
+                .base_sha
+                .bytes()
+                .any(|byte| byte.is_ascii_uppercase())
+            || !is_sha(&expected.parent_sha)
+            || expected
+                .parent_sha
+                .bytes()
+                .any(|byte| byte.is_ascii_uppercase())
+        {
+            return Err(StoreError::InvalidInput);
+        }
+
+        let tx = self.client.transaction().await?;
+        require_live_work_lease(&tx, lease).await?;
+        let task_row = tx
+            .query_opt(
+                "SELECT id, issue_number, base_sha, head_sha, status::text, repair_count, issue_assignee, COALESCE((validation_result->>'passed')::boolean, false), pr_number, checkpoint, COALESCE(extract(epoch from clock_timestamp() - execution_started_at)::bigint, 0), model_usage, resume_state::text, implementer, reviewer, session_id, mock_github_journal, repair_count, mock_runtime_fingerprint, max_attempts, model_budget FROM orchestrator.tasks WHERE id=$1 FOR UPDATE",
+                &[&lease.task_id],
+            )
+            .await?
+            .ok_or(StoreError::TaskMissing)?;
+        let task = decode_task(&task_row)?;
+        task.validate().map_err(|_| StoreError::InvalidRecord)?;
+        if !matches!(task.state, State::Implementing | State::Repairing) {
+            return Err(StoreError::OperationConflict);
+        }
+        let parent_sha = task.head_sha.as_deref().unwrap_or(&task.base_sha);
+        let expected_key = crate::engine::operation_key(
+            lease.task_id,
+            task.attempts,
+            task.state,
+            Stage::Implement,
+        );
+        let current_request_hash = crate::engine::request_hash(&task, Stage::Implement);
+        if task.attempts != expected.attempt
+            || expected.operation_key != expected_key
+            || expected.request_hash != current_request_hash
+            || expected.base_sha != task.base_sha
+            || expected.parent_sha != parent_sha
+        {
+            return Err(StoreError::OperationConflict);
+        }
+
+        // The task and operation rows are locked for a stable binding. The hint
+        // row is deliberately read without a row lock: the runtime role has no
+        // UPDATE privilege on this append-only table.
+        let operation = tx
+            .query_opt(
+                "SELECT task_id, fencing_token, operation, request_hash, result IS NOT NULL, COALESCE(octet_length(result::text),0) > $2, CASE WHEN result IS NULL OR octet_length(result::text) <= $2 THEN result END FROM orchestrator.task_operations WHERE operation_key=$1 FOR UPDATE",
+                &[&expected.operation_key, &MAX_OPERATION_RESULT_BYTES],
+            )
+            .await?
+            .ok_or(StoreError::OperationConflict)?;
+        let operation_task_id: Uuid = operation.get(0);
+        let operation_fencing_token: i64 = operation.get(1);
+        let operation_kind: String = operation.get(2);
+        let operation_request_hash: Vec<u8> = operation.get(3);
+        let has_result: bool = operation.get(4);
+        let result_too_large: bool = operation.get(5);
+        let result: Option<serde_json::Value> = operation.get(6);
+        if operation_task_id != lease.task_id
+            || operation_kind != IMPLEMENT_OPERATION
+            || operation_fencing_token <= 0
+            || operation_fencing_token > lease.fencing_token
+            || operation_request_hash.as_slice() != expected.request_hash
+        {
+            return Err(StoreError::OperationConflict);
+        }
+        if result_too_large {
+            return Err(StoreError::InvalidRecord);
+        }
+        if !has_result {
+            return Err(StoreError::OperationConflict);
+        }
+
+        let Some(hint) = tx
+            .query_opt(
+                "SELECT task_id, attempt, fencing_token, request_hash, base_sha, parent_sha, candidate_sha FROM orchestrator.local_candidate_hints WHERE operation_key=$1",
+                &[&expected.operation_key],
+            )
+            .await?
+        else {
+            require_live_work_lease(&tx, lease).await?;
+            tx.commit().await?;
+            return Ok(None);
+        };
+
+        let hint_task_id: Uuid = hint.get(0);
+        let hint_attempt: i32 = hint.get(1);
+        let hint_fencing_token: i64 = hint.get(2);
+        let hint_request_hash: Vec<u8> = hint.get(3);
+        let hint_base_sha: String = hint.get(4);
+        let hint_parent_sha: String = hint.get(5);
+        let candidate_sha: String = hint.get(6);
+        let result = result.ok_or(StoreError::InvalidRecord)?;
+        let result_digest =
+            crate::engine::repair_result_digest(&result).ok_or(StoreError::InvalidRecord)?;
+        let parsed: ImplementationResultV1 =
+            serde_json::from_value(result.clone()).map_err(|_| StoreError::InvalidRecord)?;
+        let metadata = parsed.metadata;
+        let model_tokens =
+            i64::try_from(parsed.model_tokens).map_err(|_| StoreError::InvalidRecord)?;
+        let stored_model_usage: i64 = task
+            .model_tokens
+            .try_into()
+            .map_err(|_| StoreError::InvalidRecord)?;
+        let metadata_matches_task = metadata
+            .assignee
+            .as_ref()
+            .is_none_or(|value| task.assignee.as_ref() == Some(value))
+            && metadata
+                .implementer
+                .as_ref()
+                .is_none_or(|value| task.implementer.as_ref() == Some(value))
+            && metadata
+                .reviewer
+                .as_ref()
+                .is_none_or(|value| task.reviewer.as_ref() == Some(value))
+            && metadata
+                .session_id
+                .as_ref()
+                .is_none_or(|value| task.session_id.as_ref() == Some(value))
+            && metadata
+                .pull_request
+                .is_none_or(|number| task.pull_request == Some(number));
+        if hint_task_id != lease.task_id
+            || hint_attempt != expected_attempt
+            || hint_fencing_token != operation_fencing_token
+            || hint_request_hash.as_slice() != expected.request_hash
+            || hint_base_sha != expected.base_sha
+            || hint_parent_sha != expected.parent_sha
+            || !is_sha(&candidate_sha)
+            || candidate_sha.bytes().any(|byte| byte.is_ascii_uppercase())
+            || parsed.result_type != "stage_result"
+            || parsed.format_version != 1
+            || parsed.stage != Stage::Implement
+            || parsed.model_tokens
+                != u64::try_from(model_tokens).map_err(|_| StoreError::InvalidRecord)?
+            || metadata.head_sha.as_deref() != Some(candidate_sha.as_str())
+            || metadata.validation_passed
+            || metadata.local_validation_passed.is_some()
+            || !metadata_matches_task
+            || model_tokens > stored_model_usage
+        {
+            return Err(StoreError::InvalidRecord);
+        }
+
+        require_live_work_lease(&tx, lease).await?;
+        tx.commit().await?;
+        Ok(Some(LocalCandidateHint {
+            operation_key: expected.operation_key,
+            task_id: lease.task_id,
+            attempt: expected.attempt,
+            original_fencing_token: operation_fencing_token,
+            request_hash: expected.request_hash,
+            base_sha: hint_base_sha,
+            parent_sha: hint_parent_sha,
+            candidate_sha,
+            result_digest,
+            model_tokens: u64::try_from(model_tokens).map_err(|_| StoreError::InvalidRecord)?,
+        }))
     }
 
     /// Atomically completes an implementation operation and records its local
@@ -1084,6 +1308,7 @@ impl TaskStore {
             false
         };
         if inserted {
+            require_live_lease(&tx, lease).await?;
             tx.commit().await?;
             return Ok(Some(OperationStatus::NewlyPrepared));
         }
@@ -1091,6 +1316,7 @@ impl TaskStore {
             if facts.issue_open {
                 return Err(StoreError::OperationConflict);
             }
+            require_live_lease(&tx, lease).await?;
             tx.commit().await?;
             return Ok(None);
         };
@@ -1114,16 +1340,19 @@ impl TaskStore {
                 return Err(StoreError::InvalidRecord);
             }
             if facts.issue_open {
+                require_live_lease(&tx, lease).await?;
                 tx.commit().await?;
                 return Ok(Some(OperationStatus::Ambiguous));
             }
             let result = result.ok_or(StoreError::InvalidRecord)?;
+            require_live_lease(&tx, lease).await?;
             tx.commit().await?;
             Ok(Some(OperationStatus::Completed {
                 result,
                 fencing_token: original_fence,
             }))
         } else {
+            require_live_lease(&tx, lease).await?;
             tx.commit().await?;
             Ok(Some(OperationStatus::Ambiguous))
         }
@@ -1175,9 +1404,11 @@ impl TaskStore {
                 return Err(StoreError::InvalidRecord);
             }
             if facts.issue_open {
+                require_live_lease(&tx, lease).await?;
                 tx.commit().await?;
                 return Ok(OperationStatus::Ambiguous);
             }
+            require_live_lease(&tx, lease).await?;
             tx.commit().await?;
             return Ok(OperationStatus::Completed {
                 result: stored_result.ok_or(StoreError::InvalidRecord)?,
@@ -1188,6 +1419,7 @@ impl TaskStore {
             return Err(StoreError::InvalidRecord);
         }
         if facts.issue_open {
+            require_live_lease(&tx, lease).await?;
             tx.commit().await?;
             return Ok(OperationStatus::Ambiguous);
         }
@@ -1196,6 +1428,7 @@ impl TaskStore {
         if changed != 1 {
             return Err(StoreError::OperationConflict);
         }
+        require_live_lease(&tx, lease).await?;
         tx.commit().await?;
         Ok(OperationStatus::Completed {
             result,
