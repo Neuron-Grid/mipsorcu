@@ -11,7 +11,7 @@ use crate::{
     agent::{AgentRequest, Failure, Outcome, Provider},
     claude_adapter::{self, ClaudeCommand, ClaudeResult},
     codex_adapter::{self, CodexCommand, CodexPlan},
-    deepseek_adapter::{self, DeepSeekCommand},
+    deepseek_adapter::{self, DeepSeekCommand, DeepSeekPlan},
 };
 
 /// A bounded-by-protocol process result. The byte fields may contain private task
@@ -118,6 +118,8 @@ pub struct ProviderResult {
     pub usage: ProviderUsage,
     claude_review: Option<ClaudeResult>,
     codex_plan: Option<CodexPlan>,
+    deepseek_plan: Option<DeepSeekPlan>,
+    deepseek_summary: Option<String>,
 }
 
 impl ProviderResult {
@@ -136,6 +138,16 @@ impl ProviderResult {
     pub fn codex_plan(&self) -> Option<&CodexPlan> {
         self.codex_plan.as_ref()
     }
+
+    /// Returns untrusted DeepSeek Plan text retained in memory for this invocation.
+    pub fn deepseek_plan(&self) -> Option<&DeepSeekPlan> {
+        self.deepseek_plan.as_ref()
+    }
+
+    /// Returns untrusted DeepSeek output held in memory, not validation evidence.
+    pub fn deepseek_summary(&self) -> Option<&str> {
+        self.deepseek_summary.as_deref()
+    }
 }
 
 impl fmt::Debug for ProviderResult {
@@ -148,6 +160,8 @@ impl fmt::Debug for ProviderResult {
             .field("session_id", &"[REDACTED]")
             .field("claude_review", &"[REDACTED]")
             .field("codex_plan", &"[REDACTED]")
+            .field("deepseek_plan", &"[REDACTED]")
+            .field("deepseek_summary", &"[REDACTED]")
             .finish()
     }
 }
@@ -189,7 +203,7 @@ impl ProviderProtocol {
         })
     }
 
-    /// Prepares an inert Codex Implement command from a parsed Codex Plan.
+    /// Prepares an inert Implement command from the same provider's parsed Plan.
     /// The Plan remains untrusted in-memory task data, not authorization or
     /// durable recovery evidence.
     pub fn prepare_implementation_from_plan(
@@ -198,21 +212,38 @@ impl ProviderProtocol {
         request: AgentRequest,
         task_prompt: &str,
     ) -> Result<PreparedProviderCommand, Failure> {
-        if self != Self::Codex
-            || plan_result.provider != Provider::Codex
-            || plan_result.outcome != Outcome::Completed
-        {
+        if plan_result.provider != self.provider() || plan_result.outcome != Outcome::Completed {
             return Err(Failure::InvalidInput);
         }
-        let plan = plan_result.codex_plan().ok_or(Failure::InvalidInput)?;
-        if plan_result.request != plan.source_request() {
-            return Err(Failure::InvalidInput);
-        }
-        let command = codex_adapter::implement_from_plan_command_spec(plan, request, task_prompt)?;
+        let command = match self {
+            Self::Codex => {
+                let plan = plan_result.codex_plan().ok_or(Failure::InvalidInput)?;
+                if plan_result.request != plan.source_request() {
+                    return Err(Failure::InvalidInput);
+                }
+                Command::Codex(codex_adapter::implement_from_plan_command_spec(
+                    plan,
+                    request,
+                    task_prompt,
+                )?)
+            }
+            Self::DeepSeekHarness => {
+                let plan = plan_result.deepseek_plan().ok_or(Failure::InvalidInput)?;
+                if plan_result.request != plan.source_request() {
+                    return Err(Failure::InvalidInput);
+                }
+                Command::DeepSeek(deepseek_adapter::implement_from_plan_command_spec(
+                    plan,
+                    request,
+                    task_prompt,
+                )?)
+            }
+            Self::Claude => return Err(Failure::InvalidInput),
+        };
         Ok(PreparedProviderCommand {
-            provider: Provider::Codex,
+            provider: self.provider(),
             request,
-            command: Command::Codex(command),
+            command,
         })
     }
 
@@ -267,6 +298,8 @@ impl ProviderProtocol {
                     },
                     claude_review: None,
                     codex_plan,
+                    deepseek_plan: None,
+                    deepseek_summary: None,
                 })
             }
             Command::Claude(spec) if self == Self::Claude && output.final_message.is_none() => {
@@ -287,6 +320,8 @@ impl ProviderProtocol {
                     },
                     claude_review: Some(parsed),
                     codex_plan: None,
+                    deepseek_plan: None,
+                    deepseek_summary: None,
                 })
             }
             Command::DeepSeek(spec)
@@ -306,6 +341,8 @@ impl ProviderProtocol {
                     },
                     claude_review: None,
                     codex_plan: None,
+                    deepseek_plan: parsed.plan,
+                    deepseek_summary: parsed.summary,
                 })
             }
             _ => Err(Failure::InvalidInput),
@@ -748,12 +785,32 @@ mod tests {
     #[test]
     fn deepseek_command_and_parser_share_the_common_contract() {
         let protocol = ProviderProtocol::DeepSeekHarness;
-        let request = implement_request();
+        let request = AgentRequest {
+            stage: crate::agent::AgentStage::Implement,
+            ..implement_request()
+        };
         let command = protocol.prepare(request, "private task").unwrap();
         assert_eq!(command.program(), "dsh");
         assert_eq!(command.args(), ["--profile", "headless", "--json"]);
         assert_eq!(command.output_schema(), None);
         let session_id = Uuid::from_u128(3);
+        let input: serde_json::Value = serde_json::from_slice(command.stdin()).unwrap();
+        let invocation = &input["invocation"];
+        assert_eq!(input["task"]["prompt"], "private task");
+        let final_text = json!({
+            "stage":"implement",
+            "task_id":invocation["task_id"],
+            "operation_id":invocation["operation_id"],
+            "invocation_id":invocation["invocation_id"],
+            "attempt":invocation["attempt"],
+            "outcome":"returned",
+            "summary":"private summary"
+        })
+        .to_string();
+        let final_event = json!({
+            "type":"final", "sessionId": format!("session-{session_id}"),
+            "reason":{"kind":"completed"}, "text":final_text
+        });
         let stdout = format!(
             concat!(
                 "{{\"type\":\"session\",\"sessionId\":\"session-{session}\",\"cwd\":\"/work\"}}\n",
@@ -761,9 +818,10 @@ mod tests {
                 "{{\"type\":\"status\",\"phase\":\"step_start\",\"turn\":1,\"step\":1}}\n",
                 "{{\"type\":\"status\",\"phase\":\"step_end\",\"turn\":1,\"step\":1,\"usage\":{{\"inputTokens\":2,\"outputTokens\":3,\"totalTokens\":8}}}}\n",
                 "{{\"type\":\"status\",\"phase\":\"turn_end\",\"turn\":1,\"reason\":{{\"kind\":\"completed\"}}}}\n",
-                "{{\"type\":\"final\",\"text\":\"done\"}}\n"
+                "{final_event}\n"
             ),
-            session = session_id
+            session = session_id,
+            final_event = final_event
         );
         let result = protocol
             .parse(
@@ -781,6 +839,126 @@ mod tests {
         assert_eq!(result.usage.input_tokens, Some(2));
         assert_eq!(result.usage.output_tokens, Some(3));
         assert_eq!(result.usage.total_tokens, TotalTokenUsage::Reported(8));
+        assert!(result.deepseek_plan().is_none());
+        assert_eq!(result.deepseek_summary(), Some("private summary"));
+        assert!(!format!("{result:?}").contains("private summary"));
+    }
+
+    #[test]
+    fn deepseek_reported_auth_and_quota_failures_flow_through_common_protocol() {
+        let protocol = ProviderProtocol::DeepSeekHarness;
+        let command = protocol
+            .prepare(implement_request(), "private task")
+            .unwrap();
+        for (code, expected) in [
+            ("AUTH", Failure::Authentication),
+            ("QUOTA", Failure::Quota),
+            ("RATE_LIMIT", Failure::Unavailable),
+        ] {
+            let reason =
+                json!({"kind":"error", "error":{"code":code, "message":"SECRET failure detail"}});
+            let events = [
+                json!({"type":"session", "sessionId":"session-00000000-0000-0000-0000-000000000003", "cwd":"/work"}),
+                json!({"type":"status", "phase":"turn_start", "turn":1}),
+                json!({"type":"status", "phase":"step_start", "turn":1, "step":1}),
+                json!({"type":"status", "phase":"step_end", "turn":1, "step":1}),
+                json!({"type":"status", "phase":"turn_end", "turn":1, "reason":reason}),
+                json!({"type":"final", "sessionId":"session-00000000-0000-0000-0000-000000000003", "reason":reason, "text":""}),
+            ];
+            let stdout = events
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            let error = protocol
+                .parse(
+                    &command,
+                    ProviderOutput {
+                        stdout: stdout.as_bytes(),
+                        final_message: None,
+                        exit_success: false,
+                    },
+                )
+                .err();
+            assert_eq!(error, Some(expected));
+            assert!(!format!("{error:?}").contains("SECRET"));
+        }
+    }
+
+    #[test]
+    fn deepseek_plan_can_only_prepare_implementation_for_the_same_task_and_prompt() {
+        let protocol = ProviderProtocol::DeepSeekHarness;
+        let request = plan_request();
+        let command = protocol.prepare(request, "private task").unwrap();
+        let input: serde_json::Value = serde_json::from_slice(command.stdin()).unwrap();
+        let invocation = &input["invocation"];
+        let final_text = json!({
+            "stage":"plan",
+            "task_id":invocation["task_id"],
+            "operation_id":invocation["operation_id"],
+            "invocation_id":invocation["invocation_id"],
+            "attempt":invocation["attempt"],
+            "outcome":"planned",
+            "requirements":["private requirement"],
+            "steps":["private step"]
+        })
+        .to_string();
+        let events = [
+            json!({"type":"session", "sessionId":"session-00000000-0000-0000-0000-000000000003", "cwd":"/work"}),
+            json!({"type":"status", "phase":"turn_start", "turn":1}),
+            json!({"type":"status", "phase":"step_start", "turn":1, "step":1}),
+            json!({"type":"status", "phase":"step_end", "turn":1, "step":1, "usage":{"inputTokens":2,"outputTokens":3,"totalTokens":8}}),
+            json!({"type":"status", "phase":"turn_end", "turn":1, "reason":{"kind":"completed"}}),
+            json!({"type":"final", "sessionId":"session-00000000-0000-0000-0000-000000000003", "reason":{"kind":"completed"}, "text":final_text}),
+        ];
+        let stdout = events
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let result = protocol
+            .parse(
+                &command,
+                ProviderOutput {
+                    stdout: stdout.as_bytes(),
+                    final_message: None,
+                    exit_success: true,
+                },
+            )
+            .unwrap();
+        let plan = result.deepseek_plan().expect("plan retained");
+        assert_eq!(plan.requirements(), &["private requirement"]);
+        assert_eq!(plan.steps(), &["private step"]);
+        assert!(!format!("{result:?}").contains("private"));
+
+        let implement = AgentRequest {
+            operation_id: Uuid::from_u128(4),
+            stage: crate::agent::AgentStage::Implement,
+            ..request
+        };
+        let prepared = protocol
+            .prepare_implementation_from_plan(&result, implement, "private task")
+            .unwrap();
+        assert_eq!(prepared.provider(), Provider::DeepSeekHarness);
+        assert!(
+            std::str::from_utf8(prepared.stdin())
+                .unwrap()
+                .contains("private step")
+        );
+        assert_eq!(
+            protocol
+                .prepare_implementation_from_plan(&result, implement, "different task")
+                .err(),
+            Some(Failure::InvalidInput)
+        );
+        assert_eq!(
+            ProviderProtocol::Codex
+                .prepare_implementation_from_plan(&result, implement, "private task")
+                .err(),
+            Some(Failure::InvalidInput)
+        );
     }
 
     #[test]

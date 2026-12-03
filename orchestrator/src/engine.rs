@@ -126,16 +126,17 @@ impl InMemoryPlanHandoff {
     }
 }
 
-/// Rejects contradictions between Engine accounting and provider-reported
-/// usage. These fields are not proof of complete usage or billing; Unknown
-/// remains unknown and the reported input/output values are not summed.
-fn provider_usage_is_consistent(model_tokens: u64, usage: ProviderUsage) -> bool {
-    let reported_floor = usage
+/// Rejects Codex accounting below its reported input and output usage. This
+/// lower bound does not establish complete usage or a provider-reported total.
+fn codex_usage_is_consistent(model_tokens: u64, usage: ProviderUsage) -> bool {
+    let Some(reported_floor) = usage
         .input_tokens
-        .into_iter()
-        .chain(usage.output_tokens)
-        .max();
-    if reported_floor.is_some_and(|reported| model_tokens < reported) {
+        .zip(usage.output_tokens)
+        .and_then(|(input, output)| input.checked_add(output))
+    else {
+        return false;
+    };
+    if model_tokens < reported_floor {
         return false;
     }
     match usage.total_tokens {
@@ -1803,7 +1804,7 @@ impl<
                                 && result
                                     .codex_plan()
                                     .is_some_and(|plan| plan.source_request() == request)
-                                && provider_usage_is_consistent(output.model_tokens, result.usage)
+                                && codex_usage_is_consistent(output.model_tokens, result.usage)
                                 && output.session_id.as_deref() == Some(session_id.as_str())
                                 && lease.task_id == task_id
                                 && lease.fencing_token > 0
@@ -5219,7 +5220,11 @@ mod tests {
                             pull_request: None,
                             validation_passed: false,
                             local_validation_passed: None,
-                            model_tokens: if self.underreported_plan_usage { 9 } else { 13 },
+                            model_tokens: if self.underreported_plan_usage {
+                                10
+                            } else {
+                                13
+                            },
                             mock_github_journal: None,
                             plan: None,
                             code_change: None,
@@ -5567,8 +5572,8 @@ mod tests {
     }
 
     #[test]
-    fn provider_usage_consistency_never_fills_unknown_totals_or_sums_fields() {
-        assert!(provider_usage_is_consistent(
+    fn codex_usage_consistency_requires_input_and_output_lower_bound() {
+        assert!(codex_usage_is_consistent(
             13,
             ProviderUsage {
                 input_tokens: Some(10),
@@ -5576,7 +5581,7 @@ mod tests {
                 total_tokens: TotalTokenUsage::Unknown,
             },
         ));
-        assert!(provider_usage_is_consistent(
+        assert!(!codex_usage_is_consistent(
             10,
             ProviderUsage {
                 input_tokens: Some(10),
@@ -5584,7 +5589,7 @@ mod tests {
                 total_tokens: TotalTokenUsage::Unknown,
             },
         ));
-        assert!(!provider_usage_is_consistent(
+        assert!(!codex_usage_is_consistent(
             9,
             ProviderUsage {
                 input_tokens: Some(10),
@@ -5592,12 +5597,28 @@ mod tests {
                 total_tokens: TotalTokenUsage::Unknown,
             },
         ));
-        assert!(!provider_usage_is_consistent(
+        assert!(!codex_usage_is_consistent(
             13,
             ProviderUsage {
                 input_tokens: Some(10),
                 output_tokens: Some(3),
                 total_tokens: TotalTokenUsage::Reported(14),
+            },
+        ));
+        assert!(!codex_usage_is_consistent(
+            u64::MAX,
+            ProviderUsage {
+                input_tokens: Some(u64::MAX),
+                output_tokens: Some(1),
+                total_tokens: TotalTokenUsage::Unknown,
+            },
+        ));
+        assert!(!codex_usage_is_consistent(
+            13,
+            ProviderUsage {
+                input_tokens: Some(10),
+                output_tokens: None,
+                total_tokens: TotalTokenUsage::Unknown,
             },
         ));
     }
