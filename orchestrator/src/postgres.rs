@@ -4,13 +4,16 @@ use crate::domain::{
     self, CiObservation, CiStatus, ObservedFacts, State, TaskRecord, TrustedPolicy,
 };
 use crate::engine::Stage;
+use crate::github::{GitHubAdapter, GitHubPolicy, GitHubUserId, VerifiedPullRequestIntent};
 use crate::mock_github::MockGitHubJournalEntry;
+use crate::pr_effect::PullRequestIntent;
 use sha3::{Digest, Sha3_256};
 use tokio_postgres::{Client, Config, NoTls, Row, Transaction, config::Host};
 use uuid::Uuid;
 
 const MAX_OPERATION_RESULT_BYTES: i32 = 8 * 1024 * 1024;
 const ISSUE_CLOSE_OPERATION: &str = "github_issue_close";
+const PULL_REQUEST_CREATE_OPERATION: &str = "github_pull_request_create";
 const IMPLEMENT_OPERATION: &str = "implement";
 
 #[derive(serde::Deserialize)]
@@ -875,7 +878,12 @@ impl TaskStore {
         operation: &str,
         request_hash: &[u8; 32],
     ) -> Result<OperationStatus, StoreError> {
-        if operation.is_empty() || operation == ISSUE_CLOSE_OPERATION {
+        if operation.is_empty()
+            || matches!(
+                operation,
+                ISSUE_CLOSE_OPERATION | PULL_REQUEST_CREATE_OPERATION
+            )
+        {
             return Err(StoreError::InvalidInput);
         }
         let tx = self.client.transaction().await?;
@@ -940,7 +948,10 @@ impl TaskStore {
         let row = tx.query_opt("SELECT task_id,fencing_token,operation,result IS NOT NULL FROM orchestrator.task_operations WHERE operation_key=$1 FOR UPDATE", &[&key]).await?.ok_or(StoreError::OperationConflict)?;
         if row.get::<_, Uuid>(0) != lease.task_id
             || row.get::<_, i64>(1) != lease.fencing_token
-            || row.get::<_, String>(2) == ISSUE_CLOSE_OPERATION
+            || matches!(
+                row.get::<_, String>(2).as_str(),
+                ISSUE_CLOSE_OPERATION | PULL_REQUEST_CREATE_OPERATION
+            )
             || row.get::<_, bool>(3)
         {
             return Err(StoreError::OperationConflict);
@@ -1274,6 +1285,182 @@ impl TaskStore {
         Ok(())
     }
 
+    /// Reserves the task's one default-develop PR creation before dispatch.
+    /// Returns `true` only on insertion, and `false` for the same pending intent.
+    /// The reservation records identity only. Dispatch requires separate write authorization.
+    pub async fn prepare_pull_request_creation(
+        &mut self,
+        lease: &Lease,
+        github: &GitHubAdapter,
+    ) -> Result<bool, StoreError> {
+        let policy = github.policy();
+        let tx = self.client.transaction().await?;
+        require_live_work_lease(&tx, lease).await?;
+        let (intent, pr_number) =
+            pull_request_intent(&tx, lease, lease.fencing_token, policy).await?;
+        if pr_number.is_some() {
+            return Err(StoreError::OperationConflict);
+        }
+        let request_hash = intent
+            .request_hash(policy.pull_request_creation_identity())
+            .map_err(|_| StoreError::InvalidInput)?;
+        let inserted = tx
+            .execute(
+                "INSERT INTO orchestrator.task_operations
+                 (operation_key, task_id, fencing_token, operation, request_hash)
+                 VALUES ($1,$2,$3,$4,$5) ON CONFLICT (operation_key) DO NOTHING",
+                &[
+                    &intent.operation_key(),
+                    &lease.task_id,
+                    &lease.fencing_token,
+                    &PULL_REQUEST_CREATE_OPERATION,
+                    &&request_hash[..],
+                ],
+            )
+            .await?
+            == 1;
+        if !inserted {
+            let existing = tx
+                .query_one(
+                    "SELECT task_id, fencing_token, operation, request_hash, result IS NULL
+                     FROM orchestrator.task_operations WHERE operation_key=$1 FOR UPDATE",
+                    &[&intent.operation_key()],
+                )
+                .await?;
+            if existing.try_get::<_, Uuid>(0)? != lease.task_id
+                || existing.try_get::<_, i64>(1)? != lease.fencing_token
+                || existing.try_get::<_, String>(2)? != PULL_REQUEST_CREATE_OPERATION
+                || existing.try_get::<_, Vec<u8>>(3)?.as_slice() != request_hash
+                || !existing.try_get::<_, bool>(4)?
+            {
+                return Err(StoreError::OperationConflict);
+            }
+        }
+        require_live_work_lease(&tx, lease).await?;
+        tx.commit().await?;
+        Ok(inserted)
+    }
+
+    pub(crate) async fn has_pending_pull_request_creation(
+        &mut self,
+        lease: &Lease,
+    ) -> Result<bool, StoreError> {
+        let tx = self.client.transaction().await?;
+        require_live_work_lease(&tx, lease).await?;
+        let key = PullRequestIntent::key(lease.task_id);
+        let result = tx
+            .query_opt(
+                "SELECT o.task_id, o.operation, o.result IS NULL, t.pr_number,
+                        COALESCE(o.result=jsonb_build_object('pull_request', t.pr_number), false)
+                 FROM orchestrator.task_operations o
+                 JOIN orchestrator.tasks t ON t.id=$2 WHERE o.operation_key=$1 FOR UPDATE OF o",
+                &[&key, &lease.task_id],
+            )
+            .await?;
+        let pending = if let Some(row) = result {
+            let pending: bool = row.try_get(2)?;
+            let pr_number: Option<i64> = row.try_get(3)?;
+            if row.try_get::<_, Uuid>(0)? != lease.task_id
+                || row.try_get::<_, String>(1)? != PULL_REQUEST_CREATE_OPERATION
+                || pending != pr_number.is_none()
+                || (!pending && !row.try_get::<_, bool>(4)?)
+            {
+                return Err(StoreError::OperationConflict);
+            }
+            pending
+        } else {
+            false
+        };
+        tx.commit().await?;
+        Ok(pending)
+    }
+
+    /// Reconciles only the PR creation effect under a live recovery lease.
+    /// An unresolved observation leaves the intent pending and cannot authorize a new POST.
+    pub async fn reconcile_pull_request_creation(
+        &mut self,
+        lease: &Lease,
+        github: &GitHubAdapter,
+        expected_assignee_id: GitHubUserId,
+    ) -> Result<Option<u64>, StoreError> {
+        let Some(intent) = self
+            .read_pull_request_creation(lease, github.policy())
+            .await?
+        else {
+            return Ok(None);
+        };
+
+        // Avoid holding the singleton lease row lock across GitHub requests.
+        let Some(receipt) = github
+            .verify_pull_request_intent(&intent, expected_assignee_id)
+            .await
+            .map_err(|_| StoreError::RecoveryRejected)?
+        else {
+            return Ok(None);
+        };
+        self.commit_pull_request_creation(lease, github.policy(), &receipt)
+            .await
+            .map(Some)
+    }
+
+    pub(crate) async fn read_pull_request_creation(
+        &mut self,
+        lease: &Lease,
+        policy: &GitHubPolicy,
+    ) -> Result<Option<PullRequestIntent>, StoreError> {
+        let tx = self.client.transaction().await?;
+        let stored = load_pull_request_creation(&tx, lease, policy).await?;
+        tx.commit().await?;
+        Ok(stored.map(|(intent, _)| intent))
+    }
+
+    pub(crate) async fn commit_pull_request_creation(
+        &mut self,
+        lease: &Lease,
+        policy: &GitHubPolicy,
+        receipt: &VerifiedPullRequestIntent,
+    ) -> Result<u64, StoreError> {
+        let number = i64::try_from(receipt.number()).map_err(|_| StoreError::InvalidRecord)?;
+        if number <= 0 {
+            return Err(StoreError::InvalidRecord);
+        }
+
+        let tx = self.client.transaction().await?;
+        let (current, settled_number) = load_pull_request_creation(&tx, lease, policy)
+            .await?
+            .ok_or(StoreError::OperationConflict)?;
+        if &current != receipt.intent() {
+            return Err(StoreError::OperationConflict);
+        }
+        if let Some(settled) = settled_number {
+            if settled != number {
+                return Err(StoreError::OperationConflict);
+            }
+        } else {
+            let updated_result = tx
+                .execute(
+                    "UPDATE orchestrator.task_operations
+                     SET result=jsonb_build_object('pull_request', $2::bigint)
+                     WHERE operation_key=$1 AND result IS NULL",
+                    &[&current.operation_key(), &number],
+                )
+                .await?;
+            let updated_task = tx
+                .execute(
+                    "UPDATE orchestrator.tasks SET pr_number=$2, updated_at=clock_timestamp()
+                     WHERE id=$1 AND pr_number IS NULL",
+                    &[&lease.task_id, &number],
+                )
+                .await?;
+            if updated_result != 1 || updated_task != 1 {
+                return Err(StoreError::OperationConflict);
+            }
+        }
+        require_live_work_lease(&tx, lease).await?;
+        tx.commit().await?;
+        Ok(receipt.number())
+    }
+
     /// Creates a durable one-shot marker for a post-merge Issue close. This
     /// row prevents replay; it is not authority to perform the GitHub write.
     pub async fn prepare_issue_close(
@@ -1496,6 +1683,120 @@ async fn require_live_work_lease(tx: &Transaction<'_>, lease: &Lease) -> Result<
     } else {
         Err(StoreError::InvalidRecord)
     }
+}
+
+async fn pull_request_intent(
+    tx: &Transaction<'_>,
+    lease: &Lease,
+    dispatch_fence: i64,
+    policy: &GitHubPolicy,
+) -> Result<(PullRequestIntent, Option<i64>), StoreError> {
+    let row = tx
+        .query_opt(
+            "SELECT repository, issue_number, issue_assignee, base_sha, head_sha,
+                    repair_count, pr_number
+             FROM orchestrator.tasks
+             WHERE id=$1 AND status='validating' AND checkpoint IS NULL
+               AND mock_github_journal IS NULL AND mock_runtime_fingerprint IS NULL",
+            &[&lease.task_id],
+        )
+        .await?
+        .ok_or(StoreError::InvalidRecord)?;
+    let repository: String = row.try_get(0)?;
+    let issue_number =
+        u64::try_from(row.try_get::<_, i64>(1)?).map_err(|_| StoreError::InvalidRecord)?;
+    let issue_assignee: String = row
+        .try_get::<_, Option<String>>(2)?
+        .ok_or(StoreError::InvalidRecord)?;
+    let base_head: String = row.try_get(3)?;
+    let head: String = row
+        .try_get::<_, Option<String>>(4)?
+        .ok_or(StoreError::InvalidRecord)?;
+    let attempt =
+        u32::try_from(row.try_get::<_, i32>(5)?).map_err(|_| StoreError::InvalidRecord)?;
+    let head_ref = format!("orchestrator/{}", lease.task_id);
+    let [
+        base_repository,
+        base_branch,
+        head_repository,
+        head_ref_prefix,
+        _,
+    ] = policy.pull_request_creation_identity();
+    if lease.task_id.is_nil()
+        || dispatch_fence <= 0
+        || repository != base_repository
+        || repository != head_repository
+        || base_branch != "develop"
+        || head_ref_prefix != "orchestrator"
+        || issue_number == 0
+        || issue_assignee.trim().is_empty()
+        || !is_sha(&base_head)
+        || !is_sha(&head)
+        || base_head == head
+    {
+        return Err(StoreError::InvalidRecord);
+    }
+    Ok((
+        PullRequestIntent {
+            task_id: lease.task_id,
+            attempt,
+            dispatch_fence,
+            repository,
+            issue_number,
+            issue_assignee,
+            base_head,
+            head_ref,
+            head,
+        },
+        row.try_get(6)?,
+    ))
+}
+
+async fn load_pull_request_creation(
+    tx: &Transaction<'_>,
+    lease: &Lease,
+    policy: &GitHubPolicy,
+) -> Result<Option<(PullRequestIntent, Option<i64>)>, StoreError> {
+    require_live_work_lease(tx, lease).await?;
+    let key = PullRequestIntent::key(lease.task_id);
+    let Some(operation) = tx
+        .query_opt(
+            "SELECT o.task_id, o.operation, o.fencing_token, o.request_hash,
+                    o.result IS NULL,
+                    EXISTS (SELECT 1 FROM orchestrator.tasks t WHERE t.id=o.task_id
+                            AND t.pr_number IS NOT NULL
+                            AND o.result=jsonb_build_object('pull_request',t.pr_number)),
+                    EXISTS (SELECT 1 FROM orchestrator.recovery_confirmations c
+                            WHERE c.task_id=o.task_id AND c.expired_fencing_token=o.fencing_token
+                              AND c.confirmed_at >= o.created_at
+                              AND c.evidence='{\"supervisor_verified_worker_tree_stopped\":true}'::jsonb)
+             FROM orchestrator.task_operations o WHERE o.operation_key=$1 FOR UPDATE",
+            &[&key],
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    if operation.try_get::<_, Uuid>(0)? != lease.task_id
+        || operation.try_get::<_, String>(1)? != PULL_REQUEST_CREATE_OPERATION
+    {
+        return Err(StoreError::OperationConflict);
+    }
+    let dispatch_fence: i64 = operation.try_get(2)?;
+    if lease.fencing_token <= dispatch_fence || !operation.try_get::<_, bool>(6)? {
+        return Err(StoreError::RecoveryRejected);
+    }
+    let (intent, pr_number) = pull_request_intent(tx, lease, dispatch_fence, policy).await?;
+    let request_hash = intent
+        .request_hash(policy.pull_request_creation_identity())
+        .map_err(|_| StoreError::InvalidRecord)?;
+    if operation.try_get::<_, Vec<u8>>(3)?.as_slice() != request_hash
+        || operation.try_get::<_, bool>(4)? != pr_number.is_none()
+        || (pr_number.is_some() && !operation.try_get::<_, bool>(5)?)
+    {
+        return Err(StoreError::OperationConflict);
+    }
+    Ok(Some((intent, pr_number)))
 }
 
 async fn persist_recovered(

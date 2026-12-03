@@ -13,6 +13,7 @@ class OfflineContainerPolicyTest < Minitest::Test
   SOURCE = File.read(SCRIPT)
   CAPTURE_FUNCTION = SOURCE[/^capture_bounded\(\) \{.*?^\}/m]
   DOCKER_CONTROL_FUNCTION = SOURCE[/^bounded_docker_control\(\) \{.*?^\}/m]
+  ENVIRONMENT_GUARD = SOURCE[/^assert_container_environment\(\) \{.*?^\}/m]
   POSTGRES_GUARD = SOURCE[/python3 - "\$postgres_host_config" <<'PY'\n(.*?)^PY$/m, 1]
   LIMIT = 4 * 1024 * 1024
 
@@ -130,7 +131,85 @@ class OfflineContainerPolicyTest < Minitest::Test
     assert_guard_rejects(valid_host_config.merge('CapAdd' => cap_add))
   end
 
+  def test_environment_guard_accepts_builder_and_demo_environments
+    image = rust_image_environment
+    build = image.reject { |entry| entry.start_with?('CARGO_HOME=') } +
+            %w[HOME=/tmp CARGO_HOME=/tmp/cargo CARGO_TARGET_DIR=/tmp/target CARGO_NET_OFFLINE=true]
+    assert run_environment_guard('build', image, build).last.success?
+    assert run_environment_guard('runtime', image, image + ['HOME=/tmp']).last.success?
+  end
+
+  def test_environment_guard_rejects_unexpected_values_and_capabilities
+    image = rust_image_environment
+    env = image + ['HOME=/tmp']
+    secret = 'PRIVATE_FIXTURE_KEY=synthetic-sensitive-value'
+    altered = env.map { |entry| entry.start_with?('PATH=') ? 'PATH=/unexpected' : entry }
+    [
+      [env + [secret], nil],
+      [env + ['HOME=/other'], nil],
+      [altered, nil],
+      [env, ['CAP_CHOWN']]
+    ].each do |actual, caps|
+      output, error, status = run_environment_guard('runtime', image, actual, caps: caps)
+      refute status.success?
+      assert_empty output
+      refute_includes error, 'synthetic-sensitive-value'
+    end
+    refute run_environment_guard('runtime', image, env, matching_image: false).last.success?
+  end
+
+  def test_environment_guard_requires_exact_disposable_credentials
+    password = 'a' * 48
+    image = rust_image_environment
+    url = "postgresql://orchestrator_test:#{password}@127.0.0.1:5432/orchestrator_test_mock"
+    runner_env = image + ['HOME=/tmp', "MIPSORCU_ORCHESTRATOR_TEST_DATABASE_URL=#{url}"]
+    assert run_environment_guard('postgres-runner', image, runner_env, credential: url).last.success?
+    other_url = url.sub('orchestrator_test_mock', 'orchestrator_test_store')
+    output, error, status = run_environment_guard('postgres-runner', image, runner_env, credential: other_url)
+    refute status.success?
+    assert_empty output
+    refute_includes error, password
+
+    pg_env = %w[PATH GOSU_VERSION LANG PG_MAJOR PG_VERSION PG_SHA256 DOCKER_PG_LLVM_DEPS PGDATA]
+             .map { |key| "#{key}=image-default" }
+    db_env = pg_env + ["POSTGRES_PASSWORD=#{password}"]
+    assert run_environment_guard('postgres', pg_env, db_env, credential: password).last.success?
+    refute run_environment_guard('postgres', pg_env, db_env, credential: 'b' * 48).last.success?
+  end
+
   private
+
+  def rust_image_environment
+    %w[PATH=/usr/local/cargo/bin:/usr/bin RUSTUP_HOME=/usr/local/rustup
+       CARGO_HOME=/usr/local/cargo RUST_VERSION=1.99.0]
+  end
+
+  def run_environment_guard(kind, image_env, actual_env, caps: nil, credential: '', matching_image: true)
+    raise 'Container environment guard was not found' unless ENVIRONMENT_GUARD
+
+    Dir.mktmpdir('mipsorcu-fake-inspect-') do |directory|
+      docker = File.join(directory, 'docker')
+      File.write(docker, <<~BASH)
+        #!/usr/bin/env bash
+        case "$3" in
+          image) printf '%s\\n' "$TASK_FAKE_IMAGE" ;;
+          container) printf '%s\\n' "$TASK_FAKE_CONTAINER" ;;
+          *) exit 1 ;;
+        esac
+      BASH
+      FileUtils.chmod(0o700, docker)
+      image_id = "sha256:#{'a' * 64}"
+      actual_id = matching_image ? image_id : "sha256:#{'b' * 64}"
+      env = {
+        'PATH' => "#{directory}:#{ENV.fetch('PATH')}",
+        'task_docker_endpoint' => 'unix:///not-used',
+        'TASK_FAKE_IMAGE' => [image_id, image_env].map { |value| JSON.generate(value) }.join("\n"),
+        'TASK_FAKE_CONTAINER' => [actual_id, actual_env, caps].map { |value| JSON.generate(value) }.join("\n")
+      }
+      command = "#{ENVIRONMENT_GUARD}\ncredential=\"$(cat)\"\nassert_container_environment container \"$1\" image \"$credential\""
+      Open3.capture3(env, 'bash', '-c', command, 'test', kind, stdin_data: credential)
+    end
+  end
 
   def run_capture(input, secret)
     raise 'capture_bounded function was not found' unless CAPTURE_FUNCTION

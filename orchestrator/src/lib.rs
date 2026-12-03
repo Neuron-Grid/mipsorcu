@@ -14,6 +14,7 @@ pub mod mock;
 pub mod mock_github;
 pub mod policy;
 pub mod postgres;
+mod pr_effect;
 pub mod provider_protocol;
 pub mod source_snapshot;
 // Compile the unfinished supervisor in Linux tests without exposing an execution path.

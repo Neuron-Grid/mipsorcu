@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+set +x
 set -euo pipefail
 umask 077
 
@@ -371,6 +372,7 @@ assert_container() {
         ( "$security" == no-new-privileges || "$security" == no-new-privileges:true ) ]] || {
         printf 'Container isolation or resource limits differ from policy: %s\n' "$name" >&2; return 1;
     }
+    assert_container_environment "$name" "$kind" "$image"
     if [[ "$kind" == build && "$(docker inspect --format '{{.HostConfig.Init}}' "$name")" != true ]]; then
         printf '%s\n' 'Build container init is not enabled' >&2
         return 1
@@ -406,6 +408,81 @@ if set(mounts) != set(expected) or any(
 PY
 }
 
+# Configuration can contain a disposable database credential. Only the checker
+# receives the inspect output and the expected credential, and it emits no values.
+assert_container_environment() {
+    local container="$1" kind="$2" expected_image="$3"
+    printf '%s' "${4:-}" | python3 -c '
+import json
+import re
+import subprocess
+import sys
+
+endpoint, container, kind, image = sys.argv[1:]
+
+def inspect(args, target):
+    result = subprocess.run(
+        ["docker", "--host", endpoint, *args, target],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5, check=True,
+    )
+    return [json.loads(line) for line in result.stdout.splitlines()]
+
+def environment(entries):
+    if not isinstance(entries, list):
+        raise ValueError()
+    result = {}
+    for entry in entries:
+        name, separator, value = entry.partition("=")
+        if not separator or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) or name in result:
+            raise ValueError()
+        result[name] = value
+    return result
+
+def check(expected_credential):
+    image_id, image_env = inspect(["image", "inspect", "--format",
+        "{{json .Id}}\n{{json .Config.Env}}"], image)
+    actual_image_id, actual_env, added_caps = inspect(["container", "inspect", "--format",
+        "{{json .Image}}\n{{json .Config.Env}}\n{{json .HostConfig.CapAdd}}"], container)
+    if not isinstance(image_id, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
+        raise ValueError()
+    expected_env = environment(image_env)
+    if kind == "postgres":
+        image_keys = {"PATH", "GOSU_VERSION", "LANG", "PG_MAJOR", "PG_VERSION", "PG_SHA256",
+                      "DOCKER_PG_LLVM_DEPS", "PGDATA"}
+    else:
+        image_keys = {"PATH", "RUSTUP_HOME", "CARGO_HOME", "RUST_VERSION"}
+    if expected_env.keys() != image_keys or actual_image_id != image_id:
+        raise ValueError()
+
+    if kind == "postgres":
+        if not re.fullmatch(r"[0-9a-f]{48}", expected_credential):
+            raise ValueError()
+        expected_env["POSTGRES_PASSWORD"] = expected_credential
+        # The PostgreSQL HostConfig guard checks its four required capabilities.
+    else:
+        if added_caps not in (None, []):
+            raise ValueError()
+        expected_env["HOME"] = "/tmp"
+        if kind == "build" and not expected_credential:
+            expected_env.update(CARGO_HOME="/tmp/cargo", CARGO_TARGET_DIR="/tmp/target",
+                                CARGO_NET_OFFLINE="true")
+        elif kind == "postgres-runner" and re.fullmatch(
+            r"postgresql://orchestrator_test:[0-9a-f]{48}@127\.0\.0\.1:5432/orchestrator_test_[a-z_]+",
+            expected_credential,
+        ):
+            expected_env["MIPSORCU_ORCHESTRATOR_TEST_DATABASE_URL"] = expected_credential
+        elif kind != "runtime" or expected_credential:
+            raise ValueError()
+    if environment(actual_env) != expected_env:
+        raise ValueError()
+
+try:
+    check(sys.stdin.read(1024))
+except (AttributeError, OSError, TypeError, ValueError, subprocess.SubprocessError):
+    raise SystemExit("Container image, environment, or added capabilities differ from policy") from None
+' "$task_docker_endpoint" "$container" "$kind" "$expected_image"
+}
+
 if [[ "$mode" == postgres-tests ]]; then
     build_command='exec 3>&1 1>&2; touch /output/.uid-probe; rm /output/.uid-probe; mkdir -p /tmp/cargo; cp -R /input/registry /tmp/cargo/registry
         cargo build --offline --locked --release --bin mipsorcu-artifact-stream
@@ -434,6 +511,7 @@ if [[ "$mode" == postgres-tests ]]; then
                 printf "%s\n" "$selected_listing" | grep -Fx "claude_adapter::tests::sums_all_models_and_cache_counts_once_without_retaining_model_names: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "github::tests::branch_post_success_then_child_crash_recovers_ambiguous_without_replay: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "github::tests::pull_request_post_success_then_child_crash_recovers_ambiguous_without_replay: test" >/dev/null
+                "$selected" --list --ignored | grep -Fx "github::tests::pull_request_intent_reconciliation_uses_persisted_receipt_and_rejects_mismatch: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "engine::tests::postgres_issue_close_child_crash_recovers_without_replay: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor_lock::tests::serializes_processes_and_releases_after_process_death: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor_lock::tests::persisted_intent_remains_single_slot_after_process_kill: test" >/dev/null
@@ -653,6 +731,7 @@ if [[ "$mode" == postgres-tests ]]; then
         printf '%s\n' 'PostgreSQL container does not match the isolated configuration' >&2
         exit 1
     }
+    assert_container_environment "$postgres_id" postgres "$postgres_image" "$task_pg_password"
     postgres_host_config="$(docker inspect --format '{{json .HostConfig}}' "$postgres_id")"
     python3 - "$postgres_host_config" <<'PY'
 import json
@@ -681,6 +760,7 @@ CREATE DATABASE orchestrator_test_crash OWNER orchestrator_test;
 CREATE DATABASE orchestrator_test_active_crash OWNER orchestrator_test;
 CREATE DATABASE orchestrator_test_github_crash OWNER orchestrator_test;
 CREATE DATABASE orchestrator_test_github_pr_crash OWNER orchestrator_test;
+CREATE DATABASE orchestrator_test_github_pr_recovery OWNER orchestrator_test;
 CREATE DATABASE orchestrator_test_engine_issue_close_crash OWNER orchestrator_test;
 SQL
 
@@ -716,6 +796,7 @@ SQL
         'engine_postgres:orchestrator_test_engine:real_engine_rejects_stale_base_and_does_not_reexecute_ambiguous_stage_after_restart' \
         'mipsorcu_orchestrator:orchestrator_test_github_crash:github::tests::branch_post_success_then_child_crash_recovers_ambiguous_without_replay' \
         'mipsorcu_orchestrator:orchestrator_test_github_pr_crash:github::tests::pull_request_post_success_then_child_crash_recovers_ambiguous_without_replay' \
+        'mipsorcu_orchestrator:orchestrator_test_github_pr_recovery:github::tests::pull_request_intent_reconciliation_uses_persisted_receipt_and_rejects_mismatch' \
         'mipsorcu_orchestrator:orchestrator_test_engine_issue_close_crash:engine::tests::postgres_issue_close_child_crash_recovers_without_replay' \
         'postgres_integration:orchestrator_test_crash:postgres_server_crash_seed' \
         'postgres_integration:orchestrator_test_crash:postgres_server_crash_recover' \
@@ -754,6 +835,7 @@ SQL
             printf '%s\n' 'Test runner does not match the isolated configuration' >&2
             exit 1
         }
+        assert_container_environment "$runner_id" postgres-runner "$image" "$runner_url"
         mounts="$(docker inspect --format '{{json .Mounts}}' "$runner_id")"
         python3 - "$mounts" "$task_dir/output/$artifact" <<'PY'
 import json

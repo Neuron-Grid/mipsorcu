@@ -21,8 +21,9 @@ use crate::{
     domain::{self, CiObservation, CiStatus, ObservedFacts, State, TaskRecord, TrustedPolicy},
     engine::{
         Engine, EngineError, EngineStore, EvidenceSource, ExecutionBudget, MockCodeChange,
-        MockPlan, OperationLookup, PostgresEngineStore, Stage, StageFailure, StageOutput,
-        StageRunner, StepResult, TrustedPolicySource, mock_patch_digest, operation_key, stage_name,
+        MockPlan, OperationLookup, PostgresEngineStore, PullRequestRecovery, Stage, StageFailure,
+        StageOutput, StageRunner, StepResult, TrustedPolicySource, mock_patch_digest,
+        operation_key, stage_name,
     },
     mock_github::{
         MockGitHubAdapter, MockGitHubError, MockGitHubJournalEntry, MockGitHubOutput,
@@ -219,6 +220,15 @@ impl EngineStore for MemoryStore {
             return Err(StoreError::TaskMissing);
         }
         Ok(db.task.clone())
+    }
+
+    async fn reconcile_pending_pull_request_creation(
+        &self,
+        _: &Lease,
+        _: Option<(&crate::github::GitHubAdapter, crate::github::GitHubUserId)>,
+        _: Duration,
+    ) -> Result<PullRequestRecovery, StoreError> {
+        Ok(PullRequestRecovery::NotPending)
     }
 
     async fn prepare_operation(

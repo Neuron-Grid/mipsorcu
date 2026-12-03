@@ -113,6 +113,11 @@ impl GitHubEvidenceSource {
 }
 
 impl EvidenceSource for GitHubEvidenceSource {
+    fn pull_request_recovery_adapter(&self) -> Option<(&GitHubAdapter, GitHubUserId)> {
+        self.expected_assignee_id
+            .map(|user_id| (&self.adapter, user_id))
+    }
+
     async fn observe(
         &self,
         task: &TaskRecord,
@@ -489,7 +494,7 @@ mod tests {
         domain::{State, TaskRecord, TrustedPolicy},
         engine::{
             Engine, EngineError, EngineStore, EvidenceSource, ExecutionBudget, OperationLookup,
-            Stage, StageFailure, StageOutput, TrustedPolicySource,
+            PullRequestRecovery, Stage, StageFailure, StageOutput, TrustedPolicySource,
         },
         github::{
             CiStatus, GitHubAdapter, GitHubPolicy, GitHubUserId, IssueExpectation,
@@ -592,6 +597,15 @@ mod tests {
 
         async fn load(&self, _: &Lease) -> Result<TaskRecord, StoreError> {
             Err(StoreError::RecoveryRejected)
+        }
+
+        async fn reconcile_pending_pull_request_creation(
+            &self,
+            _: &Lease,
+            _: Option<(&GitHubAdapter, GitHubUserId)>,
+            _: Duration,
+        ) -> Result<PullRequestRecovery, StoreError> {
+            Ok(PullRequestRecovery::NotPending)
         }
 
         async fn prepare_operation(

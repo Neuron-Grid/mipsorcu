@@ -14,9 +14,10 @@ use mipsorcu_orchestrator::{
     domain::{CiObservation, CiStatus, ObservedFacts, State, TaskRecord, TrustedPolicy},
     engine::{
         Engine, EngineError, EngineStore, EvidenceSource, ExecutionBudget, OperationLookup,
-        PostgresEngineStore, Stage, StageFailure, StageOutput, StageRunner, TrustedPolicySource,
-        persisted_stage_result_v1, repair_result_digest,
+        PostgresEngineStore, PullRequestRecovery, Stage, StageFailure, StageOutput, StageRunner,
+        TrustedPolicySource, persisted_stage_result_v1, repair_result_digest,
     },
+    github::{GitHubAdapter, GitHubUserId},
     postgres::{Lease, NewTask, RecoveryVerifier, StoreError, TaskStore},
 };
 use sha3::{Digest, Sha3_256};
@@ -674,6 +675,17 @@ impl EngineStore for FailAfterPrepare {
 
     async fn load(&self, lease: &Lease) -> Result<TaskRecord, StoreError> {
         self.inner.load(lease).await
+    }
+
+    async fn reconcile_pending_pull_request_creation(
+        &self,
+        lease: &Lease,
+        github: Option<(&GitHubAdapter, GitHubUserId)>,
+        observation_timeout: Duration,
+    ) -> Result<PullRequestRecovery, StoreError> {
+        self.inner
+            .reconcile_pending_pull_request_creation(lease, github, observation_timeout)
+            .await
     }
 
     async fn prepare_operation(

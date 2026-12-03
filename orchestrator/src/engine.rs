@@ -16,12 +16,14 @@ use uuid::Uuid;
 use crate::{
     agent::{AgentRole, AgentStage, AutonomyConfig, Cancellation, Failure, Provider},
     domain::{self, ObservedFacts, State, TaskRecord, TrustedPolicy},
+    github::{GitHubAdapter, GitHubUserId},
     mock_github::{
         MockGitHubAdapter, MockGitHubError, MockGitHubJournalEntry, MockGitHubOutput,
         MockGitHubPolicy, MockGitHubRequest,
     },
     policy::PolicyBundle,
     postgres::{Lease, OperationStatus, RecoveryVerifier, StoreError, TaskStore},
+    pr_effect::PullRequestIntent,
     provider_protocol::{ProviderResult, ProviderUsage, TotalTokenUsage},
 };
 
@@ -482,6 +484,14 @@ pub trait EngineStore {
         async { Err(StoreError::RecoveryRejected) }
     }
     fn load(&self, lease: &Lease) -> impl Future<Output = Result<TaskRecord, StoreError>> + Send;
+    /// Checks for an unfinished PR creation before Validate can dispatch any work.
+    /// Stores without PR creation intents may return `NotPending`.
+    fn reconcile_pending_pull_request_creation(
+        &self,
+        _lease: &Lease,
+        _github: Option<(&GitHubAdapter, GitHubUserId)>,
+        _observation_timeout: Duration,
+    ) -> impl Future<Output = Result<PullRequestRecovery, StoreError>> + Send;
     fn prepare_operation(
         &self,
         lease: &Lease,
@@ -789,6 +799,44 @@ impl EngineStore for PostgresEngineStore {
             .map(|status| status.map(operation_status_to_lookup))
     }
 
+    async fn reconcile_pending_pull_request_creation(
+        &self,
+        lease: &Lease,
+        github: Option<(&GitHubAdapter, GitHubUserId)>,
+        observation_timeout: Duration,
+    ) -> Result<PullRequestRecovery, StoreError> {
+        let (github, assignee_id, intent) = {
+            let mut store = self.inner.lock().await;
+            if !store.has_pending_pull_request_creation(lease).await? {
+                return Ok(PullRequestRecovery::NotPending);
+            }
+            let Some((github, assignee_id)) = github else {
+                return Ok(PullRequestRecovery::Unresolved);
+            };
+            let intent = store
+                .read_pull_request_creation(lease, github.policy())
+                .await?
+                .ok_or(StoreError::OperationConflict)?;
+            (github, assignee_id, intent)
+        };
+        // Leave the store free while GitHub is queried, then recheck the lease and intent.
+        let Ok(Ok(Some(receipt))) = tokio::time::timeout(
+            observation_timeout,
+            github.verify_pull_request_intent(&intent, assignee_id),
+        )
+        .await
+        else {
+            return Ok(PullRequestRecovery::Unresolved);
+        };
+        let number = self
+            .inner
+            .lock()
+            .await
+            .commit_pull_request_creation(lease, github.policy(), &receipt)
+            .await?;
+        Ok(PullRequestRecovery::Reconciled(number))
+    }
+
     async fn reconcile_issue_close(
         &self,
         lease: &Lease,
@@ -820,6 +868,13 @@ fn operation_status_to_lookup(status: OperationStatus) -> OperationLookup {
             fencing_token,
         },
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PullRequestRecovery {
+    NotPending,
+    Unresolved,
+    Reconciled(u64),
 }
 
 #[derive(Clone, PartialEq)]
@@ -858,6 +913,11 @@ impl TrustedPolicySource for PolicyBundle {
 }
 
 pub trait EvidenceSource {
+    /// Configured adapter and stable assignee ID for a separate recovery observation.
+    fn pull_request_recovery_adapter(&self) -> Option<(&GitHubAdapter, GitHubUserId)> {
+        None
+    }
+
     /// Must re-read trusted policy and GitHub state on every invocation.
     fn observe(
         &self,
@@ -1640,6 +1700,47 @@ impl<
                 remaining_runtime: policy.max_runtime.saturating_sub(task.elapsed),
                 remaining_model_tokens: policy.max_model_tokens - task.model_tokens,
             };
+            if stage == Stage::Validate && self.mock_github.is_none() {
+                let timeout = (self.lease_ttl / 2).min(budget.remaining_runtime);
+                match self
+                    .store
+                    .reconcile_pending_pull_request_creation(
+                        lease,
+                        self.evidence.pull_request_recovery_adapter(),
+                        timeout,
+                    )
+                    .await
+                {
+                    Ok(PullRequestRecovery::NotPending) => {}
+                    Ok(PullRequestRecovery::Reconciled(number)) => {
+                        let updated = self.store.load(lease).await?;
+                        if updated.state != State::Validating
+                            || updated.pull_request != Some(number)
+                        {
+                            return Err(EngineError::InvalidTask);
+                        }
+                        continue;
+                    }
+                    Ok(PullRequestRecovery::Unresolved)
+                    | Err(
+                        StoreError::RecoveryRejected
+                        | StoreError::OperationConflict
+                        | StoreError::InvalidRecord,
+                    ) => {
+                        return self
+                            .stop_and_block(
+                                lease,
+                                PullRequestIntent::key(lease.task_id),
+                                &task,
+                                &policy,
+                                &before,
+                                None,
+                            )
+                            .await;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
             let key = operation_key(
                 Uuid::parse_str(&task.task_id).map_err(|_| EngineError::InvalidTask)?,
                 task.attempts,
@@ -3992,6 +4093,14 @@ mod tests {
         async fn load(&self, _: &Lease) -> Result<TaskRecord, StoreError> {
             Err(StoreError::TaskMissing)
         }
+        async fn reconcile_pending_pull_request_creation(
+            &self,
+            _: &Lease,
+            _: Option<(&GitHubAdapter, GitHubUserId)>,
+            _: Duration,
+        ) -> Result<PullRequestRecovery, StoreError> {
+            Err(StoreError::RecoveryRejected)
+        }
         async fn prepare_operation(
             &self,
             _: &Lease,
@@ -4028,6 +4137,7 @@ mod tests {
     struct MockDb {
         task: TaskRecord,
         ops: HashMap<Uuid, OperationLookup>,
+        unresolved_pull_request_creation: bool,
         executions: usize,
         saves: usize,
         validation_failures: usize,
@@ -4235,6 +4345,19 @@ mod tests {
                 .map_err(|_| StoreError::InvalidRecord)?
                 .task
                 .clone())
+        }
+        async fn reconcile_pending_pull_request_creation(
+            &self,
+            _: &Lease,
+            _: Option<(&GitHubAdapter, GitHubUserId)>,
+            _: Duration,
+        ) -> Result<PullRequestRecovery, StoreError> {
+            let db = self.0.lock().map_err(|_| StoreError::InvalidRecord)?;
+            if db.unresolved_pull_request_creation {
+                Ok(PullRequestRecovery::Unresolved)
+            } else {
+                Ok(PullRequestRecovery::NotPending)
+            }
         }
         async fn prepare_operation(
             &self,
@@ -5031,6 +5154,7 @@ mod tests {
         let db = Arc::new(Mutex::new(MockDb {
             task,
             ops: HashMap::new(),
+            unresolved_pull_request_creation: false,
             executions: 0,
             saves: 0,
             validation_failures: 0,
@@ -6338,6 +6462,33 @@ mod tests {
         assert_eq!(db.task.state, State::Blocked);
         assert_eq!(db.task.checkpoint, Some(State::Planning));
         assert_eq!(db.releases, 0);
+    }
+
+    #[tokio::test]
+    async fn unresolved_pull_request_creation_blocks_before_validation_is_prepared() {
+        let (engine, db, id, _) = fixture();
+        {
+            let mut db = db.lock().unwrap();
+            db.task.state = State::Validating;
+            db.task.head_sha = Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into());
+            db.unresolved_pull_request_creation = true;
+        }
+        let lease = Lease {
+            task_id: id,
+            owner: "worker".into(),
+            fencing_token: 2,
+        };
+
+        let result = engine.run_claimed(&lease).await.unwrap();
+
+        assert_eq!(result, StepResult::BlockedAmbiguousOperation);
+        let db = db.lock().unwrap();
+        assert!(db.ops.is_empty());
+        assert_eq!(db.executions, 0);
+        assert_eq!(db.task.state, State::Blocked);
+        assert_eq!(db.task.checkpoint, Some(State::Validating));
+        assert_eq!(db.task.pull_request, None);
+        assert_eq!(db.stopped_operation_keys, [PullRequestIntent::key(id)]);
     }
 
     #[tokio::test]
