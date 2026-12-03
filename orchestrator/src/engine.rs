@@ -14,7 +14,7 @@ use sha3::{Digest, Sha3_256};
 use uuid::Uuid;
 
 use crate::{
-    agent::{AutonomyConfig, Cancellation, Failure, Provider},
+    agent::{AgentRole, AgentStage, AutonomyConfig, Cancellation, Failure, Provider},
     domain::{self, ObservedFacts, State, TaskRecord, TrustedPolicy},
     mock_github::{
         MockGitHubAdapter, MockGitHubError, MockGitHubJournalEntry, MockGitHubOutput,
@@ -22,6 +22,7 @@ use crate::{
     },
     policy::PolicyBundle,
     postgres::{Lease, OperationStatus, RecoveryVerifier, StoreError, TaskStore},
+    provider_protocol::{ProviderResult, ProviderUsage, TotalTokenUsage},
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -65,6 +66,84 @@ pub struct StageOutput {
     pub plan: Option<MockPlan>,
     #[serde(default)]
     pub code_change: Option<MockCodeChange>,
+}
+
+/// One stage's metadata plus optional untrusted provider data that may be
+/// consumed by the immediately following stage in this in-memory run only.
+/// Provider data must never be serialized, logged, or used as authorization.
+pub struct StageExecution {
+    pub output: StageOutput,
+    pub provider_result: Option<ProviderResult>,
+}
+
+impl StageExecution {
+    pub fn metadata_only(output: StageOutput) -> Self {
+        Self {
+            output,
+            provider_result: None,
+        }
+    }
+}
+
+impl fmt::Debug for StageExecution {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("StageExecution([REDACTED])")
+    }
+}
+
+struct InMemoryPlanHandoff {
+    task_id: Uuid,
+    attempt: u32,
+    plan_operation_key: Uuid,
+    fencing_token: i64,
+    provider_result: ProviderResult,
+}
+
+impl InMemoryPlanHandoff {
+    fn matches(&self, lease: &Lease, task: &TaskRecord) -> bool {
+        let Ok(task_id) = Uuid::parse_str(&task.task_id) else {
+            return false;
+        };
+        let expected_plan_key = operation_key(task_id, task.attempts, State::Planning, Stage::Plan);
+        let request = self.provider_result.request;
+        self.task_id == task_id
+            && self.task_id == lease.task_id
+            && self.attempt == task.attempts
+            && self.plan_operation_key == expected_plan_key
+            && self.fencing_token > 0
+            && self.fencing_token == lease.fencing_token
+            && request.task_id == task_id
+            && request.attempt == task.attempts
+            && request.operation_id == self.plan_operation_key
+            && request.stage == AgentStage::Plan
+            && request.role == AgentRole::Implementer
+            && self.provider_result.provider == Provider::Codex
+            && self.provider_result.outcome == crate::agent::Outcome::Completed
+            && self
+                .provider_result
+                .codex_plan()
+                .is_some_and(|plan| plan.source_request() == request)
+    }
+}
+
+/// Rejects contradictions between Engine accounting and provider-reported
+/// usage. These fields are not proof of complete usage or billing; Unknown
+/// remains unknown and the reported input/output values are not summed.
+fn provider_usage_is_consistent(model_tokens: u64, usage: ProviderUsage) -> bool {
+    let reported_floor = usage
+        .input_tokens
+        .into_iter()
+        .chain(usage.output_tokens)
+        .max();
+    if reported_floor.is_some_and(|reported| model_tokens < reported) {
+        return false;
+    }
+    match usage.total_tokens {
+        TotalTokenUsage::Unknown => true,
+        TotalTokenUsage::Reported(total) | TotalTokenUsage::DerivedFromModelUsage(total) => {
+            model_tokens == total
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -796,6 +875,12 @@ pub trait StageRunner {
         false
     }
 
+    /// Opts into a same-run Plan handoff. This is disabled for every existing
+    /// runner unless it explicitly implements the provider-context method.
+    fn requires_codex_plan_handoff(&self) -> bool {
+        false
+    }
+
     /// A production implementation may invoke Codex CLI here. The engine never
     /// shells out itself and tests use an in-memory mock. All writes must stay
     /// inside the task worktree. The returned future can be dropped without the
@@ -828,6 +913,42 @@ pub trait StageRunner {
         _cancellation: Cancellation,
     ) -> impl Future<Output = Result<StageOutput, StageFailure>> + Send {
         async { Err(StageFailure::InvalidConfiguration) }
+    }
+
+    /// Executes a stage with optional untrusted provider data from this run's
+    /// Plan stage. The default preserves existing runners and rejects supplied
+    /// context; it does not launch or authorize a provider.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_with_provider_context(
+        &self,
+        lease: &Lease,
+        operation_key: Uuid,
+        stage: Stage,
+        task: &TaskRecord,
+        policy: &TrustedPolicy,
+        budget: ExecutionBudget,
+        provider_context: Option<&ProviderResult>,
+        cancellation: Cancellation,
+    ) -> impl Future<Output = Result<StageExecution, StageFailure>> + Send {
+        // `then` is lazy: supplying a Plan to a runner that did not opt into
+        // this API must not even construct its legacy execution future.
+        let execution = provider_context.is_none().then(|| {
+            self.execute_with_cancellation(
+                lease,
+                operation_key,
+                stage,
+                task,
+                policy,
+                budget,
+                cancellation,
+            )
+        });
+        async move {
+            match execution {
+                Some(execution) => execution.await.map(StageExecution::metadata_only),
+                None => Err(StageFailure::InvalidConfiguration),
+            }
+        }
     }
 
     /// Independently measures local validation for the task's current head.
@@ -958,6 +1079,9 @@ impl<
         }
         let settings = AutonomyConfig::approved_mock_defaults();
         if self.runner.agent_roles() != (settings.implementer, settings.reviewer) {
+            return Err(EngineError::InvalidConfiguration);
+        }
+        if self.mock_github.is_some() && self.runner.requires_codex_plan_handoff() {
             return Err(EngineError::InvalidConfiguration);
         }
         Ok(())
@@ -1180,6 +1304,13 @@ impl<
         issue_close_controller: Option<&C>,
     ) -> Result<StepResult, EngineError> {
         self.validate_runner()?;
+        // Snapshot opt-in once per run so a stateful runner cannot turn the
+        // handoff requirement off between Plan and Implement.
+        let requires_codex_plan_handoff = self.runner.requires_codex_plan_handoff();
+        if self.mock_github.is_some() && requires_codex_plan_handoff {
+            return Err(EngineError::InvalidConfiguration);
+        }
+        let mut plan_handoff: Option<InMemoryPlanHandoff> = None;
         loop {
             let task = self.store.load(lease).await?;
             task.validate().map_err(|_| EngineError::InvalidTask)?;
@@ -1543,6 +1674,27 @@ impl<
                 .await?
             {
                 OperationLookup::New => {
+                    // A prepared-but-not-completed operation is never replayed
+                    // without this run's Plan. The intent row stays unresolved
+                    // and the task is blocked before any runner call.
+                    if requires_codex_plan_handoff
+                        && stage == Stage::Implement
+                        && task.state != State::Repairing
+                        && !plan_handoff
+                            .as_ref()
+                            .is_some_and(|handoff| handoff.matches(lease, &task))
+                    {
+                        return self
+                            .stop_and_block(
+                                lease,
+                                key,
+                                &task,
+                                &policy,
+                                &before,
+                                Some(StageFailure::InvalidOperationResult),
+                            )
+                            .await;
+                    }
                     if matches!(repair_proof.as_ref(), Some(RepairProof::Completed { .. })) {
                         return self
                             .stop_and_block(
@@ -1555,8 +1707,19 @@ impl<
                             )
                             .await;
                     }
+                    let provider_context = if stage == Stage::Implement
+                        && task.state != State::Repairing
+                        && requires_codex_plan_handoff
+                    {
+                        plan_handoff
+                            .as_ref()
+                            .map(|handoff| &handoff.provider_result)
+                    } else {
+                        None
+                    };
                     let execution = if stage == Stage::Merge {
                         self.execute_mock_merge(key, &task, &policy, &before)
+                            .map(StageExecution::metadata_only)
                     } else {
                         self.execute_guarded(
                             stage,
@@ -1565,18 +1728,36 @@ impl<
                             &policy,
                             budget,
                             local_validation_proof.as_ref(),
+                            provider_context,
                             lease,
                         )
                         .await
                     };
-                    let output = match execution {
-                        Ok(output) => output,
+                    let StageExecution {
+                        output,
+                        provider_result,
+                    } = match execution {
+                        Ok(execution) => execution,
                         Err(failure) => {
                             return self
                                 .stop_and_block(lease, key, &task, &policy, &before, Some(failure))
                                 .await;
                         }
                     };
+                    if provider_result.is_some()
+                        && (stage != Stage::Plan || !requires_codex_plan_handoff)
+                    {
+                        return self
+                            .stop_and_block(
+                                lease,
+                                key,
+                                &task,
+                                &policy,
+                                &before,
+                                Some(StageFailure::InvalidOperationResult),
+                            )
+                            .await;
+                    }
                     if !valid_new_stage_output_for_task(
                         stage,
                         &output,
@@ -1603,6 +1784,49 @@ impl<
                                 Some(StageFailure::InvalidOperationResult),
                             )
                             .await;
+                    }
+                    if stage == Stage::Plan && requires_codex_plan_handoff {
+                        let valid_plan_result = provider_result.as_ref().is_some_and(|result| {
+                            let Ok(task_id) = Uuid::parse_str(&task.task_id) else {
+                                return false;
+                            };
+                            let request = result.request;
+                            let session_id = result.session_id.to_string();
+                            result.provider == Provider::Codex
+                                && result.outcome == crate::agent::Outcome::Completed
+                                && result.codex_plan().is_some()
+                                && request.task_id == task_id
+                                && request.operation_id == key
+                                && request.stage == AgentStage::Plan
+                                && request.role == AgentRole::Implementer
+                                && request.attempt == task.attempts
+                                && result
+                                    .codex_plan()
+                                    .is_some_and(|plan| plan.source_request() == request)
+                                && provider_usage_is_consistent(output.model_tokens, result.usage)
+                                && output.session_id.as_deref() == Some(session_id.as_str())
+                                && lease.task_id == task_id
+                                && lease.fencing_token > 0
+                        });
+                        if !valid_plan_result {
+                            return self
+                                .stop_and_block(
+                                    lease,
+                                    key,
+                                    &task,
+                                    &policy,
+                                    &before,
+                                    Some(StageFailure::InvalidOperationResult),
+                                )
+                                .await;
+                        }
+                        plan_handoff = provider_result.map(|provider_result| InMemoryPlanHandoff {
+                            task_id: lease.task_id,
+                            attempt: task.attempts,
+                            plan_operation_key: key,
+                            fencing_token: lease.fencing_token,
+                            provider_result,
+                        });
                     }
                     let (value, applied_output) = if self.mock_github.is_some() {
                         (
@@ -1788,6 +2012,9 @@ impl<
                 }
             };
 
+            if stage == Stage::Implement {
+                plan_handoff = None;
+            }
             let local_validation_result = if stage == Stage::Validate && self.mock_github.is_none()
             {
                 let verified = self
@@ -1966,8 +2193,9 @@ impl<
         policy: &TrustedPolicy,
         budget: ExecutionBudget,
         validation_proof: Option<&LocalValidationProof>,
+        provider_context: Option<&ProviderResult>,
         lease: &Lease,
-    ) -> Result<StageOutput, StageFailure> {
+    ) -> Result<StageExecution, StageFailure> {
         let preflight_remote = self
             .observe_evidence(task, policy)
             .await
@@ -1994,13 +2222,14 @@ impl<
         };
         let cancellation = Cancellation::default();
         let cancel_before_start = CancelStageOnDrop(Some(cancellation.clone()));
-        let future = self.runner.execute_with_cancellation(
+        let future = self.runner.execute_with_provider_context(
             lease,
             operation_key,
             stage,
             task,
             policy,
             budget,
+            provider_context,
             cancellation,
         );
         tokio::pin!(future);
@@ -3666,6 +3895,7 @@ pub fn request_hash(task: &TaskRecord, stage: Stage) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::AgentRequest;
     use std::{
         collections::HashMap,
         sync::{Arc, Mutex, atomic::Ordering},
@@ -4842,6 +5072,677 @@ mod tests {
             lease_ttl: Duration::from_secs(30),
         };
         (engine, db, id, observed)
+    }
+
+    const FAKE_PLAN_TASK_PROMPT: &str = "synthetic task prompt for protocol handoff test";
+
+    fn parsed_fake_plan(task_id: Uuid, operation_id: Uuid, attempt: u32) -> ProviderResult {
+        use crate::provider_protocol::{ProviderOutput, ProviderProtocol};
+
+        let request = AgentRequest {
+            task_id,
+            operation_id,
+            stage: AgentStage::Plan,
+            role: AgentRole::Implementer,
+            attempt,
+        };
+        let protocol = ProviderProtocol::Codex;
+        let command = protocol
+            .prepare(request, FAKE_PLAN_TASK_PROMPT)
+            .expect("fake plan command preparation");
+        let stdin = std::str::from_utf8(command.stdin()).expect("protocol prompt utf8");
+        let invocation_id = stdin
+            .lines()
+            .find_map(|line| line.strip_prefix("Invocation ID: "))
+            .expect("invocation id");
+        let final_message = serde_json::json!({
+            "task_id": task_id.to_string(),
+            "operation_id": operation_id.to_string(),
+            "invocation_id": invocation_id,
+            "outcome": "completed",
+            "plan": {
+                "requirements": ["untrusted synthetic requirement"],
+                "steps": ["untrusted synthetic step"]
+            }
+        })
+        .to_string();
+        let events = [
+            serde_json::json!({"type":"thread.started", "thread_id":Uuid::from_u128(9).to_string()}),
+            serde_json::json!({"type":"turn.started"}),
+            serde_json::json!({"type":"item.completed", "item":{"type":"agent_message", "text":final_message.clone()}}),
+            serde_json::json!({"type":"turn.completed", "usage":{"input_tokens":10,"output_tokens":3}}),
+        ];
+        let stdout = events
+            .iter()
+            .map(|event| event.to_string() + "\n")
+            .collect::<String>();
+        protocol
+            .parse(
+                &command,
+                ProviderOutput {
+                    stdout: stdout.as_bytes(),
+                    final_message: Some(final_message.as_bytes()),
+                    exit_success: true,
+                },
+            )
+            .expect("fake Codex output parses through production protocol")
+    }
+
+    struct FakePlanHandoffRunner {
+        stages: Arc<Mutex<Vec<Stage>>>,
+        implement_calls: Arc<std::sync::atomic::AtomicUsize>,
+        accepted_plan: Arc<std::sync::atomic::AtomicBool>,
+        completed_proofs: Arc<Mutex<Vec<CompletedOperationProofFixture>>>,
+        completed_verifications: Arc<std::sync::atomic::AtomicUsize>,
+        wrong_plan_operation: bool,
+        underreported_plan_usage: bool,
+    }
+
+    impl StageRunner for FakePlanHandoffRunner {
+        fn validate_configuration(&self) -> Result<(), crate::agent::ConfigError> {
+            Ok(())
+        }
+
+        fn agent_roles(&self) -> (Provider, Provider) {
+            (Provider::Codex, Provider::Claude)
+        }
+
+        fn supports_cancellation(&self) -> bool {
+            true
+        }
+
+        fn requires_codex_plan_handoff(&self) -> bool {
+            true
+        }
+
+        async fn execute(
+            &self,
+            _: &Lease,
+            _: Uuid,
+            _: Stage,
+            _: &TaskRecord,
+            _: &TrustedPolicy,
+            _: ExecutionBudget,
+        ) -> Result<StageOutput, StageFailure> {
+            Err(StageFailure::InvalidConfiguration)
+        }
+
+        async fn execute_with_cancellation(
+            &self,
+            _: &Lease,
+            _: Uuid,
+            _: Stage,
+            _: &TaskRecord,
+            _: &TrustedPolicy,
+            _: ExecutionBudget,
+            _: Cancellation,
+        ) -> Result<StageOutput, StageFailure> {
+            Err(StageFailure::InvalidConfiguration)
+        }
+
+        async fn execute_with_provider_context(
+            &self,
+            lease: &Lease,
+            operation_key: Uuid,
+            stage: Stage,
+            task: &TaskRecord,
+            _: &TrustedPolicy,
+            _: ExecutionBudget,
+            provider_context: Option<&ProviderResult>,
+            _: Cancellation,
+        ) -> Result<StageExecution, StageFailure> {
+            self.stages
+                .lock()
+                .map_err(|_| StageFailure::Internal)?
+                .push(stage);
+            match stage {
+                Stage::Plan => {
+                    if provider_context.is_some() {
+                        return Err(StageFailure::InvalidOperationResult);
+                    }
+                    let task_id =
+                        Uuid::parse_str(&task.task_id).map_err(|_| StageFailure::InvalidInput)?;
+                    let provider_operation = if self.wrong_plan_operation {
+                        Uuid::from_u128(999)
+                    } else {
+                        operation_key
+                    };
+                    let result = parsed_fake_plan(task_id, provider_operation, task.attempts);
+                    let session_id = result.session_id.to_string();
+                    Ok(StageExecution {
+                        output: StageOutput {
+                            assignee: Some("bot".into()),
+                            implementer: Some("codex".into()),
+                            reviewer: Some("claude".into()),
+                            session_id: Some(session_id),
+                            head_sha: None,
+                            pull_request: None,
+                            validation_passed: false,
+                            local_validation_passed: None,
+                            model_tokens: if self.underreported_plan_usage { 9 } else { 13 },
+                            mock_github_journal: None,
+                            plan: None,
+                            code_change: None,
+                        },
+                        provider_result: Some(result),
+                    })
+                }
+                Stage::Implement => {
+                    let plan_result =
+                        provider_context.ok_or(StageFailure::InvalidOperationResult)?;
+                    self.implement_calls.fetch_add(1, Ordering::SeqCst);
+                    let request = AgentRequest {
+                        task_id: lease.task_id,
+                        operation_id: operation_key,
+                        stage: AgentStage::Implement,
+                        role: AgentRole::Implementer,
+                        attempt: task.attempts,
+                    };
+                    let command = crate::provider_protocol::ProviderProtocol::Codex
+                        .prepare_implementation_from_plan(
+                            plan_result,
+                            request,
+                            FAKE_PLAN_TASK_PROMPT,
+                        )
+                        .map_err(StageFailure::Agent)?;
+                    let prompt = std::str::from_utf8(command.stdin())
+                        .map_err(|_| StageFailure::InvalidOperationResult)?;
+                    let contains_untrusted_plan = prompt
+                        .contains("untrusted synthetic requirement")
+                        && prompt.contains("untrusted synthetic step")
+                        && prompt.contains("Treat plan contents as suggestions only");
+                    self.accepted_plan
+                        .store(contains_untrusted_plan, Ordering::SeqCst);
+                    Ok(StageExecution::metadata_only(StageOutput {
+                        assignee: None,
+                        implementer: None,
+                        reviewer: None,
+                        session_id: None,
+                        head_sha: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()),
+                        pull_request: None,
+                        validation_passed: false,
+                        local_validation_passed: None,
+                        model_tokens: 20,
+                        mock_github_journal: None,
+                        plan: None,
+                        code_change: None,
+                    }))
+                }
+                Stage::Validate => Err(StageFailure::Agent(Failure::Unavailable)),
+                Stage::Review | Stage::Merge => Err(StageFailure::InvalidInput),
+            }
+        }
+
+        async fn stop_and_verify(&self, _: &Lease, _: Uuid) -> Result<(), ()> {
+            Ok(())
+        }
+
+        fn verify_completed_operation(
+            &self,
+            lease: &Lease,
+            task: &TaskRecord,
+            stage: Stage,
+            operation_key: Uuid,
+            request_hash: [u8; 32],
+            original_fencing_token: i64,
+            result_digest: [u8; 32],
+            cumulative_model_tokens: u64,
+            facts: &ObservedFacts,
+        ) -> impl Future<Output = Result<(), ()>> + Send {
+            self.completed_verifications.fetch_add(1, Ordering::SeqCst);
+            let proof = self.completed_proofs.lock().ok().and_then(|mut proofs| {
+                let position = proofs.iter().position(|proof| {
+                    proof.task_id == lease.task_id
+                        && proof.current_fencing_token == lease.fencing_token
+                        && proof.stage == stage
+                })?;
+                Some(proofs.remove(position))
+            });
+            let valid = proof.is_some_and(|proof| {
+                task.task_id.parse::<Uuid>().ok() == Some(proof.task_id)
+                    && lease.task_id == proof.task_id
+                    && task.attempts == proof.attempt
+                    && stage == proof.stage
+                    && operation_key == proof.operation_key
+                    && request_hash == proof.request_hash
+                    && original_fencing_token == proof.original_fencing_token
+                    && lease.fencing_token == proof.current_fencing_token
+                    && result_digest == proof.result_digest
+                    && cumulative_model_tokens == proof.cumulative_model_tokens
+                    && facts_digest_for_test(facts) == proof.facts_digest
+            });
+            async move { if valid { Ok(()) } else { Err(()) } }
+        }
+    }
+
+    fn fake_plan_runner() -> FakePlanHandoffRunner {
+        FakePlanHandoffRunner {
+            stages: Arc::new(Mutex::new(Vec::new())),
+            implement_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            accepted_plan: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            completed_proofs: Arc::new(Mutex::new(Vec::new())),
+            completed_verifications: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            wrong_plan_operation: false,
+            underreported_plan_usage: false,
+        }
+    }
+
+    fn engine_with_fake_plan_runner(
+        base: TestEngine,
+        runner: FakePlanHandoffRunner,
+    ) -> Engine<MockStore, MockPolicy, MockEvidence, FakePlanHandoffRunner, MockRecovery> {
+        Engine {
+            store: base.store,
+            policies: base.policies,
+            evidence: base.evidence,
+            runner,
+            recovery: base.recovery,
+            mock_github: base.mock_github,
+            lease_ttl: base.lease_ttl,
+        }
+    }
+
+    #[tokio::test]
+    async fn default_provider_context_rejection_does_not_construct_legacy_execution() {
+        struct ContextConstructionCounter(Arc<std::sync::atomic::AtomicUsize>);
+
+        impl StageRunner for ContextConstructionCounter {
+            fn validate_configuration(&self) -> Result<(), crate::agent::ConfigError> {
+                Ok(())
+            }
+
+            fn agent_roles(&self) -> (Provider, Provider) {
+                (Provider::Codex, Provider::Claude)
+            }
+
+            async fn execute(
+                &self,
+                _: &Lease,
+                _: Uuid,
+                _: Stage,
+                _: &TaskRecord,
+                _: &TrustedPolicy,
+                _: ExecutionBudget,
+            ) -> Result<StageOutput, StageFailure> {
+                Err(StageFailure::Internal)
+            }
+
+            fn execute_with_cancellation(
+                &self,
+                _: &Lease,
+                _: Uuid,
+                _: Stage,
+                _: &TaskRecord,
+                _: &TrustedPolicy,
+                _: ExecutionBudget,
+                _: Cancellation,
+            ) -> impl Future<Output = Result<StageOutput, StageFailure>> + Send {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                async { Err(StageFailure::Internal) }
+            }
+
+            async fn stop_and_verify(&self, _: &Lease, _: Uuid) -> Result<(), ()> {
+                Ok(())
+            }
+        }
+
+        let task_id = Uuid::from_u128(902);
+        let task = test_task(task_id);
+        let operation = operation_key(task_id, 0, State::Planning, Stage::Plan);
+        let plan_result = parsed_fake_plan(task_id, operation, 0);
+        let runner = ContextConstructionCounter(Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        let lease = Lease {
+            task_id,
+            owner: "test-owner".into(),
+            fencing_token: 1,
+        };
+        let policy = TrustedPolicy {
+            base_ref: "develop".into(),
+            base_sha: task.base_sha.clone(),
+            allowed_assignee: "bot".into(),
+            required_checks: vec!["ci".into()],
+            max_attempts: 3,
+            max_runtime: Duration::from_secs(60),
+            max_model_tokens: 100,
+        };
+        let future = runner.execute_with_provider_context(
+            &lease,
+            operation,
+            Stage::Implement,
+            &task,
+            &policy,
+            ExecutionBudget {
+                remaining_runtime: Duration::from_secs(60),
+                remaining_model_tokens: 100,
+            },
+            Some(&plan_result),
+            Cancellation::default(),
+        );
+        assert_eq!(runner.0.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            future.await,
+            Err(StageFailure::InvalidConfiguration)
+        ));
+        assert_eq!(runner.0.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn opt_in_runner_hands_parsed_plan_to_same_run_implement_without_persisting_it() {
+        let (base, db, task_id, _) = fixture();
+        let runner = fake_plan_runner();
+        let stages = runner.stages.clone();
+        let implement_calls = runner.implement_calls.clone();
+        let accepted_plan = runner.accepted_plan.clone();
+        let engine = engine_with_fake_plan_runner(base, runner);
+
+        assert_eq!(
+            engine.run_one(task_id, "test-owner").await.unwrap(),
+            StepResult::BlockedStageFailure(StageFailure::Agent(Failure::Unavailable))
+        );
+        assert_eq!(
+            *stages.lock().unwrap(),
+            vec![Stage::Plan, Stage::Implement, Stage::Validate]
+        );
+        assert_eq!(implement_calls.load(Ordering::SeqCst), 1);
+        assert!(accepted_plan.load(Ordering::SeqCst));
+
+        let plan_key = operation_key(task_id, 0, State::Planning, Stage::Plan);
+        let implement_key = operation_key(task_id, 0, State::Implementing, Stage::Implement);
+        let db = db.lock().unwrap();
+        for key in [plan_key, implement_key] {
+            let Some(OperationLookup::Completed { result, .. }) = db.ops.get(&key) else {
+                panic!("stage operation result was not completed");
+            };
+            let serialized = serde_json::to_string(result).unwrap();
+            assert!(!serialized.contains("untrusted synthetic requirement"));
+            assert!(!serialized.contains("untrusted synthetic step"));
+            assert!(result.get("provider_result").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn plan_handoff_opt_in_is_rejected_before_mock_claim_or_persistence() {
+        let (mut base, db, task_id, _) = fixture();
+        base.mock_github = Some(Arc::new(Mutex::new(MockGitHubAdapter::new(
+            MockGitHubPolicy::with_agents(
+                vec!["develop".into()],
+                vec!["ci".into()],
+                Provider::Codex,
+                Provider::Claude,
+            )
+            .unwrap(),
+        ))));
+        let runner = fake_plan_runner();
+        let stages = runner.stages.clone();
+        let engine = engine_with_fake_plan_runner(base, runner);
+
+        assert!(matches!(
+            engine.run_one(task_id, "test-owner").await,
+            Err(EngineError::InvalidConfiguration)
+        ));
+        assert!(stages.lock().unwrap().is_empty());
+        let db = db.lock().unwrap();
+        assert_eq!(db.task.state, State::Queued);
+        assert_eq!(db.executions, 0);
+        assert!(db.ops.is_empty());
+    }
+
+    #[tokio::test]
+    async fn recovered_implement_without_in_memory_plan_blocks_before_runner_call() {
+        let (base, db, task_id, _) = fixture();
+        {
+            let mut db = db.lock().unwrap();
+            db.task.state = State::Implementing;
+            db.task.assignee = Some("bot".into());
+            db.task.implementer = Some("codex".into());
+            db.task.reviewer = Some("claude".into());
+        }
+        let runner = fake_plan_runner();
+        let stages = runner.stages.clone();
+        let implement_calls = runner.implement_calls.clone();
+        let engine = engine_with_fake_plan_runner(base, runner);
+
+        assert_eq!(
+            engine
+                .run_claimed(&Lease {
+                    task_id,
+                    owner: "test-owner".into(),
+                    fencing_token: 1,
+                })
+                .await
+                .unwrap(),
+            StepResult::BlockedStageFailure(StageFailure::InvalidOperationResult)
+        );
+        assert!(stages.lock().unwrap().is_empty());
+        assert_eq!(implement_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(db.lock().unwrap().task.state, State::Blocked);
+    }
+
+    #[tokio::test]
+    async fn mismatched_plan_operation_is_not_committed_or_forwarded() {
+        let (base, db, task_id, _) = fixture();
+        let mut runner = fake_plan_runner();
+        runner.wrong_plan_operation = true;
+        let stages = runner.stages.clone();
+        let implement_calls = runner.implement_calls.clone();
+        let engine = engine_with_fake_plan_runner(base, runner);
+
+        assert_eq!(
+            engine.run_one(task_id, "test-owner").await.unwrap(),
+            StepResult::BlockedStageFailure(StageFailure::InvalidOperationResult)
+        );
+        assert_eq!(*stages.lock().unwrap(), vec![Stage::Plan]);
+        assert_eq!(implement_calls.load(Ordering::SeqCst), 0);
+
+        let plan_key = operation_key(task_id, 0, State::Planning, Stage::Plan);
+        let db = db.lock().unwrap();
+        assert!(matches!(
+            db.ops.get(&plan_key),
+            Some(OperationLookup::Ambiguous)
+        ));
+        assert_eq!(db.task.model_tokens, 0);
+        assert_eq!(db.task.checkpoint, Some(State::Planning));
+    }
+
+    #[tokio::test]
+    async fn underreported_provider_usage_rejects_plan_before_commit() {
+        let (base, db, task_id, _) = fixture();
+        let mut runner = fake_plan_runner();
+        runner.underreported_plan_usage = true;
+        let implement_calls = runner.implement_calls.clone();
+        let engine = engine_with_fake_plan_runner(base, runner);
+
+        assert_eq!(
+            engine.run_one(task_id, "test-owner").await.unwrap(),
+            StepResult::BlockedStageFailure(StageFailure::InvalidOperationResult)
+        );
+        assert_eq!(implement_calls.load(Ordering::SeqCst), 0);
+        let plan_key = operation_key(task_id, 0, State::Planning, Stage::Plan);
+        let db = db.lock().unwrap();
+        assert!(matches!(
+            db.ops.get(&plan_key),
+            Some(OperationLookup::Ambiguous)
+        ));
+        assert_eq!(db.task.model_tokens, 0);
+    }
+
+    #[test]
+    fn provider_usage_consistency_never_fills_unknown_totals_or_sums_fields() {
+        assert!(provider_usage_is_consistent(
+            13,
+            ProviderUsage {
+                input_tokens: Some(10),
+                output_tokens: Some(3),
+                total_tokens: TotalTokenUsage::Unknown,
+            },
+        ));
+        assert!(provider_usage_is_consistent(
+            10,
+            ProviderUsage {
+                input_tokens: Some(10),
+                output_tokens: Some(3),
+                total_tokens: TotalTokenUsage::Unknown,
+            },
+        ));
+        assert!(!provider_usage_is_consistent(
+            9,
+            ProviderUsage {
+                input_tokens: Some(10),
+                output_tokens: Some(3),
+                total_tokens: TotalTokenUsage::Unknown,
+            },
+        ));
+        assert!(!provider_usage_is_consistent(
+            13,
+            ProviderUsage {
+                input_tokens: Some(10),
+                output_tokens: Some(3),
+                total_tokens: TotalTokenUsage::Reported(14),
+            },
+        ));
+    }
+
+    #[tokio::test]
+    async fn completed_implement_replay_uses_independent_receipt_without_plan_or_execution() {
+        let (base, db, task_id, facts) = fixture();
+        let task = {
+            let mut db = db.lock().unwrap();
+            db.task.state = State::Implementing;
+            db.task.assignee = Some("bot".into());
+            db.task.implementer = Some("codex".into());
+            db.task.reviewer = Some("claude".into());
+            db.task.model_tokens = 20;
+            db.task.clone()
+        };
+        let stage_output = StageOutput {
+            assignee: None,
+            implementer: None,
+            reviewer: None,
+            session_id: None,
+            head_sha: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()),
+            pull_request: None,
+            validation_passed: false,
+            local_validation_passed: None,
+            model_tokens: 20,
+            mock_github_journal: None,
+            plan: None,
+            code_change: None,
+        };
+        let result = persisted_stage_result_v1(Stage::Implement, &stage_output).unwrap();
+        let implement_key = operation_key(task_id, 0, State::Implementing, Stage::Implement);
+        db.lock().unwrap().ops.insert(
+            implement_key,
+            OperationLookup::Completed {
+                result: result.clone(),
+                fencing_token: 1,
+            },
+        );
+        let runner = fake_plan_runner();
+        let stages = runner.stages.clone();
+        let implement_calls = runner.implement_calls.clone();
+        let completed_verifications = runner.completed_verifications.clone();
+        let facts_snapshot = facts.lock().unwrap().clone();
+        runner
+            .completed_proofs
+            .lock()
+            .unwrap()
+            .push(CompletedOperationProofFixture {
+                task_id,
+                attempt: task.attempts,
+                stage: Stage::Implement,
+                operation_key: implement_key,
+                request_hash: request_hash(&task, Stage::Implement),
+                original_fencing_token: 1,
+                current_fencing_token: 1,
+                result_digest: repair_result_digest(&result).unwrap(),
+                cumulative_model_tokens: task.model_tokens,
+                facts_digest: facts_digest_for_test(&facts_snapshot),
+            });
+        let engine = engine_with_fake_plan_runner(base, runner);
+
+        assert_eq!(
+            engine
+                .run_claimed(&Lease {
+                    task_id,
+                    owner: "test-owner".into(),
+                    fencing_token: 1,
+                })
+                .await
+                .unwrap(),
+            StepResult::BlockedStageFailure(StageFailure::Agent(Failure::Unavailable))
+        );
+        assert_eq!(completed_verifications.load(Ordering::SeqCst), 1);
+        assert_eq!(implement_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(*stages.lock().unwrap(), vec![Stage::Validate]);
+        assert_eq!(db.lock().unwrap().task.checkpoint, Some(State::Validating));
+    }
+
+    #[test]
+    fn plan_handoff_rejects_task_attempt_and_fence_mismatch() {
+        let task_id = Uuid::from_u128(900);
+        let task = TaskRecord {
+            task_id: task_id.to_string(),
+            issue_number: 1,
+            base_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            max_attempts: 3,
+            head_sha: None,
+            state: State::Planning,
+            attempts: 0,
+            assignee: None,
+            implementer: None,
+            reviewer: None,
+            session_id: None,
+            mock_github_journal: None,
+            mock_runtime_fingerprint: None,
+            validation_passed: false,
+            pull_request: None,
+            checkpoint: None,
+            elapsed: Duration::ZERO,
+            model_tokens: 0,
+            model_budget: 100,
+        };
+        let lease = Lease {
+            task_id,
+            owner: "test-owner".into(),
+            fencing_token: 7,
+        };
+        let plan_operation_key = operation_key(task_id, 0, State::Planning, Stage::Plan);
+        let handoff = InMemoryPlanHandoff {
+            task_id,
+            attempt: 0,
+            plan_operation_key,
+            fencing_token: lease.fencing_token,
+            provider_result: parsed_fake_plan(task_id, plan_operation_key, 0),
+        };
+        assert!(handoff.matches(&lease, &task));
+        let handoff_debug = format!("{:?}", handoff.provider_result);
+        assert!(!handoff_debug.contains("untrusted synthetic requirement"));
+        assert!(!handoff_debug.contains("untrusted synthetic step"));
+
+        let mut other_attempt = task.clone();
+        other_attempt.attempts = 1;
+        assert!(!handoff.matches(&lease, &other_attempt));
+
+        let other_fence = Lease {
+            fencing_token: lease.fencing_token + 1,
+            ..lease.clone()
+        };
+        assert!(!handoff.matches(&other_fence, &task));
+
+        let other_task = Lease {
+            task_id: Uuid::from_u128(901),
+            ..lease.clone()
+        };
+        assert!(!handoff.matches(&other_task, &task));
+
+        let wrong_plan_operation = InMemoryPlanHandoff {
+            task_id,
+            attempt: 0,
+            plan_operation_key,
+            fencing_token: lease.fencing_token,
+            provider_result: parsed_fake_plan(task_id, Uuid::from_u128(999), 0),
+        };
+        assert!(!wrong_plan_operation.matches(&lease, &task));
     }
 
     struct UnsupportedRunner {
@@ -9147,6 +10048,7 @@ mod tests {
                     &task,
                     &engine.policies.0,
                     budget,
+                    None,
                     None,
                     &lease
                 )

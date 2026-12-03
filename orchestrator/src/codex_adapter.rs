@@ -508,6 +508,9 @@ fn parse_completed_output(
                     .map_err(|_| Failure::InvalidInput)?;
                 let output = u64::try_from(event_usage.output_tokens.ok_or(Failure::InvalidInput)?)
                     .map_err(|_| Failure::InvalidInput)?;
+                if input == 0 && output == 0 {
+                    return Err(Failure::Unavailable);
+                }
                 usage = Some((input, output));
             }
             _ => {}
@@ -592,19 +595,23 @@ mod tests {
         message.to_string().into_bytes()
     }
 
-    fn stream(final_message: &[u8]) -> Vec<u8> {
+    fn stream_with_usage(final_message: &[u8], input_tokens: i64, output_tokens: i64) -> Vec<u8> {
         let events = [
             serde_json::json!({"type":"thread.started", "thread_id": Uuid::from_u128(3).to_string()}),
             serde_json::json!({"type":"turn.started"}),
             serde_json::json!({"type":"item.completed", "item":{"type":"agent_message", "text":"private commentary"}}),
             serde_json::json!({"type":"item.completed", "item":{"type":"agent_message", "text":std::str::from_utf8(final_message).unwrap()}}),
-            serde_json::json!({"type":"turn.completed", "usage":{"input_tokens":10,"output_tokens":3}}),
+            serde_json::json!({"type":"turn.completed", "usage":{"input_tokens":input_tokens,"output_tokens":output_tokens}}),
         ];
         events
             .iter()
             .map(|event| event.to_string() + "\n")
             .collect::<String>()
             .into_bytes()
+    }
+
+    fn stream(final_message: &[u8]) -> Vec<u8> {
+        stream_with_usage(final_message, 10, 3)
     }
 
     #[test]
@@ -967,6 +974,35 @@ mod tests {
         assert_eq!(
             parse_jsonl(negative.as_bytes(), &output, &second, true),
             Err(Failure::InvalidInput)
+        );
+    }
+
+    #[test]
+    fn rejects_all_zero_usage_for_plan_and_implement_but_allows_partial_zero() {
+        let plan = command_spec(plan_request(), "task").unwrap();
+        let plan_output = final_message(&plan, plan_request().task_id, plan_request().operation_id);
+        let partial_zero_input = stream_with_usage(&plan_output, 0, 3);
+        let parsed = parse_plan_jsonl(&partial_zero_input, &plan_output, &plan, true).unwrap();
+        assert_eq!(parsed.input_tokens, 0);
+        assert_eq!(parsed.output_tokens, 3);
+
+        let implement = command_spec(request(), "task").unwrap();
+        let implement_output = final_message(&implement, request().task_id, request().operation_id);
+        let partial_zero_output = stream_with_usage(&implement_output, 10, 0);
+        let parsed =
+            parse_jsonl(&partial_zero_output, &implement_output, &implement, true).unwrap();
+        assert_eq!(parsed.input_tokens, 10);
+        assert_eq!(parsed.output_tokens, 0);
+
+        let all_zero_plan = stream_with_usage(&plan_output, 0, 0);
+        assert_eq!(
+            parse_plan_jsonl(&all_zero_plan, &plan_output, &plan, true).err(),
+            Some(Failure::Unavailable)
+        );
+        let all_zero_implement = stream_with_usage(&implement_output, 0, 0);
+        assert_eq!(
+            parse_jsonl(&all_zero_implement, &implement_output, &implement, true),
+            Err(Failure::Unavailable)
         );
     }
 }
