@@ -29,6 +29,8 @@ use crate::{
         check_rootless_docker_socket, docker_intent_labels, inspect_docker_container,
         observe_docker_intent,
     },
+    engine::PostgresEngineStore,
+    postgres::Lease,
     source_snapshot::SourceSnapshot,
     supervisor_lock::{
         SupervisorBinding, SupervisorContainerBinding, SupervisorIntent, SupervisorLock,
@@ -40,6 +42,7 @@ use crate::{
 use crate::docker_preflight::DockerContainerStatus;
 
 const DOCKER_TIMEOUT: Duration = Duration::from_secs(5);
+const LEASE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_API_BYTES: usize = 1024 * 1024;
 const MAX_RESULT_BYTES: usize = 4096;
 const MAX_CGROUPS: usize = 4096;
@@ -73,6 +76,7 @@ pub enum SupervisorError {
     UnsafeWorkspace,
     RootlessUnavailable,
     MissingCgroupController,
+    LeaseUnavailable,
     AmbiguousContainer,
     ContainerMismatch,
     DockerUnavailable,
@@ -122,6 +126,7 @@ impl Display for SupervisorError {
             Self::UnsafeWorkspace => "container workspace is not private and task-scoped",
             Self::RootlessUnavailable => "the selected Docker daemon is not verified rootless",
             Self::MissingCgroupController => "required cgroup v2 controllers are unavailable",
+            Self::LeaseUnavailable => "the registered worker lease is unavailable or expired",
             Self::AmbiguousContainer => {
                 "container identity is ambiguous; operation remains blocked"
             }
@@ -170,10 +175,84 @@ pub struct RootlessMockWorker {
     config: MockContainerConfig,
     lock: Arc<SupervisorLock>,
     client: Client,
+    authorization: WorkerAuthorization,
     #[cfg(test)]
     pre_dispatch_cancel_after_gate: Option<Cancellation>,
     #[cfg(test)]
     cancel_after_create_intent: Option<Cancellation>,
+}
+
+#[derive(Clone)]
+enum WorkerAuthorization {
+    Registered {
+        store: PostgresEngineStore,
+        lease: Lease,
+        fingerprint: [u8; 32],
+    },
+    #[cfg(test)]
+    Synthetic,
+}
+
+enum WorkerLeaseWindow {
+    Until(Instant),
+    #[cfg(test)]
+    Synthetic,
+}
+
+impl WorkerLeaseWindow {
+    fn require_current(&self) -> Result<(), SupervisorError> {
+        match self {
+            Self::Until(deadline) if Instant::now() >= *deadline => {
+                Err(SupervisorError::LeaseUnavailable)
+            }
+            Self::Until(_) => Ok(()),
+            #[cfg(test)]
+            Self::Synthetic => Ok(()),
+        }
+    }
+}
+
+impl WorkerAuthorization {
+    fn includes(&self, intent: SupervisorIntent) -> bool {
+        match self {
+            Self::Registered { lease, .. } => {
+                lease.task_id == intent.task_id
+                    && u64::try_from(lease.fencing_token).ok() == Some(intent.fencing_token)
+            }
+            #[cfg(test)]
+            Self::Synthetic => true,
+        }
+    }
+
+    async fn verify_live(&self) -> Result<WorkerLeaseWindow, SupervisorError> {
+        match self {
+            Self::Registered {
+                store,
+                lease,
+                fingerprint,
+            } => {
+                // Start the local clock before the query, so waiting for the
+                // connection or the reply cannot extend the observed lease.
+                let started = Instant::now();
+                let Ok(Ok(remaining)) = tokio::time::timeout(
+                    DOCKER_TIMEOUT,
+                    store.verify_worker_supervisor_lease(lease, fingerprint),
+                )
+                .await
+                else {
+                    return Err(SupervisorError::LeaseUnavailable);
+                };
+                let deadline = started
+                    .checked_add(remaining)
+                    .ok_or(SupervisorError::LeaseUnavailable)?;
+                let window = WorkerLeaseWindow::Until(deadline);
+                window.require_current()?;
+                Ok(window)
+            }
+            #[cfg(test)]
+            Self::Synthetic => Ok(WorkerLeaseWindow::Synthetic),
+        }
+    }
 }
 
 struct RunState {
@@ -213,16 +292,24 @@ impl RootlessMockWorker {
     pub async fn new(
         config: MockContainerConfig,
         lock: Arc<SupervisorLock>,
+        store: PostgresEngineStore,
+        lease: Lease,
     ) -> Result<Self, SupervisorError> {
-        if !cfg!(target_os = "linux") {
-            return Err(SupervisorError::UnsupportedPlatform);
+        if config.source.task_id() != lease.task_id || lease.fencing_token <= 0 {
+            return Err(SupervisorError::InvalidConfiguration);
         }
-        validate_config(&config)?;
-        lock.validate_state_directory(&config.state_directory)?;
+        let local_config = config.clone();
+        let local_lock = Arc::clone(&lock);
+        tokio::task::spawn_blocking(move || {
+            validate_config(&local_config)?;
+            local_lock.validate_state_directory(&local_config.state_directory)?;
+            verify_delegated_cgroup_controllers(Path::new("/sys/fs/cgroup"))
+        })
+        .await
+        .map_err(|_| SupervisorError::Io)??;
         check_rootless_docker_socket(&config.daemon_socket)
             .await
             .map_err(|_| SupervisorError::RootlessUnavailable)?;
-        verify_delegated_cgroup_controllers(Path::new("/sys/fs/cgroup"))?;
         let client = Client::builder()
             .http1_only()
             .redirect(Policy::none())
@@ -233,10 +320,19 @@ impl RootlessMockWorker {
             .no_proxy()
             .build()
             .map_err(|_| SupervisorError::DockerUnavailable)?;
+        let fingerprint = store
+            .register_worker_supervisor_scope(&lease, &lock)
+            .await
+            .map_err(|_| SupervisorError::LeaseUnavailable)?;
         Ok(Self {
             config,
             lock,
             client,
+            authorization: WorkerAuthorization::Registered {
+                store,
+                lease,
+                fingerprint,
+            },
             #[cfg(test)]
             pre_dispatch_cancel_after_gate: None,
             #[cfg(test)]
@@ -281,6 +377,7 @@ impl RootlessMockWorker {
             config: self.config.clone(),
             lock: Arc::clone(&self.lock),
             client: self.client.clone(),
+            authorization: self.authorization.clone(),
             #[cfg(test)]
             pre_dispatch_cancel_after_gate: self.pre_dispatch_cancel_after_gate.clone(),
             #[cfg(test)]
@@ -326,6 +423,7 @@ impl RootlessMockWorker {
             || operation_id.is_nil()
             || self.config.source.task_id() != task_id
             || fencing_token == 0
+            || !self.authorization.includes(intent)
             || attempt > 3
             || !matches!(
                 stage,
@@ -337,11 +435,14 @@ impl RootlessMockWorker {
         if cancellation.cancelled() {
             return Err(SupervisorError::Cancelled);
         }
-        self.config
-            .source
-            .verify_identity()
+        self.authorization.verify_live().await?;
+        let source = Arc::clone(&self.config.source);
+        tokio::task::spawn_blocking(move || source.verify_identity())
+            .await
+            .map_err(|_| SupervisorError::Io)?
             .map_err(|_| SupervisorError::UnsafeWorkspace)?;
         let workspace = self.bind_workspace(task_id).await?;
+        self.authorization.verify_live().await?;
         if cancellation.cancelled() {
             return Err(SupervisorError::Cancelled);
         }
@@ -350,7 +451,15 @@ impl RootlessMockWorker {
             container_id_is_durable: false,
             container_was_removed: false,
         };
-        self.lock.persist_intent(intent)?;
+        let lock = Arc::clone(&self.lock);
+        let authorization = self.authorization.clone();
+        tokio::task::spawn_blocking(move || match authorization {
+            WorkerAuthorization::Registered { .. } => lock.persist_intent(intent),
+            #[cfg(test)]
+            WorkerAuthorization::Synthetic => lock.persist_unscoped_mock_intent(intent),
+        })
+        .await
+        .map_err(|_| SupervisorError::Lock)??;
         let mut gate = match self.create_gate_owned(operation_id).await {
             Ok(gate) => gate,
             Err(failure) => {
@@ -393,9 +502,11 @@ impl RootlessMockWorker {
         if let Some(cancellation) = &self.cancel_after_create_intent {
             cancellation.cancel();
         }
+        let lease = self.authorization.verify_live().await?;
         if cancellation.cancelled() {
             return Err(SupervisorError::Cancelled);
         }
+        lease.require_current()?;
         let container_id = match self
             .create_container(
                 intent,
@@ -450,6 +561,9 @@ impl RootlessMockWorker {
             gate.allow_removal();
         }
         Self::drop_gate_blocking(gate, Arc::clone(&self.lock)).await?;
+        if result.is_ok() {
+            self.authorization.verify_live().await?;
+        }
         result
     }
 
@@ -528,16 +642,15 @@ impl RootlessMockWorker {
     ) -> Result<MockAgentResult, SupervisorError> {
         let labels =
             docker_intent_labels(&intent).map_err(|_| SupervisorError::InvalidConfiguration)?;
-        let inspect = self.inspect_full(container_id).await?;
-        validate_inspect(
-            &inspect,
-            container_id,
-            &labels,
-            &self.config,
-            intent,
-            stage,
-            run_state.workspace.path(),
-        )?;
+        let inspect = self
+            .inspect_bound(
+                container_id,
+                &labels,
+                intent,
+                stage,
+                run_state.workspace.path(),
+            )
+            .await?;
         if inspect.state.running
             || inspect.state.paused
             || inspect.state.restarting
@@ -553,15 +666,13 @@ impl RootlessMockWorker {
         if inspect.state.status != DockerContainerStatus::Created {
             return Err(SupervisorError::ContainerMismatch);
         }
-        self.lock
-            .persist_container_binding(&SupervisorContainerBinding {
-                intent,
-                container_id: container_id.to_owned(),
-            })?;
+        self.persist_container_binding(intent, container_id).await?;
         run_state.container_id_is_durable = true;
+        let lease = self.authorization.verify_live().await?;
         if cancellation.cancelled() {
             return Err(SupervisorError::Cancelled);
         }
+        lease.require_current()?;
         self.request(
             Method::POST,
             &format!("/containers/{container_id}/start"),
@@ -569,16 +680,15 @@ impl RootlessMockWorker {
             &[StatusCode::NO_CONTENT],
         )
         .await?;
-        let inspect = self.inspect_full(container_id).await?;
-        validate_inspect(
-            &inspect,
-            container_id,
-            &labels,
-            &self.config,
-            intent,
-            stage,
-            run_state.workspace.path(),
-        )?;
+        let inspect = self
+            .inspect_bound(
+                container_id,
+                &labels,
+                intent,
+                stage,
+                run_state.workspace.path(),
+            )
+            .await?;
         if !inspect.state.running
             || inspect.state.paused
             || inspect.state.restarting
@@ -594,26 +704,29 @@ impl RootlessMockWorker {
         if inspect.state.status != DockerContainerStatus::Running {
             return Err(SupervisorError::ContainerMismatch);
         }
-        let (cgroup_path, device, inode) = capture_cgroup(
-            u32::try_from(inspect.state.pid).map_err(|_| SupervisorError::CgroupMismatch)?,
-            container_id,
-        )?;
-        let binding = SupervisorBinding {
-            intent,
-            container_id: container_id.to_owned(),
-            cgroup_path,
-            cgroup_device: device,
-            cgroup_inode: inode,
-            memory_bytes: self.config.memory_bytes,
-            cpu_quota_micros: cpu_quota_micros(
-                self.config.nano_cpus,
-                self.config.cpu_period_micros,
-            )?,
-            cpu_period_micros: self.config.cpu_period_micros,
-            pids_limit: self.config.pids_limit,
-        };
-        verify_effective_limits(Path::new("/sys/fs/cgroup"), &binding)?;
-        self.lock.persist_cgroup_binding(&binding)?;
+        let pid = u32::try_from(inspect.state.pid).map_err(|_| SupervisorError::CgroupMismatch)?;
+        let id = container_id.to_owned();
+        let config = self.config.clone();
+        let lock = Arc::clone(&self.lock);
+        let binding = tokio::task::spawn_blocking(move || {
+            let (cgroup_path, device, inode) = capture_cgroup(pid, &id)?;
+            let binding = SupervisorBinding {
+                intent,
+                container_id: id,
+                cgroup_path,
+                cgroup_device: device,
+                cgroup_inode: inode,
+                memory_bytes: config.memory_bytes,
+                cpu_quota_micros: cpu_quota_micros(config.nano_cpus, config.cpu_period_micros)?,
+                cpu_period_micros: config.cpu_period_micros,
+                pids_limit: config.pids_limit,
+            };
+            verify_effective_limits(Path::new("/sys/fs/cgroup"), &binding)?;
+            lock.persist_cgroup_binding(&binding)?;
+            Ok::<_, SupervisorError>(binding)
+        })
+        .await
+        .map_err(|_| SupervisorError::Io)??;
 
         // The worker cannot run before the full container identity, cgroup inode,
         // and effective hard limits have reached stable storage.
@@ -621,28 +734,42 @@ impl RootlessMockWorker {
             return Err(SupervisorError::Cancelled);
         }
         self.verify_workspace(&run_state.workspace).await?;
+        let lease = self.authorization.verify_live().await?;
         if cancellation.cancelled() {
             return Err(SupervisorError::Cancelled);
         }
-        gate.release()?;
+        gate.release(&cancellation, lease).await?;
         let started = Instant::now();
+        let mut last_lease_check = started;
         loop {
             let state = match observe_or_interrupt(
                 &cancellation,
                 started,
                 self.config.operation_timeout,
-                self.inspect_state(container_id),
+                async {
+                    if last_lease_check.elapsed() >= LEASE_CHECK_INTERVAL {
+                        self.authorization.verify_live().await?;
+                        last_lease_check = Instant::now();
+                    }
+                    self.inspect_state(container_id).await
+                },
             )
             .await
             {
-                Err(reason @ (SupervisorError::Cancelled | SupervisorError::TimedOut)) => {
+                Err(
+                    reason @ (SupervisorError::Cancelled
+                    | SupervisorError::TimedOut
+                    | SupervisorError::LeaseUnavailable),
+                ) => {
                     let proof = self.stop_and_prove(intent, &binding).await?;
+                    let lock = Arc::clone(&self.lock);
                     return finish_after_stopped(
                         gate,
                         &mut run_state.container_was_removed,
-                        || self.lock.resolve_intent(proof),
+                        move || lock.resolve_intent(proof),
                         Err(reason),
-                    );
+                    )
+                    .await;
                 }
                 result => result?,
             };
@@ -691,13 +818,16 @@ impl RootlessMockWorker {
     /// Stop verification is idempotent only for the same durable operation.
     /// Missing or ambiguous bindings remain unresolved and never authorize replay.
     pub async fn stop_and_verify(&self, intent: SupervisorIntent) -> Result<(), SupervisorError> {
-        if self.lock.read_intent()? != Some(intent) {
-            return Err(SupervisorError::Lock);
-        }
-        let binding = self
-            .lock
-            .read_binding(intent.operation_id)?
-            .ok_or(SupervisorError::AmbiguousContainer)?;
+        let lock = Arc::clone(&self.lock);
+        let binding = tokio::task::spawn_blocking(move || {
+            if lock.read_intent()? != Some(intent) {
+                return Err(SupervisorError::Lock);
+            }
+            lock.read_binding(intent.operation_id)?
+                .ok_or(SupervisorError::AmbiguousContainer)
+        })
+        .await
+        .map_err(|_| SupervisorError::Lock)??;
         if binding.intent != intent {
             return Err(SupervisorError::ContainerMismatch);
         }
@@ -712,30 +842,29 @@ impl RootlessMockWorker {
         labels: &BTreeMap<String, String>,
         workspace_path: &Path,
     ) -> Result<(), SupervisorError> {
-        let recorded = self
-            .lock
-            .read_container_binding(intent.operation_id)?
-            .ok_or(SupervisorError::AmbiguousContainer)?;
-        if recorded.intent != intent || recorded.container_id != container_id {
-            return Err(SupervisorError::ContainerMismatch);
-        }
-        if let Some(binding) = self.lock.read_binding(intent.operation_id)? {
+        let lock = Arc::clone(&self.lock);
+        let id = container_id.to_owned();
+        let binding = tokio::task::spawn_blocking(move || {
+            let recorded = lock
+                .read_container_binding(intent.operation_id)?
+                .ok_or(SupervisorError::AmbiguousContainer)?;
+            if recorded.intent != intent || recorded.container_id != id {
+                return Err(SupervisorError::ContainerMismatch);
+            }
+            Ok::<_, SupervisorError>(lock.read_binding(intent.operation_id)?)
+        })
+        .await
+        .map_err(|_| SupervisorError::Lock)??;
+        if let Some(binding) = binding {
             if binding.intent != intent || binding.container_id != container_id {
                 return Err(SupervisorError::ContainerMismatch);
             }
             return self.stop_and_resolve(intent, &binding).await;
         }
 
-        let inspect = self.inspect_full(container_id).await?;
-        validate_inspect(
-            &inspect,
-            container_id,
-            labels,
-            &self.config,
-            intent,
-            stage,
-            workspace_path,
-        )?;
+        let inspect = self
+            .inspect_bound(container_id, labels, intent, stage, workspace_path)
+            .await?;
         if inspect.state.running {
             self.request(
                 Method::POST,
@@ -765,8 +894,26 @@ impl RootlessMockWorker {
         binding: &SupervisorBinding,
     ) -> Result<(), SupervisorError> {
         let proof = self.stop_and_prove(intent, binding).await?;
-        self.lock.resolve_intent(proof)?;
+        let lock = Arc::clone(&self.lock);
+        tokio::task::spawn_blocking(move || lock.resolve_intent(proof))
+            .await
+            .map_err(|_| SupervisorError::Lock)??;
         Ok(())
+    }
+
+    async fn persist_container_binding(
+        &self,
+        intent: SupervisorIntent,
+        container_id: &str,
+    ) -> Result<(), SupervisorLockError> {
+        let lock = Arc::clone(&self.lock);
+        let binding = SupervisorContainerBinding {
+            intent,
+            container_id: container_id.to_owned(),
+        };
+        tokio::task::spawn_blocking(move || lock.persist_container_binding(&binding))
+            .await
+            .map_err(|_| SupervisorLockError::Io)?
     }
 
     async fn stop_and_prove(
@@ -775,7 +922,24 @@ impl RootlessMockWorker {
         binding: &SupervisorBinding,
     ) -> Result<crate::supervisor_lock::VerifiedContainerStop, SupervisorError> {
         let current =
-            inspect_docker_container(&self.config.daemon_socket, &binding.container_id).await?;
+            match inspect_docker_container(&self.config.daemon_socket, &binding.container_id).await
+            {
+                Ok(current) => current,
+                Err(DockerPreflightError::ContainerUnknown) => {
+                    return self
+                        .read_recorded_container_stop(intent, binding)
+                        .await?
+                        .ok_or(SupervisorError::AmbiguousContainer);
+                }
+                Err(error) => return Err(error.into()),
+            };
+
+        let recorded_stop = self.read_recorded_container_stop(intent, binding).await?;
+        if recorded_stop.is_some() && current.running() {
+            // A container that became runnable after a durable stop receipt is
+            // an identity/state conflict; do not create a new receipt for it.
+            return Err(SupervisorError::ContainerMismatch);
+        }
         if current.running() {
             self.request(
                 Method::POST,
@@ -789,8 +953,8 @@ impl RootlessMockWorker {
         let stopped =
             inspect_docker_container(&self.config.daemon_socket, &binding.container_id).await?;
         let proof = self
-            .lock
-            .verify_container_stopped(intent, binding, &stopped)?;
+            .verify_container_stopped(intent, binding, &stopped)
+            .await?;
         self.request(
             Method::DELETE,
             &format!("/containers/{}?force=false&v=false", binding.container_id),
@@ -803,6 +967,36 @@ impl RootlessMockWorker {
             _ => return Err(SupervisorError::DockerResponse),
         }
         Ok(proof)
+    }
+
+    async fn read_recorded_container_stop(
+        &self,
+        intent: SupervisorIntent,
+        binding: &SupervisorBinding,
+    ) -> Result<Option<crate::supervisor_lock::VerifiedContainerStop>, SupervisorError> {
+        let lock = Arc::clone(&self.lock);
+        let binding = binding.clone();
+        tokio::task::spawn_blocking(move || lock.read_recorded_container_stop(intent, &binding))
+            .await
+            .map_err(|_| SupervisorError::Lock)?
+            .map_err(Into::into)
+    }
+
+    async fn verify_container_stopped(
+        &self,
+        intent: SupervisorIntent,
+        binding: &SupervisorBinding,
+        docker_state: &DockerContainerState,
+    ) -> Result<crate::supervisor_lock::VerifiedContainerStop, SupervisorError> {
+        let lock = Arc::clone(&self.lock);
+        let binding = binding.clone();
+        let docker_state = docker_state.clone();
+        tokio::task::spawn_blocking(move || {
+            lock.verify_container_stopped(intent, &binding, &docker_state)
+        })
+        .await
+        .map_err(|_| SupervisorError::Lock)?
+        .map_err(Into::into)
     }
 
     async fn wait_stopped(&self, id: &str) -> Result<(), SupervisorError> {
@@ -913,34 +1107,47 @@ impl RootlessMockWorker {
             Err(error) => return unresolved(CreateReconciliation::ObservationRejected(error)),
         };
         let container_id = observed.id();
-        let inspect = match self.inspect_full(container_id).await {
-            Ok(inspect) => inspect,
-            Err(_) => return unresolved(CreateReconciliation::InspectRejected),
-        };
-        if validate_inspect(
-            &inspect,
-            container_id,
-            labels,
-            &self.config,
-            intent,
-            stage,
-            workspace_path,
-        )
-        .is_err()
+        if self
+            .inspect_bound(container_id, labels, intent, stage, workspace_path)
+            .await
+            .is_err()
         {
             return unresolved(CreateReconciliation::InspectRejected);
         }
-        if let Err(error) = self
-            .lock
-            .persist_container_binding(&SupervisorContainerBinding {
-                intent,
-                container_id: container_id.to_owned(),
-            })
-        {
+        if let Err(error) = self.persist_container_binding(intent, container_id).await {
             return unresolved(CreateReconciliation::BindingRejected(error));
         }
         gate.keep();
         unresolved(CreateReconciliation::CandidateRecorded)
+    }
+
+    async fn inspect_bound(
+        &self,
+        container_id: &str,
+        labels: &BTreeMap<String, String>,
+        intent: SupervisorIntent,
+        stage: AgentStage,
+        workspace_path: &Path,
+    ) -> Result<InspectResponse, SupervisorError> {
+        let inspect = self.inspect_full(container_id).await?;
+        let container_id = container_id.to_owned();
+        let labels = labels.clone();
+        let config = self.config.clone();
+        let workspace_path = workspace_path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            validate_inspect(
+                &inspect,
+                &container_id,
+                &labels,
+                &config,
+                intent,
+                stage,
+                &workspace_path,
+            )?;
+            Ok(inspect)
+        })
+        .await
+        .map_err(|_| SupervisorError::Io)?
     }
 
     async fn inspect_full(&self, id: &str) -> Result<InspectResponse, SupervisorError> {
@@ -1501,14 +1708,16 @@ async fn finish_stopped_in_background<T: Send + 'static>(
     .map_err(|_| SupervisorError::Lock)?
 }
 
-fn finish_after_stopped<T>(
+async fn finish_after_stopped<T>(
     gate: &mut Gate,
     container_was_removed: &mut bool,
-    resolve_intent: impl FnOnce() -> Result<(), SupervisorLockError>,
+    resolve_intent: impl FnOnce() -> Result<(), SupervisorLockError> + Send + 'static,
     result: Result<T, SupervisorError>,
 ) -> Result<T, SupervisorError> {
     *container_was_removed = true;
-    resolve_intent().map_err(SupervisorError::from)?;
+    tokio::task::spawn_blocking(resolve_intent)
+        .await
+        .map_err(|_| SupervisorError::Lock)??;
     gate.allow_removal();
     result
 }
@@ -1739,11 +1948,33 @@ impl Gate {
     fn path(&self) -> &Path {
         &self.path
     }
-    fn release(&mut self) -> Result<(), SupervisorError> {
-        let file = self.file.as_mut().ok_or(SupervisorError::Io)?;
-        self.released = true;
-        file.write_all(b"1").map_err(|_| SupervisorError::Io)?;
-        file.sync_all().map_err(|_| SupervisorError::Io)
+    async fn release(
+        &mut self,
+        cancellation: &Cancellation,
+        lease: WorkerLeaseWindow,
+    ) -> Result<(), SupervisorError> {
+        let mut file = self.file.take().ok_or(SupervisorError::Io)?;
+        let lock = self._lock_guard.clone();
+        let cancellation = cancellation.clone();
+        let (file, attempted, result) = tokio::task::spawn_blocking(move || {
+            let _guard = lock;
+            if cancellation.cancelled() {
+                return (file, false, Err(SupervisorError::Cancelled));
+            }
+            if let Err(error) = lease.require_current() {
+                return (file, false, Err(error));
+            }
+            let result = file
+                .write_all(b"1")
+                .and_then(|()| file.sync_all())
+                .map_err(|_| SupervisorError::Io);
+            (file, true, result)
+        })
+        .await
+        .map_err(|_| SupervisorError::Io)?;
+        self.file = Some(file);
+        self.released |= attempted;
+        result
     }
     fn keep(&mut self) {
         self.removal_allowed = false;
@@ -1752,6 +1983,7 @@ impl Gate {
         self.removal_allowed = true;
     }
 
+    #[cfg(test)]
     fn cleanup_if_allowed(&self) {
         if self.removal_allowed || self.released {
             self.remove_checked();
@@ -1799,8 +2031,8 @@ mod tests {
 
     use super::{
         CreateReconciliation, GATE_FILE_PREFIX, MockContainerConfig, RootlessMockWorker,
-        SupervisorError, cpu_quota_micros, docker_cpu_quota, environment_matches,
-        expected_gate_path, expected_mock_env, validate_cpu_limits,
+        SupervisorError, WorkerAuthorization, cpu_quota_micros, docker_cpu_quota,
+        environment_matches, expected_gate_path, expected_mock_env, validate_cpu_limits,
     };
 
     #[test]
@@ -1864,8 +2096,8 @@ mod tests {
         assert!(!environment_matches(&inspect_implement, &requested));
     }
 
-    #[test]
-    fn released_gate_remains_until_owner_is_dropped() {
+    #[tokio::test]
+    async fn released_gate_remains_until_owner_is_dropped() {
         let directory = std::env::temp_dir().join(format!("mipsorcu-gate-test-{}", Uuid::new_v4()));
         fs::create_dir(&directory).expect("create unique temp directory");
         let _directory = TempDirectory(directory.clone());
@@ -1873,12 +2105,34 @@ mod tests {
 
         let mut gate = super::create_gate(&directory, operation_id).expect("create gate");
         let path = gate.path().to_path_buf();
-        gate.release().expect("release gate");
+        gate.release(
+            &Cancellation::default(),
+            super::WorkerLeaseWindow::Synthetic,
+        )
+        .await
+        .expect("release gate");
         assert!(path.is_file());
 
         gate.cleanup_if_allowed();
         drop(gate);
         assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn gate_stays_closed_when_lease_expires_before_blocking_write() {
+        let directory = std::env::temp_dir().join(format!("mipsorcu-gate-test-{}", Uuid::new_v4()));
+        fs::create_dir(&directory).expect("create unique temp directory");
+        let _directory = TempDirectory(directory.clone());
+        let mut gate = super::create_gate(&directory, Uuid::new_v4()).expect("create gate");
+        gate.keep();
+        let expired = super::WorkerLeaseWindow::Until(std::time::Instant::now());
+
+        assert_eq!(
+            gate.release(&Cancellation::default(), expired).await,
+            Err(SupervisorError::LeaseUnavailable)
+        );
+        assert_eq!(fs::metadata(gate.path()).expect("stat gate").len(), 0);
+        assert!(!gate.released);
     }
 
     #[test]
@@ -2024,6 +2278,7 @@ mod tests {
             .build()
             .expect("build fake Docker client");
         let worker = RootlessMockWorker {
+            authorization: WorkerAuthorization::Synthetic,
             config: MockContainerConfig {
                 daemon_socket,
                 image: format!("example.invalid/mock@sha256:{}", "0".repeat(64)),
@@ -2043,6 +2298,127 @@ mod tests {
         };
 
         (test_root, worker, listener)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the dedicated disposable PostgreSQL sandbox"]
+    async fn expired_registered_worker_cannot_contact_docker() {
+        use crate::{
+            domain::{ObservedFacts, TrustedPolicy},
+            engine::PostgresEngineStore,
+            postgres::{NewTask, TaskStore},
+        };
+
+        let url = std::env::var("MIPSORCU_ORCHESTRATOR_TEST_DATABASE_URL")
+            .expect("provide the isolated test database");
+        let pg: tokio_postgres::Config = url.parse().expect("parse test connection settings");
+        assert!(matches!(
+            pg.get_hosts(),
+            [tokio_postgres::config::Host::Tcp(host)] if host == "127.0.0.1"
+        ));
+        assert!(pg.get_hostaddrs().is_empty());
+        assert_eq!(
+            pg.get_dbname(),
+            Some("orchestrator_test_supervisor_dispatch")
+        );
+        assert_eq!(pg.get_user(), Some("orchestrator_test"));
+        let (control, connection) = pg.connect(tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        assert!(
+            control
+                .query_one(
+                    "SELECT NOT rolsuper AND to_regnamespace('orchestrator') IS NULL \
+             FROM pg_roles WHERE rolname=current_user AND rolname='orchestrator_test'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get::<_, bool>(0)
+        );
+        for migration in [
+            include_str!("../migrations/0001_orchestrator.sql"),
+            include_str!("../migrations/0002_execution_metadata.sql"),
+            include_str!("../migrations/0003_mock_runtime_fingerprint.sql"),
+            include_str!("../migrations/0004_local_candidate_hints.sql"),
+        ] {
+            control.batch_execute(migration).await.unwrap();
+        }
+
+        let task_id = Uuid::new_v4();
+        let base = "0123456789abcdef0123456789abcdef01234567";
+        let mut store = TaskStore::connect(&url).await.unwrap();
+        store
+            .create(&NewTask {
+                task_id,
+                repository: "example/repository".into(),
+                issue_number: 1,
+                base_sha: base.into(),
+                max_attempts: 3,
+                execution_timeout: Duration::from_secs(120),
+                model_budget: 100,
+                idempotency_key: Uuid::new_v4(),
+            })
+            .await
+            .unwrap();
+        let policy = TrustedPolicy {
+            base_ref: "develop".into(),
+            base_sha: base.into(),
+            allowed_assignee: "worker".into(),
+            required_checks: vec!["ci".into()],
+            max_attempts: 3,
+            max_runtime: Duration::from_secs(120),
+            max_model_tokens: 100,
+        };
+        let facts = ObservedFacts {
+            policy_base_ref: "develop".into(),
+            policy_base_sha: base.into(),
+            issue_open: true,
+            base_sha: base.into(),
+            ..ObservedFacts::default()
+        };
+        let lease = store
+            .claim(task_id, "fixture", Duration::from_secs(30), &policy, &facts)
+            .await
+            .unwrap();
+        let (_root, mut worker, socket) = workspace_test_worker(task_id);
+        let store = PostgresEngineStore::new(store);
+        let fingerprint = store
+            .register_worker_supervisor_scope(&lease, &worker.lock)
+            .await
+            .unwrap();
+        let fence = u64::try_from(lease.fencing_token).unwrap();
+        worker.authorization = WorkerAuthorization::Registered {
+            store,
+            lease,
+            fingerprint,
+        };
+        worker.authorization.verify_live().await.unwrap();
+        assert_eq!(control.execute(
+            "UPDATE orchestrator.execution_lease SET expires_at=clock_timestamp() - interval '1 second' \
+             WHERE singleton AND task_id=$1",
+            &[&task_id],
+        ).await.unwrap(), 1);
+
+        assert!(matches!(
+            worker
+                .run_mock_agent(
+                    task_id,
+                    Uuid::new_v4(),
+                    0,
+                    fence,
+                    AgentStage::Plan,
+                    Cancellation::default()
+                )
+                .await,
+            Err(SupervisorError::LeaseUnavailable)
+        ));
+        assert_eq!(worker.lock.read_intent(), Ok(None));
+        assert_eq!(
+            socket.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     #[tokio::test]
@@ -2416,8 +2792,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn finish_after_stopped_preserves_result_and_output_failure_after_resolution() {
+    #[tokio::test]
+    async fn finish_after_stopped_preserves_result_and_output_failure_after_resolution() {
         let directory =
             std::env::temp_dir().join(format!("mipsorcu-stopped-gate-test-{}", Uuid::new_v4()));
         fs::create_dir(&directory).expect("create unique temp directory");
@@ -2429,7 +2805,8 @@ mod tests {
         gate.keep();
         let mut container_was_removed = false;
         assert_eq!(
-            super::finish_after_stopped(&mut gate, &mut container_was_removed, || Ok(()), Ok(42),),
+            super::finish_after_stopped(&mut gate, &mut container_was_removed, || Ok(()), Ok(42))
+                .await,
             Ok(42)
         );
         assert!(container_was_removed);
@@ -2448,7 +2825,8 @@ mod tests {
                 &mut container_was_removed,
                 || Ok(()),
                 Err::<(), _>(SupervisorError::OutputInvalid),
-            ),
+            )
+            .await,
             Err(SupervisorError::OutputInvalid)
         );
         assert!(container_was_removed);
@@ -2457,8 +2835,8 @@ mod tests {
         assert!(!path.exists(), "resolved output failure removes its gate");
     }
 
-    #[test]
-    fn finish_after_stopped_preserves_cancel_and_timeout_after_resolution() {
+    #[tokio::test]
+    async fn finish_after_stopped_preserves_cancel_and_timeout_after_resolution() {
         let directory =
             std::env::temp_dir().join(format!("mipsorcu-stopped-gate-test-{}", Uuid::new_v4()));
         fs::create_dir(&directory).expect("create unique temp directory");
@@ -2476,7 +2854,8 @@ mod tests {
                     &mut container_was_removed,
                     || Ok(()),
                     Err::<(), _>(failure),
-                ),
+                )
+                .await,
                 Err(failure)
             );
             assert!(container_was_removed);
@@ -2486,8 +2865,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn finish_after_stopped_reports_resolution_failure_for_cancel_and_timeout() {
+    #[tokio::test]
+    async fn finish_after_stopped_reports_resolution_failure_for_cancel_and_timeout() {
         let directory =
             std::env::temp_dir().join(format!("mipsorcu-stopped-gate-test-{}", Uuid::new_v4()));
         fs::create_dir(&directory).expect("create unique temp directory");
@@ -2500,23 +2879,30 @@ mod tests {
                 let mut gate = super::create_gate(&directory, operation_id).expect("create gate");
                 gate.keep();
                 if gate_was_released {
-                    gate.release().expect("release worker gate");
+                    gate.release(
+                        &Cancellation::default(),
+                        super::WorkerLeaseWindow::Synthetic,
+                    )
+                    .await
+                    .expect("release worker gate");
                 }
                 let mut container_was_removed = false;
-                let mut resolution_attempted = false;
+                let resolution_attempted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let attempted = Arc::clone(&resolution_attempted);
                 assert_eq!(
                     super::finish_after_stopped(
                         &mut gate,
                         &mut container_was_removed,
-                        || {
-                            resolution_attempted = true;
+                        move || {
+                            attempted.store(true, std::sync::atomic::Ordering::Relaxed);
                             Err(SupervisorLockError::Io)
                         },
                         Err::<(), _>(failure),
-                    ),
+                    )
+                    .await,
                     Err(SupervisorError::Lock)
                 );
-                assert!(resolution_attempted);
+                assert!(resolution_attempted.load(std::sync::atomic::Ordering::Relaxed));
                 assert!(container_was_removed);
                 gate.cleanup_if_allowed();
                 drop(gate);
@@ -2706,6 +3092,7 @@ mod tests {
                 .build()
                 .expect("build fake Docker client");
             let worker = RootlessMockWorker {
+                authorization: WorkerAuthorization::Synthetic,
                 config: MockContainerConfig {
                     daemon_socket,
                     image: format!("example.invalid/mock@sha256:{}", "0".repeat(64)),
@@ -2938,6 +3325,7 @@ mod tests {
                 .build()
                 .expect("build fake Docker client");
             let worker = RootlessMockWorker {
+                authorization: WorkerAuthorization::Synthetic,
                 config: MockContainerConfig {
                     daemon_socket,
                     image: format!("example.invalid/mock@sha256:{}", "0".repeat(64)),
@@ -3128,6 +3516,7 @@ mod tests {
             .build()
             .expect("build fake Docker client");
         let worker = RootlessMockWorker {
+            authorization: WorkerAuthorization::Synthetic,
             config: MockContainerConfig {
                 daemon_socket,
                 image: format!("example.invalid/mock@sha256:{}", "0".repeat(64)),

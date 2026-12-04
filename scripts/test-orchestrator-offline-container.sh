@@ -515,8 +515,11 @@ if [[ "$mode" == postgres-tests ]]; then
                 printf "%s\n" "$selected_listing" | grep -Fx "engine::tests::postgres_issue_close_child_crash_recovers_without_replay: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor_lock::tests::serializes_processes_and_releases_after_process_death: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor_lock::tests::persisted_intent_remains_single_slot_after_process_kill: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "supervisor_lock::tests::recorded_stop_resolves_after_restart_and_cgroup_removal: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "supervisor_lock::tests::sealed_worker_lease_requires_all_operations_resolved_and_rejects_new_dispatch: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor_lock::tests::read_intent_rejects_malformed_and_oversized_records: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor::tests::cpu_quota_uses_nanocpus_and_period: test" >/dev/null
+                "$selected" --list --ignored | grep -Fx "supervisor::tests::expired_registered_worker_cannot_contact_docker: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "source_snapshot::tests::nonblocking_stdio_returns_when_escaped_child_holds_descriptors: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "workspace::tests::captures_subprocess_output_on_linux: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "artifact_receiver::tests::producer_binary_round_trips_worktree_into_verified_staging_when_configured: test" >/dev/null
@@ -762,6 +765,7 @@ CREATE DATABASE orchestrator_test_github_crash OWNER orchestrator_test;
 CREATE DATABASE orchestrator_test_github_pr_crash OWNER orchestrator_test;
 CREATE DATABASE orchestrator_test_github_pr_recovery OWNER orchestrator_test;
 CREATE DATABASE orchestrator_test_engine_issue_close_crash OWNER orchestrator_test;
+CREATE DATABASE orchestrator_test_supervisor_dispatch OWNER orchestrator_test;
 SQL
 
     crash_test_postgres() {
@@ -798,6 +802,7 @@ SQL
         'mipsorcu_orchestrator:orchestrator_test_github_pr_crash:github::tests::pull_request_post_success_then_child_crash_recovers_ambiguous_without_replay' \
         'mipsorcu_orchestrator:orchestrator_test_github_pr_recovery:github::tests::pull_request_intent_reconciliation_uses_persisted_receipt_and_rejects_mismatch' \
         'mipsorcu_orchestrator:orchestrator_test_engine_issue_close_crash:engine::tests::postgres_issue_close_child_crash_recovers_without_replay' \
+        'mipsorcu_orchestrator:orchestrator_test_supervisor_dispatch:supervisor::tests::expired_registered_worker_cannot_contact_docker' \
         'postgres_integration:orchestrator_test_crash:postgres_server_crash_seed' \
         'postgres_integration:orchestrator_test_crash:postgres_server_crash_recover' \
         'engine_postgres:orchestrator_test_active_crash:postgres_active_server_crash' \

@@ -11,16 +11,27 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 #[cfg(target_os = "linux")]
 use std::io::{Read, Write};
+#[cfg(target_os = "linux")]
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 #[cfg(target_os = "linux")]
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
+#[cfg(target_os = "linux")]
+use crate::postgres::{Lease, RecoveryVerifier};
+
 const LOCK_FILE: &str = ".mipsorcu-supervisor.lock";
+#[cfg(target_os = "linux")]
+const WORKER_LEASE_FILE: &str = ".mipsorcu-supervisor.worker-lease";
+#[cfg(target_os = "linux")]
+const SEALED_LEASE_FILE: &str = ".mipsorcu-supervisor.sealed-lease";
+#[cfg(target_os = "linux")]
+const MAX_WORKER_LEASE_BYTES: u64 = 2048;
 #[cfg(target_os = "linux")]
 const INTENT_FILE: &str = ".mipsorcu-supervisor.intent";
 #[cfg(target_os = "linux")]
@@ -32,8 +43,10 @@ const INTENT_BYTES: usize = 53;
 #[cfg(target_os = "linux")]
 const BINDING_PREFIX: &str = ".mipsorcu-supervisor.binding-";
 #[cfg(target_os = "linux")]
+const STOPPED_PREFIX: &str = ".mipsorcu-supervisor.stopped-";
+#[cfg(target_os = "linux")]
 const CONTAINER_BINDING_PREFIX: &str = ".mipsorcu-supervisor.container-";
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 const WORKSPACE_TASK_PREFIX: &str = ".mipsorcu-supervisor.workspace-task-";
 #[cfg(target_os = "linux")]
 const RESOLVED_PREFIX: &str = ".mipsorcu-supervisor.resolved-";
@@ -43,11 +56,11 @@ const GATE_PREFIX: &str = ".mipsorcu-gate-";
 const MAX_BINDING_BYTES: u64 = 2048;
 #[cfg(target_os = "linux")]
 const MAX_CONTAINER_BINDING_BYTES: u64 = 512;
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 const MAX_WORKSPACE_BINDING_BYTES: u64 = 256;
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 const MAX_WORKSPACE_BINDINGS: usize = 4096;
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 const MAX_WORKSPACE_SCAN_ENTRIES: usize = 16_384;
 
 /// Durable identity and requested limits for one started container.
@@ -68,7 +81,7 @@ pub struct SupervisorBinding {
 /// Opaque, process-local evidence for one durable task/workspace binding.
 /// The immutable manifest lives beside the supervisor lock. The path and
 /// directory identities are intentionally not exposed as fields to callers.
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 #[derive(Clone)]
 pub(crate) struct WorkspaceBinding {
     task_id: Uuid,
@@ -79,14 +92,14 @@ pub(crate) struct WorkspaceBinding {
     parent_inode: u64,
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 impl WorkspaceBinding {
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct DurableWorkspaceBinding {
@@ -109,8 +122,7 @@ pub(crate) struct SupervisorContainerBinding {
     pub(crate) container_id: String,
 }
 
-/// Opaque evidence that Docker reported the bound container stopped and the
-/// recorded cgroup has no processes. It can only be created inside this crate.
+/// Opaque evidence of a durable observation of the stopped container and its empty cgroup.
 #[cfg(target_os = "linux")]
 pub struct VerifiedContainerStop {
     intent: SupervisorIntent,
@@ -165,6 +177,73 @@ pub struct SupervisorIntent {
     pub operation_id: Uuid,
     pub attempt: u32,
     pub fencing_token: u64,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerLeaseIdentity {
+    task_id: Uuid,
+    owner: String,
+    fencing_token: i64,
+}
+
+#[cfg(target_os = "linux")]
+impl WorkerLeaseIdentity {
+    fn matches(&self, task_id: Uuid, owner: &str, fencing_token: i64) -> bool {
+        self.task_id == task_id && self.owner == owner && self.fencing_token == fencing_token
+    }
+
+    fn includes(&self, intent: SupervisorIntent) -> bool {
+        self.task_id == intent.task_id
+            && u64::try_from(self.fencing_token).ok() == Some(intent.fencing_token)
+    }
+
+    fn validate(&self) -> Result<(), SupervisorLockError> {
+        if self.task_id.is_nil()
+            || self.owner.trim().is_empty()
+            || self.owner.len() > 255
+            || self.owner.chars().any(char::is_control)
+            || self.fencing_token <= 0
+        {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        Ok(())
+    }
+}
+
+/// Recovery proof for one dedicated, durably sealed supervisor lease.
+/// An owned lock keeps the scope exclusive through the database operation.
+#[cfg(target_os = "linux")]
+pub struct SealedWorkerLease {
+    identity: WorkerLeaseIdentity,
+    scope_fingerprint: [u8; 32],
+    _lock: Arc<SupervisorLock>,
+}
+
+#[cfg(target_os = "linux")]
+impl SealedWorkerLease {
+    pub(crate) fn scope_fingerprint(&self) -> &[u8; 32] {
+        &self.scope_fingerprint
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl RecoveryVerifier for SealedWorkerLease {
+    fn sealed_worker_lease(&self) -> Option<&SealedWorkerLease> {
+        Some(self)
+    }
+
+    fn verify_stopped(
+        &self,
+        task_id: Uuid,
+        old_owner: &str,
+        expired_fencing_token: i64,
+    ) -> Option<serde_json::Value> {
+        self.identity
+            .matches(task_id, old_owner, expired_fencing_token)
+            .then(|| serde_json::json!({"supervisor_verified_worker_tree_stopped": true}))
+    }
 }
 
 /// Safe, path-free failure categories for supervisor lock acquisition.
@@ -363,7 +442,7 @@ impl SupervisorLock {
     /// directions. A new binding is accepted only while the workspace is
     /// empty. Once the manifest is durable, later stages may reuse the same
     /// workspace with user data present.
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     pub(crate) fn bind_task_workspace(
         &self,
         task_id: Uuid,
@@ -372,7 +451,7 @@ impl SupervisorLock {
         self.bind_task_workspace_with_sync(task_id, workspace, File::sync_all, File::sync_all)
     }
 
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     fn bind_task_workspace_with_sync<F, D>(
         &self,
         task_id: Uuid,
@@ -458,7 +537,7 @@ impl SupervisorLock {
         Ok(binding)
     }
 
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     pub(crate) fn verify_task_workspace(
         &self,
         binding: &WorkspaceBinding,
@@ -471,7 +550,7 @@ impl SupervisorLock {
         self.verify_workspace_binding(binding, uid)
     }
 
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     fn verify_workspace_binding(
         &self,
         binding: &WorkspaceBinding,
@@ -513,7 +592,7 @@ impl SupervisorLock {
         Ok(())
     }
 
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     fn ensure_workspace_record<F, D>(
         &self,
         path: &Path,
@@ -566,7 +645,7 @@ impl SupervisorLock {
         }
     }
 
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     fn read_workspace_record(
         &self,
         path: &Path,
@@ -615,7 +694,7 @@ impl SupervisorLock {
         Ok(Some(record))
     }
 
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     fn read_all_workspace_records(
         &self,
     ) -> Result<Vec<DurableWorkspaceBinding>, SupervisorLockError> {
@@ -741,6 +820,198 @@ impl SupervisorLock {
         Err(SupervisorLockError::UnsupportedPlatform)
     }
 
+    /// Associates a dedicated state directory with a live database lease before dispatch.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn bind_worker_lease(&self, lease: &Lease) -> Result<(), SupervisorLockError> {
+        let _operation = self
+            .operation_state
+            .lock()
+            .map_err(|_| SupervisorLockError::Io)?;
+        let identity = self.check_worker_lease_binding(lease)?;
+        self.persist_worker_lease(&self.directory_path.join(WORKER_LEASE_FILE), &identity)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn prepare_worker_lease_scope(
+        &self,
+        lease: &Lease,
+    ) -> Result<[u8; 32], SupervisorLockError> {
+        let _operation = self
+            .operation_state
+            .lock()
+            .map_err(|_| SupervisorLockError::Io)?;
+        self.check_worker_lease_binding(lease)?;
+        self.worker_lease_scope_fingerprint()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_worker_lease_binding(
+        &self,
+        lease: &Lease,
+    ) -> Result<WorkerLeaseIdentity, SupervisorLockError> {
+        self.validate_state_directory(&self.directory_path)?;
+        let identity = WorkerLeaseIdentity {
+            task_id: lease.task_id,
+            owner: lease.owner.clone(),
+            fencing_token: lease.fencing_token,
+        };
+        identity.validate()?;
+        let bound_path = self.directory_path.join(WORKER_LEASE_FILE);
+        if self
+            .read_worker_lease(&self.directory_path.join(SEALED_LEASE_FILE))?
+            .is_some()
+        {
+            return Err(SupervisorLockError::IntentAlreadyExists);
+        }
+        if let Some(existing) = self.read_worker_lease(&bound_path)? {
+            if existing != identity {
+                return Err(SupervisorLockError::InvalidIntentRecord);
+            }
+        } else {
+            for entry in fs::read_dir(&self.directory_path).map_err(|_| SupervisorLockError::Io)? {
+                if entry.map_err(|_| SupervisorLockError::Io)?.file_name() != LOCK_FILE {
+                    return Err(SupervisorLockError::InvalidIntentRecord);
+                }
+            }
+        }
+        Ok(identity)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn worker_lease_scope_fingerprint(&self) -> Result<[u8; 32], SupervisorLockError> {
+        use sha3::{Digest, Sha3_256};
+
+        let canonical =
+            fs::canonicalize(&self.directory_path).map_err(|_| SupervisorLockError::Io)?;
+        self.validate_state_directory(&canonical)?;
+        let metadata = self
+            .directory
+            .metadata()
+            .map_err(|_| SupervisorLockError::Io)?;
+        let mut digest = Sha3_256::new();
+        digest.update(b"mipsorcu:supervisor-lease-directory:v1:");
+        digest.update(metadata.dev().to_be_bytes());
+        digest.update(metadata.ino().to_be_bytes());
+        digest.update(canonical.as_os_str().as_bytes());
+        Ok(digest.finalize().into())
+    }
+
+    /// Seals the pre-bound scope once its single operation slot is idle and a
+    /// matching resolved operation attests to supervised execution or no dispatch.
+    /// The old scope stays sealed across restart and ambiguous database commits.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn seal_worker_lease_for_recovery(
+        self: &Arc<Self>,
+        lease: &Lease,
+        completed_operation_id: Uuid,
+    ) -> Result<SealedWorkerLease, SupervisorLockError> {
+        let _operation = self
+            .operation_state
+            .lock()
+            .map_err(|_| SupervisorLockError::Io)?;
+        let identity = self
+            .read_worker_lease(&self.directory_path.join(WORKER_LEASE_FILE))?
+            .ok_or(SupervisorLockError::InvalidIntentRecord)?;
+        if !identity.matches(lease.task_id, &lease.owner, lease.fencing_token)
+            || self.read_intent_record()?.is_some()
+        {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        let resolved = self
+            .read_owned_record(
+                &self.resolved_path(completed_operation_id),
+                INTENT_BYTES as u64,
+            )?
+            .ok_or(SupervisorLockError::InvalidIntentRecord)?;
+        let record = decode_intent(&resolved)?;
+        if record.intent.operation_id != completed_operation_id || !identity.includes(record.intent)
+        {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        let binding = self.read_binding(completed_operation_id)?;
+        let container = self.read_container_binding(completed_operation_id)?;
+        let stopped = self.read_binding_record(
+            &self.stopped_path(completed_operation_id),
+            completed_operation_id,
+        )?;
+        match (record.phase, binding, container, stopped) {
+            (IntentPhase::Prepared, None, None, None) => {
+                self.reject_existing_gate(completed_operation_id)?;
+            }
+            (IntentPhase::CreateMayHaveBeenSent, Some(binding), Some(container), Some(stopped))
+                if binding.intent == record.intent
+                    && container.intent == record.intent
+                    && container.container_id == binding.container_id
+                    && stopped == binding => {}
+            _ => return Err(SupervisorLockError::InvalidIntentRecord),
+        }
+        let scope_fingerprint = self.worker_lease_scope_fingerprint()?;
+        self.persist_worker_lease(&self.directory_path.join(SEALED_LEASE_FILE), &identity)?;
+        Ok(SealedWorkerLease {
+            identity,
+            scope_fingerprint,
+            _lock: Arc::clone(self),
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_worker_lease(
+        &self,
+        path: &Path,
+    ) -> Result<Option<WorkerLeaseIdentity>, SupervisorLockError> {
+        let Some(bytes) = self.read_owned_record(path, MAX_WORKER_LEASE_BYTES)? else {
+            return Ok(None);
+        };
+        let identity: WorkerLeaseIdentity =
+            serde_json::from_slice(&bytes).map_err(|_| SupervisorLockError::InvalidIntentRecord)?;
+        identity.validate()?;
+        Ok(Some(identity))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn persist_worker_lease(
+        &self,
+        path: &Path,
+        identity: &WorkerLeaseIdentity,
+    ) -> Result<(), SupervisorLockError> {
+        identity.validate()?;
+        let file = if let Some(existing) = self.read_worker_lease(path)? {
+            if &existing != identity {
+                return Err(SupervisorLockError::InvalidIntentRecord);
+            }
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .map_err(|_| SupervisorLockError::Io)?
+        } else {
+            let bytes = serde_json::to_vec(identity)
+                .map_err(|_| SupervisorLockError::InvalidIntentRecord)?;
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .map_err(|_| SupervisorLockError::Io)?;
+            self.validate_owned_file(path, &file.metadata().map_err(|_| SupervisorLockError::Io)?)?;
+            file.write_all(&bytes)
+                .map_err(|_| SupervisorLockError::Io)?;
+            file
+        };
+        let metadata = file.metadata().map_err(|_| SupervisorLockError::Io)?;
+        self.sync_owned_record(
+            path,
+            &file,
+            &metadata,
+            &mut File::sync_all,
+            &mut File::sync_all,
+        )?;
+        if self.read_worker_lease(path)?.as_ref() != Some(identity) {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        Ok(())
+    }
+
     /// Persists a single operation intent before Docker create dispatch.
     ///
     /// Success means only that a `Prepared` intent record and containing
@@ -753,12 +1024,40 @@ impl SupervisorLock {
     /// this mechanism's protection boundary.
     #[cfg(target_os = "linux")]
     pub fn persist_intent(&self, intent: SupervisorIntent) -> Result<(), SupervisorLockError> {
+        self.persist_intent_inner(intent, true)
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn persist_unscoped_mock_intent(
+        &self,
+        intent: SupervisorIntent,
+    ) -> Result<(), SupervisorLockError> {
+        self.persist_intent_inner(intent, false)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn persist_intent_inner(
+        &self,
+        intent: SupervisorIntent,
+        require_bound_lease: bool,
+    ) -> Result<(), SupervisorLockError> {
         let _operation = self
             .operation_state
             .lock()
             .map_err(|_| SupervisorLockError::Io)?;
         if intent.task_id.is_nil() || intent.operation_id.is_nil() || intent.fencing_token == 0 {
             return Err(SupervisorLockError::InvalidIntent);
+        }
+        if self
+            .read_worker_lease(&self.directory_path.join(SEALED_LEASE_FILE))?
+            .is_some()
+        {
+            return Err(SupervisorLockError::IntentAlreadyExists);
+        }
+        match self.read_worker_lease(&self.directory_path.join(WORKER_LEASE_FILE))? {
+            Some(identity) if identity.includes(intent) => {}
+            None if !require_bound_lease => {}
+            _ => return Err(SupervisorLockError::InvalidIntentRecord),
         }
         let uid = current_uid().map_err(|_| SupervisorLockError::Io)?;
         let directory_opened = self
@@ -975,22 +1274,37 @@ impl SupervisorLock {
             return Err(SupervisorLockError::InvalidIntentRecord);
         }
         let path = self.binding_path(binding.intent.operation_id);
-        match fs::symlink_metadata(&path) {
+        self.persist_binding_record(&path, binding, sync_file, sync_directory)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn persist_binding_record<F, D>(
+        &self,
+        path: &Path,
+        binding: &SupervisorBinding,
+        sync_file: &mut F,
+        sync_directory: &mut D,
+    ) -> Result<(), SupervisorLockError>
+    where
+        F: FnMut(&File) -> io::Result<()>,
+        D: FnMut(&File) -> io::Result<()>,
+    {
+        match fs::symlink_metadata(path) {
             Ok(metadata) => {
-                self.validate_owned_file(&path, &metadata)?;
-                let existing = self.read_binding(binding.intent.operation_id)?;
+                self.validate_owned_file(path, &metadata)?;
+                let existing = self.read_binding_record(path, binding.intent.operation_id)?;
                 if existing.as_ref() == Some(binding) {
                     let file = OpenOptions::new()
                         .read(true)
                         .write(true)
-                        .open(&path)
+                        .open(path)
                         .map_err(|_| SupervisorLockError::Io)?;
                     let opened = file.metadata().map_err(|_| SupervisorLockError::Io)?;
-                    self.validate_owned_file(&path, &opened)?;
+                    self.validate_owned_file(path, &opened)?;
                     if !same_file(&metadata, &opened) {
                         return Err(SupervisorLockError::UnsafeIntentFile);
                     }
-                    self.sync_owned_record(&path, &file, &opened, sync_file, sync_directory)?;
+                    self.sync_owned_record(path, &file, &opened, sync_file, sync_directory)?;
                     return Ok(());
                 }
                 Err(SupervisorLockError::InvalidIntentRecord)
@@ -1005,13 +1319,13 @@ impl SupervisorLock {
                     .write(true)
                     .create_new(true)
                     .mode(0o600)
-                    .open(&path)
+                    .open(path)
                     .map_err(|_| SupervisorLockError::Io)?;
                 let opened = file.metadata().map_err(|_| SupervisorLockError::Io)?;
-                self.validate_owned_file(&path, &opened)?;
+                self.validate_owned_file(path, &opened)?;
                 file.write_all(&bytes)
                     .map_err(|_| SupervisorLockError::Io)?;
-                self.sync_owned_record(&path, &file, &opened, sync_file, sync_directory)
+                self.sync_owned_record(path, &file, &opened, sync_file, sync_directory)
             }
             Err(_) => Err(SupervisorLockError::Io),
         }
@@ -1052,40 +1366,21 @@ impl SupervisorLock {
         &self,
         operation_id: Uuid,
     ) -> Result<Option<SupervisorBinding>, SupervisorLockError> {
+        self.read_binding_record(&self.binding_path(operation_id), operation_id)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_binding_record(
+        &self,
+        path: &Path,
+        operation_id: Uuid,
+    ) -> Result<Option<SupervisorBinding>, SupervisorLockError> {
         if operation_id.is_nil() {
             return Err(SupervisorLockError::InvalidIntent);
         }
-        let path = self.binding_path(operation_id);
-        let before = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(SupervisorLockError::Io),
+        let Some(bytes) = self.read_owned_record(path, MAX_BINDING_BYTES)? else {
+            return Ok(None);
         };
-        self.validate_owned_file(&path, &before)?;
-        if before.len() == 0 || before.len() > MAX_BINDING_BYTES {
-            return Err(SupervisorLockError::InvalidIntentRecord);
-        }
-        let file = OpenOptions::new()
-            .read(true)
-            .open(&path)
-            .map_err(|_| SupervisorLockError::Io)?;
-        let opened = file.metadata().map_err(|_| SupervisorLockError::Io)?;
-        self.validate_owned_file(&path, &opened)?;
-        if !same_file(&before, &opened) {
-            return Err(SupervisorLockError::UnsafeIntentFile);
-        }
-        let mut bytes = Vec::with_capacity(before.len() as usize);
-        file.take(MAX_BINDING_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| SupervisorLockError::Io)?;
-        if bytes.len() as u64 != before.len() || bytes.len() as u64 > MAX_BINDING_BYTES {
-            return Err(SupervisorLockError::InvalidIntentRecord);
-        }
-        let after = fs::symlink_metadata(&path).map_err(|_| SupervisorLockError::Io)?;
-        self.validate_owned_file(&path, &after)?;
-        if !same_file(&opened, &after) {
-            return Err(SupervisorLockError::UnsafeIntentFile);
-        }
         let binding: SupervisorBinding =
             serde_json::from_slice(&bytes).map_err(|_| SupervisorLockError::InvalidIntentRecord)?;
         validate_binding(&binding)?;
@@ -1093,6 +1388,45 @@ impl SupervisorLock {
             return Err(SupervisorLockError::InvalidIntentRecord);
         }
         Ok(Some(binding))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_owned_record(
+        &self,
+        path: &Path,
+        maximum_bytes: u64,
+    ) -> Result<Option<Vec<u8>>, SupervisorLockError> {
+        let before = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(SupervisorLockError::Io),
+        };
+        self.validate_owned_file(path, &before)?;
+        if before.len() == 0 || before.len() > maximum_bytes {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .open(path)
+            .map_err(|_| SupervisorLockError::Io)?;
+        let opened = file.metadata().map_err(|_| SupervisorLockError::Io)?;
+        self.validate_owned_file(path, &opened)?;
+        if !same_file(&before, &opened) {
+            return Err(SupervisorLockError::UnsafeIntentFile);
+        }
+        let mut bytes = Vec::with_capacity(before.len() as usize);
+        file.take(maximum_bytes + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| SupervisorLockError::Io)?;
+        if bytes.len() as u64 != before.len() || bytes.len() as u64 > maximum_bytes {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        let after = fs::symlink_metadata(path).map_err(|_| SupervisorLockError::Io)?;
+        self.validate_owned_file(path, &after)?;
+        if !same_file(&opened, &after) {
+            return Err(SupervisorLockError::UnsafeIntentFile);
+        }
+        Ok(Some(bytes))
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -1275,8 +1609,7 @@ impl SupervisorLock {
         self.persist_binding_with_sync_locked(binding, &mut File::sync_all, &mut File::sync_all)
     }
 
-    /// Creates stop evidence only after Docker is observed stopped and the
-    /// exact recorded cgroup (including nested cgroups) has no members.
+    /// Records stop evidence while the exact cgroup can still be checked.
     #[cfg(target_os = "linux")]
     pub(crate) fn verify_container_stopped(
         &self,
@@ -1291,22 +1624,86 @@ impl SupervisorLock {
                 crate::docker_preflight::DockerContainerStatus::Exited
                     | crate::docker_preflight::DockerContainerStatus::Dead
             )
-            || self.read_intent()? != Some(intent)
+        {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        self.record_container_stop(intent, binding, Path::new("/sys/fs/cgroup"))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn record_container_stop(
+        &self,
+        intent: SupervisorIntent,
+        binding: &SupervisorBinding,
+        cgroup_root: &Path,
+    ) -> Result<VerifiedContainerStop, SupervisorLockError> {
+        let _operation = self
+            .operation_state
+            .lock()
+            .map_err(|_| SupervisorLockError::Io)?;
+        self.verify_active_container_binding(intent, binding)?;
+        verify_cgroup_empty(cgroup_root, binding)?;
+        self.persist_binding_record(
+            &self.stopped_path(intent.operation_id),
+            binding,
+            &mut File::sync_all,
+            &mut File::sync_all,
+        )?;
+        Ok(VerifiedContainerStop {
+            intent,
+            container_id: binding.container_id.clone(),
+        })
+    }
+
+    /// Recovers the observation after cleanup, while the same intent remains active.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn read_recorded_container_stop(
+        &self,
+        intent: SupervisorIntent,
+        binding: &SupervisorBinding,
+    ) -> Result<Option<VerifiedContainerStop>, SupervisorLockError> {
+        let _operation = self
+            .operation_state
+            .lock()
+            .map_err(|_| SupervisorLockError::Io)?;
+        self.verify_active_container_binding(intent, binding)?;
+        let path = self.stopped_path(intent.operation_id);
+        let Some(stopped) = self.read_binding_record(&path, intent.operation_id)? else {
+            return Ok(None);
+        };
+        if &stopped != binding {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        // An interrupted writer can leave a complete file before its directory sync.
+        self.persist_binding_record(&path, binding, &mut File::sync_all, &mut File::sync_all)?;
+        Ok(Some(VerifiedContainerStop {
+            intent,
+            container_id: binding.container_id.clone(),
+        }))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn verify_active_container_binding(
+        &self,
+        intent: SupervisorIntent,
+        binding: &SupervisorBinding,
+    ) -> Result<(), SupervisorLockError> {
+        if binding.intent != intent
+            || self.read_intent_record()?
+                != Some(IntentRecord {
+                    intent,
+                    phase: IntentPhase::CreateMayHaveBeenSent,
+                })
             || self.read_binding(intent.operation_id)?.as_ref() != Some(binding)
             || self.read_container_binding(intent.operation_id)?.as_ref()
                 != Some(&SupervisorContainerBinding {
                     intent,
                     container_id: binding.container_id.clone(),
                 })
-            || binding.intent != intent
         {
             return Err(SupervisorLockError::InvalidIntentRecord);
         }
-        verify_cgroup_empty(binding)?;
-        Ok(VerifiedContainerStop {
-            intent,
-            container_id: binding.container_id.clone(),
-        })
+        self.reject_resolved_intent(intent.operation_id)
     }
 
     /// Atomically moves the unresolved marker to a permanent resolved record.
@@ -1324,23 +1721,17 @@ impl SupervisorLock {
         let binding = self
             .read_binding(intent.operation_id)?
             .ok_or(SupervisorLockError::InvalidIntentRecord)?;
-        if binding.intent != intent
-            || binding.container_id != proof.container_id
-            || self.read_container_binding(intent.operation_id)?.as_ref()
-                != Some(&SupervisorContainerBinding {
-                    intent,
-                    container_id: proof.container_id.clone(),
-                })
+        self.verify_active_container_binding(intent, &binding)?;
+        if binding.container_id != proof.container_id
+            || self
+                .read_binding_record(&self.stopped_path(intent.operation_id), intent.operation_id)?
+                .as_ref()
+                != Some(&binding)
         {
-            return Err(SupervisorLockError::InvalidIntentRecord);
-        }
-        verify_cgroup_empty(&binding)?;
-        if self.read_intent()? != Some(intent) {
             return Err(SupervisorLockError::InvalidIntentRecord);
         }
         let active = self.directory_path.join(INTENT_FILE);
         let resolved = self.resolved_path(intent.operation_id);
-        self.reject_resolved_intent(intent.operation_id)?;
         fs::rename(&active, &resolved).map_err(|_| SupervisorLockError::Io)?;
         self.directory
             .sync_all()
@@ -1354,12 +1745,18 @@ impl SupervisorLock {
     }
 
     #[cfg(target_os = "linux")]
+    fn stopped_path(&self, operation_id: Uuid) -> PathBuf {
+        self.directory_path
+            .join(format!("{STOPPED_PREFIX}{operation_id}"))
+    }
+
+    #[cfg(target_os = "linux")]
     fn container_binding_path(&self, operation_id: Uuid) -> PathBuf {
         self.directory_path
             .join(format!("{CONTAINER_BINDING_PREFIX}{operation_id}"))
     }
 
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     fn workspace_task_path(&self, task_id: Uuid) -> PathBuf {
         self.directory_path
             .join(format!("{WORKSPACE_TASK_PREFIX}{task_id}"))
@@ -1477,8 +1874,10 @@ fn validate_binding(binding: &SupervisorBinding) -> Result<(), SupervisorLockErr
 }
 
 #[cfg(target_os = "linux")]
-fn verify_cgroup_empty(binding: &SupervisorBinding) -> Result<(), SupervisorLockError> {
-    const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+fn verify_cgroup_empty(
+    cgroup_root: &Path,
+    binding: &SupervisorBinding,
+) -> Result<(), SupervisorLockError> {
     use std::os::unix::fs::MetadataExt;
     const MAX_NESTED_CGROUPS: usize = 4096;
 
@@ -1486,7 +1885,7 @@ fn verify_cgroup_empty(binding: &SupervisorBinding) -> Result<(), SupervisorLock
     let relative = Path::new(&binding.cgroup_path)
         .strip_prefix("/")
         .map_err(|_| SupervisorLockError::InvalidIntentRecord)?;
-    let root = Path::new(CGROUP_ROOT).join(relative);
+    let root = cgroup_root.join(relative);
     let metadata = fs::symlink_metadata(&root).map_err(|_| SupervisorLockError::Io)?;
     if !metadata.is_dir()
         || metadata.file_type().is_symlink()
@@ -1591,7 +1990,7 @@ fn decode_intent(bytes: &[u8]) -> Result<IntentRecord, SupervisorLockError> {
     })
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 fn inspect_task_workspace(
     workspace: &Path,
     uid: u32,
@@ -1647,7 +2046,7 @@ fn inspect_task_workspace(
     Ok((path, opened, parent_opened))
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 fn workspace_is_empty(path: &Path) -> Result<bool, SupervisorLockError> {
     let mut entries = fs::read_dir(path).map_err(|_| SupervisorLockError::UnsafeDirectory)?;
     match entries.next() {
@@ -1833,9 +2232,10 @@ mod tests {
                     std::thread::park();
                 }
             }
+            #[cfg(target_os = "linux")]
             Ok("intent-hold") => {
                 let lock = acquire(path).expect("child could not acquire lock");
-                lock.persist_intent(SupervisorIntent {
+                lock.persist_unscoped_mock_intent(SupervisorIntent {
                     task_id: Uuid::from_u128(1),
                     operation_id: Uuid::from_u128(2),
                     attempt: 1,
@@ -1882,7 +2282,7 @@ mod tests {
             attempt: 0,
             fencing_token: 3,
         };
-        lock.persist_intent(intent)
+        lock.persist_unscoped_mock_intent(intent)
             .expect("intent persistence failed");
         let container_id = "a".repeat(64);
         let binding = SupervisorBinding {
@@ -1989,7 +2389,7 @@ mod tests {
             attempt: 1,
             fencing_token: 13,
         };
-        lock.persist_intent(intent)
+        lock.persist_unscoped_mock_intent(intent)
             .expect("intent persistence failed");
         let binding = SupervisorContainerBinding {
             intent,
@@ -2059,7 +2459,7 @@ mod tests {
             attempt: 0,
             fencing_token: 23,
         };
-        lock.persist_intent(intent)
+        lock.persist_unscoped_mock_intent(intent)
             .expect("intent persistence failed");
         let binding = SupervisorContainerBinding {
             intent,
@@ -2084,7 +2484,7 @@ mod tests {
         let resolved_directory = TempDir::new();
         let resolved_lock = acquire(resolved_directory.path()).expect("lock acquisition failed");
         resolved_lock
-            .persist_intent(intent)
+            .persist_unscoped_mock_intent(intent)
             .expect("intent persistence failed");
         let resolved_path = resolved_lock.resolved_path(intent.operation_id);
         OpenOptions::new()
@@ -2114,7 +2514,7 @@ mod tests {
             attempt: 0,
             fencing_token: 33,
         };
-        lock.persist_intent(intent)
+        lock.persist_unscoped_mock_intent(intent)
             .expect("intent persistence failed");
         let binding = SupervisorContainerBinding {
             intent,
@@ -2220,7 +2620,227 @@ mod tests {
             pids_limit: 1,
         };
 
-        assert_eq!(verify_cgroup_empty(&binding), Err(SupervisorLockError::Io));
+        assert_eq!(
+            verify_cgroup_empty(Path::new("/sys/fs/cgroup"), &binding),
+            Err(SupervisorLockError::Io)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recorded_stop_resolves_after_restart_and_cgroup_removal() {
+        let directory = TempDir::new();
+        let cgroup_root = TempDir::new();
+        let lock = Arc::new(acquire(directory.path()).unwrap());
+        let intent = SupervisorIntent {
+            task_id: Uuid::from_u128(1),
+            operation_id: Uuid::from_u128(2),
+            attempt: 0,
+            fencing_token: 3,
+        };
+        let lease = Lease {
+            task_id: intent.task_id,
+            owner: "worker".into(),
+            fencing_token: 3,
+        };
+        lock.bind_worker_lease(&lease).unwrap();
+        let container_id = "a".repeat(64);
+        let cgroup = cgroup_root.path().join(&container_id);
+        fs::create_dir(&cgroup).unwrap();
+        let metadata = fs::metadata(&cgroup).unwrap();
+        let binding = SupervisorBinding {
+            intent,
+            cgroup_path: format!("/{container_id}"),
+            container_id,
+            cgroup_device: metadata.dev(),
+            cgroup_inode: metadata.ino(),
+            memory_bytes: 1,
+            cpu_quota_micros: 1,
+            cpu_period_micros: 1,
+            pids_limit: 1,
+        };
+        lock.persist_intent(intent).unwrap();
+        lock.mark_create_may_have_been_sent(intent).unwrap();
+        lock.persist_container_binding(&SupervisorContainerBinding {
+            intent,
+            container_id: binding.container_id.clone(),
+        })
+        .unwrap();
+        lock.persist_cgroup_binding(&binding).unwrap();
+
+        fs::write(cgroup.join("cgroup.procs"), b"123\n").unwrap();
+        fs::write(cgroup.join("cgroup.events"), b"populated 1\n").unwrap();
+        assert!(matches!(
+            lock.record_container_stop(intent, &binding, cgroup_root.path()),
+            Err(SupervisorLockError::InvalidIntentRecord)
+        ));
+        assert!(
+            lock.read_recorded_container_stop(intent, &binding)
+                .unwrap()
+                .is_none()
+        );
+
+        fs::write(cgroup.join("cgroup.procs"), b"").unwrap();
+        fs::write(cgroup.join("cgroup.events"), b"populated 0\n").unwrap();
+        lock.record_container_stop(intent, &binding, cgroup_root.path())
+            .unwrap();
+        assert_eq!(lock.read_intent(), Ok(Some(intent)));
+        assert_eq!(
+            lock.persist_intent(intent),
+            Err(SupervisorLockError::IntentAlreadyExists)
+        );
+        drop(lock);
+        fs::remove_dir_all(&cgroup).unwrap();
+
+        let lock = Arc::new(acquire(directory.path()).unwrap());
+        let wrong_fence = SupervisorIntent {
+            fencing_token: 4,
+            ..intent
+        };
+        assert!(matches!(
+            lock.read_recorded_container_stop(wrong_fence, &binding),
+            Err(SupervisorLockError::InvalidIntentRecord)
+        ));
+        let proof = lock
+            .read_recorded_container_stop(intent, &binding)
+            .unwrap()
+            .unwrap();
+        lock.resolve_intent(proof).unwrap();
+        assert_eq!(lock.read_intent(), Ok(None));
+        assert_eq!(
+            lock.persist_intent(intent),
+            Err(SupervisorLockError::IntentAlreadyExists)
+        );
+        assert!(
+            lock.seal_worker_lease_for_recovery(&lease, intent.operation_id)
+                .is_ok()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sealed_worker_lease_requires_all_operations_resolved_and_rejects_new_dispatch() {
+        let directory = TempDir::new();
+        let lock = Arc::new(acquire(directory.path()).unwrap());
+        let lease = Lease {
+            task_id: Uuid::from_u128(10),
+            owner: "previous-worker".into(),
+            fencing_token: 4,
+        };
+        let first = SupervisorIntent {
+            task_id: lease.task_id,
+            operation_id: Uuid::from_u128(11),
+            attempt: 0,
+            fencing_token: 4,
+        };
+        let other_fence = SupervisorIntent {
+            fencing_token: 5,
+            ..first
+        };
+        let wrong_owner = Lease {
+            owner: "other-worker".into(),
+            ..lease.clone()
+        };
+        lock.bind_worker_lease(&lease).unwrap();
+        assert_eq!(
+            lock.bind_worker_lease(&wrong_owner),
+            Err(SupervisorLockError::InvalidIntentRecord)
+        );
+        assert_eq!(
+            lock.persist_intent(other_fence),
+            Err(SupervisorLockError::InvalidIntentRecord)
+        );
+        assert!(
+            lock.seal_worker_lease_for_recovery(&lease, first.operation_id)
+                .is_err()
+        );
+
+        lock.persist_intent(first).unwrap();
+        let proof = lock.verify_never_dispatched(first).unwrap();
+        lock.resolve_never_dispatched(proof).unwrap();
+        let second = SupervisorIntent {
+            operation_id: Uuid::from_u128(12),
+            ..first
+        };
+        lock.persist_intent(second).unwrap();
+        assert!(
+            lock.seal_worker_lease_for_recovery(&lease, first.operation_id)
+                .is_err()
+        );
+        let proof = lock.verify_never_dispatched(second).unwrap();
+        lock.resolve_never_dispatched(proof).unwrap();
+        assert!(
+            lock.seal_worker_lease_for_recovery(&wrong_owner, second.operation_id)
+                .is_err()
+        );
+        {
+            let verifier = lock
+                .seal_worker_lease_for_recovery(&lease, second.operation_id)
+                .unwrap();
+            assert!(
+                verifier
+                    .verify_stopped(lease.task_id, &lease.owner, 4)
+                    .is_some()
+            );
+            assert!(
+                verifier
+                    .verify_stopped(lease.task_id, &wrong_owner.owner, 4)
+                    .is_none()
+            );
+            assert!(
+                verifier
+                    .verify_stopped(lease.task_id, &lease.owner, 5)
+                    .is_none()
+            );
+        }
+        drop(lock);
+
+        let lock = Arc::new(acquire(directory.path()).unwrap());
+        let next = SupervisorIntent {
+            operation_id: Uuid::from_u128(13),
+            ..first
+        };
+        assert_eq!(
+            lock.persist_intent(next),
+            Err(SupervisorLockError::IntentAlreadyExists)
+        );
+        assert!(
+            lock.seal_worker_lease_for_recovery(&lease, second.operation_id)
+                .is_ok()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_legacy_operation_cannot_be_adopted_as_a_worker_lease() {
+        let directory = TempDir::new();
+        let lock = Arc::new(acquire(directory.path()).unwrap());
+        let intent = SupervisorIntent {
+            task_id: Uuid::from_u128(1),
+            operation_id: Uuid::from_u128(2),
+            attempt: 0,
+            fencing_token: 3,
+        };
+        let lease = Lease {
+            task_id: intent.task_id,
+            owner: "worker".into(),
+            fencing_token: 3,
+        };
+        assert_eq!(
+            lock.persist_intent(intent),
+            Err(SupervisorLockError::InvalidIntentRecord)
+        );
+        lock.persist_unscoped_mock_intent(intent).unwrap();
+        let proof = lock.verify_never_dispatched(intent).unwrap();
+        lock.resolve_never_dispatched(proof).unwrap();
+        assert_eq!(
+            lock.bind_worker_lease(&lease),
+            Err(SupervisorLockError::InvalidIntentRecord)
+        );
+        assert!(
+            lock.seal_worker_lease_for_recovery(&lease, intent.operation_id)
+                .is_err()
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -2258,7 +2878,7 @@ mod tests {
             })
         );
         assert_eq!(
-            lock.persist_intent(SupervisorIntent {
+            lock.persist_unscoped_mock_intent(SupervisorIntent {
                 task_id: Uuid::from_u128(1),
                 operation_id: Uuid::from_u128(2),
                 attempt: 1,
@@ -2267,7 +2887,7 @@ mod tests {
             Err(SupervisorLockError::IntentAlreadyExists)
         );
         assert_eq!(
-            lock.persist_intent(SupervisorIntent {
+            lock.persist_unscoped_mock_intent(SupervisorIntent {
                 task_id: Uuid::from_u128(4),
                 operation_id: Uuid::from_u128(5),
                 attempt: 0,
@@ -2293,7 +2913,7 @@ mod tests {
         symlink(&target, directory.path().join(INTENT_FILE))
             .expect("intent symlink creation failed");
         assert_eq!(
-            lock.persist_intent(SupervisorIntent {
+            lock.persist_unscoped_mock_intent(SupervisorIntent {
                 task_id: Uuid::from_u128(1),
                 operation_id: Uuid::from_u128(2),
                 attempt: 0,
@@ -2310,7 +2930,7 @@ mod tests {
         let directory = TempDir::new();
         let lock = acquire(directory.path()).expect("lock acquisition failed");
         assert_eq!(
-            lock.persist_intent(SupervisorIntent {
+            lock.persist_unscoped_mock_intent(SupervisorIntent {
                 task_id: Uuid::nil(),
                 operation_id: Uuid::from_u128(2),
                 attempt: 0,
@@ -2376,7 +2996,7 @@ mod tests {
             attempt: 0,
             fencing_token: 1,
         };
-        lock.persist_intent(intent)
+        lock.persist_unscoped_mock_intent(intent)
             .expect("intent persistence failed");
         drop(lock);
         let lock = acquire(directory.path()).expect("lock reacquisition failed");
@@ -2401,7 +3021,7 @@ mod tests {
         assert_eq!(lock.read_intent(), Ok(None));
         assert!(lock.resolved_path(intent.operation_id).exists());
         assert_eq!(
-            lock.persist_intent(intent),
+            lock.persist_unscoped_mock_intent(intent),
             Err(SupervisorLockError::IntentAlreadyExists)
         );
     }
@@ -2417,7 +3037,7 @@ mod tests {
             attempt: 0,
             fencing_token: 1,
         };
-        lock.persist_intent(intent)
+        lock.persist_unscoped_mock_intent(intent)
             .expect("intent persistence failed");
         lock.mark_create_may_have_been_sent(intent)
             .expect("dispatch phase persistence failed");
@@ -2454,7 +3074,7 @@ mod tests {
         let bound_directory = TempDir::new();
         let bound_lock = acquire(bound_directory.path()).expect("bound lock acquisition failed");
         bound_lock
-            .persist_intent(intent)
+            .persist_unscoped_mock_intent(intent)
             .expect("bound intent persistence failed");
         bound_lock
             .persist_container_binding(&SupervisorContainerBinding {
@@ -2473,7 +3093,7 @@ mod tests {
         let cgroup_directory = TempDir::new();
         let cgroup_lock = acquire(cgroup_directory.path()).expect("cgroup lock acquisition failed");
         cgroup_lock
-            .persist_intent(intent)
+            .persist_unscoped_mock_intent(intent)
             .expect("cgroup intent persistence failed");
         let container_id = "b".repeat(64);
         cgroup_lock

@@ -9409,6 +9409,86 @@ mod tests {
             fencing_token,
         };
 
+        #[cfg(target_os = "linux")]
+        let (_supervisor_state, supervisor_lock, completed_operation_id, scope_fingerprint) = {
+            use std::os::unix::fs::DirBuilderExt;
+
+            let state_path = std::env::temp_dir().join(format!(
+                "mipsorcu-pr-recovery-supervisor-{}",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&state_path)
+                .expect("create unique private supervisor state directory");
+            let state = PrivateSupervisorState(state_path);
+            let supervisor = std::sync::Arc::new(
+                crate::supervisor_lock::acquire(state.path())
+                    .expect("acquire isolated supervisor state lock"),
+            );
+            let scope_fingerprint = store
+                .register_worker_supervisor_scope(&original_lease, &supervisor)
+                .await
+                .expect("register and bind supervisor state to the live database lease");
+            store
+                .verify_worker_supervisor_lease(&original_lease, &scope_fingerprint)
+                .await
+                .expect("verify the live lease and exact registered supervisor scope");
+            let mut wrong_fingerprint = scope_fingerprint;
+            wrong_fingerprint[0] ^= 1;
+            assert!(matches!(
+                store
+                    .verify_worker_supervisor_lease(&original_lease, &wrong_fingerprint)
+                    .await,
+                Err(crate::postgres::StoreError::OperationConflict)
+            ));
+
+            let duplicate_state_path = std::env::temp_dir().join(format!(
+                "mipsorcu-pr-recovery-supervisor-{}",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&duplicate_state_path)
+                .expect("create second private supervisor state directory");
+            let _duplicate_state = PrivateSupervisorState(duplicate_state_path);
+            let duplicate_supervisor = std::sync::Arc::new(
+                crate::supervisor_lock::acquire(_duplicate_state.path())
+                    .expect("acquire second isolated supervisor state lock"),
+            );
+            assert!(matches!(
+                store
+                    .bind_worker_supervisor(&original_lease, &duplicate_supervisor)
+                    .await,
+                Err(crate::postgres::StoreError::OperationConflict)
+            ));
+
+            let completed_operation_id = uuid::Uuid::from_u128(0x202612030003);
+            let intent = crate::supervisor_lock::SupervisorIntent {
+                task_id: TASK_ID,
+                operation_id: completed_operation_id,
+                attempt: 1,
+                fencing_token: u64::try_from(fencing_token)
+                    .expect("database fencing token must be positive"),
+            };
+            supervisor
+                .persist_intent(intent)
+                .expect("persist synthetic pre-dispatch operation intent");
+            let never_dispatched = supervisor
+                .verify_never_dispatched(intent)
+                .expect("prove synthetic operation was never dispatched");
+            supervisor
+                .resolve_never_dispatched(never_dispatched)
+                .expect("resolve the synthetic pre-dispatch intent");
+            assert!(matches!(
+                store
+                    .seal_worker_supervisor(&original_lease, &supervisor, completed_operation_id,)
+                    .await,
+                Err(crate::postgres::StoreError::LeaseLost)
+            ));
+            (state, supervisor, completed_operation_id, scope_fingerprint)
+        };
+
         let github_policy = branch_policy("org/repo", "orchestrator");
         let seed_adapter =
             GitHubAdapter::build(github_policy.clone(), "test-token", "http://127.0.0.1:1")
@@ -9464,6 +9544,13 @@ mod tests {
             )
             .await
             .expect("expire only the synthetic original worker lease");
+        #[cfg(target_os = "linux")]
+        assert!(matches!(
+            store
+                .verify_worker_supervisor_lease(&original_lease, &scope_fingerprint)
+                .await,
+            Err(crate::postgres::StoreError::LeaseLost)
+        ));
         assert!(matches!(
             store
                 .reconcile_pull_request_creation(
@@ -9492,6 +9579,39 @@ mod tests {
             head_sha: HEAD_SHA.to_owned(),
             ..crate::domain::ObservedFacts::default()
         };
+        #[cfg(target_os = "linux")]
+        assert!(matches!(
+            store
+                .recover(
+                    TASK_ID,
+                    RECOVERY_OWNER,
+                    Duration::from_secs(30),
+                    &CrashRecovery,
+                    &trusted_policy,
+                    &facts,
+                )
+                .await,
+            Err(crate::postgres::StoreError::RecoveryRejected)
+        ));
+        #[cfg(target_os = "linux")]
+        let recovery_lease = {
+            let proof = store
+                .seal_worker_supervisor(&original_lease, &supervisor_lock, completed_operation_id)
+                .await
+                .expect("seal the expired prior worker lease after its operation is resolved");
+            store
+                .recover(
+                    TASK_ID,
+                    RECOVERY_OWNER,
+                    Duration::from_secs(30),
+                    &proof,
+                    &trusted_policy,
+                    &facts,
+                )
+                .await
+                .expect("acquire later fence after concrete supervisor stop proof")
+        };
+        #[cfg(not(target_os = "linux"))]
         let recovery_lease = store
             .recover(
                 TASK_ID,
@@ -9609,6 +9729,23 @@ mod tests {
             settled.get::<_, Option<serde_json::Value>>(2),
             Some(serde_json::json!({"pull_request": 23}))
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    struct PrivateSupervisorState(std::path::PathBuf);
+
+    #[cfg(target_os = "linux")]
+    impl PrivateSupervisorState {
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for PrivateSupervisorState {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     fn intent_observation_requests(task_id: uuid::Uuid) -> Vec<&'static str> {

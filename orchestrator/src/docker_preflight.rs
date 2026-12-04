@@ -1504,7 +1504,8 @@ mod tests {
             fs::create_dir(&lock_dir).unwrap();
             fs::set_permissions(&lock_dir, fs::Permissions::from_mode(0o700)).unwrap();
             let lock = acquire(&lock_dir).unwrap();
-            lock.persist_intent(intent).unwrap();
+            lock.persist_unscoped_mock_intent(intent).unwrap();
+            lock.mark_create_may_have_been_sent(intent).unwrap();
             lock.persist_container_binding(&SupervisorContainerBinding {
                 intent,
                 container_id: container_id.clone(),
@@ -1551,6 +1552,11 @@ mod tests {
                     status.as_str()
                 ),
             }
+            assert!(
+                lock.read_recorded_container_stop(intent, &binding)
+                    .unwrap()
+                    .is_none()
+            );
             assert_eq!(
                 request_line,
                 format!("GET /containers/{container_id}/json HTTP/1.1\r\n")

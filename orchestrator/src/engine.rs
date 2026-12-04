@@ -578,15 +578,42 @@ impl IssueCloseController for RejectIssueCloseController {}
 
 /// Serializes the mutable PostgreSQL client while allowing the engine to keep
 /// its adapter interfaces shared across asynchronous evidence and runner calls.
+#[derive(Clone)]
 pub struct PostgresEngineStore {
-    inner: tokio::sync::Mutex<TaskStore>,
+    inner: std::sync::Arc<tokio::sync::Mutex<TaskStore>>,
 }
 
 impl PostgresEngineStore {
     pub fn new(store: TaskStore) -> Self {
         Self {
-            inner: tokio::sync::Mutex::new(store),
+            inner: std::sync::Arc::new(tokio::sync::Mutex::new(store)),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn register_worker_supervisor_scope(
+        &self,
+        lease: &Lease,
+        supervisor: &std::sync::Arc<crate::supervisor_lock::SupervisorLock>,
+    ) -> Result<[u8; 32], StoreError> {
+        self.inner
+            .lock()
+            .await
+            .register_worker_supervisor_scope(lease, supervisor)
+            .await
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn verify_worker_supervisor_lease(
+        &self,
+        lease: &Lease,
+        fingerprint: &[u8; 32],
+    ) -> Result<Duration, StoreError> {
+        self.inner
+            .lock()
+            .await
+            .verify_worker_supervisor_lease(lease, fingerprint)
+            .await
     }
 }
 

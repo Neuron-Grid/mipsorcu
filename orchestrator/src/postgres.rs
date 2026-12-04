@@ -14,6 +14,7 @@ use uuid::Uuid;
 const MAX_OPERATION_RESULT_BYTES: i32 = 8 * 1024 * 1024;
 const ISSUE_CLOSE_OPERATION: &str = "github_issue_close";
 const PULL_REQUEST_CREATE_OPERATION: &str = "github_pull_request_create";
+const SUPERVISOR_SCOPE_OPERATION: &str = "supervisor_lease_scope";
 const IMPLEMENT_OPERATION: &str = "implement";
 
 #[derive(serde::Deserialize)]
@@ -148,6 +149,11 @@ pub struct NewTask {
 /// The supervisor must independently prove that the prior worker and every
 /// process it started have stopped. Returned object contents are not persisted.
 pub trait RecoveryVerifier: Send + Sync {
+    #[cfg(target_os = "linux")]
+    fn sealed_worker_lease(&self) -> Option<&crate::supervisor_lock::SealedWorkerLease> {
+        None
+    }
+
     fn verify_stopped(
         &self,
         task_id: Uuid,
@@ -166,6 +172,19 @@ pub fn issue_close_operation_key(task_id: Uuid) -> Uuid {
     let mut digest = Sha3_256::new();
     digest.update(b"mipsorcu:github-issue-close:v1:");
     digest.update(task_id.as_bytes());
+    let hash = digest.finalize();
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&hash[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x80;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
+}
+
+fn supervisor_scope_operation_key(task_id: Uuid, fencing_token: i64) -> Uuid {
+    let mut digest = Sha3_256::new();
+    digest.update(b"mipsorcu:supervisor-lease-scope:v1:");
+    digest.update(task_id.as_bytes());
+    digest.update(fencing_token.to_be_bytes());
     let hash = digest.finalize();
     let mut bytes = [0_u8; 16];
     bytes.copy_from_slice(&hash[..16]);
@@ -566,6 +585,166 @@ impl TaskStore {
             .ok_or(StoreError::InvalidRecord)
     }
 
+    /// Binds a dedicated supervisor directory before the first worker dispatch.
+    /// The caller keeps this lock and routes all work for this lease through it.
+    #[cfg(target_os = "linux")]
+    pub async fn bind_worker_supervisor(
+        &mut self,
+        lease: &Lease,
+        supervisor: &std::sync::Arc<crate::supervisor_lock::SupervisorLock>,
+    ) -> Result<(), StoreError> {
+        self.register_worker_supervisor_scope(lease, supervisor)
+            .await
+            .map(|_| ())
+    }
+
+    /// Registers and binds the dedicated supervisor scope for a live worker lease.
+    /// The fingerprint is returned only after both records are durable and the
+    /// database lease remains live.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn register_worker_supervisor_scope(
+        &mut self,
+        lease: &Lease,
+        supervisor: &std::sync::Arc<crate::supervisor_lock::SupervisorLock>,
+    ) -> Result<[u8; 32], StoreError> {
+        if self.work_deadline_expired(lease).await? {
+            return Err(StoreError::LeaseLost);
+        }
+        let snapshot_supervisor = std::sync::Arc::clone(supervisor);
+        let scoped_lease = lease.clone();
+        let fingerprint = tokio::task::spawn_blocking(move || {
+            snapshot_supervisor.prepare_worker_lease_scope(&scoped_lease)
+        })
+        .await
+        .map_err(|_| StoreError::RecoveryRejected)?
+        .map_err(|_| StoreError::RecoveryRejected)?;
+
+        let tx = self.client.transaction().await?;
+        require_live_work_lease(&tx, lease).await?;
+        let key = supervisor_scope_operation_key(lease.task_id, lease.fencing_token);
+        tx.execute(
+            "INSERT INTO orchestrator.task_operations
+             (operation_key, task_id, fencing_token, operation, request_hash, result)
+             VALUES ($1, $2, $3, $4, $5, '{\"reserved\":true}'::jsonb)
+             ON CONFLICT (operation_key) DO NOTHING",
+            &[
+                &key,
+                &lease.task_id,
+                &lease.fencing_token,
+                &SUPERVISOR_SCOPE_OPERATION,
+                &&fingerprint[..],
+            ],
+        )
+        .await?;
+        if supervisor_scope_fingerprint(&tx, lease.task_id, lease.fencing_token).await?
+            != Some(fingerprint)
+        {
+            return Err(StoreError::OperationConflict);
+        }
+        require_live_work_lease(&tx, lease).await?;
+        tx.commit().await?;
+
+        let supervisor = std::sync::Arc::clone(supervisor);
+        let scoped_lease = lease.clone();
+        tokio::task::spawn_blocking(move || supervisor.bind_worker_lease(&scoped_lease))
+            .await
+            .map_err(|_| StoreError::RecoveryRejected)?
+            .map_err(|_| StoreError::RecoveryRejected)?;
+        if self.work_deadline_expired(lease).await? {
+            return Err(StoreError::LeaseLost);
+        }
+        Ok(fingerprint)
+    }
+
+    /// Returns the remaining time until the earlier lease or work deadline,
+    /// after checking the exact lease and its immutable scope registration.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn verify_worker_supervisor_lease(
+        &self,
+        lease: &Lease,
+        fingerprint: &[u8; 32],
+    ) -> Result<Duration, StoreError> {
+        let key = supervisor_scope_operation_key(lease.task_id, lease.fencing_token);
+        let row = self
+            .client
+            .query_opt(
+                r#"WITH checked_at AS MATERIALIZED (SELECT clock_timestamp() AS now)
+                 SELECT CASE WHEN t.execution_deadline IS NOT NULL THEN
+                          floor(extract(epoch FROM
+                            (least(l.expires_at,t.execution_deadline)-checked_at.now))
+                            * 1000000)::bigint
+                        END,
+                        o.task_id, o.fencing_token, o.operation, o.request_hash,
+                        COALESCE(o.result='{"reserved":true}'::jsonb, false)
+                 FROM orchestrator.execution_lease AS l
+                 JOIN orchestrator.tasks AS t ON t.id=l.task_id
+                 LEFT JOIN orchestrator.task_operations AS o ON o.operation_key=$4
+                 CROSS JOIN checked_at
+                 WHERE l.singleton AND l.task_id=$1 AND l.owner=$2 AND l.fencing_token=$3
+                   AND l.expires_at > checked_at.now"#,
+                &[&lease.task_id, &lease.owner, &lease.fencing_token, &key],
+            )
+            .await?
+            .ok_or(StoreError::LeaseLost)?;
+        let remaining = row
+            .try_get::<_, Option<i64>>(0)?
+            .filter(|remaining| *remaining > 0)
+            .and_then(|remaining| u64::try_from(remaining).ok())
+            .ok_or(StoreError::InvalidRecord)?;
+        let operation_task: Option<Uuid> = row.try_get(1)?;
+        let operation_fence: Option<i64> = row.try_get(2)?;
+        let operation: Option<String> = row.try_get(3)?;
+        let registered_fingerprint: Option<Vec<u8>> = row.try_get(4)?;
+        let reserved_result: bool = row.try_get(5)?;
+        if operation_task != Some(lease.task_id)
+            || operation_fence != Some(lease.fencing_token)
+            || operation.as_deref() != Some(SUPERVISOR_SCOPE_OPERATION)
+            || registered_fingerprint.as_deref() != Some(fingerprint.as_slice())
+            || !reserved_result
+        {
+            return Err(StoreError::OperationConflict);
+        }
+        Ok(Duration::from_micros(remaining))
+    }
+
+    /// Obtains a permanent supervisor seal for the exact expired database lease.
+    #[cfg(target_os = "linux")]
+    pub async fn seal_worker_supervisor(
+        &self,
+        lease: &Lease,
+        supervisor: &std::sync::Arc<crate::supervisor_lock::SupervisorLock>,
+        completed_operation_id: Uuid,
+    ) -> Result<crate::supervisor_lock::SealedWorkerLease, StoreError> {
+        self.require_expired_worker_lease(lease).await?;
+        let supervisor = std::sync::Arc::clone(supervisor);
+        let scoped_lease = lease.clone();
+        let proof = tokio::task::spawn_blocking(move || {
+            supervisor.seal_worker_lease_for_recovery(&scoped_lease, completed_operation_id)
+        })
+        .await
+        .map_err(|_| StoreError::RecoveryRejected)?
+        .map_err(|_| StoreError::RecoveryRejected)?;
+        self.require_expired_worker_lease(lease).await?;
+        Ok(proof)
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn require_expired_worker_lease(&self, lease: &Lease) -> Result<(), StoreError> {
+        let row = self
+            .client
+            .query_opt(
+                "SELECT 1 FROM orchestrator.execution_lease
+                 WHERE singleton AND task_id=$1 AND owner=$2 AND fencing_token=$3
+                   AND expires_at <= clock_timestamp()",
+                &[&lease.task_id, &lease.owner, &lease.fencing_token],
+            )
+            .await?;
+        if row.is_none() {
+            return Err(StoreError::LeaseLost);
+        }
+        Ok(())
+    }
+
     /// Releases an expired BLOCKED task's global lease after independently verifying that its
     /// prior worker tree stopped. The task checkpoint and operation rows remain untouched.
     pub async fn release_expired_blocked_lease(
@@ -611,6 +790,14 @@ impl TaskStore {
         {
             return Err(StoreError::LeaseLost);
         }
+        require_sealed_supervisor_for_recovery(
+            &tx,
+            prior_lease.task_id,
+            &old_owner,
+            observed_generation,
+            verifier,
+        )
+        .await?;
 
         let task_row = tx.query_opt(
             "SELECT id, issue_number, base_sha, head_sha, status::text, repair_count, issue_assignee, COALESCE((validation_result->>'passed')::boolean, false), pr_number, checkpoint, COALESCE(extract(epoch from clock_timestamp() - execution_started_at)::bigint, 0), model_usage, resume_state::text, implementer, reviewer, session_id, mock_github_journal, repair_count, mock_runtime_fingerprint, max_attempts, model_budget FROM orchestrator.tasks WHERE id=$1 FOR UPDATE",
@@ -710,6 +897,14 @@ impl TaskStore {
         {
             return Err(StoreError::LeaseLost);
         }
+        require_sealed_supervisor_for_recovery(
+            &tx,
+            task_id,
+            &old_owner,
+            expired_generation,
+            verifier,
+        )
+        .await?;
         let task_row = tx.query_opt("SELECT id, issue_number, base_sha, head_sha, status::text, repair_count, issue_assignee, COALESCE((validation_result->>'passed')::boolean, false), pr_number, checkpoint, COALESCE(extract(epoch from clock_timestamp() - execution_started_at)::bigint, 0), model_usage, resume_state::text, implementer, reviewer, session_id, mock_github_journal, repair_count, mock_runtime_fingerprint, max_attempts, model_budget FROM orchestrator.tasks WHERE id=$1 FOR UPDATE", &[&task_id]).await?.ok_or(StoreError::TaskMissing)?;
         let mut task = decode_task(&task_row)?;
         if matches!(
@@ -881,7 +1076,7 @@ impl TaskStore {
         if operation.is_empty()
             || matches!(
                 operation,
-                ISSUE_CLOSE_OPERATION | PULL_REQUEST_CREATE_OPERATION
+                ISSUE_CLOSE_OPERATION | PULL_REQUEST_CREATE_OPERATION | SUPERVISOR_SCOPE_OPERATION
             )
         {
             return Err(StoreError::InvalidInput);
@@ -950,7 +1145,7 @@ impl TaskStore {
             || row.get::<_, i64>(1) != lease.fencing_token
             || matches!(
                 row.get::<_, String>(2).as_str(),
-                ISSUE_CLOSE_OPERATION | PULL_REQUEST_CREATE_OPERATION
+                ISSUE_CLOSE_OPERATION | PULL_REQUEST_CREATE_OPERATION | SUPERVISOR_SCOPE_OPERATION
             )
             || row.get::<_, bool>(3)
         {
@@ -1683,6 +1878,62 @@ async fn require_live_work_lease(tx: &Transaction<'_>, lease: &Lease) -> Result<
     } else {
         Err(StoreError::InvalidRecord)
     }
+}
+
+async fn supervisor_scope_fingerprint(
+    tx: &Transaction<'_>,
+    task_id: Uuid,
+    fencing_token: i64,
+) -> Result<Option<[u8; 32]>, StoreError> {
+    let key = supervisor_scope_operation_key(task_id, fencing_token);
+    let Some(row) = tx
+        .query_opt(
+            "SELECT task_id, fencing_token, operation, request_hash,
+                    COALESCE(result='{\"reserved\":true}'::jsonb, false)
+             FROM orchestrator.task_operations WHERE operation_key=$1 FOR UPDATE",
+            &[&key],
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    if row.try_get::<_, Uuid>(0)? != task_id
+        || row.try_get::<_, i64>(1)? != fencing_token
+        || row.try_get::<_, String>(2)? != SUPERVISOR_SCOPE_OPERATION
+        || !row.try_get::<_, bool>(4)?
+    {
+        return Err(StoreError::OperationConflict);
+    }
+    let fingerprint: Vec<u8> = row.try_get(3)?;
+    Ok(Some(
+        fingerprint
+            .try_into()
+            .map_err(|_| StoreError::InvalidRecord)?,
+    ))
+}
+
+async fn require_sealed_supervisor_for_recovery(
+    tx: &Transaction<'_>,
+    task_id: Uuid,
+    owner: &str,
+    fencing_token: i64,
+    verifier: &dyn RecoveryVerifier,
+) -> Result<(), StoreError> {
+    let registered = supervisor_scope_fingerprint(tx, task_id, fencing_token).await?;
+    #[cfg(target_os = "linux")]
+    let verified = verifier
+        .sealed_worker_lease()
+        .filter(|seal| seal.verify_stopped(task_id, owner, fencing_token).is_some())
+        .map(|seal| *seal.scope_fingerprint());
+    #[cfg(not(target_os = "linux"))]
+    let verified = {
+        let _ = (owner, verifier);
+        None
+    };
+    if registered != verified {
+        return Err(StoreError::RecoveryRejected);
+    }
+    Ok(())
 }
 
 async fn pull_request_intent(
