@@ -4268,9 +4268,11 @@ mod tests {
         use crate::{
             agent::AutonomyConfig,
             engine::{
-                StageFailure, StageRunner,
+                ExecutionBudget, StageRunner,
                 provider_runner::{ProviderStageRunner, UnavailableSupervisor},
+                unpublished_candidate_validation_key,
             },
+            postgres::Lease,
         };
         let task = store.get(task_id).await.unwrap();
         assert_eq!(task.state, State::Planning);
