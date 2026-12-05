@@ -108,6 +108,51 @@ pub struct ProviderUsage {
     pub total_tokens: TotalTokenUsage,
 }
 
+impl ProviderUsage {
+    /// Returns the provider's usable token count after checking its accounting
+    /// contract and the signed database storage limit.
+    pub(crate) fn accounted_tokens(self, provider: Provider) -> Result<u64, Failure> {
+        let tokens = match (
+            provider,
+            self.input_tokens,
+            self.output_tokens,
+            self.total_tokens,
+        ) {
+            (Provider::Codex, Some(input), Some(output), TotalTokenUsage::Unknown) => {
+                if input == 0 && output == 0 {
+                    return Err(Failure::Unavailable);
+                }
+                input.checked_add(output).ok_or(Failure::InvalidInput)?
+            }
+            (Provider::Claude, None, None, TotalTokenUsage::DerivedFromModelUsage(total)) => total,
+            (
+                Provider::DeepSeekHarness,
+                Some(input),
+                Some(output),
+                TotalTokenUsage::Reported(total),
+            ) => {
+                let minimum = input.checked_add(output).ok_or(Failure::InvalidInput)?;
+                if total == 0 {
+                    return Err(Failure::Unavailable);
+                }
+                if total < minimum {
+                    return Err(Failure::InvalidInput);
+                }
+                total
+            }
+            (Provider::Claude | Provider::DeepSeekHarness, _, _, TotalTokenUsage::Unknown) => {
+                return Err(Failure::Unavailable);
+            }
+            _ => return Err(Failure::InvalidInput),
+        };
+
+        if tokens > i64::MAX as u64 {
+            return Err(Failure::InvalidInput);
+        }
+        Ok(tokens)
+    }
+}
+
 /// Parsed metadata for one CLI invocation. Review findings remain in memory and
 /// must not be persisted or logged; the custom Debug implementation redacts them.
 pub struct ProviderResult {
@@ -257,6 +302,9 @@ impl ProviderProtocol {
         }
         match &command.command {
             Command::Codex(spec) if self == Self::Codex => {
+                if !output.exit_success && output.final_message.is_none() {
+                    return Err(Failure::Unavailable);
+                }
                 let final_message = output.final_message.ok_or(Failure::InvalidInput)?;
                 let (session_id, input_tokens, output_tokens, codex_plan) =
                     if command.request.stage == crate::agent::AgentStage::Plan {
@@ -354,6 +402,124 @@ impl ProviderProtocol {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn accounted_tokens_enforces_provider_contracts_and_storage_limit() {
+        let cases = [
+            (
+                Provider::Codex,
+                ProviderUsage {
+                    input_tokens: Some(7),
+                    output_tokens: Some(5),
+                    total_tokens: TotalTokenUsage::Unknown,
+                },
+                Ok(12),
+            ),
+            (
+                Provider::Codex,
+                ProviderUsage {
+                    input_tokens: Some(0),
+                    output_tokens: Some(0),
+                    total_tokens: TotalTokenUsage::Unknown,
+                },
+                Err(Failure::Unavailable),
+            ),
+            (
+                Provider::Claude,
+                ProviderUsage {
+                    input_tokens: None,
+                    output_tokens: None,
+                    total_tokens: TotalTokenUsage::DerivedFromModelUsage(0),
+                },
+                Ok(0),
+            ),
+            (
+                Provider::DeepSeekHarness,
+                ProviderUsage {
+                    input_tokens: Some(2),
+                    output_tokens: Some(3),
+                    total_tokens: TotalTokenUsage::Reported(8),
+                },
+                Ok(8),
+            ),
+            (
+                Provider::Codex,
+                ProviderUsage {
+                    input_tokens: Some(u64::MAX),
+                    output_tokens: Some(1),
+                    total_tokens: TotalTokenUsage::Unknown,
+                },
+                Err(Failure::InvalidInput),
+            ),
+            (
+                Provider::Codex,
+                ProviderUsage {
+                    input_tokens: Some(i64::MAX as u64),
+                    output_tokens: Some(1),
+                    total_tokens: TotalTokenUsage::Unknown,
+                },
+                Err(Failure::InvalidInput),
+            ),
+            (
+                Provider::Claude,
+                ProviderUsage {
+                    input_tokens: None,
+                    output_tokens: None,
+                    total_tokens: TotalTokenUsage::Unknown,
+                },
+                Err(Failure::Unavailable),
+            ),
+            (
+                Provider::DeepSeekHarness,
+                ProviderUsage {
+                    input_tokens: Some(1),
+                    output_tokens: Some(1),
+                    total_tokens: TotalTokenUsage::Unknown,
+                },
+                Err(Failure::Unavailable),
+            ),
+            (
+                Provider::Claude,
+                ProviderUsage {
+                    input_tokens: None,
+                    output_tokens: None,
+                    total_tokens: TotalTokenUsage::Reported(4),
+                },
+                Err(Failure::InvalidInput),
+            ),
+            (
+                Provider::DeepSeekHarness,
+                ProviderUsage {
+                    input_tokens: Some(2),
+                    output_tokens: Some(3),
+                    total_tokens: TotalTokenUsage::Reported(4),
+                },
+                Err(Failure::InvalidInput),
+            ),
+            (
+                Provider::DeepSeekHarness,
+                ProviderUsage {
+                    input_tokens: Some(0),
+                    output_tokens: Some(0),
+                    total_tokens: TotalTokenUsage::Reported(0),
+                },
+                Err(Failure::Unavailable),
+            ),
+            (
+                Provider::DeepSeekHarness,
+                ProviderUsage {
+                    input_tokens: Some(0),
+                    output_tokens: Some(0),
+                    total_tokens: TotalTokenUsage::Reported(i64::MAX as u64 + 1),
+                },
+                Err(Failure::InvalidInput),
+            ),
+        ];
+
+        for (provider, usage, expected) in cases {
+            assert_eq!(usage.accounted_tokens(provider), expected);
+        }
+    }
 
     fn implement_request() -> AgentRequest {
         AgentRequest {
@@ -481,6 +647,34 @@ mod tests {
         assert_eq!(result.usage.output_tokens, Some(3));
         assert_eq!(result.usage.total_tokens, TotalTokenUsage::Unknown);
         assert!(!format!("{result:?}").contains("untrusted requirement"));
+    }
+
+    #[test]
+    fn codex_missing_final_message_after_failed_exit_is_unavailable() {
+        let protocol = ProviderProtocol::Codex;
+        let command = protocol
+            .prepare(implement_request(), "private task")
+            .unwrap();
+
+        let failed = protocol.parse(
+            &command,
+            ProviderOutput {
+                stdout: b"",
+                final_message: None,
+                exit_success: false,
+            },
+        );
+        assert_eq!(failed.err(), Some(Failure::Unavailable));
+
+        let successful = protocol.parse(
+            &command,
+            ProviderOutput {
+                stdout: b"",
+                final_message: None,
+                exit_success: true,
+            },
+        );
+        assert_eq!(successful.err(), Some(Failure::InvalidInput));
     }
 
     #[test]

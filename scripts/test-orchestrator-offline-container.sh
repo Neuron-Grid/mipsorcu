@@ -509,6 +509,12 @@ if [[ "$mode" == postgres-tests ]]; then
                 printf "%s\n" "$selected_listing" | grep -Fx "github::tests::unknown_rule_parameter_keys_make_the_affected_projection_unknown: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "github::tests::classic_protection_empty_or_unrecognized_200_is_unknown: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "claude_adapter::tests::sums_all_models_and_cache_counts_once_without_retaining_model_names: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "provider_protocol::tests::accounted_tokens_enforces_provider_contracts_and_storage_limit: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "engine::provider_runner::tests::route_rejected_after_prompt_does_not_dispatch: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "engine::tests::opt_in_runner_hands_parsed_plan_to_same_run_implement_without_persisting_it: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "engine::tests::ci_repair_does_not_prepare_if_ci_passes_during_workspace_verification: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "engine::tests::ci_repair_does_not_dispatch_if_ci_is_pending_at_execution_preflight: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "engine::tests::provider_usage_overrun_is_recorded_before_engine_pauses: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "github::tests::branch_post_success_then_child_crash_recovers_ambiguous_without_replay: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "github::tests::pull_request_post_success_then_child_crash_recovers_ambiguous_without_replay: test" >/dev/null
                 "$selected" --list --ignored | grep -Fx "github::tests::pull_request_intent_reconciliation_uses_persisted_receipt_and_rejects_mismatch: test" >/dev/null
@@ -516,10 +522,19 @@ if [[ "$mode" == postgres-tests ]]; then
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor_lock::tests::serializes_processes_and_releases_after_process_death: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor_lock::tests::persisted_intent_remains_single_slot_after_process_kill: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor_lock::tests::recorded_stop_resolves_after_restart_and_cgroup_removal: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "supervisor_lock::tests::candidate_compile_starts_empty_and_passed_result_survives_reopen: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "supervisor_lock::tests::candidate_compile_rejects_different_binding_digest_and_fencing_token: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "supervisor_lock::tests::candidate_compile_requires_verified_dispatch_stop_and_durable_result: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "supervisor_lock::tests::candidate_compile_cargo_failure_status_round_trips_after_reopen: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor_lock::tests::sealed_worker_lease_requires_all_operations_resolved_and_rejects_new_dispatch: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor_lock::tests::read_intent_rejects_malformed_and_oversized_records: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor::tests::cpu_quota_uses_nanocpus_and_period: test" >/dev/null
-                "$selected" --list --ignored | grep -Fx "supervisor::tests::expired_registered_worker_cannot_contact_docker: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "supervisor::tests::compile_request_binds_repair_operation_and_artifact_snapshot: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "supervisor::tests::compile_status_accepts_only_expected_cargo_exit_codes_after_clean_exit: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "supervisor::tests::compile_host_config_requires_private_ipc_no_devices_and_exact_tmpfs: test" >/dev/null
+                "$selected" --list --ignored | grep -Fx "supervisor::tests::expired_worker_cannot_dispatch_and_recovered_lease_reuses_workspace: test" >/dev/null
+                "$selected" --list --ignored | grep -Fx "supervisor::tests::isolated_mock_runtime_blocks_before_cgroup_on_rootless_preflight_rejection: test" >/dev/null
+                "$selected" --list --ignored | grep -Fx "supervisor::tests::expired_active_mock_operation_recovers_only_with_pinned_socket_and_stop_receipt: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "source_snapshot::tests::nonblocking_stdio_returns_when_escaped_child_holds_descriptors: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "workspace::tests::captures_subprocess_output_on_linux: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "artifact_receiver::tests::producer_binary_round_trips_worktree_into_verified_staging_when_configured: test" >/dev/null
@@ -536,6 +551,12 @@ if [[ "$mode" == postgres-tests ]]; then
                 "$selected" github::tests::candidate_observation --test-threads=1
                 "$selected" github::tests::conditional_merge --test-threads=1
                 "$selected" claude_adapter::tests --test-threads=1
+                "$selected" provider_protocol::tests --test-threads=1
+                "$selected" engine::provider_runner::tests --test-threads=1
+                "$selected" engine::tests::opt_in_runner_hands_parsed_plan_to_same_run_implement_without_persisting_it --exact
+                "$selected" engine::tests::ci_repair_does_not_prepare_if_ci_passes_during_workspace_verification --exact
+                "$selected" engine::tests::ci_repair_does_not_dispatch_if_ci_is_pending_at_execution_preflight --exact
+                "$selected" engine::tests::provider_usage_overrun_is_recorded_before_engine_pauses --exact
                 "$selected" github::tests::observes_develop_rulesets --test-threads=1
                 "$selected" github::tests::ruleset_null_or_missing_bypass --test-threads=1
                 "$selected" github::tests::classic_protection_ --test-threads=1
@@ -551,6 +572,7 @@ if [[ "$mode" == postgres-tests ]]; then
                 printf "%s\n" "$selected_listing" | grep -Fx "postgres_server_crash_recover: test" >/dev/null
             fi
             if [ "$prefix" = engine_postgres ]; then
+                "$selected" --list --ignored | grep -Fx "real_engine_keeps_local_candidate_unpublished_until_validation_passes: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "postgres_active_server_crash: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "postgres_active_server_recover: test" >/dev/null
             fi
@@ -759,6 +781,7 @@ CREATE ROLE orchestrator_test LOGIN PASSWORD :'password';
 CREATE DATABASE orchestrator_test_mock OWNER orchestrator_test;
 CREATE DATABASE orchestrator_test_store OWNER orchestrator_test;
 CREATE DATABASE orchestrator_test_engine OWNER orchestrator_test;
+CREATE DATABASE orchestrator_test_candidate_validation OWNER orchestrator_test;
 CREATE DATABASE orchestrator_test_crash OWNER orchestrator_test;
 CREATE DATABASE orchestrator_test_active_crash OWNER orchestrator_test;
 CREATE DATABASE orchestrator_test_github_crash OWNER orchestrator_test;
@@ -766,6 +789,8 @@ CREATE DATABASE orchestrator_test_github_pr_crash OWNER orchestrator_test;
 CREATE DATABASE orchestrator_test_github_pr_recovery OWNER orchestrator_test;
 CREATE DATABASE orchestrator_test_engine_issue_close_crash OWNER orchestrator_test;
 CREATE DATABASE orchestrator_test_supervisor_dispatch OWNER orchestrator_test;
+CREATE DATABASE orchestrator_test_supervisor_preflight OWNER orchestrator_test;
+CREATE DATABASE orchestrator_test_supervisor_recovery OWNER orchestrator_test;
 SQL
 
     crash_test_postgres() {
@@ -798,11 +823,14 @@ SQL
         'mipsorcu_orchestrator:orchestrator_test_mock:mock::tests::postgres_mock_loop_survives_child_process_crash_and_scripted_ci_repair' \
         'postgres_integration:orchestrator_test_store:postgres_claim_idempotency_expiry_fencing_and_recovery' \
         'engine_postgres:orchestrator_test_engine:real_engine_rejects_stale_base_and_does_not_reexecute_ambiguous_stage_after_restart' \
+        'engine_postgres:orchestrator_test_candidate_validation:real_engine_keeps_local_candidate_unpublished_until_validation_passes' \
         'mipsorcu_orchestrator:orchestrator_test_github_crash:github::tests::branch_post_success_then_child_crash_recovers_ambiguous_without_replay' \
         'mipsorcu_orchestrator:orchestrator_test_github_pr_crash:github::tests::pull_request_post_success_then_child_crash_recovers_ambiguous_without_replay' \
         'mipsorcu_orchestrator:orchestrator_test_github_pr_recovery:github::tests::pull_request_intent_reconciliation_uses_persisted_receipt_and_rejects_mismatch' \
         'mipsorcu_orchestrator:orchestrator_test_engine_issue_close_crash:engine::tests::postgres_issue_close_child_crash_recovers_without_replay' \
-        'mipsorcu_orchestrator:orchestrator_test_supervisor_dispatch:supervisor::tests::expired_registered_worker_cannot_contact_docker' \
+        'mipsorcu_orchestrator:orchestrator_test_supervisor_dispatch:supervisor::tests::expired_worker_cannot_dispatch_and_recovered_lease_reuses_workspace' \
+        'mipsorcu_orchestrator:orchestrator_test_supervisor_preflight:supervisor::tests::isolated_mock_runtime_blocks_before_cgroup_on_rootless_preflight_rejection' \
+        'mipsorcu_orchestrator:orchestrator_test_supervisor_recovery:supervisor::tests::expired_active_mock_operation_recovers_only_with_pinned_socket_and_stop_receipt' \
         'postgres_integration:orchestrator_test_crash:postgres_server_crash_seed' \
         'postgres_integration:orchestrator_test_crash:postgres_server_crash_recover' \
         'engine_postgres:orchestrator_test_active_crash:postgres_active_server_crash' \

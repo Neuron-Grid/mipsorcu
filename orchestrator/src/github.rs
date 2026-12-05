@@ -8705,9 +8705,9 @@ mod tests {
                             let operation_marker = pull_body
                                 .strip_prefix("Closes #17\n\n<!-- mipsorcu-operation:")
                                 .and_then(|value| value.strip_suffix(" -->"));
-                            if !operation_marker
+                            if operation_marker
                                 .and_then(|value| uuid::Uuid::parse_str(value).ok())
-                                .is_some()
+                                .is_none()
                             {
                                 return;
                             }

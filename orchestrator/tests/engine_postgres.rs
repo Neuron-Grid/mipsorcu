@@ -18,7 +18,7 @@ use mipsorcu_orchestrator::{
         TrustedPolicySource, persisted_stage_result_v1, repair_result_digest,
     },
     github::{GitHubAdapter, GitHubUserId},
-    postgres::{Lease, NewTask, RecoveryVerifier, StoreError, TaskStore},
+    postgres::{Lease, LocalCandidateHint, NewTask, RecoveryVerifier, StoreError, TaskStore},
 };
 use sha3::{Digest, Sha3_256};
 use tokio_postgres::{Config, NoTls, config::Host};
@@ -27,6 +27,7 @@ use uuid::Uuid;
 const TEST_DATABASE_URL: &str = "MIPSORCU_ORCHESTRATOR_TEST_DATABASE_URL";
 const BASE_SHA: &str = "0123456789012345678901234567890123456789";
 const STALE_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const CANDIDATE_SHA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const NON_PERSISTED_CANARY: &str = "private-plan-canary-7f14d6";
 const NON_PERSISTED_PATH: &str = "private/path-canary-9e2f31.rs";
 const ACTIVE_CRASH_TASK_ID: Uuid = Uuid::from_u128(0x20261121000200000000000000000001);
@@ -57,6 +58,22 @@ struct Evidence(ObservedFacts);
 impl EvidenceSource for Evidence {
     async fn observe(&self, _: &TaskRecord, _: &TrustedPolicy) -> Result<ObservedFacts, ()> {
         Ok(self.0.clone())
+    }
+}
+
+#[derive(Clone)]
+struct CandidateHeadRecordingEvidence {
+    facts: ObservedFacts,
+    observed_heads: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+}
+
+impl EvidenceSource for CandidateHeadRecordingEvidence {
+    async fn observe(&self, task: &TaskRecord, _: &TrustedPolicy) -> Result<ObservedFacts, ()> {
+        self.observed_heads
+            .lock()
+            .map_err(|_| ())?
+            .push(task.head_sha.clone());
+        Ok(self.facts.clone())
     }
 }
 
@@ -305,6 +322,131 @@ struct LocalVerifierRunner {
     stage_calls: Arc<AtomicUsize>,
     verifier_calls: Arc<AtomicUsize>,
     stop_calls: Arc<AtomicUsize>,
+}
+
+#[derive(Clone, Default)]
+struct CandidateValidationRunner {
+    stage_calls: Arc<AtomicUsize>,
+    validation_calls: Arc<AtomicUsize>,
+    reject_candidate: Arc<AtomicBool>,
+    validation_observation: Arc<std::sync::Mutex<Option<CandidateValidationObservation>>>,
+    stopped_operation: Arc<std::sync::Mutex<Option<Uuid>>>,
+}
+
+#[derive(Clone)]
+struct CandidateValidationObservation {
+    task_id: Uuid,
+    operation_id: Uuid,
+    implementation_id: Uuid,
+    previous_head: Option<String>,
+    candidate_sha: String,
+    model_budget: u64,
+}
+
+impl StageRunner for CandidateValidationRunner {
+    fn supports_cancellation(&self) -> bool {
+        true
+    }
+
+    fn validate_configuration(&self) -> Result<(), mipsorcu_orchestrator::agent::ConfigError> {
+        Ok(())
+    }
+
+    fn agent_roles(&self) -> (Provider, Provider) {
+        (Provider::Codex, Provider::Claude)
+    }
+
+    fn requires_unpublished_candidate_validation(&self) -> bool {
+        true
+    }
+
+    async fn validate_unpublished_candidate(
+        &self,
+        lease: &Lease,
+        validation_operation_id: Uuid,
+        task: &TaskRecord,
+        _: &TrustedPolicy,
+        hint: &LocalCandidateHint,
+        budget: ExecutionBudget,
+        cancellation: Cancellation,
+    ) -> Result<bool, StageFailure> {
+        self.validation_calls.fetch_add(1, Ordering::SeqCst);
+        *self
+            .validation_observation
+            .lock()
+            .map_err(|_| StageFailure::Internal)? = Some(CandidateValidationObservation {
+            task_id: lease.task_id,
+            operation_id: validation_operation_id,
+            implementation_id: hint.operation_key,
+            previous_head: task.head_sha.clone(),
+            candidate_sha: hint.candidate_sha.clone(),
+            model_budget: budget.remaining_model_tokens,
+        });
+        if cancellation.cancelled() {
+            return Err(StageFailure::Cancelled);
+        }
+        Ok(!self.reject_candidate.load(Ordering::SeqCst))
+    }
+
+    async fn execute(
+        &self,
+        _: &Lease,
+        _: Uuid,
+        stage: Stage,
+        _: &TaskRecord,
+        policy: &TrustedPolicy,
+        _: ExecutionBudget,
+    ) -> Result<StageOutput, StageFailure> {
+        self.stage_calls.fetch_add(1, Ordering::SeqCst);
+        let mut output = StageOutput {
+            assignee: None,
+            implementer: None,
+            reviewer: None,
+            session_id: None,
+            head_sha: None,
+            pull_request: None,
+            validation_passed: false,
+            local_validation_passed: None,
+            model_tokens: 3,
+            mock_github_journal: None,
+            plan: None,
+            code_change: None,
+        };
+        match stage {
+            Stage::Plan => {
+                output.assignee = Some(policy.allowed_assignee.clone());
+                output.implementer = Some("codex".into());
+                output.reviewer = Some("claude".into());
+                output.session_id = Some("7966bbf6-ab3a-4b68-8f6d-a9fb4f08ee46".into());
+                output.plan = Some(mipsorcu_orchestrator::engine::MockPlan {
+                    requirements: vec!["candidate stays unpublished until local validation".into()],
+                    steps: vec!["produce a deterministic local candidate".into()],
+                });
+            }
+            Stage::Implement => output.head_sha = Some(CANDIDATE_SHA.into()),
+            _ => return Err(StageFailure::InvalidConfiguration),
+        }
+        Ok(output)
+    }
+
+    async fn execute_with_cancellation(
+        &self,
+        lease: &Lease,
+        operation_key: Uuid,
+        stage: Stage,
+        task: &TaskRecord,
+        policy: &TrustedPolicy,
+        budget: ExecutionBudget,
+        _: Cancellation,
+    ) -> Result<StageOutput, StageFailure> {
+        self.execute(lease, operation_key, stage, task, policy, budget)
+            .await
+    }
+
+    async fn stop_and_verify(&self, _: &Lease, operation_id: Uuid) -> Result<(), ()> {
+        *self.stopped_operation.lock().map_err(|_| ())? = Some(operation_id);
+        Ok(())
+    }
 }
 
 impl LocalVerifierRunner {
@@ -792,13 +934,202 @@ impl EngineStore for FailAfterPrepare {
 
 #[tokio::test]
 #[ignore = "requires a fresh local orchestrator_test_* PostgreSQL database"]
-async fn real_engine_rejects_stale_base_and_does_not_reexecute_ambiguous_stage_after_restart() {
+async fn real_engine_keeps_local_candidate_unpublished_until_validation_passes() {
     let database_url = env::var(TEST_DATABASE_URL).unwrap_or_else(|_| {
         panic!("set {TEST_DATABASE_URL} to a fresh local orchestrator_test_* database")
     });
-    assert_isolated_loopback_database(&database_url);
+    initialize_empty_orchestrator_database(&database_url).await;
 
-    let (bootstrap, connection) = tokio_postgres::connect(&database_url, NoTls)
+    let id = Uuid::new_v4();
+    let task = NewTask {
+        task_id: id,
+        repository: "example/project".into(),
+        issue_number: 771,
+        base_sha: BASE_SHA.into(),
+        max_attempts: 3,
+        execution_timeout: Duration::from_secs(600),
+        model_budget: 100,
+        idempotency_key: Uuid::new_v4(),
+    };
+    let policy = TrustedPolicy {
+        base_ref: "develop".into(),
+        base_sha: BASE_SHA.into(),
+        allowed_assignee: "worker".into(),
+        required_checks: vec!["ci".into()],
+        max_attempts: 3,
+        max_runtime: Duration::from_secs(600),
+        max_model_tokens: 100,
+    };
+    let facts = ObservedFacts {
+        policy_base_ref: "develop".into(),
+        policy_base_sha: BASE_SHA.into(),
+        issue_open: true,
+        approved_assignee: "worker".into(),
+        base_sha: BASE_SHA.into(),
+        ..ObservedFacts::default()
+    };
+    let runner = CandidateValidationRunner::default();
+    let observed_heads = Arc::new(std::sync::Mutex::new(Vec::new()));
+    TaskStore::connect(&database_url)
+        .await
+        .expect("connect disposable task store")
+        .create(&task)
+        .await
+        .expect("create unpublished-candidate task");
+    let engine = Engine {
+        store: PostgresEngineStore::new(
+            TaskStore::connect(&database_url)
+                .await
+                .expect("connect isolated PostgreSQL engine store"),
+        ),
+        policies: Policy(policy),
+        evidence: CandidateHeadRecordingEvidence {
+            facts,
+            observed_heads: observed_heads.clone(),
+        },
+        runner: runner.clone(),
+        recovery: Supervisor,
+        mock_github: None,
+        lease_ttl: Duration::from_secs(30),
+    };
+    assert_eq!(
+        engine.run_one(id, "candidate-worker").await.unwrap(),
+        mipsorcu_orchestrator::engine::StepResult::WaitingForHuman
+    );
+    assert_eq!(runner.stage_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(runner.validation_calls.load(Ordering::SeqCst), 1);
+
+    let stored = engine.store.get(id).await.expect("read resulting task");
+    assert_eq!(stored.state, State::Paused);
+    assert_eq!(stored.checkpoint, Some(State::Implementing));
+    assert_eq!(
+        stored.head_sha, None,
+        "candidate must not replace the old head"
+    );
+    assert_eq!(stored.pull_request, None, "candidate must not create a PR");
+    assert_eq!(
+        stored.model_tokens, 6,
+        "both completed stage usages are saved"
+    );
+
+    let observed = runner
+        .validation_observation
+        .lock()
+        .expect("read validator observation")
+        .clone()
+        .expect("validator ran");
+    let (inspect, connection) = tokio_postgres::connect(&database_url, NoTls)
+        .await
+        .expect("connect to inspect disposable database");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let implementation_key: Uuid = inspect
+        .query_one(
+            "SELECT operation_key FROM orchestrator.local_candidate_hints WHERE task_id=$1 AND candidate_sha=$2",
+            &[&id, &CANDIDATE_SHA],
+        )
+        .await
+        .expect("read persisted implementation key")
+        .get(0);
+    assert_eq!(observed.implementation_id, implementation_key);
+    assert_eq!(observed.task_id, id);
+    assert_ne!(
+        observed.operation_id, implementation_key,
+        "validator must not reuse the implementation operation id"
+    );
+    assert_eq!(
+        observed.previous_head, None,
+        "validator sees task before candidate promotion"
+    );
+    assert_eq!(observed.candidate_sha, CANDIDATE_SHA);
+    assert_eq!(observed.model_budget, 0);
+    assert!(
+        observed_heads
+            .lock()
+            .expect("read observed task heads")
+            .iter()
+            .all(|head| head.as_deref() != Some(CANDIDATE_SHA))
+    );
+
+    assert_eq!(
+        engine.resume(id, "candidate-resume-worker").await.unwrap(),
+        mipsorcu_orchestrator::engine::StepResult::BlockedStageFailure(
+            StageFailure::InvalidOperationResult
+        ),
+        "a completed candidate cannot be revalidated on resume without an independent replay receipt"
+    );
+    assert_eq!(runner.stage_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        runner.validation_calls.load(Ordering::SeqCst),
+        1,
+        "resume must stop at the generic completed-operation verifier"
+    );
+    let resumed = engine
+        .store
+        .get(id)
+        .await
+        .expect("read fail-closed resume state");
+    assert_eq!(resumed.state, State::Blocked);
+    assert_eq!(resumed.checkpoint, Some(State::Implementing));
+    assert_eq!(resumed.head_sha, None);
+    assert_eq!(resumed.pull_request, None);
+
+    let candidate_records: i64 = inspect
+        .query_one(
+            "SELECT count(*) FROM orchestrator.local_candidate_hints h JOIN orchestrator.task_operations o USING(operation_key) WHERE h.task_id=$1 AND h.operation_key=$2 AND h.candidate_sha=$3 AND o.operation='implement' AND o.result IS NOT NULL",
+            &[&id, &implementation_key, &CANDIDATE_SHA],
+        )
+        .await
+        .expect("inspect atomically persisted candidate hint and completed implementation")
+        .get(0);
+    assert_eq!(candidate_records, 1);
+
+    let rejected_id = Uuid::new_v4();
+    let rejected_task = NewTask {
+        task_id: rejected_id,
+        issue_number: 772,
+        idempotency_key: Uuid::new_v4(),
+        ..task
+    };
+    TaskStore::connect(&database_url)
+        .await
+        .expect("connect disposable task store")
+        .create(&rejected_task)
+        .await
+        .expect("create task whose validation fails");
+    runner.reject_candidate.store(true, Ordering::SeqCst);
+    assert_eq!(
+        engine
+            .run_one(rejected_id, "candidate-worker")
+            .await
+            .unwrap(),
+        mipsorcu_orchestrator::engine::StepResult::BlockedStageFailure(
+            StageFailure::ValidationFailed
+        )
+    );
+    let rejected = engine.store.get(rejected_id).await.unwrap();
+    assert_eq!(rejected.state, State::Blocked);
+    assert_eq!(rejected.head_sha, None);
+    assert_eq!(rejected.pull_request, None);
+    assert_eq!(rejected.model_tokens, 6);
+    let observed_failure = runner
+        .validation_observation
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap();
+    assert_eq!(observed_failure.task_id, rejected_id);
+    assert_eq!(
+        *runner.stopped_operation.lock().unwrap(),
+        Some(observed_failure.operation_id),
+        "validation failure must verify stop under the validation operation id"
+    );
+}
+
+async fn initialize_empty_orchestrator_database(database_url: &str) {
+    assert_isolated_loopback_database(database_url);
+    let (bootstrap, connection) = tokio_postgres::connect(database_url, NoTls)
         .await
         .expect("connect to isolated test database");
     tokio::spawn(async move {
@@ -812,30 +1143,45 @@ async fn real_engine_rejects_stale_base_and_does_not_reexecute_ambiguous_stage_a
         .await
         .expect("inspect schemas")
         .get(0);
-    let public_objects: i64 = bootstrap.query_one("SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind IN ('r','v','m','S','f','p')", &[]).await.expect("inspect public schema").get(0);
+    let public_objects: i64 = bootstrap
+        .query_one(
+            "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind IN ('r','v','m','S','f','p')",
+            &[],
+        )
+        .await
+        .expect("inspect public schema")
+        .get(0);
     assert_eq!(
         (schema_count, public_objects),
         (0, 0),
         "refusing to mutate a database with an existing orchestrator schema or public objects"
     );
-    bootstrap
-        .batch_execute(include_str!("../migrations/0001_orchestrator.sql"))
+    for migration in [
+        include_str!("../migrations/0001_orchestrator.sql"),
+        include_str!("../migrations/0002_execution_metadata.sql"),
+        include_str!("../migrations/0003_mock_runtime_fingerprint.sql"),
+        include_str!("../migrations/0004_local_candidate_hints.sql"),
+    ] {
+        bootstrap
+            .batch_execute(migration)
+            .await
+            .expect("apply migration to throwaway database");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh local orchestrator_test_* PostgreSQL database"]
+async fn real_engine_rejects_stale_base_and_does_not_reexecute_ambiguous_stage_after_restart() {
+    let database_url = env::var(TEST_DATABASE_URL).unwrap_or_else(|_| {
+        panic!("set {TEST_DATABASE_URL} to a fresh local orchestrator_test_* database")
+    });
+    initialize_empty_orchestrator_database(&database_url).await;
+    let (bootstrap, connection) = tokio_postgres::connect(&database_url, NoTls)
         .await
-        .expect("apply migration to throwaway database");
-    bootstrap
-        .batch_execute(include_str!("../migrations/0002_execution_metadata.sql"))
-        .await
-        .expect("apply execution metadata migration to throwaway database");
-    bootstrap
-        .batch_execute(include_str!(
-            "../migrations/0003_mock_runtime_fingerprint.sql"
-        ))
-        .await
-        .expect("apply mock runtime fingerprint migration to throwaway database");
-    bootstrap
-        .batch_execute(include_str!("../migrations/0004_local_candidate_hints.sql"))
-        .await
-        .expect("apply local candidate hints migration to throwaway database");
+        .expect("connect to isolated test database");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
     bootstrap
         .batch_execute(
             "CREATE TABLE orchestrator.test_external_effects (operation_key uuid PRIMARY KEY)",

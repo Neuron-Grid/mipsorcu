@@ -22,10 +22,15 @@ use crate::{
         MockGitHubPolicy, MockGitHubRequest,
     },
     policy::PolicyBundle,
-    postgres::{Lease, OperationStatus, RecoveryVerifier, StoreError, TaskStore},
+    postgres::{
+        Lease, LocalCandidateHint, LocalCandidateHintExpectation, OperationStatus,
+        RecoveryVerifier, StoreError, TaskStore,
+    },
     pr_effect::PullRequestIntent,
     provider_protocol::{ProviderResult, ProviderUsage, TotalTokenUsage},
 };
+
+pub mod provider_runner;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -91,6 +96,12 @@ impl fmt::Debug for StageExecution {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("StageExecution([REDACTED])")
     }
+}
+
+#[derive(Clone, Copy)]
+pub enum ProviderStageContext<'a> {
+    Plan(&'a ProviderResult),
+    CiRepair(&'a CiRepairContext),
 }
 
 struct InMemoryPlanHandoff {
@@ -297,12 +308,99 @@ pub struct ExecutionBudget {
 #[derive(Clone, Eq, PartialEq)]
 pub enum RepairProof {
     Start,
+    StartCi(CiRepairContext),
     Completed {
         head_sha: String,
         pull_request: Option<u64>,
         result_digest: [u8; 32],
         total_model_tokens: u64,
     },
+}
+
+/// Current CI failure correlated with a specific repair invocation. The
+/// supervisor must also verify its local workspace before a start is allowed.
+#[derive(Clone, Eq, PartialEq)]
+pub struct CiRepairContext {
+    lease: Lease,
+    operation_key: Uuid,
+    request_hash: [u8; 32],
+    pull_request: u64,
+    head_sha: String,
+}
+
+impl CiRepairContext {
+    fn from_evidence(
+        lease: &Lease,
+        key: Uuid,
+        task: &TaskRecord,
+        policy: &TrustedPolicy,
+        facts: &ObservedFacts,
+    ) -> Result<Self, StageFailure> {
+        let context = Self {
+            lease: lease.clone(),
+            operation_key: key,
+            request_hash: request_hash(task, Stage::Implement),
+            pull_request: task.pull_request.ok_or(StageFailure::InvalidInput)?,
+            head_sha: task.head_sha.clone().ok_or(StageFailure::InvalidInput)?,
+        };
+        context.verify_latest(lease, key, task, policy, facts)?;
+        Ok(context)
+    }
+
+    fn matches_request(
+        &self,
+        lease: &Lease,
+        key: Uuid,
+        task: &TaskRecord,
+        policy: &TrustedPolicy,
+    ) -> bool {
+        lease == &self.lease
+            && !lease.task_id.is_nil()
+            && lease.fencing_token > 0
+            && !lease.owner.trim().is_empty()
+            && task.task_id == lease.task_id.to_string()
+            && task.state == State::Repairing
+            && task.checkpoint.is_none()
+            && task.attempts > 0
+            && task.attempts <= task.max_attempts.min(policy.max_attempts)
+            && key == self.operation_key
+            && key
+                == operation_key(
+                    lease.task_id,
+                    task.attempts,
+                    State::Repairing,
+                    Stage::Implement,
+                )
+            && request_hash(task, Stage::Implement) == self.request_hash
+            && policy.base_ref == "develop"
+            && task.base_sha == policy.base_sha
+            && self.pull_request != 0
+            && task.pull_request == Some(self.pull_request)
+            && task.head_sha.as_deref() == Some(self.head_sha.as_str())
+            && valid_git_sha(&self.head_sha)
+    }
+
+    fn verify_latest(
+        &self,
+        lease: &Lease,
+        key: Uuid,
+        task: &TaskRecord,
+        policy: &TrustedPolicy,
+        facts: &ObservedFacts,
+    ) -> Result<(), StageFailure> {
+        if !self.matches_request(lease, key, task, policy) {
+            return Err(StageFailure::InvalidInput);
+        }
+        validate_repair_evidence(task, policy, facts)?;
+        if facts
+            .ci
+            .as_ref()
+            .is_none_or(|ci| ci.status != domain::CiStatus::Failed)
+        {
+            return Err(StageFailure::InvalidInput);
+        }
+        Ok(())
+    }
 }
 
 const MAX_REPAIR_RESULT_BYTES: usize = 1024 * 1024;
@@ -346,6 +444,7 @@ impl fmt::Debug for RepairProof {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Start => f.write_str("Start"),
+            Self::StartCi(_) => f.write_str("StartCi([REDACTED])"),
             Self::Completed { .. } => f.write_str("Completed([REDACTED])"),
         }
     }
@@ -363,6 +462,7 @@ pub enum StageFailure {
     InvalidConfiguration,
     InvalidInput,
     InvalidOperationResult,
+    ValidationFailed,
     EvidenceUnavailable,
     LeaseUnavailable,
     Internal,
@@ -506,6 +606,25 @@ pub trait EngineStore {
         result: &serde_json::Value,
         model_tokens: u64,
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
+    /// Atomically completes an Implement operation, accounts for usage and
+    /// records an untrusted candidate hint without changing the task head.
+    fn complete_implementation_with_candidate(
+        &self,
+        _lease: &Lease,
+        _key: Uuid,
+        _candidate_sha: &str,
+        _result: &serde_json::Value,
+        _model_tokens: u64,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        async { Err(StoreError::RecoveryRejected) }
+    }
+    fn load_local_candidate_hint(
+        &self,
+        _lease: &Lease,
+        _expected: &LocalCandidateHintExpectation,
+    ) -> impl Future<Output = Result<Option<LocalCandidateHint>, StoreError>> + Send {
+        async { Err(StoreError::RecoveryRejected) }
+    }
     fn save(
         &self,
         lease: &Lease,
@@ -783,6 +902,33 @@ impl EngineStore for PostgresEngineStore {
             .await
     }
 
+    async fn complete_implementation_with_candidate(
+        &self,
+        lease: &Lease,
+        key: Uuid,
+        candidate_sha: &str,
+        result: &serde_json::Value,
+        model_tokens: u64,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .lock()
+            .await
+            .complete_implementation_with_candidate(lease, key, candidate_sha, result, model_tokens)
+            .await
+    }
+
+    async fn load_local_candidate_hint(
+        &self,
+        lease: &Lease,
+        expected: &LocalCandidateHintExpectation,
+    ) -> Result<Option<LocalCandidateHint>, StoreError> {
+        self.inner
+            .lock()
+            .await
+            .load_local_candidate_hint(lease, expected)
+            .await
+    }
+
     async fn save(
         &self,
         lease: &Lease,
@@ -969,6 +1115,32 @@ pub trait StageRunner {
         false
     }
 
+    /// Keeps a completed implementation candidate separate from the current
+    /// head until isolated local validation and a later publication handoff.
+    fn requires_unpublished_candidate_validation(&self) -> bool {
+        false
+    }
+
+    /// Independently verify the exact candidate and run the trusted local
+    /// checks on that content. The database hint is an identifier, not
+    /// evidence. The validator must bind its result to the current lease,
+    /// candidate and check configuration and retain control of its child tree
+    /// until stopped, including if this future is dropped during cancellation.
+    /// This stage may not use the provider or publish anything.
+    #[allow(clippy::too_many_arguments)]
+    fn validate_unpublished_candidate(
+        &self,
+        _lease: &Lease,
+        _validation_operation_id: Uuid,
+        _task: &TaskRecord,
+        _policy: &TrustedPolicy,
+        _hint: &LocalCandidateHint,
+        _budget: ExecutionBudget,
+        _cancellation: Cancellation,
+    ) -> impl Future<Output = Result<bool, StageFailure>> + Send {
+        async { Err(StageFailure::InvalidConfiguration) }
+    }
+
     /// A production implementation may invoke Codex CLI here. The engine never
     /// shells out itself and tests use an in-memory mock. All writes must stay
     /// inside the task worktree. The returned future can be dropped without the
@@ -1003,9 +1175,8 @@ pub trait StageRunner {
         async { Err(StageFailure::InvalidConfiguration) }
     }
 
-    /// Executes a stage with optional untrusted provider data from this run's
-    /// Plan stage. The default preserves existing runners and rejects supplied
-    /// context; it does not launch or authorize a provider.
+    /// Executes a stage with context for its Plan handoff or verified CI repair.
+    /// The default preserves existing runners and rejects supplied context.
     #[allow(clippy::too_many_arguments)]
     fn execute_with_provider_context(
         &self,
@@ -1015,7 +1186,7 @@ pub trait StageRunner {
         task: &TaskRecord,
         policy: &TrustedPolicy,
         budget: ExecutionBudget,
-        provider_context: Option<&ProviderResult>,
+        provider_context: Option<ProviderStageContext<'_>>,
         cancellation: Cancellation,
     ) -> impl Future<Output = Result<StageExecution, StageFailure>> + Send {
         // `then` is lazy: supplying a Plan to a runner that did not opt into
@@ -1395,7 +1566,10 @@ impl<
         // Snapshot opt-in once per run so a stateful runner cannot turn the
         // handoff requirement off between Plan and Implement.
         let requires_codex_plan_handoff = self.runner.requires_codex_plan_handoff();
-        if self.mock_github.is_some() && requires_codex_plan_handoff {
+        let requires_candidate_validation = self.runner.requires_unpublished_candidate_validation();
+        if self.mock_github.is_some()
+            && (requires_codex_plan_handoff || requires_candidate_validation)
+        {
             return Err(EngineError::InvalidConfiguration);
         }
         let mut plan_handoff: Option<InMemoryPlanHandoff> = None;
@@ -1797,6 +1971,9 @@ impl<
                 None
             };
             let hash = request_hash(&task, stage);
+            let unpublished_implementation =
+                requires_candidate_validation && stage == Stage::Implement;
+            let mut candidate_completion = None;
             let output: AppliedStageOutput = match self
                 .store
                 .prepare_operation(lease, key, stage_name(stage), &hash)
@@ -1836,15 +2013,21 @@ impl<
                             )
                             .await;
                     }
-                    let provider_context = if stage == Stage::Implement
-                        && task.state != State::Repairing
-                        && requires_codex_plan_handoff
-                    {
-                        plan_handoff
-                            .as_ref()
-                            .map(|handoff| &handoff.provider_result)
-                    } else {
-                        None
+                    let provider_context = match repair_proof.as_ref() {
+                        Some(RepairProof::StartCi(context))
+                            if stage == Stage::Implement && task.state == State::Repairing =>
+                        {
+                            Some(ProviderStageContext::CiRepair(context))
+                        }
+                        _ if stage == Stage::Implement
+                            && task.state == State::Implementing
+                            && requires_codex_plan_handoff =>
+                        {
+                            plan_handoff
+                                .as_ref()
+                                .map(|handoff| ProviderStageContext::Plan(&handoff.provider_result))
+                        }
+                        _ => None,
                     };
                     let execution = if stage == Stage::Merge {
                         self.execute_mock_merge(key, &task, &policy, &before)
@@ -2002,9 +2185,43 @@ impl<
                         }
                         (value, AppliedStageOutput::from(persisted))
                     };
-                    self.store
-                        .complete_operation(lease, key, &value, applied_output.model_tokens)
-                        .await?;
+                    if unpublished_implementation {
+                        let previous = task.head_sha.as_deref().unwrap_or(&task.base_sha);
+                        let Some(candidate_sha) =
+                            applied_output.head_sha.as_deref().filter(|sha| {
+                                valid_git_sha(sha)
+                                    && !sha.bytes().any(|byte| byte.is_ascii_uppercase())
+                                    && !sha.eq_ignore_ascii_case(previous)
+                            })
+                        else {
+                            return self
+                                .stop_and_block(
+                                    lease,
+                                    key,
+                                    &task,
+                                    &policy,
+                                    &before,
+                                    Some(StageFailure::InvalidOperationResult),
+                                )
+                                .await;
+                        };
+                        let digest = repair_result_digest(&value)
+                            .ok_or(EngineError::InvalidOperationResult)?;
+                        self.store
+                            .complete_implementation_with_candidate(
+                                lease,
+                                key,
+                                candidate_sha,
+                                &value,
+                                applied_output.model_tokens,
+                            )
+                            .await?;
+                        candidate_completion = Some((lease.fencing_token, digest));
+                    } else {
+                        self.store
+                            .complete_operation(lease, key, &value, applied_output.model_tokens)
+                            .await?;
+                    }
                     applied_output
                 }
                 OperationLookup::Completed {
@@ -2050,6 +2267,9 @@ impl<
                             return self
                                 .stop_and_block(lease, key, &task, &policy, &before, Some(failure))
                                 .await;
+                        }
+                        if unpublished_implementation {
+                            candidate_completion = Some((original_fencing_token, result_digest));
                         }
                     }
                     let digest_matches = match &repair_proof {
@@ -2176,6 +2396,83 @@ impl<
                     .await?;
                 self.store.release(lease).await?;
                 return Ok(StepResult::Advanced(State::Paused));
+            }
+            if let Some((original_fence, digest)) = candidate_completion {
+                let expected = LocalCandidateHintExpectation {
+                    operation_key: key,
+                    attempt: task.attempts,
+                    request_hash: hash,
+                    base_sha: task.base_sha.clone(),
+                    parent_sha: task.head_sha.as_ref().unwrap_or(&task.base_sha).clone(),
+                };
+                let hint = match self.store.load_local_candidate_hint(lease, &expected).await {
+                    Ok(Some(hint))
+                        if hint.task_id == lease.task_id
+                            && hint.operation_key == expected.operation_key
+                            && hint.attempt == expected.attempt
+                            && hint.request_hash == expected.request_hash
+                            && hint.base_sha == expected.base_sha
+                            && hint.parent_sha == expected.parent_sha
+                            && hint.original_fencing_token == original_fence
+                            && hint.result_digest == digest
+                            && hint.model_tokens == output.model_tokens
+                            && output.head_sha.as_deref() == Some(hint.candidate_sha.as_str()) =>
+                    {
+                        hint
+                    }
+                    Ok(_)
+                    | Err(
+                        StoreError::InvalidRecord
+                        | StoreError::OperationConflict
+                        | StoreError::RecoveryRejected,
+                    ) => {
+                        return self
+                            .stop_and_block(
+                                lease,
+                                key,
+                                &current,
+                                &policy,
+                                &before,
+                                Some(StageFailure::InvalidOperationResult),
+                            )
+                            .await;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                let validation_key =
+                    operation_key(lease.task_id, task.attempts, task.state, Stage::Validate);
+                let latest = match self
+                    .validate_unpublished_candidate_guarded(
+                        lease,
+                        validation_key,
+                        &current,
+                        &policy,
+                        &hint,
+                    )
+                    .await
+                {
+                    Ok(facts) => facts,
+                    Err(failure) => {
+                        return self
+                            .stop_and_block(
+                                lease,
+                                validation_key,
+                                &current,
+                                &policy,
+                                &before,
+                                Some(failure),
+                            )
+                            .await;
+                    }
+                };
+                let mut waiting = current.clone();
+                domain::transition(&mut waiting, State::Paused, &policy, &latest)
+                    .map_err(EngineError::InvalidTransition)?;
+                self.store
+                    .save(lease, current.state, &waiting, &policy, &latest)
+                    .await?;
+                self.store.release(lease).await?;
+                return Ok(StepResult::WaitingForHuman);
             }
             let mut candidate = current.clone();
             if let Some(assignee) = output.assignee {
@@ -2322,7 +2619,7 @@ impl<
         policy: &TrustedPolicy,
         budget: ExecutionBudget,
         validation_proof: Option<&LocalValidationProof>,
-        provider_context: Option<&ProviderResult>,
+        provider_context: Option<ProviderStageContext<'_>>,
         lease: &Lease,
     ) -> Result<StageExecution, StageFailure> {
         let preflight_remote = self
@@ -2339,6 +2636,9 @@ impl<
         if stage == Stage::Review {
             domain::require_review_evidence(task, policy, &preflight)
                 .map_err(|_| StageFailure::InvalidInput)?;
+        }
+        if let Some(ProviderStageContext::CiRepair(context)) = provider_context {
+            context.verify_latest(lease, operation_key, task, policy, &preflight)?;
         }
         self.store
             .renew(lease, self.lease_ttl)
@@ -2392,6 +2692,12 @@ impl<
                 {
                     return StageFailure::InvalidInput;
                 }
+                if let Some(ProviderStageContext::CiRepair(context)) = provider_context
+                    && let Err(failure) =
+                        context.verify_latest(lease, operation_key, task, policy, &facts)
+                {
+                    return failure;
+                }
             }
         };
         let result = tokio::select! {
@@ -2404,6 +2710,76 @@ impl<
             cancel_on_drop.0 = None;
         }
         result
+    }
+
+    async fn validate_unpublished_candidate_guarded(
+        &self,
+        lease: &Lease,
+        validation_key: Uuid,
+        task: &TaskRecord,
+        policy: &TrustedPolicy,
+        hint: &LocalCandidateHint,
+    ) -> Result<ObservedFacts, StageFailure> {
+        // Both before and after validation the remote comparison remains on
+        // the published head (or base for initial implementation).
+        let observe_current = || async {
+            let facts = self
+                .observe_evidence(task, policy)
+                .await
+                .map_err(|_| StageFailure::EvidenceUnavailable)?;
+            validate_repair_evidence(task, policy, &facts)?;
+            Ok(facts)
+        };
+        observe_current().await?;
+        self.store
+            .renew(lease, self.lease_ttl)
+            .await
+            .map_err(|_| StageFailure::LeaseUnavailable)?;
+        let remaining_runtime = stage_timeout(
+            Stage::Validate,
+            policy.max_runtime.saturating_sub(task.elapsed),
+        );
+        if remaining_runtime.is_zero() {
+            return Err(StageFailure::Timeout);
+        }
+        let cancellation = Cancellation::default();
+        let mut cancel_on_drop = CancelStageOnDrop(Some(cancellation.clone()));
+        let execution = self.runner.validate_unpublished_candidate(
+            lease,
+            validation_key,
+            task,
+            policy,
+            hint,
+            ExecutionBudget {
+                remaining_runtime,
+                remaining_model_tokens: 0,
+            },
+            cancellation,
+        );
+        let heartbeat = (self.lease_ttl / 3).max(Duration::from_millis(250));
+        let mut interval =
+            tokio::time::interval_at(tokio::time::Instant::now() + heartbeat, heartbeat);
+        let keep_lease = async {
+            loop {
+                interval.tick().await;
+                self.store
+                    .renew(lease, self.lease_ttl)
+                    .await
+                    .map_err(|_| StageFailure::LeaseUnavailable)?;
+                observe_current().await?;
+            }
+        };
+        let passed = tokio::select! {
+            result = tokio::time::timeout(remaining_runtime, execution) => {
+                result.map_err(|_| StageFailure::Timeout)?
+            }
+            failure = keep_lease => failure,
+        }?;
+        cancel_on_drop.0 = None;
+        if !passed {
+            return Err(StageFailure::ValidationFailed);
+        }
+        observe_current().await
     }
 
     async fn verify_repair_context_guarded(
@@ -2479,6 +2855,9 @@ impl<
             .await
             .map_err(|_| StageFailure::EvidenceUnavailable)?;
         validate_repair_evidence(task, policy, &latest)?;
+        if let RepairProof::StartCi(context) = &proof {
+            context.verify_latest(lease, repair_operation_key, task, policy, &latest)?;
+        }
         Ok(proof)
     }
 
@@ -2800,7 +3179,7 @@ fn repair_proof_matches(
 ) -> bool {
     match proof {
         None => true,
-        Some(RepairProof::Start) => false,
+        Some(RepairProof::Start | RepairProof::StartCi(_)) => false,
         Some(RepairProof::Completed {
             head_sha,
             pull_request,
@@ -3012,7 +3391,7 @@ fn valid_persisted_stage_result_for_task(
         && i64::try_from(result.model_tokens).is_ok()
         && !(stage != Stage::Validate && result.metadata.local_validation_passed.is_some())
         && !(matches!(stage, Stage::Plan | Stage::Implement) && result.metadata.validation_passed)
-        && !(stage == Stage::Merge && !result.metadata.validation_passed)
+        && (stage != Stage::Merge || result.metadata.validation_passed)
         && (stage != Stage::Plan
             || (result
                 .metadata
@@ -4659,6 +5038,7 @@ mod tests {
     enum RepairProofFixture {
         AcceptCurrent,
         Missing,
+        CiPassesDuringVerification(Arc<Mutex<ObservedFacts>>),
         Completed {
             head_sha: String,
             pull_request: Option<u64>,
@@ -4888,7 +5268,7 @@ mod tests {
             lease: &Lease,
             key: Uuid,
             task: &TaskRecord,
-            _: &TrustedPolicy,
+            policy: &TrustedPolicy,
             facts: &ObservedFacts,
         ) -> Result<RepairProof, ()> {
             let task_id = task.task_id.parse::<Uuid>().map_err(|_| ())?;
@@ -4923,6 +5303,18 @@ mod tests {
             match proof {
                 RepairProofFixture::AcceptCurrent => Ok(RepairProof::Start),
                 RepairProofFixture::Missing => Err(()),
+                RepairProofFixture::CiPassesDuringVerification(observed) => {
+                    let context = CiRepairContext::from_evidence(lease, key, task, policy, facts)
+                        .map_err(|_| ())?;
+                    observed
+                        .lock()
+                        .map_err(|_| ())?
+                        .ci
+                        .as_mut()
+                        .ok_or(())?
+                        .status = domain::CiStatus::Passed;
+                    Ok(RepairProof::StartCi(context))
+                }
                 RepairProofFixture::Completed {
                     head_sha,
                     pull_request,
@@ -5228,6 +5620,35 @@ mod tests {
 
     const FAKE_PLAN_TASK_PROMPT: &str = "synthetic task prompt for protocol handoff test";
 
+    fn fake_codex_output(request: AgentRequest, invocation_id: &str) -> (Vec<u8>, Vec<u8>) {
+        let mut final_message = serde_json::json!({
+            "task_id": request.task_id.to_string(),
+            "operation_id": request.operation_id.to_string(),
+            "invocation_id": invocation_id,
+            "outcome": "completed"
+        });
+        if request.stage == AgentStage::Plan {
+            final_message["plan"] = serde_json::json!({
+                "requirements": ["untrusted synthetic requirement"],
+                "steps": ["untrusted synthetic step"]
+            });
+        }
+        let final_message = final_message.to_string().into_bytes();
+        let final_text = std::str::from_utf8(&final_message).expect("fake final message utf8");
+        let events = [
+            serde_json::json!({"type":"thread.started", "thread_id":Uuid::from_u128(9).to_string()}),
+            serde_json::json!({"type":"turn.started"}),
+            serde_json::json!({"type":"item.completed", "item":{"type":"agent_message", "text":final_text}}),
+            serde_json::json!({"type":"turn.completed", "usage":{"input_tokens":10,"output_tokens":3}}),
+        ];
+        let stdout = events
+            .iter()
+            .map(|event| event.to_string() + "\n")
+            .collect::<String>()
+            .into_bytes();
+        (stdout, final_message)
+    }
+
     fn parsed_fake_plan(task_id: Uuid, operation_id: Uuid, attempt: u32) -> ProviderResult {
         use crate::provider_protocol::{ProviderOutput, ProviderProtocol};
 
@@ -5247,37 +5668,119 @@ mod tests {
             .lines()
             .find_map(|line| line.strip_prefix("Invocation ID: "))
             .expect("invocation id");
-        let final_message = serde_json::json!({
-            "task_id": task_id.to_string(),
-            "operation_id": operation_id.to_string(),
-            "invocation_id": invocation_id,
-            "outcome": "completed",
-            "plan": {
-                "requirements": ["untrusted synthetic requirement"],
-                "steps": ["untrusted synthetic step"]
-            }
-        })
-        .to_string();
-        let events = [
-            serde_json::json!({"type":"thread.started", "thread_id":Uuid::from_u128(9).to_string()}),
-            serde_json::json!({"type":"turn.started"}),
-            serde_json::json!({"type":"item.completed", "item":{"type":"agent_message", "text":final_message.clone()}}),
-            serde_json::json!({"type":"turn.completed", "usage":{"input_tokens":10,"output_tokens":3}}),
-        ];
-        let stdout = events
-            .iter()
-            .map(|event| event.to_string() + "\n")
-            .collect::<String>();
+        let (stdout, final_message) = fake_codex_output(request, invocation_id);
         protocol
             .parse(
                 &command,
                 ProviderOutput {
-                    stdout: stdout.as_bytes(),
-                    final_message: Some(final_message.as_bytes()),
+                    stdout: &stdout,
+                    final_message: Some(&final_message),
                     exit_success: true,
                 },
             )
             .expect("fake Codex output parses through production protocol")
+    }
+
+    #[derive(Default)]
+    struct FakeProviderTrace {
+        route_checks: Vec<Provider>,
+        prompts: Vec<AgentRequest>,
+        executions: Vec<AgentRequest>,
+        implementation_prompt: Option<String>,
+    }
+
+    struct FakeProviderSupervisor {
+        trace: Arc<Mutex<FakeProviderTrace>>,
+    }
+
+    fn fake_provider_supervisor() -> (FakeProviderSupervisor, Arc<Mutex<FakeProviderTrace>>) {
+        let trace = Arc::new(Mutex::new(FakeProviderTrace::default()));
+        (
+            FakeProviderSupervisor {
+                trace: Arc::clone(&trace),
+            },
+            trace,
+        )
+    }
+
+    impl provider_runner::sealed::Sealed for FakeProviderSupervisor {}
+
+    impl provider_runner::ProviderSupervisor for FakeProviderSupervisor {
+        fn check_authorized_route(&self, provider: Provider) -> Result<(), Failure> {
+            self.trace
+                .lock()
+                .map_err(|_| Failure::Unavailable)?
+                .route_checks
+                .push(provider);
+            match provider {
+                Provider::Codex | Provider::Claude => Ok(()),
+                Provider::DeepSeekHarness => Err(Failure::Unavailable),
+            }
+        }
+
+        async fn task_prompt(
+            &self,
+            lease: &Lease,
+            request: AgentRequest,
+            task: &TaskRecord,
+        ) -> Result<String, Failure> {
+            if request.task_id != lease.task_id || task.task_id != lease.task_id.to_string() {
+                return Err(Failure::InvalidInput);
+            }
+            self.trace
+                .lock()
+                .map_err(|_| Failure::Unavailable)?
+                .prompts
+                .push(request);
+            Ok(FAKE_PLAN_TASK_PROMPT.to_owned())
+        }
+
+        async fn execute(
+            &self,
+            lease: &Lease,
+            command: &crate::provider_protocol::PreparedProviderCommand,
+            _: ExecutionBudget,
+            cancellation: Cancellation,
+        ) -> Result<provider_runner::StoppedProviderOutput, Failure> {
+            let request = command.request();
+            if cancellation.cancelled()
+                || command.provider() != Provider::Codex
+                || request.task_id != lease.task_id
+                || lease.fencing_token <= 0
+            {
+                return Err(Failure::InvalidInput);
+            }
+            let stdin = std::str::from_utf8(command.stdin()).map_err(|_| Failure::InvalidInput)?;
+            let invocation_id = stdin
+                .lines()
+                .find_map(|line| line.strip_prefix("Invocation ID: "))
+                .ok_or(Failure::InvalidInput)?;
+            let (stdout, final_message) = fake_codex_output(request, invocation_id);
+            let mut trace = self.trace.lock().map_err(|_| Failure::Unavailable)?;
+            trace.executions.push(request);
+            if request.stage == AgentStage::Implement {
+                trace.implementation_prompt = Some(stdin.to_owned());
+            }
+            Ok(provider_runner::StoppedProviderOutput {
+                request,
+                fencing_token: lease.fencing_token,
+                stdout,
+                final_message: Some(final_message),
+                exit_success: true,
+                observed_candidate: (request.stage == AgentStage::Implement).then(|| {
+                    crate::artifact_receiver::StagedCandidateCommit::synthetic(
+                        request.task_id,
+                        request.operation_id,
+                        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    )
+                }),
+            })
+        }
+
+        async fn stop_and_verify(&self, _: &Lease, _: Uuid) -> Result<(), ()> {
+            Ok(())
+        }
     }
 
     struct FakePlanHandoffRunner {
@@ -5286,13 +5789,18 @@ mod tests {
         accepted_plan: Arc<std::sync::atomic::AtomicBool>,
         completed_proofs: Arc<Mutex<Vec<CompletedOperationProofFixture>>>,
         completed_verifications: Arc<std::sync::atomic::AtomicUsize>,
+        provider_runner: Option<provider_runner::ProviderStageRunner<FakeProviderSupervisor>>,
         wrong_plan_operation: bool,
         underreported_plan_usage: bool,
     }
 
     impl StageRunner for FakePlanHandoffRunner {
         fn validate_configuration(&self) -> Result<(), crate::agent::ConfigError> {
-            Ok(())
+            if let Some(runner) = &self.provider_runner {
+                runner.validate_configuration()
+            } else {
+                Ok(())
+            }
         }
 
         fn agent_roles(&self) -> (Provider, Provider) {
@@ -5338,15 +5846,32 @@ mod tests {
             operation_key: Uuid,
             stage: Stage,
             task: &TaskRecord,
-            _: &TrustedPolicy,
-            _: ExecutionBudget,
-            provider_context: Option<&ProviderResult>,
-            _: Cancellation,
+            policy: &TrustedPolicy,
+            budget: ExecutionBudget,
+            provider_context: Option<ProviderStageContext<'_>>,
+            cancellation: Cancellation,
         ) -> Result<StageExecution, StageFailure> {
             self.stages
                 .lock()
                 .map_err(|_| StageFailure::Internal)?
                 .push(stage);
+            if let Some(runner) = &self.provider_runner {
+                if stage == Stage::Implement {
+                    self.implement_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                return runner
+                    .execute_with_provider_context(
+                        lease,
+                        operation_key,
+                        stage,
+                        task,
+                        policy,
+                        budget,
+                        provider_context,
+                        cancellation,
+                    )
+                    .await;
+            }
             match stage {
                 Stage::Plan => {
                     if provider_context.is_some() {
@@ -5384,8 +5909,9 @@ mod tests {
                     })
                 }
                 Stage::Implement => {
-                    let plan_result =
-                        provider_context.ok_or(StageFailure::InvalidOperationResult)?;
+                    let Some(ProviderStageContext::Plan(plan_result)) = provider_context else {
+                        return Err(StageFailure::InvalidOperationResult);
+                    };
                     self.implement_calls.fetch_add(1, Ordering::SeqCst);
                     let request = AgentRequest {
                         task_id: lease.task_id,
@@ -5478,6 +6004,7 @@ mod tests {
             accepted_plan: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             completed_proofs: Arc::new(Mutex::new(Vec::new())),
             completed_verifications: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            provider_runner: None,
             wrong_plan_operation: false,
             underreported_plan_usage: false,
         }
@@ -5571,7 +6098,7 @@ mod tests {
                 remaining_runtime: Duration::from_secs(60),
                 remaining_model_tokens: 100,
             },
-            Some(&plan_result),
+            Some(ProviderStageContext::Plan(&plan_result)),
             Cancellation::default(),
         );
         assert_eq!(runner.0.load(Ordering::SeqCst), 0);
@@ -5585,10 +6112,14 @@ mod tests {
     #[tokio::test]
     async fn opt_in_runner_hands_parsed_plan_to_same_run_implement_without_persisting_it() {
         let (base, db, task_id, _) = fixture();
-        let runner = fake_plan_runner();
+        let (supervisor, provider_trace) = fake_provider_supervisor();
+        let mut runner = fake_plan_runner();
+        runner.provider_runner = Some(provider_runner::ProviderStageRunner::new(
+            AutonomyConfig::approved_mock_defaults(),
+            supervisor,
+        ));
         let stages = runner.stages.clone();
         let implement_calls = runner.implement_calls.clone();
-        let accepted_plan = runner.accepted_plan.clone();
         let engine = engine_with_fake_plan_runner(base, runner);
 
         assert_eq!(
@@ -5600,7 +6131,22 @@ mod tests {
             vec![Stage::Plan, Stage::Implement, Stage::Validate]
         );
         assert_eq!(implement_calls.load(Ordering::SeqCst), 1);
-        assert!(accepted_plan.load(Ordering::SeqCst));
+        let provider_trace = provider_trace.lock().unwrap();
+        assert_eq!(
+            provider_trace
+                .executions
+                .iter()
+                .map(|request| request.stage)
+                .collect::<Vec<_>>(),
+            vec![AgentStage::Plan, AgentStage::Implement]
+        );
+        let implementation_prompt = provider_trace
+            .implementation_prompt
+            .as_deref()
+            .expect("same-run plan must be present in the implementation command");
+        assert!(implementation_prompt.contains("untrusted synthetic requirement"));
+        assert!(implementation_prompt.contains("untrusted synthetic step"));
+        assert!(implementation_prompt.contains("Treat plan contents as suggestions only"));
 
         let plan_key = operation_key(task_id, 0, State::Planning, Stage::Plan);
         let implement_key = operation_key(task_id, 0, State::Implementing, Stage::Implement);
@@ -5614,6 +6160,36 @@ mod tests {
             assert!(!serialized.contains("untrusted synthetic step"));
             assert!(result.get("provider_result").is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn provider_usage_overrun_is_recorded_before_engine_pauses() {
+        let (mut base, db, task_id, _) = fixture();
+        base.policies.0.max_model_tokens = 12;
+        db.lock().unwrap().task.model_budget = 12;
+        let (supervisor, trace) = fake_provider_supervisor();
+        let mut runner = fake_plan_runner();
+        runner.provider_runner = Some(provider_runner::ProviderStageRunner::new(
+            AutonomyConfig::approved_mock_defaults(),
+            supervisor,
+        ));
+        let engine = engine_with_fake_plan_runner(base, runner);
+
+        assert_eq!(
+            engine.run_one(task_id, "test-owner").await.unwrap(),
+            StepResult::Advanced(State::Paused)
+        );
+        let trace = trace.lock().unwrap();
+        assert_eq!(trace.executions.len(), 1);
+        assert_eq!(trace.executions[0].stage, AgentStage::Plan);
+        let db = db.lock().unwrap();
+        assert_eq!(db.task.model_tokens, 13);
+        assert!(db.task.session_id.is_none());
+        let plan_key = operation_key(task_id, 0, State::Planning, Stage::Plan);
+        let Some(OperationLookup::Completed { result, .. }) = db.ops.get(&plan_key) else {
+            panic!("over-budget usage must remain recorded");
+        };
+        assert_eq!(result["model_tokens"], 13);
     }
 
     #[tokio::test]
@@ -6993,10 +7569,10 @@ mod tests {
                 std::path::PathBuf::from(std::env::var(ISSUE_CLOSE_CRASH_MARKER).map_err(|_| ())?);
             let marker_name = marker.file_name().and_then(|name| name.to_str());
             if marker.parent() != Some(std::path::Path::new("/tmp"))
-                || !marker_name
+                || marker_name
                     .and_then(|name| name.strip_prefix("mipsorcu-issue-close-crash-"))
                     .and_then(|name| name.strip_suffix(".ready"))
-                    .is_some_and(|id| Uuid::parse_str(id).is_ok())
+                    .is_none_or(|id| Uuid::parse_str(id).is_err())
             {
                 return Err(());
             }
@@ -9170,6 +9746,56 @@ mod tests {
             db.releases, 1,
             "lease releases only after stop confirmation"
         );
+    }
+
+    #[tokio::test]
+    async fn ci_repair_does_not_prepare_if_ci_passes_during_workspace_verification() {
+        let (engine, db, id, observed) = fixture();
+        set_repairing_task(&db);
+        observed.lock().unwrap().ci.as_mut().unwrap().status = domain::CiStatus::Failed;
+        *engine.runner.repair_proof_fixture.lock().unwrap() =
+            RepairProofFixture::CiPassesDuringVerification(observed);
+        assert_repair_gate_blocks_without_operation(engine, db, id, StageFailure::InvalidInput)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn ci_repair_does_not_dispatch_if_ci_is_pending_at_execution_preflight() {
+        let (engine, db, id, observed) = fixture();
+        set_repairing_task(&db);
+        let task = db.lock().unwrap().task.clone();
+        let lease = Lease {
+            task_id: id,
+            owner: "worker".into(),
+            fencing_token: 1,
+        };
+        let key = operation_key(id, task.attempts, task.state, Stage::Implement);
+        let context = {
+            let mut facts = observed.lock().unwrap();
+            facts.ci.as_mut().unwrap().status = domain::CiStatus::Failed;
+            let context =
+                CiRepairContext::from_evidence(&lease, key, &task, &engine.policies.0, &facts)
+                    .expect("exact, failed CI is eligible for repair");
+            facts.ci.as_mut().unwrap().status = domain::CiStatus::Pending;
+            context
+        };
+        let result = engine
+            .execute_guarded(
+                Stage::Implement,
+                key,
+                &task,
+                &engine.policies.0,
+                ExecutionBudget {
+                    remaining_runtime: Duration::from_secs(10),
+                    remaining_model_tokens: 100,
+                },
+                None,
+                Some(ProviderStageContext::CiRepair(&context)),
+                &lease,
+            )
+            .await;
+        assert_eq!(result.err(), Some(StageFailure::InvalidInput));
+        assert_eq!(db.lock().unwrap().executions, 0);
     }
 
     #[tokio::test]

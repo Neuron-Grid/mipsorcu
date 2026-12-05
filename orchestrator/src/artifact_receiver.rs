@@ -225,6 +225,31 @@ impl std::fmt::Debug for StagedCommitMatch {
     }
 }
 
+/// A staged tree match whose candidate also has the selected base as its
+/// only direct parent. It records observations of a trusted object store.
+pub struct StagedCandidateCommit(StagedCommitMatch);
+
+impl StagedCandidateCommit {
+    pub fn tree_match(&self) -> &StagedCommitMatch {
+        &self.0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn synthetic(
+        task_id: Uuid,
+        operation_id: Uuid,
+        base_commit: &str,
+        candidate_commit: &str,
+    ) -> Self {
+        Self(StagedCommitMatch {
+            task_id,
+            operation_id,
+            base_commit: base_commit.to_owned(),
+            candidate_commit: candidate_commit.to_owned(),
+        })
+    }
+}
+
 /// Check that every staged file and directory exactly matches a separately
 /// materialized candidate snapshot, and that the manifest's changes are exactly
 /// the difference from the trusted base snapshot.
@@ -479,6 +504,37 @@ pub fn verify_staged_commit_from_git(
         return Err(ArtifactError::CleanupFailed);
     }
     result
+}
+
+/// Verify the staged tree and the single direct parent of the same exact
+/// candidate. The caller must stop all writers and keep the repository,
+/// staged files and snapshot parents exclusive for both observations.
+/// Like the tree-only check, this performs blocking work and does not grant
+/// permission to publish, execute, or resume an operation.
+pub fn verify_staged_candidate_commit(
+    repository: &Path,
+    base_commit: &str,
+    candidate_commit: &str,
+    snapshot_parents: CommitSnapshotParents<'_>,
+    staged: &StagedArtifacts,
+    expected_task_id: Uuid,
+    expected_operation_id: Uuid,
+) -> Result<StagedCandidateCommit, ArtifactError> {
+    let matched = verify_staged_commit_from_git(
+        repository,
+        base_commit,
+        candidate_commit,
+        snapshot_parents,
+        staged,
+        expected_task_id,
+        expected_operation_id,
+    )?;
+    crate::source_snapshot::observe_direct_commit_parent(
+        repository,
+        matched.base_commit(),
+        matched.candidate_commit(),
+    )?;
+    Ok(StagedCandidateCommit(matched))
 }
 
 /// Create the specified stream from a stopped task worktree. Task, operation,

@@ -12,6 +12,11 @@ use uuid::Uuid;
 
 #[cfg(test)]
 use crate::engine::request_hash;
+#[cfg(target_os = "linux")]
+use crate::{
+    supervisor::{MockContainerConfig, RootlessMockWorker, SupervisorError},
+    supervisor_lock::{SupervisorIntent, SupervisorLock},
+};
 
 use crate::{
     agent::{
@@ -436,6 +441,110 @@ struct MemoryRunner {
     github: Arc<Mutex<MockGitHubAdapter>>,
     settings: AgentSettings,
     scenario: MockScenario,
+    #[cfg(target_os = "linux")]
+    isolated: Option<IsolatedMockAgent>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+struct IsolatedMockAgent {
+    config: MockContainerConfig,
+    lock: Arc<SupervisorLock>,
+    store: PostgresEngineStore,
+}
+
+#[cfg(target_os = "linux")]
+impl IsolatedMockAgent {
+    async fn execute(
+        &self,
+        lease: &Lease,
+        request: AgentRequest,
+        cancellation: Cancellation,
+        budget: Duration,
+    ) -> Result<(), StageFailure> {
+        if request.task_id != lease.task_id {
+            return Err(StageFailure::InvalidInput);
+        }
+        let fence = u64::try_from(lease.fencing_token).map_err(|_| StageFailure::InvalidInput)?;
+        let mut config = self.config.clone();
+        config.operation_timeout = config.operation_timeout.min(budget);
+        let worker = match RootlessMockWorker::new(
+            config,
+            self.lock.clone(),
+            self.store.clone(),
+            lease.clone(),
+        )
+        .await
+        {
+            Ok(worker) => worker,
+            Err(SupervisorError::LeaseUnavailable) => return Err(StageFailure::LeaseUnavailable),
+            Err(error) => {
+                // The constructor performs only read-only daemon preflight.
+                self.record_no_dispatch(lease, request.operation_id, request.attempt)
+                    .await?;
+                return Err(Self::map_error(error));
+            }
+        };
+        if cancellation.cancelled() {
+            self.record_no_dispatch(lease, request.operation_id, request.attempt)
+                .await?;
+            return Err(StageFailure::Cancelled);
+        }
+        worker
+            .run_mock_agent(
+                request.task_id,
+                request.operation_id,
+                request.attempt,
+                fence,
+                request.stage,
+                cancellation,
+            )
+            .await
+            .map_err(Self::map_error)?;
+        Ok(())
+    }
+
+    async fn record_no_dispatch(
+        &self,
+        lease: &Lease,
+        operation_id: Uuid,
+        attempt: u32,
+    ) -> Result<(), StageFailure> {
+        let fencing_token =
+            u64::try_from(lease.fencing_token).map_err(|_| StageFailure::InvalidInput)?;
+        let intent = SupervisorIntent {
+            task_id: lease.task_id,
+            operation_id,
+            attempt,
+            fencing_token,
+        };
+        self.store
+            .register_worker_supervisor_scope(lease, &self.lock)
+            .await
+            .map_err(|_| StageFailure::LeaseUnavailable)?;
+        let lock = self.lock.clone();
+        tokio::task::spawn_blocking(move || {
+            lock.persist_intent(intent)?;
+            let proof = lock.verify_never_dispatched(intent)?;
+            lock.resolve_never_dispatched(proof)
+        })
+        .await
+        .map_err(|_| StageFailure::Internal)?
+        .map_err(|_| StageFailure::Internal)
+    }
+
+    fn map_error(error: SupervisorError) -> StageFailure {
+        match error {
+            SupervisorError::LeaseUnavailable => StageFailure::LeaseUnavailable,
+            SupervisorError::Cancelled => StageFailure::Cancelled,
+            SupervisorError::TimedOut => StageFailure::Timeout,
+            SupervisorError::InvalidConfiguration | SupervisorError::RootlessUnavailable => {
+                StageFailure::InvalidConfiguration
+            }
+            SupervisorError::OutputInvalid => StageFailure::InvalidOperationResult,
+            _ => StageFailure::Internal,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -513,11 +622,11 @@ pub struct PostgresMockConfig {
 }
 
 impl PostgresMockConfig {
-    fn fingerprint(&self) -> Result<String, EngineError> {
+    fn fingerprint(&self, isolated: Option<Value>) -> Result<String, EngineError> {
         let settings =
             serde_json::to_value(&self.settings).map_err(|_| EngineError::InvalidConfiguration)?;
         let facts = &self.facts;
-        let canonical = serde_json::json!({
+        let mut canonical = serde_json::json!({
             "mock_runtime_version": 1,
             "policy": {
                 "base_ref": self.policy.base_ref,
@@ -562,6 +671,9 @@ impl PostgresMockConfig {
             "lease_ttl_seconds": self.lease_ttl.as_secs(),
             "lease_ttl_subsec_nanos": self.lease_ttl.subsec_nanos(),
         });
+        if let Some(isolated) = isolated {
+            canonical["isolated_worker"] = isolated;
+        }
         let bytes =
             serde_json::to_vec(&canonical).map_err(|_| EngineError::InvalidConfiguration)?;
         let digest = Sha3_256::digest(bytes);
@@ -584,10 +696,51 @@ pub struct PostgresMockRuntime<V> {
 
 impl<V: RecoveryVerifier + Sync> PostgresMockRuntime<V> {
     pub async fn connect(
+        store: TaskStore,
+        task_id: Uuid,
+        config: PostgresMockConfig,
+        recovery: V,
+    ) -> Result<Self, EngineError> {
+        Self::connect_inner(
+            store,
+            task_id,
+            config,
+            recovery,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+        .await
+    }
+
+    /// Runs every successful synthetic agent stage under the rootless worker.
+    /// Supply a new supervisor directory on recovery with a different fence.
+    #[cfg(target_os = "linux")]
+    pub async fn connect_isolated(
+        store: TaskStore,
+        task_id: Uuid,
+        config: PostgresMockConfig,
+        recovery: V,
+        worker: MockContainerConfig,
+        lock: Arc<SupervisorLock>,
+    ) -> Result<Self, EngineError> {
+        if worker.source.task_id() != task_id
+            || worker.source.commit_sha() != config.policy.base_sha
+        {
+            return Err(EngineError::InvalidConfiguration);
+        }
+        worker
+            .validate_local(&lock)
+            .await
+            .map_err(|_| EngineError::InvalidConfiguration)?;
+        Self::connect_inner(store, task_id, config, recovery, Some((worker, lock))).await
+    }
+
+    async fn connect_inner(
         mut store: TaskStore,
         task_id: Uuid,
         config: PostgresMockConfig,
         recovery: V,
+        #[cfg(target_os = "linux")] isolated: Option<(MockContainerConfig, Arc<SupervisorLock>)>,
     ) -> Result<Self, EngineError> {
         config
             .settings
@@ -620,7 +773,23 @@ impl<V: RecoveryVerifier + Sync> PostgresMockRuntime<V> {
         {
             return Err(EngineError::InvalidConfiguration);
         }
-        let fingerprint = config.fingerprint()?;
+        #[cfg(target_os = "linux")]
+        let worker_fingerprint = isolated.as_ref().map(|(worker, _)| {
+            serde_json::json!({
+                "version": 1,
+                "image": worker.image,
+                "daemon_socket_path": worker.daemon_socket.as_os_str().as_encoded_bytes(),
+                "workspace_path": worker.workspace.as_os_str().as_encoded_bytes(),
+                "memory_bytes": worker.memory_bytes,
+                "nano_cpus": worker.nano_cpus,
+                "pids_limit": worker.pids_limit,
+                "cpu_period_micros": worker.cpu_period_micros,
+                "operation_timeout": worker.operation_timeout,
+            })
+        });
+        #[cfg(not(target_os = "linux"))]
+        let worker_fingerprint = None;
+        let fingerprint = config.fingerprint(worker_fingerprint)?;
         let github_policy = MockGitHubPolicy::with_agents(
             vec![config.policy.base_ref.clone()],
             config.policy.required_checks.clone(),
@@ -640,9 +809,16 @@ impl<V: RecoveryVerifier + Sync> PostgresMockRuntime<V> {
             fail_next_save: false,
             fencing_token: 0,
         }));
+        let store = PostgresEngineStore::new(store);
+        #[cfg(target_os = "linux")]
+        let isolated = isolated.map(|(config, lock)| IsolatedMockAgent {
+            config,
+            lock,
+            store: store.clone(),
+        });
         Ok(Self {
             engine: Engine {
-                store: PostgresEngineStore::new(store),
+                store,
                 policies: MemoryPolicy(Arc::new(Mutex::new(config.policy))),
                 evidence: MemoryEvidence(config.facts),
                 runner: MemoryRunner {
@@ -650,6 +826,8 @@ impl<V: RecoveryVerifier + Sync> PostgresMockRuntime<V> {
                     github: github.clone(),
                     settings: config.settings,
                     scenario: config.scenario,
+                    #[cfg(target_os = "linux")]
+                    isolated,
                 },
                 recovery,
                 mock_github: Some(github),
@@ -725,9 +903,6 @@ impl StageRunner for MemoryRunner {
     ) -> Result<StageOutput, StageFailure> {
         self.validate_configuration()
             .map_err(|_| StageFailure::InvalidConfiguration)?;
-        if cancellation.cancelled() {
-            return Err(StageFailure::Cancelled);
-        }
         let task_id = Uuid::parse_str(&task.task_id).map_err(|_| StageFailure::InvalidInput)?;
         if lease.task_id != task_id || lease.fencing_token <= 0 {
             return Err(StageFailure::InvalidInput);
@@ -782,22 +957,49 @@ impl StageRunner for MemoryRunner {
                 .agent_failure
                 .filter(|(failure_stage, _)| *failure_stage == stage)
                 .map_or(Ok(expected), |(_, failure)| Err(failure));
-            let mut adapter = MockAdapter::new(provider, Duration::ZERO, agent_result);
             if cancel {
                 cancellation.cancel();
             }
-            match adapter
-                .execute_request(request, cancellation, budget.remaining_runtime)
-                .await
-            {
-                Ok(actual) if actual == expected => {}
-                Ok(_) => return Err(StageFailure::Agent(Failure::InvalidSession)),
-                Err(Failure::Cancelled) => return Err(StageFailure::Cancelled),
-                Err(Failure::Timeout) => return Err(StageFailure::Timeout),
-                Err(failure) => return Err(StageFailure::Agent(failure)),
+            let actual = async {
+                #[cfg(target_os = "linux")]
+                if let Some(isolated) = &self.isolated {
+                    if let Ok(scripted_outcome) = agent_result
+                        && !cancellation.cancelled()
+                    {
+                        isolated
+                            .execute(lease, request, cancellation, budget.remaining_runtime)
+                            .await?;
+                        // CI and review outcomes still come from the local Mock scenario.
+                        return Ok(scripted_outcome);
+                    }
+                    isolated
+                        .record_no_dispatch(lease, operation_id, task.attempts)
+                        .await?;
+                }
+                let mut adapter = MockAdapter::new(provider, Duration::ZERO, agent_result);
+                adapter
+                    .execute_request(request, cancellation, budget.remaining_runtime)
+                    .await
+                    .map_err(|failure| match failure {
+                        Failure::Cancelled => StageFailure::Cancelled,
+                        Failure::Timeout => StageFailure::Timeout,
+                        failure => StageFailure::Agent(failure),
+                    })
             }
-        } else if cancel {
-            return Err(StageFailure::Cancelled);
+            .await?;
+            if actual != expected {
+                return Err(StageFailure::Agent(Failure::InvalidSession));
+            }
+        } else {
+            #[cfg(target_os = "linux")]
+            if let Some(isolated) = &self.isolated {
+                isolated
+                    .record_no_dispatch(lease, operation_id, task.attempts)
+                    .await?;
+            }
+            if cancel || cancellation.cancelled() {
+                return Err(StageFailure::Cancelled);
+            }
         }
         if let Some((_, failure)) = self
             .scenario
@@ -967,7 +1169,28 @@ impl StageRunner for MemoryRunner {
         })
     }
 
-    async fn stop_and_verify(&self, _: &Lease, _: Uuid) -> Result<(), ()> {
+    async fn stop_and_verify(&self, _lease: &Lease, _operation_id: Uuid) -> Result<(), ()> {
+        #[cfg(target_os = "linux")]
+        if let Some(isolated) = &self.isolated {
+            let lock = isolated.lock.clone();
+            let lease = _lease.clone();
+            // The lifecycle task receives cancellation through the StageRunner
+            // token. Observe its durable evidence, without racing its cleanup.
+            loop {
+                let lock = lock.clone();
+                let lease = lease.clone();
+                if tokio::task::spawn_blocking(move || {
+                    lock.verify_resolved_worker_operation(&lease, _operation_id)
+                })
+                .await
+                .map_err(|_| ())?
+                .is_ok()
+                {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
         Ok(())
     }
 }
@@ -1134,6 +1357,8 @@ fn fixture() -> Result<DemoFixture, String> {
             github: github.clone(),
             settings: AgentSettings::approved_mock_defaults(),
             scenario: MockScenario::default(),
+            #[cfg(target_os = "linux")]
+            isolated: None,
         },
         recovery: NoRecovery,
         mock_github: Some(github),

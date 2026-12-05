@@ -47,6 +47,7 @@ pub enum ConfigError {
     RepairLimit,
     Timeout,
     ExtraApiBilling,
+    ProviderUnavailable,
     MainMerge,
     Release,
 }
@@ -66,7 +67,7 @@ impl AutonomyConfig {
         }
     }
 
-    /// Reject any setting outside the explicitly approved, mock-only envelope.
+    /// Checks the approved roles and limits. Provider routes are checked separately.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.max_concurrent_tasks != 1 {
             return Err(ConfigError::ConcurrentTasks);

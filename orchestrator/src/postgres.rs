@@ -715,32 +715,78 @@ impl TaskStore {
         supervisor: &std::sync::Arc<crate::supervisor_lock::SupervisorLock>,
         completed_operation_id: Uuid,
     ) -> Result<crate::supervisor_lock::SealedWorkerLease, StoreError> {
-        self.require_expired_worker_lease(lease).await?;
-        let supervisor = std::sync::Arc::clone(supervisor);
+        self.verify_expired_worker_supervisor_scope(lease, supervisor)
+            .await?;
+        let supervisor_for_seal = std::sync::Arc::clone(supervisor);
         let scoped_lease = lease.clone();
         let proof = tokio::task::spawn_blocking(move || {
-            supervisor.seal_worker_lease_for_recovery(&scoped_lease, completed_operation_id)
+            supervisor_for_seal
+                .seal_worker_lease_for_recovery(&scoped_lease, completed_operation_id)
         })
         .await
         .map_err(|_| StoreError::RecoveryRejected)?
         .map_err(|_| StoreError::RecoveryRejected)?;
-        self.require_expired_worker_lease(lease).await?;
+        self.verify_expired_worker_supervisor_scope(lease, supervisor)
+            .await?;
         Ok(proof)
     }
 
+    /// Confirms that a locally bound supervisor directory is the registered
+    /// scope for this exact expired database lease. Lease identity and scope
+    /// registration are read from one statement snapshot before recovery.
     #[cfg(target_os = "linux")]
-    async fn require_expired_worker_lease(&self, lease: &Lease) -> Result<(), StoreError> {
+    pub(crate) async fn verify_expired_worker_supervisor_scope(
+        &self,
+        lease: &Lease,
+        supervisor: &std::sync::Arc<crate::supervisor_lock::SupervisorLock>,
+    ) -> Result<(), StoreError> {
+        let supervisor = std::sync::Arc::clone(supervisor);
+        let scoped_lease = lease.clone();
+        let local_fingerprint = tokio::task::spawn_blocking(move || {
+            supervisor.bound_worker_scope_fingerprint(&scoped_lease)
+        })
+        .await
+        .map_err(|_| StoreError::RecoveryRejected)?
+        .map_err(|_| StoreError::RecoveryRejected)?;
+
+        let key = supervisor_scope_operation_key(lease.task_id, lease.fencing_token);
         let row = self
             .client
-            .query_opt(
-                "SELECT 1 FROM orchestrator.execution_lease
-                 WHERE singleton AND task_id=$1 AND owner=$2 AND fencing_token=$3
-                   AND expires_at <= clock_timestamp()",
-                &[&lease.task_id, &lease.owner, &lease.fencing_token],
+            .query_one(
+                "SELECT l.task_id, l.owner, l.fencing_token,
+                    COALESCE(l.expires_at <= clock_timestamp(), false),
+                    o.task_id, o.fencing_token, o.operation, o.request_hash,
+                    COALESCE(o.result=jsonb_build_object('reserved', true), false)
+             FROM orchestrator.execution_lease AS l
+             LEFT JOIN orchestrator.task_operations AS o ON o.operation_key=$1
+             WHERE l.singleton",
+                &[&key],
             )
             .await?;
-        if row.is_none() {
+        let observed_task: Option<Uuid> = row.try_get(0)?;
+        let observed_owner: Option<String> = row.try_get(1)?;
+        let observed_fence: i64 = row.try_get(2)?;
+        let expired: bool = row.try_get(3)?;
+        if observed_task != Some(lease.task_id)
+            || observed_owner.as_deref() != Some(lease.owner.as_str())
+            || observed_fence != lease.fencing_token
+            || !expired
+        {
             return Err(StoreError::LeaseLost);
+        }
+
+        let registered_task: Option<Uuid> = row.try_get(4)?;
+        let registered_fence: Option<i64> = row.try_get(5)?;
+        let operation: Option<String> = row.try_get(6)?;
+        let registered_fingerprint: Option<Vec<u8>> = row.try_get(7)?;
+        let reserved_result: bool = row.try_get(8)?;
+        if registered_task != Some(lease.task_id)
+            || registered_fence != Some(lease.fencing_token)
+            || operation.as_deref() != Some(SUPERVISOR_SCOPE_OPERATION)
+            || registered_fingerprint.as_deref() != Some(local_fingerprint.as_slice())
+            || !reserved_result
+        {
+            return Err(StoreError::RecoveryRejected);
         }
         Ok(())
     }

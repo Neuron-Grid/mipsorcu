@@ -331,7 +331,7 @@ async fn observe_docker_intent_linux(
         return Err(DockerPreflightError::AlreadyRunning);
     }
     let _permit = PreflightPermit;
-    validate_socket(daemon_socket)?;
+    validate_socket_async(daemon_socket).await?;
 
     let first = list_intent_containers(daemon_socket, intent).await?;
     let state = match first.as_slice() {
@@ -510,7 +510,37 @@ async fn inspect_intent_container(
         labels: inspect.config.labels,
         running: inspect.state.running,
         status: inspect.state.status,
+        pid: inspect.state.pid,
     })
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn inspect_bound_docker_container(
+    socket: &Path,
+    container_id: &str,
+    intent: &SupervisorIntent,
+) -> Result<(DockerContainerState, Option<u32>), DockerPreflightError> {
+    validate_intent(intent)?;
+    if !valid_container_id(container_id) {
+        return Err(DockerPreflightError::InvalidContainerId);
+    }
+    if PREFLIGHT_RUNNING
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        return Err(DockerPreflightError::AlreadyRunning);
+    }
+    let _permit = PreflightPermit;
+    validate_socket_async(socket).await?;
+    let observed = inspect_intent_container(socket, container_id, intent).await?;
+    Ok((
+        DockerContainerState {
+            id: observed.id,
+            running: observed.running,
+            status: observed.status,
+        },
+        observed.pid,
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -538,6 +568,8 @@ struct IntentContainerInspectState {
     running: bool,
     #[serde(rename = "Status")]
     status: DockerContainerStatus,
+    #[serde(rename = "Pid", default)]
+    pid: Option<u32>,
 }
 
 #[cfg(target_os = "linux")]
@@ -547,6 +579,7 @@ struct InspectedIntentContainer {
     labels: BTreeMap<String, String>,
     running: bool,
     status: DockerContainerStatus,
+    pid: Option<u32>,
 }
 
 #[cfg(target_os = "linux")]
@@ -568,7 +601,7 @@ async fn inspect_docker_container_linux(
         return Err(DockerPreflightError::AlreadyRunning);
     }
     let _permit = PreflightPermit;
-    validate_socket(daemon_socket)?;
+    validate_socket_async(daemon_socket).await?;
 
     let (status, body) = docker_api_get(
         daemon_socket,
@@ -689,7 +722,7 @@ async fn check_rootless_docker_socket_linux(
         return Err(DockerPreflightError::AlreadyRunning);
     }
     let _permit = PreflightPermit;
-    validate_socket(daemon_socket)?;
+    validate_socket_async(daemon_socket).await?;
 
     let (status, body) = docker_api_get(
         daemon_socket,
@@ -702,6 +735,14 @@ async fn check_rootless_docker_socket_linux(
         return Err(DockerPreflightError::CommandFailed);
     }
     parse_api_info(&body)
+}
+
+#[cfg(target_os = "linux")]
+async fn validate_socket_async(socket: &Path) -> Result<(), DockerPreflightError> {
+    let path = socket.to_path_buf();
+    tokio::task::spawn_blocking(move || validate_socket(&path))
+        .await
+        .map_err(|_| DockerPreflightError::Io)?
 }
 
 #[cfg(target_os = "linux")]

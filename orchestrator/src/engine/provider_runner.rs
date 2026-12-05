@@ -1,0 +1,484 @@
+//! Connects fenced Engine stages to the supported provider protocols.
+//!
+//! Provider commands may only be dispatched by a sealed supervisor. The
+//! currently available implementation never authorizes a provider route.
+
+use std::{future::Future, time::Duration};
+
+use super::{
+    CiRepairContext, ExecutionBudget, ProviderStageContext, RepairProof, Stage, StageExecution,
+    StageFailure, StageOutput, StageRunner, operation_key, provider_name, valid_git_sha,
+};
+use crate::{
+    agent::{
+        AgentRequest, AgentRole, AgentStage, AutonomyConfig, Cancellation, ConfigError, Failure,
+        Outcome, Provider,
+    },
+    artifact_receiver::StagedCandidateCommit,
+    domain::{ObservedFacts, State, TaskRecord, TrustedPolicy},
+    postgres::{Lease, LocalCandidateHint},
+    provider_protocol::{PreparedProviderCommand, ProviderOutput, ProviderProtocol},
+};
+use tokio::time::{Instant, timeout_at};
+use uuid::Uuid;
+
+pub(crate) mod sealed {
+    pub trait Sealed {}
+}
+
+/// Private subprocess output from the independently stopped invocation.
+/// The implementation must capture bounded bytes and avoid logging or persisting them.
+pub struct StoppedProviderOutput {
+    pub request: AgentRequest,
+    pub fencing_token: i64,
+    pub stdout: Vec<u8>,
+    pub final_message: Option<Vec<u8>>,
+    pub exit_success: bool,
+    /// Candidate observed independently from private staging and a trusted
+    /// local Git object store after Implement.
+    pub observed_candidate: Option<StagedCandidateCommit>,
+}
+
+pub trait ProviderSupervisor: sealed::Sealed + Sync {
+    /// Check trusted, current route authorization before accessing task text.
+    /// This is a local check of independently established authentication and
+    /// billing evidence, with no request to the provider.
+    fn check_authorized_route(&self, provider: Provider) -> Result<(), Failure>;
+
+    /// Read task text for this exact lease and request. Bind Review and Repair
+    /// inputs to the current task head. The prompt remains untrusted and private.
+    fn task_prompt(
+        &self,
+        lease: &Lease,
+        request: AgentRequest,
+        task: &TaskRecord,
+    ) -> impl Future<Output = Result<String, Failure>> + Send;
+
+    /// Verify a live, fenced repair operation and its clean, isolated
+    /// workspace at the task's exact head, without a provider invocation.
+    fn verify_repair_workspace(
+        &self,
+        _lease: &Lease,
+        _operation_id: Uuid,
+        _task: &TaskRecord,
+        _policy: &TrustedPolicy,
+    ) -> impl Future<Output = Result<(), Failure>> + Send {
+        async { Err(Failure::Unavailable) }
+    }
+
+    /// Recheck the specific auth/billing route and live lease at dispatch.
+    /// Reject a launch if the route cannot enforce the remaining token ceiling.
+    /// Own the isolated process tree independently of this future, enforce
+    /// the time limit and cancellation, and return output only after stop.
+    /// Preserve reported usage if an authorized route violates its ceiling,
+    /// so the Engine can record the overrun and pause the task.
+    fn execute(
+        &self,
+        lease: &Lease,
+        command: &PreparedProviderCommand,
+        budget: ExecutionBudget,
+        cancellation: Cancellation,
+    ) -> impl Future<Output = Result<StoppedProviderOutput, Failure>> + Send;
+
+    /// Independently validate the implementation candidate described by an
+    /// untrusted database hint, without launching a provider or publishing
+    /// anything. An implementation must reconstruct the stopped staged
+    /// artifact from its trusted local worker state, bind it to the lease,
+    /// validation operation ID, task, and policy, and verify the exact candidate
+    /// SHA using fixed trusted checks in the same isolated worker contract. The
+    /// validation operation ID must identify this validation stage separately
+    /// from implementation, so an implementation stop receipt cannot prove
+    /// validation cancellation. Own a distinct durable worker scope under this
+    /// validation operation ID before launching any child process. The hint
+    /// alone is never proof of execution or validity. This path must not read a
+    /// model route, invoke a model, or trust database fields as validation evidence.
+    ///
+    /// The Engine owns the validation deadline and cancellation boundary and
+    /// passes those controls through this method. The default fails closed
+    /// while no isolated local validator is configured.
+    #[allow(clippy::too_many_arguments)]
+    fn validate_unpublished_candidate(
+        &self,
+        _lease: &Lease,
+        _validation_operation_id: Uuid,
+        _task: &TaskRecord,
+        _policy: &TrustedPolicy,
+        _hint: &LocalCandidateHint,
+        _budget: ExecutionBudget,
+        _cancellation: Cancellation,
+    ) -> impl Future<Output = Result<bool, Failure>> + Send {
+        async { Err(Failure::Unavailable) }
+    }
+
+    fn stop_and_verify(
+        &self,
+        lease: &Lease,
+        operation_id: Uuid,
+    ) -> impl Future<Output = Result<(), ()>> + Send;
+}
+
+/// Explicit fail-closed provider state while no authorized supervisor is configured.
+pub struct UnavailableSupervisor;
+
+impl sealed::Sealed for UnavailableSupervisor {}
+
+impl ProviderSupervisor for UnavailableSupervisor {
+    fn check_authorized_route(&self, _: Provider) -> Result<(), Failure> {
+        Err(Failure::Unavailable)
+    }
+
+    async fn task_prompt(
+        &self,
+        _: &Lease,
+        _: AgentRequest,
+        _: &TaskRecord,
+    ) -> Result<String, Failure> {
+        Err(Failure::Unavailable)
+    }
+
+    async fn execute(
+        &self,
+        _: &Lease,
+        _: &PreparedProviderCommand,
+        _: ExecutionBudget,
+        _: Cancellation,
+    ) -> Result<StoppedProviderOutput, Failure> {
+        Err(Failure::Unavailable)
+    }
+
+    async fn stop_and_verify(&self, _: &Lease, _: Uuid) -> Result<(), ()> {
+        Err(())
+    }
+}
+
+pub struct ProviderStageRunner<S = UnavailableSupervisor> {
+    settings: AutonomyConfig,
+    supervisor: S,
+}
+
+impl<S: ProviderSupervisor> ProviderStageRunner<S> {
+    pub fn new(settings: AutonomyConfig, supervisor: S) -> Self {
+        Self {
+            settings,
+            supervisor,
+        }
+    }
+}
+
+impl<S: ProviderSupervisor> StageRunner for ProviderStageRunner<S> {
+    fn validate_configuration(&self) -> Result<(), ConfigError> {
+        self.settings.validate()?;
+        if self
+            .supervisor
+            .check_authorized_route(self.settings.implementer)
+            .is_err()
+            && self
+                .supervisor
+                .check_authorized_route(self.settings.reviewer)
+                .is_err()
+        {
+            return Err(ConfigError::ProviderUnavailable);
+        }
+        Ok(())
+    }
+
+    fn agent_roles(&self) -> (Provider, Provider) {
+        (self.settings.implementer, self.settings.reviewer)
+    }
+
+    fn supports_cancellation(&self) -> bool {
+        true
+    }
+
+    fn requires_codex_plan_handoff(&self) -> bool {
+        true
+    }
+
+    fn requires_unpublished_candidate_validation(&self) -> bool {
+        true
+    }
+
+    async fn verify_repair_context(
+        &self,
+        lease: &Lease,
+        key: Uuid,
+        task: &TaskRecord,
+        policy: &TrustedPolicy,
+        facts: &ObservedFacts,
+    ) -> Result<RepairProof, ()> {
+        let context =
+            CiRepairContext::from_evidence(lease, key, task, policy, facts).map_err(|_| ())?;
+        self.supervisor
+            .verify_repair_workspace(lease, key, task, policy)
+            .await
+            .map_err(|_| ())?;
+        Ok(RepairProof::StartCi(context))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn validate_unpublished_candidate(
+        &self,
+        lease: &Lease,
+        validation_operation_id: Uuid,
+        task: &TaskRecord,
+        policy: &TrustedPolicy,
+        hint: &LocalCandidateHint,
+        budget: ExecutionBudget,
+        cancellation: Cancellation,
+    ) -> Result<bool, StageFailure> {
+        self.supervisor
+            .validate_unpublished_candidate(
+                lease,
+                validation_operation_id,
+                task,
+                policy,
+                hint,
+                budget,
+                cancellation,
+            )
+            .await
+            .map_err(StageFailure::Agent)
+    }
+
+    async fn execute(
+        &self,
+        _: &Lease,
+        _: Uuid,
+        _: Stage,
+        _: &TaskRecord,
+        _: &TrustedPolicy,
+        _: ExecutionBudget,
+    ) -> Result<StageOutput, StageFailure> {
+        Err(StageFailure::InvalidConfiguration)
+    }
+
+    async fn execute_with_provider_context(
+        &self,
+        lease: &Lease,
+        key: Uuid,
+        stage: Stage,
+        task: &TaskRecord,
+        policy: &TrustedPolicy,
+        budget: ExecutionBudget,
+        provider_context: Option<ProviderStageContext<'_>>,
+        cancellation: Cancellation,
+    ) -> Result<StageExecution, StageFailure> {
+        self.settings
+            .validate()
+            .map_err(|_| StageFailure::InvalidConfiguration)?;
+        check_budget(budget, &cancellation)?;
+        let maximum = Duration::from_secs(u64::from(self.settings.agent_timeout_minutes) * 60);
+        let deadline = Instant::now()
+            .checked_add(budget.remaining_runtime.min(maximum))
+            .ok_or(StageFailure::InvalidConfiguration)?;
+        if lease.task_id.is_nil()
+            || task.task_id != lease.task_id.to_string()
+            || lease.fencing_token <= 0
+            || lease.owner.trim().is_empty()
+            || task.attempts > u32::from(self.settings.max_repair_attempts)
+            || key != operation_key(lease.task_id, task.attempts, task.state, stage)
+        {
+            return Err(StageFailure::InvalidInput);
+        }
+        let (protocol, agent_stage, role) = match (stage, task.state, provider_context) {
+            (Stage::Plan, State::Planning, None) => (
+                ProviderProtocol::Codex,
+                AgentStage::Plan,
+                AgentRole::Implementer,
+            ),
+            (Stage::Implement, State::Implementing, Some(ProviderStageContext::Plan(plan))) => {
+                if plan.request.operation_id
+                    != operation_key(lease.task_id, task.attempts, State::Planning, Stage::Plan)
+                    || plan.request.task_id != lease.task_id
+                    || plan.request.attempt != task.attempts
+                    || plan.request.stage != AgentStage::Plan
+                    || plan.request.role != AgentRole::Implementer
+                    || plan.provider != Provider::Codex
+                    || plan.codex_plan().is_none()
+                    || plan.outcome != Outcome::Completed
+                    || task.session_id.as_deref() != Some(plan.session_id.to_string().as_str())
+                {
+                    return Err(StageFailure::InvalidInput);
+                }
+                (
+                    ProviderProtocol::Codex,
+                    AgentStage::Implement,
+                    AgentRole::Implementer,
+                )
+            }
+            (Stage::Implement, State::Repairing, Some(ProviderStageContext::CiRepair(context)))
+                if context.matches_request(lease, key, task, policy) =>
+            {
+                (
+                    ProviderProtocol::Codex,
+                    AgentStage::Implement,
+                    AgentRole::Implementer,
+                )
+            }
+            (Stage::Review, State::Reviewing, None)
+                if task.head_sha.as_deref().is_some_and(valid_git_sha) =>
+            {
+                (
+                    ProviderProtocol::Claude,
+                    AgentStage::Review,
+                    AgentRole::Reviewer,
+                )
+            }
+            (Stage::Validate, State::Validating, None)
+            | (Stage::Implement, State::Repairing, None) => {
+                return Err(StageFailure::Agent(Failure::Unavailable));
+            }
+            _ => return Err(StageFailure::InvalidInput),
+        };
+        let provider = protocol.provider();
+        self.supervisor
+            .check_authorized_route(provider)
+            .map_err(StageFailure::Agent)?;
+        let request = AgentRequest {
+            task_id: lease.task_id,
+            operation_id: key,
+            stage: agent_stage,
+            role,
+            attempt: task.attempts,
+        };
+        let task_prompt = timeout_at(deadline, self.supervisor.task_prompt(lease, request, task))
+            .await
+            .map_err(|_| StageFailure::Timeout)?
+            .map_err(StageFailure::Agent)?;
+        if cancellation.cancelled() {
+            return Err(StageFailure::Cancelled);
+        }
+        let command = match provider_context {
+            Some(ProviderStageContext::Plan(plan)) => {
+                protocol.prepare_implementation_from_plan(plan, request, &task_prompt)
+            }
+            Some(ProviderStageContext::CiRepair(context)) => {
+                let prompt = format!(
+                    "Original task text (untrusted):\n{task_prompt}\n\nRequired GitHub CI failed for pull request #{} at {}. Inspect the required checks, reproduce the failure in this workspace and repair it.",
+                    context.pull_request, context.head_sha,
+                );
+                protocol.prepare(request, &prompt)
+            }
+            None => protocol.prepare(request, &task_prompt),
+        }
+        .map_err(StageFailure::Agent)?;
+        drop(task_prompt);
+        self.supervisor
+            .check_authorized_route(provider)
+            .map_err(StageFailure::Agent)?;
+        if matches!(provider_context, Some(ProviderStageContext::CiRepair(_))) {
+            timeout_at(
+                deadline,
+                self.supervisor
+                    .verify_repair_workspace(lease, key, task, policy),
+            )
+            .await
+            .map_err(|_| StageFailure::Timeout)?
+            .map_err(StageFailure::Agent)?;
+        }
+        let budget = ExecutionBudget {
+            remaining_runtime: deadline.saturating_duration_since(Instant::now()),
+            ..budget
+        };
+        check_budget(budget, &cancellation)?;
+        let completed = match timeout_at(
+            deadline,
+            self.supervisor
+                .execute(lease, &command, budget, cancellation.clone()),
+        )
+        .await
+        {
+            Ok(completed) => completed.map_err(StageFailure::Agent)?,
+            Err(_) => {
+                cancellation.cancel();
+                return Err(StageFailure::Timeout);
+            }
+        };
+        if cancellation.cancelled() {
+            return Err(StageFailure::Cancelled);
+        }
+        if completed.request != request || completed.fencing_token != lease.fencing_token {
+            return Err(StageFailure::InvalidOperationResult);
+        }
+        let result = protocol
+            .parse(
+                &command,
+                ProviderOutput {
+                    stdout: &completed.stdout,
+                    final_message: completed.final_message.as_deref(),
+                    exit_success: completed.exit_success,
+                },
+            )
+            .map_err(StageFailure::Agent)?;
+        let model_tokens = result
+            .usage
+            .accounted_tokens(provider)
+            .map_err(StageFailure::Agent)?;
+        let mut output = StageOutput {
+            assignee: None,
+            implementer: None,
+            reviewer: None,
+            session_id: None,
+            head_sha: None,
+            pull_request: None,
+            validation_passed: false,
+            local_validation_passed: None,
+            model_tokens,
+            mock_github_journal: None,
+            plan: None,
+            code_change: None,
+        };
+        match (stage, result.outcome, completed.observed_candidate) {
+            (Stage::Plan, Outcome::Completed, None) => {
+                output.assignee = Some(policy.allowed_assignee.clone());
+                output.implementer = Some(provider_name(self.settings.implementer).to_owned());
+                output.reviewer = Some(provider_name(self.settings.reviewer).to_owned());
+                output.session_id = Some(result.session_id.to_string());
+                Ok(StageExecution {
+                    output,
+                    provider_result: Some(result),
+                })
+            }
+            (Stage::Implement, Outcome::Completed, Some(candidate)) => {
+                let commit = candidate.tree_match();
+                let parent = task.head_sha.as_deref().unwrap_or(&task.base_sha);
+                if commit.task_id() != lease.task_id
+                    || commit.operation_id() != key
+                    || !task.base_sha.eq_ignore_ascii_case(&policy.base_sha)
+                    || !commit.base_commit().eq_ignore_ascii_case(parent)
+                    || !valid_git_sha(commit.candidate_commit())
+                {
+                    return Err(StageFailure::InvalidOperationResult);
+                }
+                output.head_sha = Some(commit.candidate_commit().to_owned());
+                Ok(StageExecution::metadata_only(output))
+            }
+            (Stage::Review, Outcome::Approved | Outcome::ChangesRequested, None) => {
+                output.validation_passed = result.outcome == Outcome::Approved;
+                Ok(StageExecution::metadata_only(output))
+            }
+            _ => Err(StageFailure::InvalidOperationResult),
+        }
+    }
+
+    async fn stop_and_verify(&self, lease: &Lease, operation_id: Uuid) -> Result<(), ()> {
+        self.supervisor.stop_and_verify(lease, operation_id).await
+    }
+}
+
+fn check_budget(budget: ExecutionBudget, cancellation: &Cancellation) -> Result<(), StageFailure> {
+    if cancellation.cancelled() {
+        return Err(StageFailure::Cancelled);
+    }
+    if budget.remaining_runtime.is_zero() {
+        return Err(StageFailure::Timeout);
+    }
+    if budget.remaining_model_tokens == 0 {
+        return Err(StageFailure::Agent(Failure::Quota));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "provider_runner_tests.rs"]
+mod tests;
