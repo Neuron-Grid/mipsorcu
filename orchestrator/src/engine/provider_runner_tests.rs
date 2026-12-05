@@ -1,6 +1,7 @@
 use super::*;
 use std::sync::Mutex;
 
+use super::super::{RepairRequest, ReviewRepairContext};
 use crate::{
     agent::Failure,
     domain::{CiObservation, CiStatus, ObservedFacts},
@@ -22,6 +23,7 @@ struct Calls {
     dispatches: Vec<(AgentRequest, i64)>,
     command_inputs: Vec<Vec<u8>>,
     workspace_checks: Vec<(Uuid, i64)>,
+    authorized_review_findings: Vec<Vec<String>>,
 }
 
 struct FakeSupervisor {
@@ -31,6 +33,9 @@ struct FakeSupervisor {
     candidate_parent: Option<String>,
     candidate_sha: Option<String>,
     repair_workspace_available: bool,
+    review_findings: Option<Vec<String>>,
+    review_usage_available: bool,
+    review_findings_allowed: bool,
     calls: Mutex<Calls>,
 }
 
@@ -43,6 +48,9 @@ impl FakeSupervisor {
             candidate_parent: None,
             candidate_sha: None,
             repair_workspace_available: false,
+            review_findings: None,
+            review_usage_available: false,
+            review_findings_allowed: false,
             calls: Mutex::new(Calls::default()),
         }
     }
@@ -62,6 +70,7 @@ impl FakeSupervisor {
             dispatches: calls.dispatches.clone(),
             command_inputs: calls.command_inputs.clone(),
             workspace_checks: calls.workspace_checks.clone(),
+            authorized_review_findings: calls.authorized_review_findings.clone(),
         }
     }
 }
@@ -72,6 +81,7 @@ struct CallsSnapshot {
     dispatches: Vec<(AgentRequest, i64)>,
     command_inputs: Vec<Vec<u8>>,
     workspace_checks: Vec<(Uuid, i64)>,
+    authorized_review_findings: Vec<Vec<String>>,
 }
 
 impl sealed::Sealed for FakeSupervisor {}
@@ -123,6 +133,25 @@ impl ProviderSupervisor for FakeSupervisor {
         }
     }
 
+    async fn authorize_review_findings(
+        &self,
+        _: &Lease,
+        _: Uuid,
+        _: &TaskRecord,
+        findings: &[String],
+    ) -> Result<(), Failure> {
+        self.calls
+            .lock()
+            .map_err(|_| Failure::Unavailable)?
+            .authorized_review_findings
+            .push(findings.to_vec());
+        if self.review_findings_allowed {
+            Ok(())
+        } else {
+            Err(Failure::Unavailable)
+        }
+    }
+
     async fn execute(
         &self,
         lease: &Lease,
@@ -140,7 +169,15 @@ impl ProviderSupervisor for FakeSupervisor {
         let identity = command_identity(command)?;
         let (stdout, final_message) = match command.provider() {
             Provider::Codex => codex_output(request, &identity),
-            Provider::Claude => (claude_output(command, &identity)?, None),
+            Provider::Claude => (
+                claude_output(
+                    command,
+                    &identity,
+                    self.review_findings.as_deref(),
+                    self.review_usage_available,
+                )?,
+                None,
+            ),
             Provider::DeepSeekHarness => return Err(Failure::Unavailable),
         };
 
@@ -219,6 +256,8 @@ fn codex_output(request: AgentRequest, identity: &CommandIdentity) -> (Vec<u8>, 
 fn claude_output(
     command: &PreparedProviderCommand,
     identity: &CommandIdentity,
+    findings: Option<&[String]>,
+    include_usage: bool,
 ) -> Result<Vec<u8>, Failure> {
     let args = command.args();
     let session_id = args
@@ -226,7 +265,8 @@ fn claude_output(
         .find(|pair| pair[0] == "--session-id")
         .map(|pair| pair[1].clone())
         .ok_or(Failure::InvalidInput)?;
-    Ok(serde_json::json!({
+    let findings = findings.unwrap_or(&[]);
+    let mut result = serde_json::json!({
         "type": "result",
         "subtype": "success",
         "is_error": false,
@@ -235,12 +275,21 @@ fn claude_output(
             "task_id": identity.task_id,
             "operation_id": identity.operation_id,
             "invocation_id": identity.invocation_id,
-            "outcome": "approved",
-            "findings": [],
+            "outcome": if findings.is_empty() { "approved" } else { "changes_requested" },
+            "findings": findings,
         },
-    })
-    .to_string()
-    .into_bytes())
+    });
+    if include_usage {
+        result["modelUsage"] = serde_json::json!({
+            "model": {
+                "inputTokens": 1,
+                "outputTokens": 2,
+                "cacheReadInputTokens": 3,
+                "cacheCreationInputTokens": 4,
+            }
+        });
+    }
+    Ok(result.to_string().into_bytes())
 }
 
 fn lease() -> Lease {
@@ -319,6 +368,58 @@ fn failed_ci_facts(task: &TaskRecord, policy: &TrustedPolicy) -> ObservedFacts {
             status: CiStatus::Failed,
         }),
         ..ObservedFacts::default()
+    }
+}
+
+fn reviewed_task() -> TaskRecord {
+    let mut task = task(State::Reviewing);
+    task.head_sha = Some(IMPLEMENTED_SHA.to_owned());
+    task.pull_request = Some(PULL_REQUEST);
+    task
+}
+
+fn review_repair_task() -> TaskRecord {
+    let mut task = task(State::Repairing);
+    task.attempts = 2;
+    task
+}
+
+async fn requested_review_result(
+    runner: &ProviderStageRunner<FakeSupervisor>,
+    lease: &Lease,
+    task: &TaskRecord,
+    policy: &TrustedPolicy,
+) -> crate::provider_protocol::ProviderResult {
+    let key = operation_key(lease.task_id, task.attempts, task.state, Stage::Review);
+    let execution = runner
+        .execute_with_provider_context(
+            lease,
+            key,
+            Stage::Review,
+            task,
+            policy,
+            budget(),
+            None,
+            Cancellation::default(),
+        )
+        .await
+        .expect("synthetic Claude review parses as a changes-requested result");
+    assert!(!execution.output.validation_passed);
+    execution
+        .provider_result
+        .expect("changes-requested review remains in memory for one repair")
+}
+
+fn review_repair_context(
+    lease: &Lease,
+    task: &TaskRecord,
+    result: crate::provider_protocol::ProviderResult,
+) -> ReviewRepairContext {
+    let key = operation_key(lease.task_id, task.attempts, task.state, Stage::Implement);
+    ReviewRepairContext {
+        request: RepairRequest::new(lease, key, task)
+            .expect("fixture repair request binds to the current lease and task"),
+        result,
     }
 }
 
@@ -706,6 +807,198 @@ async fn failed_ci_repair_context_rejects_wrong_pull_request_head_and_fencing_ge
     assert!(calls.routes.is_empty());
     assert!(calls.prompts.is_empty());
     assert!(calls.dispatches.is_empty());
+}
+
+#[tokio::test]
+async fn authorized_review_repair_forwards_exact_findings_to_codex_for_bound_head_and_pr() {
+    let finding = "fix the reported validation defect".to_owned();
+    let mut supervisor = FakeSupervisor::new(true);
+    supervisor.review_findings = Some(vec![finding.clone()]);
+    supervisor.review_usage_available = true;
+    supervisor.review_findings_allowed = true;
+    supervisor.repair_workspace_available = true;
+    supervisor.candidate_parent = Some(IMPLEMENTED_SHA.to_owned());
+    supervisor.candidate_sha = Some(REPAIRED_SHA.to_owned());
+    let runner = runner(supervisor);
+    let lease = lease();
+    let policy = policy();
+    let review_task = reviewed_task();
+    let review_result = requested_review_result(&runner, &lease, &review_task, &policy).await;
+    let review_key = operation_key(
+        lease.task_id,
+        review_task.attempts,
+        review_task.state,
+        Stage::Review,
+    );
+    assert_eq!(review_result.request.task_id, lease.task_id);
+    assert_eq!(review_result.request.operation_id, review_key);
+    assert_eq!(review_result.request.stage, AgentStage::Review);
+    assert_eq!(review_result.request.role, AgentRole::Reviewer);
+    assert_eq!(review_result.request.attempt, 1);
+    assert_eq!(review_result.provider, Provider::Claude);
+    assert_eq!(review_result.outcome, Outcome::ChangesRequested);
+    assert_eq!(
+        review_result.review_findings(),
+        Some([finding.clone()].as_slice())
+    );
+
+    let repair_task = review_repair_task();
+    assert_eq!(
+        repair_task.head_sha.as_deref(),
+        review_task.head_sha.as_deref()
+    );
+    assert_eq!(repair_task.pull_request, review_task.pull_request);
+    assert_eq!(repair_task.attempts, review_task.attempts + 1);
+    let key = operation_key(
+        lease.task_id,
+        repair_task.attempts,
+        repair_task.state,
+        Stage::Implement,
+    );
+    let context = review_repair_context(&lease, &repair_task, review_result);
+    let result = runner
+        .execute_with_provider_context(
+            &lease,
+            key,
+            Stage::Implement,
+            &repair_task,
+            &policy,
+            budget(),
+            Some(ProviderStageContext::ReviewRepair(&context)),
+            Cancellation::default(),
+        )
+        .await
+        .expect("review repair uses only findings that passed supervisor authorization");
+
+    assert_eq!(result.output.head_sha.as_deref(), Some(REPAIRED_SHA));
+    assert_eq!(repair_task.head_sha.as_deref(), Some(IMPLEMENTED_SHA));
+    assert!(result.provider_result.is_none());
+    let calls = runner.supervisor.calls();
+    assert_eq!(
+        calls.authorized_review_findings,
+        vec![vec![finding.clone()]]
+    );
+    assert_eq!(calls.prompts.len(), 2);
+    assert_eq!(calls.prompts[1].operation_id, key);
+    assert_eq!(calls.prompts[1].attempt, repair_task.attempts);
+    assert_eq!(calls.prompts[1].stage, AgentStage::Implement);
+    assert_eq!(calls.prompts[1].role, AgentRole::Implementer);
+    assert_eq!(calls.dispatches.len(), 2);
+    assert_eq!(calls.dispatches[1], (calls.prompts[1], LEASE_FENCE));
+    assert_eq!(calls.workspace_checks, vec![(key, LEASE_FENCE)]);
+    let command_input = String::from_utf8(calls.command_inputs[1].clone())
+        .expect("fixture Codex repair request is UTF-8");
+    assert!(command_input.contains(&format!("Findings JSON: [\"{finding}\"]")));
+}
+
+#[tokio::test]
+async fn unauthorized_review_findings_fail_before_repair_prompt_or_dispatch() {
+    let finding = "private finding requiring confidentiality approval".to_owned();
+    let mut supervisor = FakeSupervisor::new(true);
+    supervisor.review_findings = Some(vec![finding.clone()]);
+    supervisor.review_usage_available = true;
+    supervisor.review_findings_allowed = false;
+    let runner = runner(supervisor);
+    let lease = lease();
+    let policy = policy();
+    let review_task = reviewed_task();
+    let review_result = requested_review_result(&runner, &lease, &review_task, &policy).await;
+    let repair_task = review_repair_task();
+    let key = operation_key(
+        lease.task_id,
+        repair_task.attempts,
+        repair_task.state,
+        Stage::Implement,
+    );
+    let context = review_repair_context(&lease, &repair_task, review_result);
+    let before = runner.supervisor.calls();
+
+    let result = runner
+        .execute_with_provider_context(
+            &lease,
+            key,
+            Stage::Implement,
+            &repair_task,
+            &policy,
+            budget(),
+            Some(ProviderStageContext::ReviewRepair(&context)),
+            Cancellation::default(),
+        )
+        .await;
+
+    assert_eq!(
+        result.err(),
+        Some(StageFailure::Agent(Failure::Unavailable))
+    );
+    let after = runner.supervisor.calls();
+    assert_eq!(after.authorized_review_findings, vec![vec![finding]]);
+    assert_eq!(after.prompts.len(), before.prompts.len());
+    assert_eq!(after.dispatches.len(), before.dispatches.len());
+    assert_eq!(after.workspace_checks.len(), before.workspace_checks.len());
+}
+
+#[tokio::test]
+async fn review_repair_rejects_changed_task_head_pr_attempt_or_fence_before_provider() {
+    let mut supervisor = FakeSupervisor::new(true);
+    supervisor.review_findings = Some(vec!["repair finding".to_owned()]);
+    supervisor.review_usage_available = true;
+    supervisor.review_findings_allowed = true;
+    let runner = runner(supervisor);
+    let lease = lease();
+    let policy = policy();
+    let review_task = reviewed_task();
+    let review_result = requested_review_result(&runner, &lease, &review_task, &policy).await;
+    let repair_task = review_repair_task();
+    let context = review_repair_context(&lease, &repair_task, review_result);
+    let before = runner.supervisor.calls();
+
+    let mut mismatched_task_id = repair_task.clone();
+    mismatched_task_id.task_id = Uuid::from_u128(0x404).to_string();
+    let mut mismatched_head = repair_task.clone();
+    mismatched_head.head_sha = Some(TASK_SHA.to_owned());
+    let mut mismatched_pull_request = repair_task.clone();
+    mismatched_pull_request.pull_request = Some(PULL_REQUEST + 1);
+    let mut mismatched_attempt = repair_task.clone();
+    mismatched_attempt.attempts += 1;
+    let mut mismatched_lease = lease.clone();
+    mismatched_lease.fencing_token += 1;
+
+    for (call_lease, call_task) in [
+        (&lease, &mismatched_task_id),
+        (&lease, &mismatched_head),
+        (&lease, &mismatched_pull_request),
+        (&lease, &mismatched_attempt),
+        (&mismatched_lease, &repair_task),
+    ] {
+        let key = operation_key(
+            call_lease.task_id,
+            call_task.attempts,
+            call_task.state,
+            Stage::Implement,
+        );
+        let result = runner
+            .execute_with_provider_context(
+                call_lease,
+                key,
+                Stage::Implement,
+                call_task,
+                &policy,
+                budget(),
+                Some(ProviderStageContext::ReviewRepair(&context)),
+                Cancellation::default(),
+            )
+            .await;
+        assert_eq!(result.err(), Some(StageFailure::InvalidInput));
+    }
+
+    let after = runner.supervisor.calls();
+    assert_eq!(after.routes.len(), before.routes.len());
+    assert_eq!(
+        after.authorized_review_findings.len(),
+        before.authorized_review_findings.len()
+    );
+    assert_eq!(after.prompts.len(), before.prompts.len());
+    assert_eq!(after.dispatches.len(), before.dispatches.len());
 }
 
 #[tokio::test]

@@ -1,4 +1,4 @@
-//! Rootless Docker execution for synthetic agents and a fixed local compile check.
+//! Rootless Docker execution for synthetic agents and fixed local Rust checks.
 //!
 //! This module intentionally has no provider command and no credential mount.
 //! Production provider execution remains unavailable until authentication and
@@ -31,10 +31,13 @@ use crate::{
         check_rootless_docker_socket, docker_intent_labels, inspect_bound_docker_container,
         inspect_docker_container, observe_docker_intent,
     },
-    domain::{State, TaskRecord},
-    engine::{EngineStore, PostgresEngineStore, Stage, operation_key, request_hash},
+    domain::{State, TaskRecord, TrustedPolicy},
+    engine::{
+        EngineStore, ExecutionBudget, PostgresEngineStore, Stage, operation_key, request_hash,
+        unpublished_candidate_validation_key,
+    },
     postgres::{Lease, LocalCandidateHint, LocalCandidateHintExpectation, TaskStore},
-    source_snapshot::{SourceSnapshot, observe_direct_commit_parent},
+    source_snapshot::{SourceSnapshot, create_snapshot, observe_direct_commit_parent},
     supervisor_lock::{
         SealedWorkerLease, SupervisorBinding, SupervisorContainerBinding, SupervisorIntent,
         SupervisorLock, SupervisorLockError, WorkspaceBinding, acquire, acquire_workspace_registry,
@@ -46,6 +49,7 @@ use crate::docker_preflight::DockerContainerStatus;
 pub use crate::supervisor_lock::CandidateCompileStatus;
 
 const DOCKER_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CANDIDATE_CHECK_RUNTIME: Duration = Duration::from_secs(45 * 60);
 const LEASE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_API_BYTES: usize = 1024 * 1024;
 const MAX_RESULT_BYTES: usize = 4096;
@@ -53,7 +57,9 @@ const GATE_FILE_PREFIX: &str = ".mipsorcu-gate-";
 const GATE_PATH: &str = "/run/mipsorcu/start-gate";
 const MOCK_BOOTSTRAP: &str = "while [ ! -s /run/mipsorcu/start-gate ]; do sleep 0.02; done; printf '{\"task_id\":\"%s\",\"operation_id\":\"%s\",\"attempt\":%s,\"stage\":\"%s\",\"outcome\":\"%s\"}\\n' \"$MIPSORCU_TASK_ID\" \"$MIPSORCU_OPERATION_ID\" \"$MIPSORCU_ATTEMPT\" \"$MIPSORCU_STAGE\" \"$MIPSORCU_OUTCOME\" > /workspace/.mipsorcu-result.json";
 const COMPILE_BOOTSTRAP: &str = include_str!("supervisor/compile_candidate.sh");
+const RUST_CHECKS_BOOTSTRAP: &str = include_str!("supervisor/validate_candidate_rust.sh");
 const COMPILE_TMPFS: &str = "rw,exec,nosuid,nodev,size=2g,mode=0700";
+const RUST_CHECKS_TMPFS: &str = "rw,exec,nosuid,nodev,size=3g,mode=0700";
 const COMPILE_ENV: [&str; 7] = [
     "PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
     "HOME=/tmp",
@@ -200,13 +206,14 @@ impl From<DockerPreflightError> for SupervisorError {
     }
 }
 
-/// Credential-free worker with fixed mock and candidate-compile entry points.
+/// Credential-free worker with fixed mock and candidate-check entry points.
 #[derive(Clone)]
 pub struct RootlessMockWorker {
     config: MockContainerConfig,
     lock: Arc<SupervisorLock>,
     client: Client,
     authorization: WorkerAuthorization,
+    candidate_profile: CandidateCheckProfile,
     #[cfg(test)]
     pre_dispatch_cancel_after_gate: Option<Cancellation>,
     #[cfg(test)]
@@ -314,16 +321,77 @@ pub struct CandidateStaging {
     pub parent_snapshot: Arc<SourceSnapshot>,
 }
 
-/// Evidence for the fixed compile check, scoped to its exact worker lease,
-/// candidate, and execution profile.
-pub struct CandidateCompileObservation {
+/// Local paths and pinned image supplied by the operator controlling a worker scope.
+/// The Git repository, staging, and snapshot parents must remain exclusive to
+/// that operator throughout validation.
+#[derive(Clone)]
+pub struct RegisteredCandidateCompileConfig {
+    pub daemon_socket: PathBuf,
+    pub image: String,
+    pub repository: PathBuf,
+    pub staging_directory: PathBuf,
+    pub parent_snapshot_directory: PathBuf,
+    pub candidate_snapshot_directory: PathBuf,
+    pub workspace: PathBuf,
+    pub state_directory: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CandidateCheckProfile {
+    Compile,
+    RustChecks,
+}
+
+impl CandidateCheckProfile {
+    fn identifier(self) -> &'static str {
+        match self {
+            Self::Compile => "offline-cargo-check-v1",
+            Self::RustChecks => "offline-rust-checks-v1",
+        }
+    }
+
+    fn bootstrap(self) -> &'static str {
+        match self {
+            Self::Compile => COMPILE_BOOTSTRAP,
+            Self::RustChecks => RUST_CHECKS_BOOTSTRAP,
+        }
+    }
+
+    fn memory_bytes(self) -> u64 {
+        // The test linker and tmpfs-backed Cargo target both count against memory.
+        match self {
+            Self::Compile => 2 * 1024 * 1024 * 1024,
+            Self::RustChecks => 4 * 1024 * 1024 * 1024,
+        }
+    }
+
+    fn tmpfs(self) -> &'static str {
+        match self {
+            Self::Compile => COMPILE_TMPFS,
+            Self::RustChecks => RUST_CHECKS_TMPFS,
+        }
+    }
+
+    fn operation_id(self, task_id: Uuid, attempt: u32, state: State) -> Uuid {
+        match self {
+            Self::Compile => operation_key(task_id, attempt, state, Stage::Validate),
+            Self::RustChecks => unpublished_candidate_validation_key(task_id, attempt, state),
+        }
+    }
+}
+
+/// Evidence for one fixed check profile, scoped to its worker lease and candidate.
+pub struct CandidateCheckObservation {
     intent: SupervisorIntent,
     candidate_sha: String,
     image: String,
+    profile: CandidateCheckProfile,
     status: CandidateCompileStatus,
 }
 
-impl CandidateCompileObservation {
+pub type CandidateCompileObservation = CandidateCheckObservation;
+
+impl CandidateCheckObservation {
     pub fn intent(&self) -> SupervisorIntent {
         self.intent
     }
@@ -336,8 +404,376 @@ impl CandidateCompileObservation {
         &self.image
     }
 
+    pub fn profile(&self) -> CandidateCheckProfile {
+        self.profile
+    }
+
     pub fn status(&self) -> CandidateCompileStatus {
         self.status
+    }
+}
+
+/// Adopts one operator-configured worker scope for the Engine's offline Rust checks.
+pub struct RegisteredCandidateValidator {
+    config: RegisteredCandidateCompileConfig,
+    store: PostgresEngineStore,
+}
+
+struct ExpectedCandidateCheck {
+    lease: Lease,
+    validation_id: Uuid,
+    hint: LocalCandidateHint,
+}
+
+impl RegisteredCandidateValidator {
+    pub fn new(config: RegisteredCandidateCompileConfig, store: PostgresEngineStore) -> Self {
+        Self { config, store }
+    }
+
+    pub(crate) async fn validate(
+        &self,
+        lease: &Lease,
+        validation_id: Uuid,
+        policy: &TrustedPolicy,
+        hint: &LocalCandidateHint,
+        budget: ExecutionBudget,
+        cancellation: Cancellation,
+    ) -> Result<bool, SupervisorError> {
+        if budget.remaining_model_tokens != 0 || validation_id.is_nil() {
+            return Err(SupervisorError::InvalidConfiguration);
+        }
+        let timeout = budget.remaining_runtime.min(MAX_CANDIDATE_CHECK_RUNTIME);
+        if timeout.is_zero() {
+            return Err(SupervisorError::TimedOut);
+        }
+        let config = self.config.clone();
+        let store = self.store.clone();
+        let policy = policy.clone();
+        let expected = ExpectedCandidateCheck {
+            lease: lease.clone(),
+            validation_id,
+            hint: hint.clone(),
+        };
+        let child_cancellation = cancellation.clone();
+        let observation = tokio::time::timeout(
+            timeout,
+            run_owned_lifecycle(cancellation, async move {
+                run_registered_candidate_check_inner(
+                    config,
+                    store,
+                    &policy,
+                    CandidateCheckProfile::RustChecks,
+                    Some(&expected),
+                    child_cancellation,
+                )
+                .await
+            }),
+        )
+        .await
+        .map_err(|_| SupervisorError::TimedOut)??;
+        Ok(observation.status() == CandidateCompileStatus::Passed)
+    }
+
+    pub(crate) async fn verify_stopped(
+        &self,
+        lease: &Lease,
+        validation_id: Uuid,
+    ) -> Result<(), SupervisorError> {
+        tokio::time::timeout(DOCKER_TIMEOUT, async {
+            loop {
+                let directory = self.config.state_directory.clone();
+                let expected_lease = lease.clone();
+                let scope = tokio::task::spawn_blocking(move || {
+                    let lock = acquire(&directory)?;
+                    let fingerprint = lock.bound_worker_scope_fingerprint(&expected_lease)?;
+                    lock.verify_resolved_worker_operation(&expected_lease, validation_id)?;
+                    Ok::<_, SupervisorLockError>((lock, fingerprint))
+                })
+                .await
+                .map_err(|_| SupervisorError::Lock)?;
+                match scope {
+                    Ok((_lock, fingerprint)) => {
+                        WorkerAuthorization::Registered {
+                            store: self.store.clone(),
+                            lease: lease.clone(),
+                            fingerprint,
+                        }
+                        .verify_live()
+                        .await?;
+                        let task = self
+                            .store
+                            .load(lease)
+                            .await
+                            .map_err(|_| SupervisorError::LeaseUnavailable)?;
+                        if !matches!(task.state, State::Implementing | State::Repairing)
+                            || validation_id
+                                != unpublished_candidate_validation_key(
+                                    lease.task_id,
+                                    task.attempts,
+                                    task.state,
+                                )
+                        {
+                            return Err(SupervisorError::InvalidConfiguration);
+                        }
+                        return Ok(());
+                    }
+                    Err(SupervisorLockError::AlreadyHeld) => {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        })
+        .await
+        .map_err(|_| SupervisorError::TimedOut)?
+    }
+}
+
+/// Run the fixed offline compile check using an existing supervisor scope and
+/// its current lease. The caller must keep polling through worker cleanup and
+/// may signal the supplied cancellation token. The result covers only this check.
+pub async fn compile_registered_candidate(
+    config: RegisteredCandidateCompileConfig,
+    store: PostgresEngineStore,
+    policy: &TrustedPolicy,
+    cancellation: Cancellation,
+) -> Result<CandidateCompileObservation, SupervisorError> {
+    run_registered_candidate_check(
+        config,
+        store,
+        policy,
+        CandidateCheckProfile::Compile,
+        cancellation,
+    )
+    .await
+}
+
+/// Run the chosen fixed checks using an existing supervisor scope and live lease.
+/// The caller must keep polling through worker cleanup or let the supervisor
+/// record an unresolved operation if the process terminates.
+pub async fn run_registered_candidate_check(
+    config: RegisteredCandidateCompileConfig,
+    store: PostgresEngineStore,
+    policy: &TrustedPolicy,
+    profile: CandidateCheckProfile,
+    cancellation: Cancellation,
+) -> Result<CandidateCheckObservation, SupervisorError> {
+    run_registered_candidate_check_inner(config, store, policy, profile, None, cancellation).await
+}
+
+async fn run_registered_candidate_check_inner(
+    config: RegisteredCandidateCompileConfig,
+    store: PostgresEngineStore,
+    policy: &TrustedPolicy,
+    profile: CandidateCheckProfile,
+    expected_check: Option<&ExpectedCandidateCheck>,
+    cancellation: Cancellation,
+) -> Result<CandidateCheckObservation, SupervisorError> {
+    if cancellation.cancelled() {
+        return Err(SupervisorError::Cancelled);
+    }
+    let directory = config.state_directory.clone();
+    let (lock, lease, fingerprint) = tokio::task::spawn_blocking(move || {
+        let lock = Arc::new(acquire(&directory)?);
+        let (lease, fingerprint) = lock.bound_worker_lease()?;
+        Ok::<_, SupervisorLockError>((lock, lease, fingerprint))
+    })
+    .await
+    .map_err(|_| SupervisorError::Lock)??;
+    if expected_check.is_some_and(|expected| expected.lease != lease) {
+        return Err(SupervisorError::LeaseUnavailable);
+    }
+    let authorization = WorkerAuthorization::Registered {
+        store: store.clone(),
+        lease: lease.clone(),
+        fingerprint,
+    };
+    authorization.verify_live().await?;
+    let task = tokio::time::timeout(DOCKER_TIMEOUT, store.load(&lease))
+        .await
+        .map_err(|_| SupervisorError::LeaseUnavailable)?
+        .map_err(|_| SupervisorError::LeaseUnavailable)?;
+    if task.validate().is_err()
+        || task.task_id != lease.task_id.to_string()
+        || !matches!(task.state, State::Implementing | State::Repairing)
+        || policy.base_ref != "develop"
+        || task.base_sha != policy.base_sha
+        || task.max_attempts != policy.max_attempts
+        || task.model_tokens > task.model_budget.min(policy.max_model_tokens)
+    {
+        return Err(SupervisorError::InvalidConfiguration);
+    }
+    let implementation_id =
+        operation_key(lease.task_id, task.attempts, task.state, Stage::Implement);
+    let expected = LocalCandidateHintExpectation {
+        operation_key: implementation_id,
+        attempt: task.attempts,
+        request_hash: request_hash(&task, Stage::Implement),
+        base_sha: task.base_sha.clone(),
+        parent_sha: task.head_sha.as_ref().unwrap_or(&task.base_sha).clone(),
+    };
+    let hint = tokio::time::timeout(
+        DOCKER_TIMEOUT,
+        store.load_local_candidate_hint(&lease, &expected),
+    )
+    .await
+    .map_err(|_| SupervisorError::LeaseUnavailable)?
+    .map_err(|_| SupervisorError::LeaseUnavailable)?
+    .filter(|hint| hint.original_fencing_token == lease.fencing_token)
+    .ok_or(SupervisorError::LeaseUnavailable)?;
+    let validation_id = profile.operation_id(lease.task_id, task.attempts, task.state);
+    if expected_check
+        .is_some_and(|expected| expected.validation_id != validation_id || expected.hint != hint)
+    {
+        return Err(SupervisorError::OutputInvalid);
+    }
+    let implementation = SupervisorIntent {
+        task_id: lease.task_id,
+        operation_id: implementation_id,
+        attempt: task.attempts,
+        fencing_token: u64::try_from(lease.fencing_token)
+            .map_err(|_| SupervisorError::LeaseUnavailable)?,
+    };
+    let stop_lock = Arc::clone(&lock);
+    let stop_lease = lease.clone();
+    tokio::task::spawn_blocking(move || {
+        stop_lock.verify_stopped_worker_operation(&stop_lease, implementation)
+    })
+    .await
+    .map_err(|_| SupervisorError::Lock)??;
+    if cancellation.cancelled() {
+        return Err(SupervisorError::Cancelled);
+    }
+    let client = verified_worker_client(&lock, &lease, &config.daemon_socket).await?;
+    if cancellation.cancelled() {
+        return Err(SupervisorError::Cancelled);
+    }
+    let source_repo = config.repository.clone();
+    let parent_sha = hint.parent_sha.clone();
+    let candidate_sha = hint.candidate_sha.clone();
+    let parent_snapshot_directory = config.parent_snapshot_directory;
+    let candidate_snapshot_directory = config.candidate_snapshot_directory;
+    let task_id = lease.task_id;
+    let (parent, candidate) = tokio::task::spawn_blocking(move || {
+        materialize_candidate_snapshots(
+            &parent_snapshot_directory,
+            &candidate_snapshot_directory,
+            task_id,
+            &parent_sha,
+            &candidate_sha,
+            |directory, task_id, commit_sha| {
+                create_snapshot(&source_repo, directory, task_id, commit_sha)
+                    .map_err(|_| SupervisorError::UnsafeWorkspace)
+            },
+        )
+    })
+    .await
+    .map_err(|_| SupervisorError::Io)??;
+    let worker = RootlessMockWorker {
+        config: MockContainerConfig {
+            daemon_socket: config.daemon_socket,
+            image: config.image,
+            source: Arc::clone(&candidate),
+            workspace: config.workspace,
+            state_directory: config.state_directory,
+            memory_bytes: profile.memory_bytes(),
+            nano_cpus: 1_000_000_000,
+            pids_limit: 128,
+            cpu_period_micros: 100_000,
+            operation_timeout: MAX_CANDIDATE_CHECK_RUNTIME,
+        },
+        lock: Arc::clone(&lock),
+        client,
+        authorization: authorization.clone(),
+        candidate_profile: profile,
+        #[cfg(test)]
+        pre_dispatch_cancel_after_gate: None,
+        #[cfg(test)]
+        cancel_after_create_intent: None,
+    };
+    let (result, remove_candidate) = match worker.config.validate_local(&lock).await {
+        Ok(()) if !cancellation.cancelled() => {
+            let result = worker
+                .run_candidate_compile(
+                    validation_id,
+                    &task,
+                    &hint,
+                    CandidateStaging {
+                        repository: config.repository,
+                        directory: config.staging_directory,
+                        parent_snapshot: Arc::clone(&parent),
+                    },
+                    cancellation.clone(),
+                )
+                .await;
+            let stopped = result.is_ok();
+            (result, stopped)
+        }
+        Ok(()) => (Err(SupervisorError::Cancelled), true),
+        Err(error) => (Err(error), true),
+    };
+    drop(worker);
+    tokio::task::spawn_blocking(move || {
+        // The parent was never mounted. Keep the candidate on any ambiguous launch or stop.
+        let parent_cleanup = cleanup_compile_snapshot(parent);
+        let candidate_cleanup = if remove_candidate {
+            cleanup_compile_snapshot(candidate)
+        } else {
+            Ok(())
+        };
+        parent_cleanup.and(candidate_cleanup)
+    })
+    .await
+    .map_err(|_| SupervisorError::Io)??;
+    let observation = result?;
+    authorization.verify_live().await?.require_current()?;
+    if cancellation.cancelled() {
+        return Err(SupervisorError::Cancelled);
+    }
+    Ok(observation)
+}
+
+fn cleanup_compile_snapshot(snapshot: Arc<SourceSnapshot>) -> Result<(), SupervisorError> {
+    Arc::try_unwrap(snapshot)
+        .map_err(|_| SupervisorError::UnsafeWorkspace)?
+        .cleanup()
+        .map_err(|_| SupervisorError::Io)
+}
+
+fn materialize_candidate_snapshots(
+    parent_directory: &Path,
+    candidate_directory: &Path,
+    task_id: Uuid,
+    parent_sha: &str,
+    candidate_sha: &str,
+    mut create: impl FnMut(&Path, Uuid, &str) -> Result<SourceSnapshot, SupervisorError>,
+) -> Result<(Arc<SourceSnapshot>, Arc<SourceSnapshot>), SupervisorError> {
+    let parent_directory =
+        fs::canonicalize(parent_directory).map_err(|_| SupervisorError::UnsafeWorkspace)?;
+    let candidate_directory =
+        fs::canonicalize(candidate_directory).map_err(|_| SupervisorError::UnsafeWorkspace)?;
+    let parent_metadata =
+        fs::metadata(&parent_directory).map_err(|_| SupervisorError::UnsafeWorkspace)?;
+    let candidate_metadata =
+        fs::metadata(&candidate_directory).map_err(|_| SupervisorError::UnsafeWorkspace)?;
+    if !parent_metadata.is_dir()
+        || !candidate_metadata.is_dir()
+        || parent_directory == candidate_directory
+        || parent_directory.starts_with(&candidate_directory)
+        || candidate_directory.starts_with(&parent_directory)
+        || (parent_metadata.dev(), parent_metadata.ino())
+            == (candidate_metadata.dev(), candidate_metadata.ino())
+    {
+        return Err(SupervisorError::UnsafeWorkspace);
+    }
+
+    let parent = create(&parent_directory, task_id, parent_sha)?;
+    match create(&candidate_directory, task_id, candidate_sha) {
+        Ok(candidate) => Ok((Arc::new(parent), Arc::new(candidate))),
+        Err(error) => {
+            parent.cleanup().map_err(|_| SupervisorError::Io)?;
+            Err(error)
+        }
     }
 }
 
@@ -464,16 +900,7 @@ impl RootlessMockWorker {
         })
         .await
         .map_err(|_| SupervisorError::Lock)??;
-        check_rootless_docker_socket(&config.daemon_socket)
-            .await
-            .map_err(|_| SupervisorError::RootlessUnavailable)?;
-        verify_bound_socket(&lock, &lease, &config.daemon_socket).await?;
-        tokio::task::spawn_blocking(|| {
-            verify_delegated_cgroup_controllers(Path::new("/sys/fs/cgroup"))
-        })
-        .await
-        .map_err(|_| SupervisorError::Io)??;
-        let client = docker_client(&config.daemon_socket)?;
+        let client = verified_worker_client(&lock, &lease, &config.daemon_socket).await?;
         Ok(Self {
             config,
             lock,
@@ -483,6 +910,7 @@ impl RootlessMockWorker {
                 lease,
                 fingerprint,
             },
+            candidate_profile: CandidateCheckProfile::Compile,
             #[cfg(test)]
             pre_dispatch_cancel_after_gate: None,
             #[cfg(test)]
@@ -647,6 +1075,7 @@ impl RootlessMockWorker {
             intent,
             candidate_sha: self.config.source.commit_sha().to_owned(),
             image: self.config.image.clone(),
+            profile: self.candidate_profile,
             status,
         })
     }
@@ -659,7 +1088,7 @@ impl RootlessMockWorker {
         let config = &self.config;
         // Bump the profile version if the container's fixed compile settings change.
         let bytes = serde_json::to_vec(&json!({
-            "profile": "offline-cargo-check-v1",
+            "profile": self.candidate_profile.identifier(),
             "intent": intent,
             "implementation_id": hint.operation_key,
             "implementation_fence": hint.original_fencing_token,
@@ -670,9 +1099,9 @@ impl RootlessMockWorker {
             "parent_sha": hint.parent_sha,
             "candidate_sha": hint.candidate_sha,
             "image": config.image,
-            "script": COMPILE_BOOTSTRAP,
+            "script": self.candidate_profile.bootstrap(),
             "env": COMPILE_ENV,
-            "tmpfs": COMPILE_TMPFS,
+            "tmpfs": self.candidate_profile.tmpfs(),
             "memory_bytes": config.memory_bytes,
             "nano_cpus": config.nano_cpus,
             "cpu_period_micros": config.cpu_period_micros,
@@ -695,7 +1124,10 @@ impl RootlessMockWorker {
         let parent = task.head_sha.as_deref().unwrap_or(&task.base_sha);
         if task.task_id != task_id.to_string()
             || !matches!(task.state, State::Implementing | State::Repairing)
-            || validation_id != operation_key(task_id, task.attempts, task.state, Stage::Validate)
+            || validation_id
+                != self
+                    .candidate_profile
+                    .operation_id(task_id, task.attempts, task.state)
             || hint.task_id != task_id
             || hint.operation_key != implementation_id
             || hint.attempt != task.attempts
@@ -1292,7 +1724,7 @@ impl RootlessMockWorker {
         binds.push(format!("{gate}:{GATE_PATH}:ro"));
         let mut body = json!({
             "Image": self.config.image,
-            "Entrypoint": fixed_entrypoint(stage),
+            "Entrypoint": fixed_entrypoint(stage, self.candidate_profile),
             "Cmd": [],
             "User": "0:0",
             "Env": fixed_environment(intent, stage),
@@ -1315,7 +1747,7 @@ impl RootlessMockWorker {
             }
         });
         if compile {
-            body["HostConfig"]["Tmpfs"] = json!({"/tmp": COMPILE_TMPFS});
+            body["HostConfig"]["Tmpfs"] = json!({"/tmp": self.candidate_profile.tmpfs()});
             body["HostConfig"]["LogConfig"] = json!({"Type": "none"});
             body["HostConfig"]["IpcMode"] = json!("private");
         }
@@ -1387,14 +1819,14 @@ impl RootlessMockWorker {
         let inspect = self.inspect_full(container_id).await?;
         let container_id = container_id.to_owned();
         let labels = labels.clone();
-        let config = self.config.clone();
+        let worker = self.clone();
         let workspace_path = workspace_path.to_path_buf();
         tokio::task::spawn_blocking(move || {
             validate_inspect(
                 &inspect,
                 &container_id,
                 &labels,
-                &config,
+                &worker,
                 intent,
                 stage,
                 &workspace_path,
@@ -1640,6 +2072,24 @@ async fn verify_bound_socket(
     Ok(())
 }
 
+async fn verified_worker_client(
+    lock: &Arc<SupervisorLock>,
+    lease: &Lease,
+    socket: &Path,
+) -> Result<Client, SupervisorError> {
+    verify_bound_socket(lock, lease, socket).await?;
+    check_rootless_docker_socket(socket)
+        .await
+        .map_err(|_| SupervisorError::RootlessUnavailable)?;
+    verify_bound_socket(lock, lease, socket).await?;
+    tokio::task::spawn_blocking(|| {
+        verify_delegated_cgroup_controllers(Path::new("/sys/fs/cgroup"))
+    })
+    .await
+    .map_err(|_| SupervisorError::Io)??;
+    docker_client(socket)
+}
+
 fn docker_client(socket: &Path) -> Result<Client, SupervisorError> {
     Client::builder()
         .http1_only()
@@ -1804,12 +2254,12 @@ struct InspectHostConfig {
 }
 
 impl InspectHostConfig {
-    fn matches_compile_isolation(&self) -> bool {
+    fn matches_candidate_isolation(&self, profile: CandidateCheckProfile) -> bool {
         self.tmpfs.as_ref().is_some_and(|mounts| {
             mounts.len() == 1
                 && mounts
                     .get("/tmp")
-                    .is_some_and(|options| options == COMPILE_TMPFS)
+                    .is_some_and(|options| options == profile.tmpfs())
         }) && self
             .log_config
             .as_ref()
@@ -1931,9 +2381,9 @@ fn environment_matches(actual: &[String], expected: &[String]) -> bool {
     actual.len() == expected.len() && expected.iter().all(|value| actual.contains(value))
 }
 
-fn fixed_entrypoint(stage: AgentStage) -> [&'static str; 3] {
+fn fixed_entrypoint(stage: AgentStage, profile: CandidateCheckProfile) -> [&'static str; 3] {
     if stage == AgentStage::Validate {
-        ["/bin/sh", "-ec", COMPILE_BOOTSTRAP]
+        ["/bin/sh", "-ec", profile.bootstrap()]
     } else {
         ["/bin/sh", "-c", MOCK_BOOTSTRAP]
     }
@@ -2125,13 +2575,14 @@ fn validate_inspect(
     inspect: &InspectResponse,
     requested_id: &str,
     labels: &BTreeMap<String, String>,
-    config: &MockContainerConfig,
+    worker: &RootlessMockWorker,
     intent: SupervisorIntent,
     stage: AgentStage,
     workspace_path: &Path,
 ) -> Result<(), SupervisorError> {
+    let config = &worker.config;
     let compile = stage == AgentStage::Validate;
-    let expected_entrypoint = fixed_entrypoint(stage).map(str::to_owned);
+    let expected_entrypoint = fixed_entrypoint(stage, worker.candidate_profile).map(str::to_owned);
     let expected_source = config
         .source
         .path()
@@ -2196,7 +2647,10 @@ fn validate_inspect(
             .is_some_and(|volumes| !volumes.is_empty())
         || !healthcheck_disabled
         || !mounts_match
-        || (compile && !inspect.host_config.matches_compile_isolation())
+        || (compile
+            && !inspect
+                .host_config
+                .matches_candidate_isolation(worker.candidate_profile))
         || inspect.host_config.network_mode != "none"
         || !inspect.host_config.readonly_rootfs
         || inspect.host_config.privileged
@@ -2626,6 +3080,89 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn materializes_parent_and_candidate_snapshots_in_distinct_private_parents() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root =
+            std::env::temp_dir().join(format!("mipsorcu-candidate-snapshots-{}", Uuid::new_v4()));
+        fs::create_dir(&root).expect("create temporary snapshot root");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
+            .expect("make temporary snapshot root private");
+        let _root = TempDirectory(root.clone());
+        let parent_directory = root.join("parent");
+        let candidate_directory = root.join("candidate");
+        for directory in [&parent_directory, &candidate_directory] {
+            fs::create_dir(directory).expect("create trusted snapshot parent");
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
+                .expect("make trusted snapshot parent private");
+        }
+
+        let task_id = Uuid::new_v4();
+        let parent_sha = "a".repeat(40);
+        let candidate_sha = "b".repeat(40);
+        let create_synthetic = |directory: &Path, task_id: Uuid, commit_sha: &str| {
+            let snapshot_path = directory.join(task_id.to_string());
+            fs::create_dir(&snapshot_path).expect("create synthetic snapshot root");
+            fs::set_permissions(&snapshot_path, fs::Permissions::from_mode(0o700))
+                .expect("make synthetic snapshot root private");
+            crate::source_snapshot::synthetic_snapshot(snapshot_path, task_id, commit_sha)
+                .map_err(|_| SupervisorError::UnsafeWorkspace)
+        };
+
+        let (parent, candidate) = super::materialize_candidate_snapshots(
+            &parent_directory,
+            &candidate_directory,
+            task_id,
+            &parent_sha,
+            &candidate_sha,
+            create_synthetic,
+        )
+        .expect("both snapshots materialize for the same task id");
+        assert_eq!(parent.task_id(), task_id);
+        assert_eq!(candidate.task_id(), task_id);
+        assert_eq!(parent.commit_sha(), parent_sha);
+        assert_eq!(candidate.commit_sha(), candidate_sha);
+        assert_ne!(parent.path(), candidate.path());
+
+        assert_eq!(
+            super::materialize_candidate_snapshots(
+                &parent_directory,
+                &parent_directory,
+                task_id,
+                &parent_sha,
+                &candidate_sha,
+                create_synthetic,
+            )
+            .err(),
+            Some(SupervisorError::UnsafeWorkspace),
+            "a shared snapshot parent must be rejected before materialization"
+        );
+
+        super::cleanup_compile_snapshot(parent).expect("clean parent snapshot");
+        super::cleanup_compile_snapshot(candidate).expect("clean candidate snapshot");
+
+        assert_eq!(
+            super::materialize_candidate_snapshots(
+                &parent_directory,
+                &candidate_directory,
+                task_id,
+                &parent_sha,
+                &candidate_sha,
+                |directory, task_id, sha| {
+                    if sha == candidate_sha {
+                        return Err(SupervisorError::UnsafeWorkspace);
+                    }
+                    create_synthetic(directory, task_id, sha)
+                },
+            )
+            .err(),
+            Some(SupervisorError::UnsafeWorkspace)
+        );
+        assert!(!parent_directory.join(task_id.to_string()).exists());
+    }
+
     #[test]
     fn cpu_limits_enforce_docker_period_and_quota_bounds() {
         assert_eq!(validate_cpu_limits(1_000_000_000, 1_000), Ok(()));
@@ -2862,6 +3399,7 @@ mod tests {
             .expect("build fake Docker client");
         let worker = RootlessMockWorker {
             authorization: WorkerAuthorization::Synthetic,
+            candidate_profile: super::CandidateCheckProfile::Compile,
             config: MockContainerConfig {
                 daemon_socket,
                 image: format!("example.invalid/mock@sha256:{}", "0".repeat(64)),
@@ -2944,6 +3482,39 @@ mod tests {
         assert_eq!(worker.config.source.commit_sha(), hint.candidate_sha);
 
         let digest = worker.compile_binding_digest(intent, &hint).unwrap();
+        let mut rust_worker = worker.clone();
+        rust_worker.candidate_profile = super::CandidateCheckProfile::RustChecks;
+        let rust_id =
+            rust_worker
+                .candidate_profile
+                .operation_id(task_id, task.attempts, task.state);
+        assert_ne!(rust_id, validation_id);
+        assert_ne!(rust_id, implementation_id);
+        assert_eq!(
+            rust_worker.bind_compile_request(&lease, validation_id, &task, &hint),
+            Err(SupervisorError::InvalidConfiguration)
+        );
+        assert_eq!(
+            worker.bind_compile_request(&lease, rust_id, &task, &hint),
+            Err(SupervisorError::InvalidConfiguration)
+        );
+        assert_eq!(
+            rust_worker
+                .bind_compile_request(&lease, rust_id, &task, &hint)
+                .expect("Rust checks must bind to their separate operation")
+                .operation_id,
+            rust_id
+        );
+        assert_ne!(
+            rust_worker.compile_binding_digest(intent, &hint).unwrap(),
+            digest,
+            "even the same operation identity cannot rebind a receipt to changed checks"
+        );
+        assert_ne!(
+            super::fixed_entrypoint(AgentStage::Validate, rust_worker.candidate_profile),
+            super::fixed_entrypoint(AgentStage::Validate, worker.candidate_profile)
+        );
+
         let other_result = LocalCandidateHint {
             result_digest: [0x36; 32],
             ..hint.clone()
@@ -3071,20 +3642,28 @@ mod tests {
         let parse = |value: serde_json::Value| {
             serde_json::from_value::<InspectHostConfig>(value).expect("deserialize host config")
         };
-        assert!(parse(valid.clone()).matches_compile_isolation());
+        let compile = super::CandidateCheckProfile::Compile;
+        let rust_checks = super::CandidateCheckProfile::RustChecks;
+        assert!(parse(valid.clone()).matches_candidate_isolation(compile));
+        assert!(!parse(valid.clone()).matches_candidate_isolation(rust_checks));
+
+        let mut rust_checks_tmpfs = valid.clone();
+        rust_checks_tmpfs["Tmpfs"]["/tmp"] = json!(super::RUST_CHECKS_TMPFS);
+        assert!(parse(rust_checks_tmpfs.clone()).matches_candidate_isolation(rust_checks));
+        assert!(!parse(rust_checks_tmpfs).matches_candidate_isolation(compile));
 
         let mut host_pid = valid.clone();
         host_pid["PidMode"] = serde_json::Value::String("host".to_owned());
-        assert!(!parse(host_pid).matches_compile_isolation());
+        assert!(!parse(host_pid).matches_candidate_isolation(compile));
 
         let mut host_device = valid.clone();
         host_device["Devices"] = json!([{"PathOnHost": "/dev/sda", "PathInContainer": "/dev/sda"}]);
-        assert!(!parse(host_device).matches_compile_isolation());
+        assert!(!parse(host_device).matches_candidate_isolation(compile));
 
         let mut unexpected_tmpfs = valid;
         unexpected_tmpfs["Tmpfs"]["/workspace"] =
             serde_json::Value::String("rw,exec,nosuid,nodev,size=64m,mode=0700".to_owned());
-        assert!(!parse(unexpected_tmpfs).matches_compile_isolation());
+        assert!(!parse(unexpected_tmpfs).matches_candidate_isolation(compile));
     }
 
     struct TestRecovery;
@@ -3653,6 +4232,95 @@ mod tests {
         let wrong_scope_lock = Arc::new(acquire(&wrong_scope).unwrap());
         wrong_scope_lock.bind_worker_lease(&lease).unwrap();
         drop(wrong_scope_lock);
+        let check_config = |directory| super::RegisteredCandidateCompileConfig {
+            daemon_socket: daemon_socket.clone(),
+            image: format!("fixture@sha256:{}", "a".repeat(64)),
+            repository: root.0.join("not-materialized-repository"),
+            staging_directory: root.0.join("not-materialized-staging"),
+            parent_snapshot_directory: root.0.join("not-materialized-parent-snapshots"),
+            candidate_snapshot_directory: root.0.join("not-materialized-candidate-snapshots"),
+            workspace: root.0.join("not-materialized-workspace"),
+            state_directory: directory,
+        };
+        for profile in [
+            super::CandidateCheckProfile::Compile,
+            super::CandidateCheckProfile::RustChecks,
+        ] {
+            for (directory, expected) in [
+                (wrong_scope.clone(), SupervisorError::LeaseUnavailable),
+                (
+                    state_directory.clone(),
+                    SupervisorError::InvalidConfiguration,
+                ),
+            ] {
+                let observation = super::run_registered_candidate_check(
+                    check_config(directory),
+                    engine_store.clone(),
+                    &policy,
+                    profile,
+                    Cancellation::default(),
+                )
+                .await;
+                assert_eq!(observation.err(), Some(expected));
+            }
+        }
+
+        use crate::{
+            agent::AutonomyConfig,
+            engine::{
+                StageFailure, StageRunner,
+                provider_runner::{ProviderStageRunner, UnavailableSupervisor},
+            },
+        };
+        let task = store.get(task_id).await.unwrap();
+        assert_eq!(task.state, State::Planning);
+        let wrong_lease = Lease {
+            fencing_token: lease.fencing_token + 1,
+            ..lease.clone()
+        };
+        let validator = super::RegisteredCandidateValidator::new(
+            check_config(state_directory.clone()),
+            engine_store.clone(),
+        );
+        let runner = ProviderStageRunner::new(
+            AutonomyConfig::approved_mock_defaults(),
+            UnavailableSupervisor,
+        )
+        .with_registered_candidate_validator(validator);
+        let hint = LocalCandidateHint {
+            operation_key: Uuid::new_v4(),
+            task_id,
+            attempt: 0,
+            original_fencing_token: wrong_lease.fencing_token,
+            request_hash: [0x11; 32],
+            base_sha: base_sha.into(),
+            parent_sha: base_sha.into(),
+            candidate_sha: "b".repeat(40),
+            result_digest: [0x23; 32],
+            model_tokens: 0,
+        };
+        assert_eq!(
+            runner
+                .validate_unpublished_candidate(
+                    &wrong_lease,
+                    unpublished_candidate_validation_key(task_id, 0, State::Implementing),
+                    &task,
+                    &policy,
+                    &hint,
+                    ExecutionBudget {
+                        remaining_runtime: Duration::from_secs(5),
+                        remaining_model_tokens: 0,
+                    },
+                    Cancellation::default(),
+                )
+                .await,
+            Err(StageFailure::LeaseUnavailable)
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "an unregistered scope or a task outside its implementation stage must not contact Docker"
+        );
         let (control, connection) = tokio_postgres::connect(&database_url, tokio_postgres::NoTls)
             .await
             .unwrap();
@@ -4488,6 +5156,7 @@ mod tests {
                 .expect("build fake Docker client");
             let worker = RootlessMockWorker {
                 authorization: WorkerAuthorization::Synthetic,
+                candidate_profile: super::CandidateCheckProfile::Compile,
                 config: MockContainerConfig {
                     daemon_socket,
                     image: format!("example.invalid/mock@sha256:{}", "0".repeat(64)),
@@ -4720,6 +5389,7 @@ mod tests {
                 .expect("build fake Docker client");
             let worker = RootlessMockWorker {
                 authorization: WorkerAuthorization::Synthetic,
+                candidate_profile: super::CandidateCheckProfile::Compile,
                 config: MockContainerConfig {
                     daemon_socket,
                     image: format!("example.invalid/mock@sha256:{}", "0".repeat(64)),
@@ -4911,6 +5581,7 @@ mod tests {
             .expect("build fake Docker client");
         let worker = RootlessMockWorker {
             authorization: WorkerAuthorization::Synthetic,
+            candidate_profile: super::CandidateCheckProfile::Compile,
             config: MockContainerConfig {
                 daemon_socket,
                 image: format!("example.invalid/mock@sha256:{}", "0".repeat(64)),

@@ -56,6 +56,9 @@ async fn run(args: Vec<String>) -> Result<(), String> {
             )?;
             observe_candidate(args).await
         }
+        [command, args @ ..] if matches!(command.as_str(), "compile-candidate" | "check-candidate-rust") => {
+            check_candidate(command, args).await
+        }
         [command] if command == "observe-candidate" => Err(
             "usage: observe-candidate <policy-file> <issue-number> <operation-uuid> <expected-branch> <expected-head-sha>".into(),
         ),
@@ -66,10 +69,120 @@ async fn run(args: Vec<String>) -> Result<(), String> {
     }
 }
 
+const CANDIDATE_CHECK_ARGS: &str = "<policy-file> <supervisor-state-dir> <docker-socket> <image@sha256> <repository> <staging-parent> <parent-snapshot-parent> <candidate-snapshot-parent> <workspace>";
+
 fn print_help() {
     println!(
-        "mipsorcu-orchestrator\n\nUsage:\n  mipsorcu-orchestrator --help\n  mipsorcu-orchestrator demo\n  mipsorcu-orchestrator status <task-uuid>\n  mipsorcu-orchestrator observe-candidate <policy-file> <issue-number> <operation-uuid> <expected-branch> <expected-head-sha>\n\nCommands:\n  demo          Run the mock-only crash/replay/resume flow through simulated merge to COMPLETED.\n  status <id>   Show an explicitly unverified PostgreSQL task snapshot.\n  observe-candidate  Read-only candidate lookup using an operator-controlled policy file and ORCHESTRATOR_GITHUB_TOKEN. Protect the policy file and choose its path as the operator; the loader does not verify ownership or access permissions. This reports an observation only, not verified CI or approvals and not authorization for operation completion, retry, or merge.\n  enqueue/run/resume are unavailable until trusted policy, fresh GitHub reads, workspace isolation, and a production worker are connected.\n\nThe demo uses in-memory state and does not call PostgreSQL, GitHub, Git, the filesystem, or a model. Its merge is simulated and does not change a repository. status reads ORCHESTRATOR_DATABASE_URL from the environment."
+        "mipsorcu-orchestrator\n\nUsage:\n  mipsorcu-orchestrator --help\n  mipsorcu-orchestrator demo\n  mipsorcu-orchestrator status <task-uuid>\n  mipsorcu-orchestrator observe-candidate <policy-file> <issue-number> <operation-uuid> <expected-branch> <expected-head-sha>\n  mipsorcu-orchestrator compile-candidate {CANDIDATE_CHECK_ARGS}\n  mipsorcu-orchestrator check-candidate-rust {CANDIDATE_CHECK_ARGS}\n\nCommands:\n  demo          Run the mock-only crash/replay/resume flow through simulated merge to COMPLETED.\n  status <id>   Show an explicitly unverified PostgreSQL task snapshot.\n  observe-candidate  Read-only candidate lookup using an operator-controlled policy file and ORCHESTRATOR_GITHUB_TOKEN. Protect the policy file and choose its path as the operator; the loader does not verify ownership or access permissions. This reports an observation only, not verified CI or approvals and not authorization for operation completion, retry, or merge.\n  compile-candidate  Run the fixed offline Cargo compile check for a registered candidate on Linux. Requires operator policy and ORCHESTRATOR_DATABASE_URL.\n  check-candidate-rust  Run the fixed offline format, Clippy, and root package tests for a registered candidate on Linux. Requires the same policy and database settings and a pinned image with Rust 1.95.0, rustfmt, and Clippy.\n  enqueue/run/resume are unavailable until trusted policy, fresh GitHub reads, workspace isolation, and a production worker are connected.\n\nCandidate checks report local evidence only. The demo uses in-memory state and does not call PostgreSQL, GitHub, Git, the filesystem, or a model. Its merge is simulated and does not change a repository. status reads ORCHESTRATOR_DATABASE_URL from the environment."
     );
+}
+
+#[cfg(target_os = "linux")]
+async fn check_candidate(command: &str, args: &[String]) -> Result<(), String> {
+    use mipsorcu_orchestrator::{
+        agent::Cancellation,
+        engine::PostgresEngineStore,
+        supervisor::{
+            CandidateCheckProfile, RegisteredCandidateCompileConfig, run_registered_candidate_check,
+        },
+    };
+
+    let [
+        policy_file,
+        state_directory,
+        daemon_socket,
+        image,
+        repository,
+        staging_directory,
+        parent_snapshot_directory,
+        candidate_snapshot_directory,
+        workspace,
+    ] = args
+    else {
+        return Err(format!("usage: {command} {CANDIDATE_CHECK_ARGS}"));
+    };
+
+    let policy_path = PathBuf::from(policy_file);
+    let policy = tokio::task::spawn_blocking(move || PolicyBundle::load(&policy_path))
+        .await
+        .map_err(|_| "policy loader task failed".to_owned())?
+        .map_err(|_| "could not load the operator policy file".to_owned())?;
+    let database_url = env::var("ORCHESTRATOR_DATABASE_URL")
+        .map_err(|_| "ORCHESTRATOR_DATABASE_URL is required".to_owned())?;
+    let task_store =
+        tokio::time::timeout(Duration::from_secs(30), TaskStore::connect(&database_url))
+            .await
+            .map_err(|_| "orchestrator database connection timed out".to_owned())?
+            .map_err(|_| "could not connect to orchestrator database".to_owned())?;
+    let store = PostgresEngineStore::new(task_store);
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|_| "could not register SIGTERM handler".to_owned())?;
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .map_err(|_| "could not register SIGINT handler".to_owned())?;
+    let config = RegisteredCandidateCompileConfig {
+        state_directory: PathBuf::from(state_directory),
+        daemon_socket: PathBuf::from(daemon_socket),
+        image: image.clone(),
+        repository: PathBuf::from(repository),
+        staging_directory: PathBuf::from(staging_directory),
+        parent_snapshot_directory: PathBuf::from(parent_snapshot_directory),
+        candidate_snapshot_directory: PathBuf::from(candidate_snapshot_directory),
+        workspace: PathBuf::from(workspace),
+    };
+    let cancellation = Cancellation::default();
+    let profile = match command {
+        "compile-candidate" => CandidateCheckProfile::Compile,
+        "check-candidate-rust" => CandidateCheckProfile::RustChecks,
+        _ => return Err("invalid candidate check command".into()),
+    };
+    let operation = run_registered_candidate_check(
+        config,
+        store,
+        policy.task_policy(),
+        profile,
+        cancellation.clone(),
+    );
+    tokio::pin!(operation);
+
+    tokio::select! {
+        result = &mut operation => return report_candidate_check(result),
+        _ = sigint.recv() => {},
+        _ = sigterm.recv() => {},
+    }
+    cancellation.cancel();
+    report_candidate_check(operation.await)
+}
+
+#[cfg(target_os = "linux")]
+fn report_candidate_check(
+    result: Result<
+        mipsorcu_orchestrator::supervisor::CandidateCheckObservation,
+        mipsorcu_orchestrator::supervisor::SupervisorError,
+    >,
+) -> Result<(), String> {
+    use mipsorcu_orchestrator::supervisor::{CandidateCheckProfile, CandidateCompileStatus};
+
+    let outcome = result.map_err(|error| error.to_string())?;
+    let status = outcome.status();
+    let (label, failure) = match outcome.profile() {
+        CandidateCheckProfile::Compile => ("compile_status", "candidate compile check failed"),
+        CandidateCheckProfile::RustChecks => (
+            "root_rust_checks_status",
+            "candidate root Rust package checks failed",
+        ),
+    };
+    println!("{label}: {status:?}");
+    println!("candidate_sha: {}", outcome.candidate_sha());
+    println!("operation_id: {}", outcome.intent().operation_id);
+    if status == CandidateCompileStatus::CargoFailed {
+        return Err(failure.into());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn check_candidate(command: &str, _args: &[String]) -> Result<(), String> {
+    Err(format!("{command} requires Linux"))
 }
 
 struct CandidateArgs<'a> {
@@ -197,6 +310,22 @@ mod tests {
     use mipsorcu_orchestrator::github::GitHubError;
     use std::ffi::OsString;
     use uuid::Uuid;
+
+    #[tokio::test]
+    async fn compile_candidate_rejects_incomplete_invocation_before_setup() {
+        for command in ["compile-candidate", "check-candidate-rust"] {
+            let result = super::run(vec![command.into(), "/missing/policy".into()]).await;
+            if cfg!(target_os = "linux") {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .starts_with(&format!("usage: {command}"))
+                );
+            } else {
+                assert_eq!(result.unwrap_err(), format!("{command} requires Linux"));
+            }
+        }
+    }
 
     #[test]
     fn candidate_arguments_reject_zero_issue_before_setup() {

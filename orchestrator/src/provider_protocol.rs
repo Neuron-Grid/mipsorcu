@@ -292,6 +292,40 @@ impl ProviderProtocol {
         })
     }
 
+    /// Prepares an inert Codex repair command from the immediately preceding
+    /// Claude review result. The review findings remain untrusted in-memory
+    /// input and are not an authorization or policy source.
+    pub fn prepare_repair_from_review(
+        self,
+        review_result: &ProviderResult,
+        request: AgentRequest,
+        task_prompt: &str,
+    ) -> Result<PreparedProviderCommand, Failure> {
+        if self != Self::Codex
+            || review_result.provider != Provider::Claude
+            || review_result.outcome != Outcome::ChangesRequested
+        {
+            return Err(Failure::InvalidInput);
+        }
+        let review = review_result.claude_review().ok_or(Failure::InvalidInput)?;
+        let source_request = review.review_request();
+        if review_result.request != source_request
+            || review_result.session_id != review.session_id
+            || source_request.stage != crate::agent::AgentStage::Review
+            || source_request.role != crate::agent::AgentRole::Reviewer
+            || review.outcome != Outcome::ChangesRequested
+            || review.findings().is_empty()
+        {
+            return Err(Failure::InvalidInput);
+        }
+        let command = codex_adapter::repair_command_spec(review, request, task_prompt)?;
+        Ok(PreparedProviderCommand {
+            provider: self.provider(),
+            request,
+            command: Command::Codex(command),
+        })
+    }
+
     pub fn parse(
         self,
         command: &PreparedProviderCommand,
@@ -955,18 +989,18 @@ mod tests {
             result.review_findings(),
             Some(["private finding".to_owned()].as_slice())
         );
-        let repair = crate::codex_adapter::repair_command_spec(
-            result.claude_review().expect("retained Claude result"),
-            AgentRequest {
-                operation_id: Uuid::from_u128(4),
-                stage: crate::agent::AgentStage::Implement,
-                role: crate::agent::AgentRole::Implementer,
-                attempt: 1,
-                ..request
-            },
-            "original task",
-        )
-        .expect("common result flows to the existing repair builder");
+        let repair_request = AgentRequest {
+            operation_id: Uuid::from_u128(4),
+            stage: crate::agent::AgentStage::Implement,
+            role: crate::agent::AgentRole::Implementer,
+            attempt: 1,
+            ..request
+        };
+        let repair = ProviderProtocol::Codex
+            .prepare_repair_from_review(&result, repair_request, "original task")
+            .expect("common result flows to the existing repair builder");
+        assert_eq!(repair.provider(), Provider::Codex);
+        assert_eq!(repair.request(), repair_request);
         assert!(
             std::str::from_utf8(repair.stdin())
                 .unwrap()
@@ -974,6 +1008,21 @@ mod tests {
         );
         let debug = format!("{result:?}");
         assert!(!debug.contains("private finding"));
+
+        assert_eq!(
+            ProviderProtocol::Claude
+                .prepare_repair_from_review(&result, repair_request, "original task")
+                .err(),
+            Some(Failure::InvalidInput)
+        );
+        let mut mismatched_source = result;
+        mismatched_source.request.operation_id = Uuid::from_u128(99);
+        assert_eq!(
+            ProviderProtocol::Codex
+                .prepare_repair_from_review(&mismatched_source, repair_request, "original task")
+                .err(),
+            Some(Failure::InvalidInput)
+        );
     }
 
     #[test]

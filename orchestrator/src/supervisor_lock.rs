@@ -908,6 +908,35 @@ impl SupervisorLock {
         self.worker_lease_scope_fingerprint()
     }
 
+    /// Reads the existing, unsealed worker lease binding for diagnostic adoption.
+    /// This does not verify that PostgreSQL still holds a live lease; callers must
+    /// independently check the database registration and deadline before use.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn bound_worker_lease(&self) -> Result<(Lease, [u8; 32]), SupervisorLockError> {
+        let _operation = self
+            .operation_state
+            .lock()
+            .map_err(|_| SupervisorLockError::Io)?;
+        if self
+            .read_worker_lease(&self.directory_path.join(SEALED_LEASE_FILE))?
+            .is_some()
+        {
+            return Err(SupervisorLockError::IntentAlreadyExists);
+        }
+        let identity = self
+            .read_worker_lease(&self.directory_path.join(WORKER_LEASE_FILE))?
+            .ok_or(SupervisorLockError::InvalidIntentRecord)?;
+        let fingerprint = self.worker_lease_scope_fingerprint()?;
+        Ok((
+            Lease {
+                task_id: identity.task_id,
+                owner: identity.owner,
+                fencing_token: identity.fencing_token,
+            },
+            fingerprint,
+        ))
+    }
+
     /// Pins this active lease scope to one safe rootless Docker socket. The
     /// pin is immutable and becomes durable before this method succeeds.
     #[cfg(target_os = "linux")]
@@ -4193,6 +4222,75 @@ mod tests {
         lock.seal_worker_lease_for_recovery(&lease, intent.operation_id)
             .expect("worker lease sealing failed");
         assert!(lock.bound_worker_scope_fingerprint(&lease).is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bound_worker_lease_requires_existing_unsealed_binding_and_survives_reopen() {
+        let directory = TempDir::new();
+        let lock = acquire(directory.path()).expect("lock acquisition failed");
+        assert_eq!(
+            lock.bound_worker_lease().err(),
+            Some(SupervisorLockError::InvalidIntentRecord),
+            "a fresh supervisor directory has no lease to adopt"
+        );
+
+        let lease = Lease {
+            task_id: Uuid::from_u128(0x311),
+            owner: "diagnostic-worker".into(),
+            fencing_token: 13,
+        };
+        lock.bind_worker_lease(&lease)
+            .expect("worker lease binding failed");
+        let first = lock
+            .bound_worker_lease()
+            .expect("bound lease should be readable");
+        assert_eq!(first.0, lease);
+        drop(lock);
+
+        let reopened = acquire(directory.path()).expect("lock reopen failed");
+        assert_eq!(
+            reopened
+                .bound_worker_lease()
+                .expect("reopened binding should be readable"),
+            first,
+            "reopen must preserve the exact lease identity and scope fingerprint"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bound_worker_lease_rejects_a_sealed_scope() {
+        let directory = TempDir::new();
+        let lock = Arc::new(acquire(directory.path()).expect("lock acquisition failed"));
+        let lease = Lease {
+            task_id: Uuid::from_u128(0x321),
+            owner: "sealed-worker".into(),
+            fencing_token: 17,
+        };
+        let intent = SupervisorIntent {
+            task_id: lease.task_id,
+            operation_id: Uuid::from_u128(0x322),
+            attempt: 0,
+            fencing_token: 17,
+        };
+        lock.bind_worker_lease(&lease)
+            .expect("worker lease binding failed");
+        lock.persist_intent(intent)
+            .expect("intent persistence failed");
+        let proof = lock
+            .verify_never_dispatched(intent)
+            .expect("no-dispatch evidence failed");
+        lock.resolve_never_dispatched(proof)
+            .expect("intent resolution failed");
+        lock.seal_worker_lease_for_recovery(&lease, intent.operation_id)
+            .expect("worker lease sealing failed");
+
+        assert_eq!(
+            lock.bound_worker_lease().err(),
+            Some(SupervisorLockError::IntentAlreadyExists),
+            "a sealed lease is reserved for recovery and cannot be adopted as active"
+        );
     }
 
     #[cfg(target_os = "linux")]

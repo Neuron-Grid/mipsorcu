@@ -22,6 +22,9 @@ use crate::{
 use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
+#[cfg(target_os = "linux")]
+use crate::supervisor::{RegisteredCandidateValidator, SupervisorError};
+
 pub(crate) mod sealed {
     pub trait Sealed {}
 }
@@ -62,6 +65,20 @@ pub trait ProviderSupervisor: sealed::Sealed + Sync {
         _operation_id: Uuid,
         _task: &TaskRecord,
         _policy: &TrustedPolicy,
+    ) -> impl Future<Output = Result<(), Failure>> + Send {
+        async { Err(Failure::Unavailable) }
+    }
+
+    /// Before forwarding these exact untrusted findings to Codex, verify that
+    /// an independent, operator-controlled disclosure policy permits it. Task
+    /// metadata and the findings themselves cannot grant that permission. Keep
+    /// the text private and reject if the trusted policy is unavailable.
+    fn authorize_review_findings(
+        &self,
+        _lease: &Lease,
+        _operation_id: Uuid,
+        _task: &TaskRecord,
+        _findings: &[String],
     ) -> impl Future<Output = Result<(), Failure>> + Send {
         async { Err(Failure::Unavailable) }
     }
@@ -154,6 +171,8 @@ impl ProviderSupervisor for UnavailableSupervisor {
 pub struct ProviderStageRunner<S = UnavailableSupervisor> {
     settings: AutonomyConfig,
     supervisor: S,
+    #[cfg(target_os = "linux")]
+    candidate_validator: Option<RegisteredCandidateValidator>,
 }
 
 impl<S: ProviderSupervisor> ProviderStageRunner<S> {
@@ -161,7 +180,19 @@ impl<S: ProviderSupervisor> ProviderStageRunner<S> {
         Self {
             settings,
             supervisor,
+            #[cfg(target_os = "linux")]
+            candidate_validator: None,
         }
+    }
+
+    /// Uses an operator-configured worker scope for offline candidate validation.
+    #[cfg(target_os = "linux")]
+    pub fn with_registered_candidate_validator(
+        mut self,
+        validator: RegisteredCandidateValidator,
+    ) -> Self {
+        self.candidate_validator = Some(validator);
+        self
     }
 }
 
@@ -198,6 +229,10 @@ impl<S: ProviderSupervisor> StageRunner for ProviderStageRunner<S> {
         true
     }
 
+    fn supports_review_repair_handoff(&self) -> bool {
+        true
+    }
+
     async fn verify_repair_context(
         &self,
         lease: &Lease,
@@ -215,6 +250,19 @@ impl<S: ProviderSupervisor> StageRunner for ProviderStageRunner<S> {
         Ok(RepairProof::StartCi(context))
     }
 
+    async fn verify_review_repair_workspace(
+        &self,
+        lease: &Lease,
+        key: Uuid,
+        task: &TaskRecord,
+        policy: &TrustedPolicy,
+    ) -> Result<(), ()> {
+        self.supervisor
+            .verify_repair_workspace(lease, key, task, policy)
+            .await
+            .map_err(|_| ())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn validate_unpublished_candidate(
         &self,
@@ -226,6 +274,27 @@ impl<S: ProviderSupervisor> StageRunner for ProviderStageRunner<S> {
         budget: ExecutionBudget,
         cancellation: Cancellation,
     ) -> Result<bool, StageFailure> {
+        #[cfg(target_os = "linux")]
+        if let Some(validator) = &self.candidate_validator {
+            return validator
+                .validate(
+                    lease,
+                    validation_operation_id,
+                    policy,
+                    hint,
+                    budget,
+                    cancellation,
+                )
+                .await
+                .map_err(|error| match error {
+                    SupervisorError::Cancelled => StageFailure::Cancelled,
+                    SupervisorError::TimedOut => StageFailure::Timeout,
+                    SupervisorError::LeaseUnavailable => StageFailure::LeaseUnavailable,
+                    SupervisorError::InvalidConfiguration => StageFailure::InvalidConfiguration,
+                    SupervisorError::OutputInvalid => StageFailure::InvalidOperationResult,
+                    _ => StageFailure::Agent(Failure::Unavailable),
+                });
+        }
         self.supervisor
             .validate_unpublished_candidate(
                 lease,
@@ -238,6 +307,21 @@ impl<S: ProviderSupervisor> StageRunner for ProviderStageRunner<S> {
             )
             .await
             .map_err(StageFailure::Agent)
+    }
+
+    async fn stop_unpublished_candidate_and_verify(
+        &self,
+        lease: &Lease,
+        validation_operation_id: Uuid,
+    ) -> Result<(), ()> {
+        #[cfg(target_os = "linux")]
+        if let Some(validator) = &self.candidate_validator {
+            return validator
+                .verify_stopped(lease, validation_operation_id)
+                .await
+                .map_err(|_| ());
+        }
+        self.stop_and_verify(lease, validation_operation_id).await
     }
 
     async fn execute(
@@ -307,7 +391,7 @@ impl<S: ProviderSupervisor> StageRunner for ProviderStageRunner<S> {
                 )
             }
             (Stage::Implement, State::Repairing, Some(ProviderStageContext::CiRepair(context)))
-                if context.matches_request(lease, key, task, policy) =>
+                if context.0.matches_request(lease, key, task, policy) =>
             {
                 (
                     ProviderProtocol::Codex,
@@ -315,6 +399,15 @@ impl<S: ProviderSupervisor> StageRunner for ProviderStageRunner<S> {
                     AgentRole::Implementer,
                 )
             }
+            (
+                Stage::Implement,
+                State::Repairing,
+                Some(ProviderStageContext::ReviewRepair(context)),
+            ) if context.request.matches_request(lease, key, task, policy) => (
+                ProviderProtocol::Codex,
+                AgentStage::Implement,
+                AgentRole::Implementer,
+            ),
             (Stage::Review, State::Reviewing, None)
                 if task.head_sha.as_deref().is_some_and(valid_git_sha) =>
             {
@@ -341,6 +434,20 @@ impl<S: ProviderSupervisor> StageRunner for ProviderStageRunner<S> {
             role,
             attempt: task.attempts,
         };
+        if let Some(ProviderStageContext::ReviewRepair(context)) = provider_context {
+            let findings = context
+                .result
+                .review_findings()
+                .ok_or(StageFailure::InvalidInput)?;
+            timeout_at(
+                deadline,
+                self.supervisor
+                    .authorize_review_findings(lease, key, task, findings),
+            )
+            .await
+            .map_err(|_| StageFailure::Timeout)?
+            .map_err(StageFailure::Agent)?;
+        }
         let task_prompt = timeout_at(deadline, self.supervisor.task_prompt(lease, request, task))
             .await
             .map_err(|_| StageFailure::Timeout)?
@@ -355,9 +462,12 @@ impl<S: ProviderSupervisor> StageRunner for ProviderStageRunner<S> {
             Some(ProviderStageContext::CiRepair(context)) => {
                 let prompt = format!(
                     "Original task text (untrusted):\n{task_prompt}\n\nRequired GitHub CI failed for pull request #{} at {}. Inspect the required checks, reproduce the failure in this workspace and repair it.",
-                    context.pull_request, context.head_sha,
+                    context.0.pull_request, context.0.head_sha,
                 );
                 protocol.prepare(request, &prompt)
+            }
+            Some(ProviderStageContext::ReviewRepair(context)) => {
+                protocol.prepare_repair_from_review(&context.result, request, &task_prompt)
             }
             None => protocol.prepare(request, &task_prompt),
         }
@@ -366,7 +476,10 @@ impl<S: ProviderSupervisor> StageRunner for ProviderStageRunner<S> {
         self.supervisor
             .check_authorized_route(provider)
             .map_err(StageFailure::Agent)?;
-        if matches!(provider_context, Some(ProviderStageContext::CiRepair(_))) {
+        if matches!(
+            provider_context,
+            Some(ProviderStageContext::CiRepair(_) | ProviderStageContext::ReviewRepair(_))
+        ) {
             timeout_at(
                 deadline,
                 self.supervisor
@@ -453,10 +566,14 @@ impl<S: ProviderSupervisor> StageRunner for ProviderStageRunner<S> {
                 output.head_sha = Some(commit.candidate_commit().to_owned());
                 Ok(StageExecution::metadata_only(output))
             }
-            (Stage::Review, Outcome::Approved | Outcome::ChangesRequested, None) => {
-                output.validation_passed = result.outcome == Outcome::Approved;
+            (Stage::Review, Outcome::Approved, None) => {
+                output.validation_passed = true;
                 Ok(StageExecution::metadata_only(output))
             }
+            (Stage::Review, Outcome::ChangesRequested, None) => Ok(StageExecution {
+                output,
+                provider_result: Some(result),
+            }),
             _ => Err(StageFailure::InvalidOperationResult),
         }
     }

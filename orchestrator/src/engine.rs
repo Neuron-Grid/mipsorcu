@@ -102,6 +102,24 @@ impl fmt::Debug for StageExecution {
 pub enum ProviderStageContext<'a> {
     Plan(&'a ProviderResult),
     CiRepair(&'a CiRepairContext),
+    ReviewRepair(&'a ReviewRepairContext),
+}
+
+impl ProviderStageContext<'_> {
+    fn verify_repair_evidence(
+        self,
+        lease: &Lease,
+        key: Uuid,
+        task: &TaskRecord,
+        policy: &TrustedPolicy,
+        facts: &ObservedFacts,
+    ) -> Result<(), StageFailure> {
+        match self {
+            Self::Plan(_) => Ok(()),
+            Self::CiRepair(context) => context.verify_latest(lease, key, task, policy, facts),
+            Self::ReviewRepair(context) => context.verify_latest(lease, key, task, policy, facts),
+        }
+    }
 }
 
 struct InMemoryPlanHandoff {
@@ -309,6 +327,7 @@ pub struct ExecutionBudget {
 pub enum RepairProof {
     Start,
     StartCi(CiRepairContext),
+    StartReview,
     Completed {
         head_sha: String,
         pull_request: Option<u64>,
@@ -320,7 +339,16 @@ pub enum RepairProof {
 /// Current CI failure correlated with a specific repair invocation. The
 /// supervisor must also verify its local workspace before a start is allowed.
 #[derive(Clone, Eq, PartialEq)]
-pub struct CiRepairContext {
+pub struct CiRepairContext(RepairRequest);
+
+/// A same-run Claude review bound to the next repair of the reviewed PR.
+pub struct ReviewRepairContext {
+    request: RepairRequest,
+    result: ProviderResult,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+struct RepairRequest {
     lease: Lease,
     operation_key: Uuid,
     request_hash: [u8; 32],
@@ -336,15 +364,55 @@ impl CiRepairContext {
         policy: &TrustedPolicy,
         facts: &ObservedFacts,
     ) -> Result<Self, StageFailure> {
-        let context = Self {
+        let context = Self(RepairRequest::new(lease, key, task)?);
+        context.verify_latest(lease, key, task, policy, facts)?;
+        Ok(context)
+    }
+
+    fn verify_latest(
+        &self,
+        lease: &Lease,
+        key: Uuid,
+        task: &TaskRecord,
+        policy: &TrustedPolicy,
+        facts: &ObservedFacts,
+    ) -> Result<(), StageFailure> {
+        self.0
+            .verify_latest(lease, key, task, policy, facts, domain::CiStatus::Failed)
+    }
+}
+
+impl ReviewRepairContext {
+    fn verify_latest(
+        &self,
+        lease: &Lease,
+        key: Uuid,
+        task: &TaskRecord,
+        policy: &TrustedPolicy,
+        facts: &ObservedFacts,
+    ) -> Result<(), StageFailure> {
+        self.request
+            .verify_latest(lease, key, task, policy, facts, domain::CiStatus::Passed)?;
+        if policy
+            .required_checks
+            .iter()
+            .any(|check| !facts.checks_passed.contains(check))
+        {
+            return Err(StageFailure::InvalidInput);
+        }
+        Ok(())
+    }
+}
+
+impl RepairRequest {
+    fn new(lease: &Lease, key: Uuid, task: &TaskRecord) -> Result<Self, StageFailure> {
+        Ok(Self {
             lease: lease.clone(),
             operation_key: key,
             request_hash: request_hash(task, Stage::Implement),
             pull_request: task.pull_request.ok_or(StageFailure::InvalidInput)?,
             head_sha: task.head_sha.clone().ok_or(StageFailure::InvalidInput)?,
-        };
-        context.verify_latest(lease, key, task, policy, facts)?;
-        Ok(context)
+        })
     }
 
     fn matches_request(
@@ -387,16 +455,13 @@ impl CiRepairContext {
         task: &TaskRecord,
         policy: &TrustedPolicy,
         facts: &ObservedFacts,
+        expected_ci: domain::CiStatus,
     ) -> Result<(), StageFailure> {
         if !self.matches_request(lease, key, task, policy) {
             return Err(StageFailure::InvalidInput);
         }
         validate_repair_evidence(task, policy, facts)?;
-        if facts
-            .ci
-            .as_ref()
-            .is_none_or(|ci| ci.status != domain::CiStatus::Failed)
-        {
+        if facts.ci.as_ref().is_none_or(|ci| ci.status != expected_ci) {
             return Err(StageFailure::InvalidInput);
         }
         Ok(())
@@ -445,6 +510,7 @@ impl fmt::Debug for RepairProof {
         match self {
             Self::Start => f.write_str("Start"),
             Self::StartCi(_) => f.write_str("StartCi([REDACTED])"),
+            Self::StartReview => f.write_str("StartReview"),
             Self::Completed { .. } => f.write_str("Completed([REDACTED])"),
         }
     }
@@ -1115,6 +1181,11 @@ pub trait StageRunner {
         false
     }
 
+    /// Sends bounded findings from a new review to the same run's repair stage.
+    fn supports_review_repair_handoff(&self) -> bool {
+        false
+    }
+
     /// Keeps a completed implementation candidate separate from the current
     /// head until isolated local validation and a later publication handoff.
     fn requires_unpublished_candidate_validation(&self) -> bool {
@@ -1139,6 +1210,18 @@ pub trait StageRunner {
         _cancellation: Cancellation,
     ) -> impl Future<Output = Result<bool, StageFailure>> + Send {
         async { Err(StageFailure::InvalidConfiguration) }
+    }
+
+    /// Stop and verify the isolated unpublished-candidate validator. The key
+    /// identifies its validation operation, separately from implementation.
+    /// Implementations with a dedicated validator supervisor should override
+    /// this method; the default preserves the generic runner contract.
+    fn stop_unpublished_candidate_and_verify(
+        &self,
+        lease: &Lease,
+        validation_operation_id: Uuid,
+    ) -> impl Future<Output = Result<(), ()>> + Send {
+        self.stop_and_verify(lease, validation_operation_id)
     }
 
     /// A production implementation may invoke Codex CLI here. The engine never
@@ -1255,6 +1338,19 @@ pub trait StageRunner {
         _policy: &TrustedPolicy,
         _facts: &ObservedFacts,
     ) -> impl Future<Output = Result<RepairProof, ()>> + Send {
+        async { Err(()) }
+    }
+
+    /// Independently verify the live lease and the isolated repair workspace at
+    /// the reviewed head. Engine keeps the review findings private until the
+    /// exact operation has also passed the fresh GitHub evidence checks.
+    fn verify_review_repair_workspace(
+        &self,
+        _lease: &Lease,
+        _operation_key: Uuid,
+        _task: &TaskRecord,
+        _policy: &TrustedPolicy,
+    ) -> impl Future<Output = Result<(), ()>> + Send {
         async { Err(()) }
     }
 
@@ -1567,13 +1663,18 @@ impl<
         // handoff requirement off between Plan and Implement.
         let requires_codex_plan_handoff = self.runner.requires_codex_plan_handoff();
         let requires_candidate_validation = self.runner.requires_unpublished_candidate_validation();
+        let supports_review_repair_handoff = self.runner.supports_review_repair_handoff();
         if self.mock_github.is_some()
-            && (requires_codex_plan_handoff || requires_candidate_validation)
+            && (requires_codex_plan_handoff
+                || requires_candidate_validation
+                || supports_review_repair_handoff)
         {
             return Err(EngineError::InvalidConfiguration);
         }
         let mut plan_handoff: Option<InMemoryPlanHandoff> = None;
+        let mut review_handoff = None;
         loop {
+            let prior_review = review_handoff.take();
             let task = self.store.load(lease).await?;
             task.validate().map_err(|_| EngineError::InvalidTask)?;
             let policy = self
@@ -1957,7 +2058,14 @@ impl<
                 && self.mock_github.is_none()
             {
                 match self
-                    .verify_repair_context_guarded(lease, key, &task, &policy, budget)
+                    .verify_repair_context_guarded(
+                        lease,
+                        key,
+                        &task,
+                        &policy,
+                        budget,
+                        prior_review.as_ref(),
+                    )
                     .await
                 {
                     Ok(proof) => Some(proof),
@@ -1974,6 +2082,7 @@ impl<
             let unpublished_implementation =
                 requires_candidate_validation && stage == Stage::Implement;
             let mut candidate_completion = None;
+            let mut review_result = None;
             let output: AppliedStageOutput = match self
                 .store
                 .prepare_operation(lease, key, stage_name(stage), &hash)
@@ -2019,6 +2128,9 @@ impl<
                         {
                             Some(ProviderStageContext::CiRepair(context))
                         }
+                        Some(RepairProof::StartReview) => prior_review
+                            .as_ref()
+                            .map(ProviderStageContext::ReviewRepair),
                         _ if stage == Stage::Implement
                             && task.state == State::Implementing
                             && requires_codex_plan_handoff =>
@@ -2056,8 +2168,22 @@ impl<
                                 .await;
                         }
                     };
-                    if provider_result.is_some()
-                        && (stage != Stage::Plan || !requires_codex_plan_handoff)
+                    let plan_result_expected = stage == Stage::Plan && requires_codex_plan_handoff;
+                    let review_result_expected = stage == Stage::Review
+                        && supports_review_repair_handoff
+                        && !output.validation_passed;
+                    if (provider_result.is_some()
+                        && !(plan_result_expected || review_result_expected))
+                        || (review_result_expected
+                            && !provider_result.as_ref().is_some_and(|result| {
+                                valid_repair_review_result(
+                                    result,
+                                    lease,
+                                    &task,
+                                    key,
+                                    output.model_tokens,
+                                )
+                            }))
                     {
                         return self
                             .stop_and_block(
@@ -2097,7 +2223,7 @@ impl<
                             )
                             .await;
                     }
-                    if stage == Stage::Plan && requires_codex_plan_handoff {
+                    if plan_result_expected {
                         let valid_plan_result = provider_result.as_ref().is_some_and(|result| {
                             let Ok(task_id) = Uuid::parse_str(&task.task_id) else {
                                 return false;
@@ -2139,6 +2265,8 @@ impl<
                             fencing_token: lease.fencing_token,
                             provider_result,
                         });
+                    } else if review_result_expected {
+                        review_result = provider_result;
                     }
                     let (value, applied_output) = if self.mock_github.is_some() {
                         (
@@ -2387,6 +2515,21 @@ impl<
             };
             let current = self.store.load(lease).await?;
             current.validate().map_err(|_| EngineError::InvalidTask)?;
+            if review_result.is_some()
+                && (current.pull_request != task.pull_request
+                    || request_hash(&current, Stage::Review) != hash)
+            {
+                return self
+                    .stop_and_block(
+                        lease,
+                        key,
+                        &current,
+                        &policy,
+                        &before,
+                        Some(StageFailure::InvalidOperationResult),
+                    )
+                    .await;
+            }
             if current.model_tokens > policy.max_model_tokens {
                 let mut candidate = current.clone();
                 domain::transition_from(&current, &mut candidate, State::Paused, &policy, &before)
@@ -2440,7 +2583,7 @@ impl<
                     Err(error) => return Err(error.into()),
                 };
                 let validation_key =
-                    operation_key(lease.task_id, task.attempts, task.state, Stage::Validate);
+                    unpublished_candidate_validation_key(lease.task_id, task.attempts, task.state);
                 let latest = match self
                     .validate_unpublished_candidate_guarded(
                         lease,
@@ -2454,7 +2597,7 @@ impl<
                     Ok(facts) => facts,
                     Err(failure) => {
                         return self
-                            .stop_and_block(
+                            .stop_unpublished_candidate_and_block(
                                 lease,
                                 validation_key,
                                 &current,
@@ -2599,6 +2742,20 @@ impl<
             self.store
                 .save(lease, current.state, &candidate, &policy, &after)
                 .await?;
+            if candidate.state == State::Repairing
+                && !ci_failed
+                && let Some(result) = review_result
+            {
+                let repair_key = operation_key(
+                    lease.task_id,
+                    candidate.attempts,
+                    State::Repairing,
+                    Stage::Implement,
+                );
+                let request = RepairRequest::new(lease, repair_key, &candidate)
+                    .map_err(|_| EngineError::InvalidOperationResult)?;
+                review_handoff = Some(ReviewRepairContext { request, result });
+            }
             if candidate.state == State::Merging && self.mock_github.is_none() {
                 self.store.release(lease).await?;
                 return Ok(StepResult::WaitingForHuman);
@@ -2637,8 +2794,8 @@ impl<
             domain::require_review_evidence(task, policy, &preflight)
                 .map_err(|_| StageFailure::InvalidInput)?;
         }
-        if let Some(ProviderStageContext::CiRepair(context)) = provider_context {
-            context.verify_latest(lease, operation_key, task, policy, &preflight)?;
+        if let Some(context) = provider_context {
+            context.verify_repair_evidence(lease, operation_key, task, policy, &preflight)?;
         }
         self.store
             .renew(lease, self.lease_ttl)
@@ -2692,9 +2849,9 @@ impl<
                 {
                     return StageFailure::InvalidInput;
                 }
-                if let Some(ProviderStageContext::CiRepair(context)) = provider_context
+                if let Some(context) = provider_context
                     && let Err(failure) =
-                        context.verify_latest(lease, operation_key, task, policy, &facts)
+                        context.verify_repair_evidence(lease, operation_key, task, policy, &facts)
                 {
                     return failure;
                 }
@@ -2789,6 +2946,7 @@ impl<
         task: &TaskRecord,
         policy: &TrustedPolicy,
         budget: ExecutionBudget,
+        review: Option<&ReviewRepairContext>,
     ) -> Result<RepairProof, StageFailure> {
         let task_id = Uuid::parse_str(&task.task_id).map_err(|_| StageFailure::InvalidInput)?;
         task.head_sha.as_deref().ok_or(StageFailure::InvalidInput)?;
@@ -2806,6 +2964,18 @@ impl<
             .await
             .map_err(|_| StageFailure::EvidenceUnavailable)?;
         validate_repair_evidence(task, policy, &preflight)?;
+        let review = if preflight
+            .ci
+            .as_ref()
+            .is_some_and(|ci| ci.status == domain::CiStatus::Failed)
+        {
+            None
+        } else {
+            review
+        };
+        if let Some(review) = review {
+            review.verify_latest(lease, repair_operation_key, task, policy, &preflight)?;
+        }
         self.store
             .renew(lease, self.lease_ttl)
             .await
@@ -2814,13 +2984,18 @@ impl<
         if timeout.is_zero() {
             return Err(StageFailure::Timeout);
         }
-        let future = self.runner.verify_repair_context(
-            lease,
-            repair_operation_key,
-            task,
-            policy,
-            &preflight,
-        );
+        let future = async {
+            if review.is_some() {
+                self.runner
+                    .verify_review_repair_workspace(lease, repair_operation_key, task, policy)
+                    .await?;
+                Ok(RepairProof::StartReview)
+            } else {
+                self.runner
+                    .verify_repair_context(lease, repair_operation_key, task, policy, &preflight)
+                    .await
+            }
+        };
         tokio::pin!(future);
         let heartbeat = (self.lease_ttl / 3).max(Duration::from_millis(250));
         let mut interval =
@@ -2837,6 +3012,12 @@ impl<
                 };
                 if validate_repair_evidence(task, policy, &facts).is_err() {
                     return StageFailure::InvalidInput;
+                }
+                if let Some(review) = review
+                    && let Err(failure) =
+                        review.verify_latest(lease, repair_operation_key, task, policy, &facts)
+                {
+                    return failure;
                 }
             }
         };
@@ -2855,8 +3036,14 @@ impl<
             .await
             .map_err(|_| StageFailure::EvidenceUnavailable)?;
         validate_repair_evidence(task, policy, &latest)?;
-        if let RepairProof::StartCi(context) = &proof {
-            context.verify_latest(lease, repair_operation_key, task, policy, &latest)?;
+        match &proof {
+            RepairProof::StartCi(context) => {
+                context.verify_latest(lease, repair_operation_key, task, policy, &latest)?
+            }
+            RepairProof::StartReview => review
+                .ok_or(StageFailure::InvalidOperationResult)?
+                .verify_latest(lease, repair_operation_key, task, policy, &latest)?,
+            _ => {}
         }
         Ok(proof)
     }
@@ -3139,6 +3326,39 @@ impl<
         )
     }
 
+    async fn stop_unpublished_candidate_and_verify_guarded(
+        &self,
+        lease: &Lease,
+        validation_operation_id: Uuid,
+    ) -> bool {
+        let timeout = (self.lease_ttl / 2).min(Duration::from_secs(10));
+        matches!(
+            tokio::time::timeout(
+                timeout,
+                self.runner
+                    .stop_unpublished_candidate_and_verify(lease, validation_operation_id),
+            )
+            .await,
+            Ok(Ok(()))
+        )
+    }
+
+    async fn stop_unpublished_candidate_and_block(
+        &self,
+        lease: &Lease,
+        validation_operation_id: Uuid,
+        task: &TaskRecord,
+        policy: &TrustedPolicy,
+        facts: &ObservedFacts,
+        failure: Option<StageFailure>,
+    ) -> Result<StepResult, EngineError> {
+        let stopped = self
+            .stop_unpublished_candidate_and_verify_guarded(lease, validation_operation_id)
+            .await;
+        self.block_after_stop(lease, task, policy, facts, failure, stopped)
+            .await
+    }
+
     async fn stop_and_block(
         &self,
         lease: &Lease,
@@ -3150,6 +3370,19 @@ impl<
     ) -> Result<StepResult, EngineError> {
         // A persistence failure must not skip the independent child-stop attempt.
         let stopped = self.stop_and_verify_guarded(lease, operation_key).await;
+        self.block_after_stop(lease, task, policy, facts, failure, stopped)
+            .await
+    }
+
+    async fn block_after_stop(
+        &self,
+        lease: &Lease,
+        task: &TaskRecord,
+        policy: &TrustedPolicy,
+        facts: &ObservedFacts,
+        failure: Option<StageFailure>,
+        stopped: bool,
+    ) -> Result<StepResult, EngineError> {
         persist_blocked(&self.store, lease, task, policy, facts).await?;
         if stopped {
             self.store.release(lease).await?;
@@ -3179,7 +3412,7 @@ fn repair_proof_matches(
 ) -> bool {
     match proof {
         None => true,
-        Some(RepairProof::Start | RepairProof::StartCi(_)) => false,
+        Some(RepairProof::Start | RepairProof::StartCi(_) | RepairProof::StartReview) => false,
         Some(RepairProof::Completed {
             head_sha,
             pull_request,
@@ -3192,6 +3425,29 @@ fn repair_proof_matches(
                 && task.model_tokens == *total_model_tokens
         }
     }
+}
+
+fn valid_repair_review_result(
+    result: &ProviderResult,
+    lease: &Lease,
+    task: &TaskRecord,
+    review_key: Uuid,
+    model_tokens: u64,
+) -> bool {
+    let request = result.request;
+    result.provider == Provider::Claude
+        && result.outcome == crate::agent::Outcome::ChangesRequested
+        && request.task_id == lease.task_id
+        && request.operation_id == review_key
+        && request.attempt == task.attempts
+        && request.stage == AgentStage::Review
+        && request.role == AgentRole::Reviewer
+        && result.usage.accounted_tokens(Provider::Claude).ok() == Some(model_tokens)
+        && result.claude_review().is_some_and(|review| {
+            review.review_request() == request
+                && review.session_id == result.session_id
+                && !review.findings().is_empty()
+        })
 }
 
 fn validate_repair_evidence(
@@ -4360,6 +4616,23 @@ pub(crate) fn operation_key(task_id: Uuid, attempt: u32, state: State, stage: St
     hasher.update(state_name(state).as_bytes());
     hasher.update(stage_name(stage).as_bytes());
     Uuid::from_bytes(hasher.finalize()[..16].try_into().unwrap_or([0; 16]))
+}
+
+/// The durable identity for fixed Rust checks on an unpublished candidate.
+/// This must stay in sync with `CandidateCheckProfile::operation_id` so a
+/// stopped validation receipt cannot be reused as implementation evidence.
+pub(crate) fn unpublished_candidate_validation_key(
+    task_id: Uuid,
+    attempt: u32,
+    state: State,
+) -> Uuid {
+    let validation_key = operation_key(task_id, attempt, state, Stage::Validate);
+    let mut digest = Sha3_256::new();
+    digest.update(b"mipsorcu:candidate-rust-checks:v1:");
+    digest.update(validation_key.as_bytes());
+    let mut id = [0; 16];
+    id.copy_from_slice(&digest.finalize()[..16]);
+    Uuid::from_bytes(id)
 }
 
 fn state_name(state: State) -> &'static str {
@@ -5792,6 +6065,8 @@ mod tests {
         provider_runner: Option<provider_runner::ProviderStageRunner<FakeProviderSupervisor>>,
         wrong_plan_operation: bool,
         underreported_plan_usage: bool,
+        review_feedback: Option<&'static str>,
+        review_repair_ci_changes: Option<Arc<Mutex<ObservedFacts>>>,
     }
 
     impl StageRunner for FakePlanHandoffRunner {
@@ -5813,6 +6088,41 @@ mod tests {
 
         fn requires_codex_plan_handoff(&self) -> bool {
             true
+        }
+
+        fn supports_review_repair_handoff(&self) -> bool {
+            self.review_feedback.is_some()
+        }
+
+        async fn verify_local_validation(
+            &self,
+            _: &Lease,
+            _: Uuid,
+            task: &TaskRecord,
+            _: &TrustedPolicy,
+        ) -> Result<bool, ()> {
+            if self.review_feedback.is_some() && task.state == State::Reviewing {
+                Ok(true)
+            } else {
+                Err(())
+            }
+        }
+
+        async fn verify_review_repair_workspace(
+            &self,
+            _: &Lease,
+            _: Uuid,
+            task: &TaskRecord,
+            _: &TrustedPolicy,
+        ) -> Result<(), ()> {
+            if self.review_feedback.is_none() || task.state != State::Repairing {
+                return Err(());
+            }
+            if let Some(facts) = &self.review_repair_ci_changes {
+                facts.lock().map_err(|_| ())?.ci.as_mut().ok_or(())?.status =
+                    domain::CiStatus::Pending;
+            }
+            Ok(())
         }
 
         async fn execute(
@@ -5909,6 +6219,23 @@ mod tests {
                     })
                 }
                 Stage::Implement => {
+                    if let Some(ProviderStageContext::ReviewRepair(context)) = provider_context {
+                        let findings = context
+                            .result
+                            .review_findings()
+                            .ok_or(StageFailure::InvalidInput)?;
+                        if !context
+                            .request
+                            .matches_request(lease, operation_key, task, policy)
+                            || self
+                                .review_feedback
+                                .is_none_or(|expected| findings != [expected])
+                        {
+                            return Err(StageFailure::InvalidInput);
+                        }
+                        // Stop at the dispatch boundary; no candidate or remote effect is created.
+                        return Err(StageFailure::Agent(Failure::Unavailable));
+                    }
                     let Some(ProviderStageContext::Plan(plan_result)) = provider_context else {
                         return Err(StageFailure::InvalidOperationResult);
                     };
@@ -5951,6 +6278,68 @@ mod tests {
                     }))
                 }
                 Stage::Validate => Err(StageFailure::Agent(Failure::Unavailable)),
+                Stage::Review if self.review_feedback.is_some() => {
+                    use crate::provider_protocol::{ProviderOutput, ProviderProtocol};
+                    let request = AgentRequest {
+                        task_id: lease.task_id,
+                        operation_id: operation_key,
+                        stage: AgentStage::Review,
+                        role: AgentRole::Reviewer,
+                        attempt: task.attempts,
+                    };
+                    let protocol = ProviderProtocol::Claude;
+                    let command = protocol
+                        .prepare(request, "synthetic review task")
+                        .map_err(StageFailure::Agent)?;
+                    let stdin = std::str::from_utf8(command.stdin())
+                        .map_err(|_| StageFailure::InvalidInput)?;
+                    let invocation_id = stdin
+                        .lines()
+                        .find_map(|line| line.strip_prefix("Invocation ID: "))
+                        .ok_or(StageFailure::InvalidInput)?;
+                    let args = command.args();
+                    let session_id = args
+                        .windows(2)
+                        .find(|pair| pair[0] == "--session-id")
+                        .map(|pair| pair[1].as_str())
+                        .ok_or(StageFailure::InvalidInput)?;
+                    let stdout = serde_json::json!({
+                        "type": "result", "subtype": "success", "is_error": false,
+                        "session_id": session_id,
+                        "modelUsage": {"fixture": {"inputTokens": 7, "outputTokens": 3,
+                            "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0}},
+                        "structured_output": { "task_id": lease.task_id, "operation_id": operation_key,
+                            "invocation_id": invocation_id, "outcome": "changes_requested",
+                            "findings": [self.review_feedback.ok_or(StageFailure::InvalidInput)?] }
+                    }).to_string();
+                    let result = protocol
+                        .parse(
+                            &command,
+                            ProviderOutput {
+                                stdout: stdout.as_bytes(),
+                                final_message: None,
+                                exit_success: true,
+                            },
+                        )
+                        .map_err(StageFailure::Agent)?;
+                    Ok(StageExecution {
+                        output: StageOutput {
+                            assignee: None,
+                            implementer: None,
+                            reviewer: None,
+                            session_id: None,
+                            head_sha: None,
+                            pull_request: None,
+                            validation_passed: false,
+                            local_validation_passed: None,
+                            model_tokens: 10,
+                            mock_github_journal: None,
+                            plan: None,
+                            code_change: None,
+                        },
+                        provider_result: Some(result),
+                    })
+                }
                 Stage::Review | Stage::Merge => Err(StageFailure::InvalidInput),
             }
         }
@@ -6007,6 +6396,8 @@ mod tests {
             provider_runner: None,
             wrong_plan_operation: false,
             underreported_plan_usage: false,
+            review_feedback: None,
+            review_repair_ci_changes: None,
         }
     }
 
@@ -6160,6 +6551,114 @@ mod tests {
             assert!(!serialized.contains("untrusted synthetic step"));
             assert!(result.get("provider_result").is_none());
         }
+    }
+
+    fn set_reviewing_task(db: &Arc<Mutex<MockDb>>, facts: &Arc<Mutex<ObservedFacts>>) {
+        {
+            let mut db = db.lock().unwrap();
+            db.task.state = State::Reviewing;
+            db.task.head_sha = Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into());
+            db.task.pull_request = Some(7);
+            db.task.assignee = Some("bot".into());
+            db.task.validation_passed = true;
+        }
+        facts.lock().unwrap().reviewer_approved = false;
+    }
+
+    #[tokio::test]
+    async fn review_findings_reach_same_run_repair_but_cannot_be_recovered_from_stage_metadata() {
+        const FINDING: &str = "synthetic review finding: preserve the boundary check";
+        let (base, db, task_id, facts) = fixture();
+        set_reviewing_task(&db, &facts);
+        let mut runner = fake_plan_runner();
+        runner.review_feedback = Some(FINDING);
+        let engine = engine_with_fake_plan_runner(base, runner);
+        let lease = Lease {
+            task_id,
+            owner: "worker".into(),
+            fencing_token: 1,
+        };
+        let review_key = operation_key(task_id, 0, State::Reviewing, Stage::Review);
+        let repair_key = operation_key(task_id, 1, State::Repairing, Stage::Implement);
+
+        assert_eq!(
+            engine.run_claimed(&lease).await.unwrap(),
+            StepResult::BlockedStageFailure(StageFailure::Agent(Failure::Unavailable))
+        );
+        assert_eq!(
+            *engine.runner.stages.lock().unwrap(),
+            [Stage::Review, Stage::Implement]
+        );
+        let completed_review = {
+            let db = db.lock().unwrap();
+            assert_eq!(db.task.checkpoint, Some(State::Repairing));
+            assert_eq!(db.task.attempts, 1);
+            assert_eq!(db.task.model_tokens, 10);
+            assert!(matches!(
+                db.ops.get(&repair_key),
+                Some(OperationLookup::Ambiguous)
+            ));
+            let Some(OperationLookup::Completed {
+                result,
+                fencing_token,
+            }) = db.ops.get(&review_key)
+            else {
+                panic!("review metadata must be persisted before repair");
+            };
+            assert_eq!(result["metadata"]["validation_passed"], false);
+            assert!(!result.to_string().contains(FINDING));
+            OperationLookup::Completed {
+                result: result.clone(),
+                fencing_token: *fencing_token,
+            }
+        };
+
+        // Simulate a restart after the Repairing transition and before preparation.
+        let (fresh, db, _, facts) = fixture();
+        set_repairing_task(&db);
+        facts.lock().unwrap().reviewer_approved = false;
+        {
+            let mut db = db.lock().unwrap();
+            db.task.model_tokens = 10;
+            db.ops.insert(review_key, completed_review);
+        }
+        let mut runner = fake_plan_runner();
+        runner.review_feedback = Some(FINDING);
+        let restarted = engine_with_fake_plan_runner(fresh, runner);
+        let new_lease = Lease {
+            owner: "recovered-worker".into(),
+            fencing_token: 2,
+            ..lease
+        };
+        assert_eq!(
+            restarted.run_claimed(&new_lease).await.unwrap(),
+            StepResult::BlockedStageFailure(StageFailure::InvalidOperationResult)
+        );
+        assert!(restarted.runner.stages.lock().unwrap().is_empty());
+        assert!(!db.lock().unwrap().ops.contains_key(&repair_key));
+    }
+
+    #[tokio::test]
+    async fn review_repair_blocks_if_ci_becomes_pending_during_workspace_verification() {
+        let (base, db, task_id, facts) = fixture();
+        set_reviewing_task(&db, &facts);
+        let mut runner = fake_plan_runner();
+        runner.review_feedback = Some("synthetic review finding");
+        runner.review_repair_ci_changes = Some(facts);
+        let engine = engine_with_fake_plan_runner(base, runner);
+        let lease = Lease {
+            task_id,
+            owner: "worker".into(),
+            fencing_token: 1,
+        };
+
+        assert_eq!(
+            engine.run_claimed(&lease).await.unwrap(),
+            StepResult::BlockedStageFailure(StageFailure::InvalidInput)
+        );
+        assert_eq!(*engine.runner.stages.lock().unwrap(), [Stage::Review]);
+        let repair_key = operation_key(task_id, 1, State::Repairing, Stage::Implement);
+        assert!(!db.lock().unwrap().ops.contains_key(&repair_key));
     }
 
     #[tokio::test]

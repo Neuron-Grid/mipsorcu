@@ -486,6 +486,7 @@ except (AttributeError, OSError, TypeError, ValueError, subprocess.SubprocessErr
 if [[ "$mode" == postgres-tests ]]; then
     build_command='exec 3>&1 1>&2; touch /output/.uid-probe; rm /output/.uid-probe; mkdir -p /tmp/cargo; cp -R /input/registry /tmp/cargo/registry
         cargo build --offline --locked --release --bin mipsorcu-artifact-stream
+        cargo test --offline --locked --release --bin mipsorcu-orchestrator
         cargo test --offline --locked --release --no-run --lib --test postgres_integration --test engine_postgres
         for spec in "mipsorcu_orchestrator:mock::tests::postgres_mock_loop_survives_child_process_crash_and_scripted_ci_repair" "postgres_integration:postgres_claim_idempotency_expiry_fencing_and_recovery" "engine_postgres:real_engine_rejects_stale_base_and_does_not_reexecute_ambiguous_stage_after_restart"; do
             prefix=${spec%%:*}; test_name=${spec#*:}; count=0; selected=
@@ -514,6 +515,8 @@ if [[ "$mode" == postgres-tests ]]; then
                 printf "%s\n" "$selected_listing" | grep -Fx "engine::tests::opt_in_runner_hands_parsed_plan_to_same_run_implement_without_persisting_it: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "engine::tests::ci_repair_does_not_prepare_if_ci_passes_during_workspace_verification: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "engine::tests::ci_repair_does_not_dispatch_if_ci_is_pending_at_execution_preflight: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "engine::tests::review_findings_reach_same_run_repair_but_cannot_be_recovered_from_stage_metadata: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "engine::tests::review_repair_blocks_if_ci_becomes_pending_during_workspace_verification: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "engine::tests::provider_usage_overrun_is_recorded_before_engine_pauses: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "github::tests::branch_post_success_then_child_crash_recovers_ambiguous_without_replay: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "github::tests::pull_request_post_success_then_child_crash_recovers_ambiguous_without_replay: test" >/dev/null
@@ -522,6 +525,8 @@ if [[ "$mode" == postgres-tests ]]; then
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor_lock::tests::serializes_processes_and_releases_after_process_death: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor_lock::tests::persisted_intent_remains_single_slot_after_process_kill: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor_lock::tests::recorded_stop_resolves_after_restart_and_cgroup_removal: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "supervisor_lock::tests::bound_worker_lease_requires_existing_unsealed_binding_and_survives_reopen: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "supervisor_lock::tests::bound_worker_lease_rejects_a_sealed_scope: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor_lock::tests::candidate_compile_starts_empty_and_passed_result_survives_reopen: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor_lock::tests::candidate_compile_rejects_different_binding_digest_and_fencing_token: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor_lock::tests::candidate_compile_requires_verified_dispatch_stop_and_durable_result: test" >/dev/null
@@ -530,6 +535,7 @@ if [[ "$mode" == postgres-tests ]]; then
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor_lock::tests::read_intent_rejects_malformed_and_oversized_records: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor::tests::cpu_quota_uses_nanocpus_and_period: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor::tests::compile_request_binds_repair_operation_and_artifact_snapshot: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "supervisor::tests::materializes_parent_and_candidate_snapshots_in_distinct_private_parents: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor::tests::compile_status_accepts_only_expected_cargo_exit_codes_after_clean_exit: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor::tests::compile_host_config_requires_private_ipc_no_devices_and_exact_tmpfs: test" >/dev/null
                 "$selected" --list --ignored | grep -Fx "supervisor::tests::expired_worker_cannot_dispatch_and_recovered_lease_reuses_workspace: test" >/dev/null
@@ -556,6 +562,8 @@ if [[ "$mode" == postgres-tests ]]; then
                 "$selected" engine::tests::opt_in_runner_hands_parsed_plan_to_same_run_implement_without_persisting_it --exact
                 "$selected" engine::tests::ci_repair_does_not_prepare_if_ci_passes_during_workspace_verification --exact
                 "$selected" engine::tests::ci_repair_does_not_dispatch_if_ci_is_pending_at_execution_preflight --exact
+                "$selected" engine::tests::review_findings_reach_same_run_repair_but_cannot_be_recovered_from_stage_metadata --exact
+                "$selected" engine::tests::review_repair_blocks_if_ci_becomes_pending_during_workspace_verification --exact
                 "$selected" engine::tests::provider_usage_overrun_is_recorded_before_engine_pauses --exact
                 "$selected" github::tests::observes_develop_rulesets --test-threads=1
                 "$selected" github::tests::ruleset_null_or_missing_bypass --test-threads=1
