@@ -366,10 +366,11 @@ assert_container() {
     if [[ "$kind" == build ]]; then memory=2147483648; pids=128
     else memory=268435456; pids=32
     fi
-    isolation="$(docker inspect --format '{{.HostConfig.NetworkMode}}|{{.HostConfig.ReadonlyRootfs}}|{{.Config.User}}|{{.HostConfig.NanoCpus}}|{{.HostConfig.Memory}}|{{.HostConfig.PidsLimit}}|{{join .HostConfig.CapDrop ","}}|{{.HostConfig.Privileged}}|{{.HostConfig.LogConfig.Type}}' "$name")"
-    security="$(docker inspect --format '{{join .HostConfig.SecurityOpt ","}}' "$name")"
-    [[ "$isolation" == "none|true|$uid:$gid|1000000000|$memory|$pids|ALL|false|none" &&
-        ( "$security" == no-new-privileges || "$security" == no-new-privileges:true ) ]] || {
+    # Docker can decode inspect arrays as []interface{}; keep exact JSON arrays.
+    isolation="$(docker inspect --format '{{.HostConfig.NetworkMode}}|{{.HostConfig.ReadonlyRootfs}}|{{.Config.User}}|{{.HostConfig.NanoCpus}}|{{.HostConfig.Memory}}|{{.HostConfig.PidsLimit}}|{{json .HostConfig.CapDrop}}|{{.HostConfig.Privileged}}|{{.HostConfig.LogConfig.Type}}' "$name")"
+    security="$(docker inspect --format '{{json .HostConfig.SecurityOpt}}' "$name")"
+    [[ "$isolation" == "none|true|$uid:$gid|1000000000|$memory|$pids|[\"ALL\"]|false|none" &&
+        ( "$security" == '["no-new-privileges"]' || "$security" == '["no-new-privileges:true"]' ) ]] || {
         printf 'Container isolation or resource limits differ from policy: %s\n' "$name" >&2; return 1;
     }
     assert_container_environment "$name" "$kind" "$image"
@@ -870,9 +871,9 @@ SQL
             exit 1
         fi
         runner_created=1
-        runner_settings="$(docker inspect --format '{{.HostConfig.NetworkMode}}|{{.HostConfig.ReadonlyRootfs}}|{{.Config.User}}|{{.HostConfig.NanoCpus}}|{{.HostConfig.Memory}}|{{.HostConfig.PidsLimit}}|{{join .HostConfig.CapDrop ","}}|{{join .HostConfig.SecurityOpt ","}}|{{.HostConfig.LogConfig.Type}}|{{.HostConfig.Privileged}}' "$runner_id")"
-        [[ "$runner_settings" == "container:$postgres_id|true|$uid:$gid|1000000000|268435456|32|ALL|no-new-privileges|none|false" || \
-           "$runner_settings" == "container:$postgres_id|true|$uid:$gid|1000000000|268435456|32|ALL|no-new-privileges:true|none|false" ]] || {
+        runner_settings="$(docker inspect --format '{{.HostConfig.NetworkMode}}|{{.HostConfig.ReadonlyRootfs}}|{{.Config.User}}|{{.HostConfig.NanoCpus}}|{{.HostConfig.Memory}}|{{.HostConfig.PidsLimit}}|{{json .HostConfig.CapDrop}}|{{json .HostConfig.SecurityOpt}}|{{.HostConfig.LogConfig.Type}}|{{.HostConfig.Privileged}}' "$runner_id")"
+        [[ "$runner_settings" == "container:$postgres_id|true|$uid:$gid|1000000000|268435456|32|[\"ALL\"]|[\"no-new-privileges\"]|none|false" || \
+           "$runner_settings" == "container:$postgres_id|true|$uid:$gid|1000000000|268435456|32|[\"ALL\"]|[\"no-new-privileges:true\"]|none|false" ]] || {
             printf '%s\n' 'Test runner does not match the isolated configuration' >&2
             exit 1
         }
