@@ -20,6 +20,11 @@ fn ledger_canonical_payload_matches_fixed_vector_and_is_stable() -> TestResult {
 
     assert_eq!(canonical, CANONICAL_VECTOR);
     assert_eq!(entry.entry_hash().to_hex(), CANONICAL_VECTOR_HASH);
+    // OpenSSL Ed25519 known answer for CANONICAL_VECTOR and the public test seed.
+    assert_eq!(
+        entry.signature().to_lower_hex(),
+        "8e6a0533248f85f09b517b488da4eea341844f534c00a47a657df1fc740ec7e9aafe4546749d917bd40ee142fcb01a061a6827756d676cd29ae5858ffda8ed06"
+    );
     assert_eq!(
         entry.canonical_payload().as_bytes(),
         CANONICAL_VECTOR.as_bytes()
