@@ -18,7 +18,10 @@ use mipsorcu_orchestrator::{
         TrustedPolicySource, persisted_stage_result_v1, repair_result_digest,
     },
     github::{GitHubAdapter, GitHubUserId},
-    postgres::{Lease, LocalCandidateHint, NewTask, RecoveryVerifier, StoreError, TaskStore},
+    postgres::{
+        IssueClosePreparation, Lease, LocalCandidateHint, NewTask, RecoveryVerifier, StoreError,
+        TaskStore,
+    },
 };
 use sha3::{Digest, Sha3_256};
 use tokio_postgres::{Config, NoTls, config::Host};
@@ -855,7 +858,7 @@ impl EngineStore for FailAfterPrepare {
         lease: &Lease,
         policy: &TrustedPolicy,
         facts: &ObservedFacts,
-    ) -> Result<Option<OperationLookup>, StoreError> {
+    ) -> Result<Option<IssueClosePreparation>, StoreError> {
         self.inner.prepare_issue_close(lease, policy, facts).await
     }
 

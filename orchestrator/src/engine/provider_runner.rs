@@ -23,7 +23,9 @@ use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
 #[cfg(target_os = "linux")]
-use crate::supervisor::{RegisteredCandidateValidator, SupervisorError};
+use crate::supervisor::{
+    PublishedRevisionValidator, RegisteredCandidateValidator, SupervisorError,
+};
 
 pub(crate) mod sealed {
     pub trait Sealed {}
@@ -173,6 +175,8 @@ pub struct ProviderStageRunner<S = UnavailableSupervisor> {
     supervisor: S,
     #[cfg(target_os = "linux")]
     candidate_validator: Option<RegisteredCandidateValidator>,
+    #[cfg(target_os = "linux")]
+    published_revision_validator: Option<PublishedRevisionValidator>,
 }
 
 impl<S: ProviderSupervisor> ProviderStageRunner<S> {
@@ -182,6 +186,8 @@ impl<S: ProviderSupervisor> ProviderStageRunner<S> {
             supervisor,
             #[cfg(target_os = "linux")]
             candidate_validator: None,
+            #[cfg(target_os = "linux")]
+            published_revision_validator: None,
         }
     }
 
@@ -192,6 +198,17 @@ impl<S: ProviderSupervisor> ProviderStageRunner<S> {
         validator: RegisteredCandidateValidator,
     ) -> Self {
         self.candidate_validator = Some(validator);
+        self
+    }
+
+    /// Uses the configured isolated worker scope for fixed checks on the exact
+    /// currently published revision.
+    #[cfg(target_os = "linux")]
+    pub fn with_published_revision_validator(
+        mut self,
+        validator: PublishedRevisionValidator,
+    ) -> Self {
+        self.published_revision_validator = Some(validator);
         self
     }
 }
@@ -350,6 +367,26 @@ impl<S: ProviderSupervisor> StageRunner for ProviderStageRunner<S> {
         self.settings
             .validate()
             .map_err(|_| StageFailure::InvalidConfiguration)?;
+        if stage == Stage::Validate && task.state == State::Validating && provider_context.is_none()
+        {
+            #[cfg(target_os = "linux")]
+            {
+                return self
+                    .execute_published_revision_validation(
+                        lease,
+                        key,
+                        task,
+                        policy,
+                        budget,
+                        cancellation,
+                    )
+                    .await;
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                return Err(StageFailure::Agent(Failure::Unavailable));
+            }
+        }
         check_budget(budget, &cancellation)?;
         let maximum = Duration::from_secs(u64::from(self.settings.agent_timeout_minutes) * 60);
         let deadline = Instant::now()
@@ -579,7 +616,120 @@ impl<S: ProviderSupervisor> StageRunner for ProviderStageRunner<S> {
     }
 
     async fn stop_and_verify(&self, lease: &Lease, operation_id: Uuid) -> Result<(), ()> {
+        #[cfg(target_os = "linux")]
+        if PublishedRevisionValidator::is_validation_operation(lease, operation_id) {
+            let validator = self.published_revision_validator.as_ref().ok_or(())?;
+            return validator
+                .verify_stopped(lease, operation_id)
+                .await
+                .map_err(|_| ());
+        }
         self.supervisor.stop_and_verify(lease, operation_id).await
+    }
+
+    async fn verify_local_validation(
+        &self,
+        lease: &Lease,
+        key: Uuid,
+        task: &TaskRecord,
+        policy: &TrustedPolicy,
+    ) -> Result<bool, ()> {
+        #[cfg(target_os = "linux")]
+        {
+            let task_id = Uuid::parse_str(&task.task_id).map_err(|_| ())?;
+            if lease.task_id != task_id
+                || lease.fencing_token <= 0
+                || key != operation_key(task_id, task.attempts, State::Validating, Stage::Validate)
+            {
+                return Err(());
+            }
+            let validator = self.published_revision_validator.as_ref().ok_or(())?;
+            let cancellation = Cancellation::default();
+            validator
+                .validate(lease, key, task, policy, cancellation)
+                .await
+                .map_err(|_| ())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (lease, key, task, policy);
+            Err(())
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl<S: ProviderSupervisor> ProviderStageRunner<S> {
+    async fn execute_published_revision_validation(
+        &self,
+        lease: &Lease,
+        key: Uuid,
+        task: &TaskRecord,
+        policy: &TrustedPolicy,
+        budget: ExecutionBudget,
+        cancellation: Cancellation,
+    ) -> Result<StageExecution, StageFailure> {
+        let timeout = budget.remaining_runtime.min(Duration::from_secs(
+            u64::from(self.settings.agent_timeout_minutes) * 60,
+        ));
+        if cancellation.cancelled() {
+            return Err(StageFailure::Cancelled);
+        }
+        if timeout.is_zero() {
+            return Err(StageFailure::Timeout);
+        }
+        if lease.task_id.is_nil()
+            || task.task_id != lease.task_id.to_string()
+            || lease.fencing_token <= 0
+            || lease.owner.trim().is_empty()
+            || task.attempts > u32::from(self.settings.max_repair_attempts)
+            || task.state != State::Validating
+            || key
+                != operation_key(
+                    lease.task_id,
+                    task.attempts,
+                    State::Validating,
+                    Stage::Validate,
+                )
+        {
+            return Err(StageFailure::InvalidInput);
+        }
+        let validator = self
+            .published_revision_validator
+            .as_ref()
+            .ok_or(StageFailure::Agent(Failure::Unavailable))?;
+        let passed = validator
+            .validate(lease, key, task, policy, cancellation)
+            .await
+            .map_err(published_validation_failure)?;
+        Ok(StageExecution::metadata_only(StageOutput {
+            assignee: None,
+            implementer: None,
+            reviewer: None,
+            session_id: None,
+            head_sha: None,
+            pull_request: None,
+            validation_passed: false,
+            local_validation_passed: Some(passed),
+            model_tokens: 0,
+            mock_github_journal: None,
+            plan: None,
+            code_change: None,
+        }))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn published_validation_failure(error: SupervisorError) -> StageFailure {
+    match error {
+        SupervisorError::Cancelled => StageFailure::Cancelled,
+        SupervisorError::TimedOut | SupervisorError::DockerTimeout => StageFailure::Timeout,
+        SupervisorError::LeaseUnavailable => StageFailure::LeaseUnavailable,
+        SupervisorError::InvalidConfiguration | SupervisorError::UnsupportedPlatform => {
+            StageFailure::InvalidConfiguration
+        }
+        SupervisorError::OutputInvalid => StageFailure::InvalidOperationResult,
+        _ => StageFailure::Agent(Failure::Unavailable),
     }
 }
 

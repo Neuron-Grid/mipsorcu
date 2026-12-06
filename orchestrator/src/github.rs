@@ -9,6 +9,7 @@ use serde::{Deserialize, Deserializer, de::IgnoredAny, de::SeqAccess, de::Visito
 use std::{
     collections::BTreeMap,
     fmt,
+    future::{Future, ready},
     net::{IpAddr, SocketAddr},
     num::NonZeroU64,
     time::Duration,
@@ -604,6 +605,8 @@ impl GitHubAdapter {
         intent: &PullRequestIntent,
         expected_assignee_id: GitHubUserId,
     ) -> Result<Option<VerifiedPullRequestIntent>, GitHubError> {
+        use crate::pr_effect::PullRequestLinkMode;
+
         let expected_branch = format!("orchestrator/{}", intent.task_id);
         if intent.repository != self.policy.repository
             || self.policy.repository != self.policy.head_repository
@@ -624,7 +627,16 @@ impl GitHubAdapter {
 
         let root = format!("{}/repos/{}", self.api_root, self.policy.repository);
         let default_branch_before: RepositoryDefaultBranch = self.get_json(&root).await?;
-        if default_branch_before.default_branch != "develop" {
+        let valid_default_branch = match intent.link_mode {
+            PullRequestLinkMode::DefaultBranchKeyword => {
+                default_branch_before.default_branch == "develop"
+            }
+            PullRequestLinkMode::ExplicitIssueLink => {
+                valid_branch(&default_branch_before.default_branch)
+                    && default_branch_before.default_branch != "develop"
+            }
+        };
+        if !valid_default_branch {
             return Err(GitHubError::DefaultBranchMismatch);
         }
         self.verify_pull_request_assignee(&root, intent, expected_assignee_id)
@@ -666,7 +678,6 @@ impl GitHubAdapter {
             .await?;
         let default_branch_after: RepositoryDefaultBranch = self.get_json(&root).await?;
         if default_branch_before.default_branch != default_branch_after.default_branch
-            || default_branch_after.default_branch != "develop"
             || !self
                 .pull_closes_only_issue(number, intent.issue_number)
                 .await?
@@ -982,7 +993,7 @@ impl GitHubAdapter {
         {
             return Err(GitHubError::StaleRevision);
         }
-        let marker = format!("<!-- mipsorcu-operation:{} -->", permit.operation_id);
+        let marker = crate::pr_effect::explicit_develop_pr_body(permit.operation_id);
         let response = self
             .branch_write_client
             .post(format!("{root}/pulls"))
@@ -1053,7 +1064,7 @@ impl GitHubAdapter {
             return Err(GitHubError::InvalidTaskReference);
         }
         let branch = format!("orchestrator/{}", permit.task_id);
-        let marker = format!("<!-- mipsorcu-operation:{} -->", permit.operation_id);
+        let marker = crate::pr_effect::explicit_develop_pr_body(permit.operation_id);
         let ids = self
             .read_issue_link_node_ids(&permit, &branch, &marker)
             .await?;
@@ -1115,6 +1126,88 @@ impl GitHubAdapter {
         &self,
         permit: CloseIssuePermit,
     ) -> Result<u64, GitHubError> {
+        self.close_merged_pull_request_issue_after(permit, ready(Ok(())))
+            .await
+    }
+
+    /// Close a task Issue only when the caller holds the one-shot reservation and
+    /// current task/policy/remote evidence still binds that Issue to its merged PR.
+    /// The callback is awaited after remote preflight and immediately before PATCH.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn close_reserved_merged_issue<F>(
+        &self,
+        reservation: &crate::postgres::IssueCloseReservation,
+        task: &crate::domain::TaskRecord,
+        policy: &crate::domain::TrustedPolicy,
+        facts: &crate::domain::ObservedFacts,
+        authorize_send: F,
+    ) -> Result<u64, GitHubError>
+    where
+        F: Future<Output = Result<(), GitHubError>> + Send,
+    {
+        let lease = reservation.lease();
+        let task_id =
+            uuid::Uuid::parse_str(&task.task_id).map_err(|_| GitHubError::InvalidTaskReference)?;
+        let pull_number = task.pull_request.ok_or(GitHubError::InvalidTaskReference)?;
+        let merge_commit_sha = facts
+            .merge_commit_sha
+            .as_deref()
+            .ok_or(GitHubError::InvalidTaskReference)?;
+        if task.validate().is_err()
+            || crate::domain::validate_policy(policy).is_err()
+            || lease.task_id != task_id
+            || lease.fencing_token <= 0
+            || reservation.operation_key() != crate::postgres::issue_close_operation_key(task_id)
+            || task.state != crate::domain::State::Merging
+            || !reservation.matches_subject(task.issue_number, pull_number)
+            || task.base_sha != policy.base_sha
+            || policy.base_ref != "develop"
+            || self.policy.base_branch != "develop"
+            || self.policy.repository != self.policy.head_repository
+            || facts.policy_base_ref != "develop"
+            || facts.policy_base_sha != policy.base_sha
+            || !facts.issue_open
+            || !facts.pr_merged
+            || facts.pr_number != Some(pull_number)
+            || facts.head_sha != task.head_sha.as_deref().unwrap_or_default()
+            || facts.pr_head_sha.as_deref() != task.head_sha.as_deref()
+            || facts.pr_base_ref.as_deref() != Some("develop")
+            || facts
+                .pr_base_sha
+                .as_deref()
+                .is_none_or(|sha| !valid_sha(sha))
+            || !valid_sha(&facts.base_sha)
+            || !valid_sha(&facts.head_sha)
+            || !valid_sha(merge_commit_sha)
+            || !facts.base_contains_merge_commit
+        {
+            return Err(GitHubError::InvalidTaskReference);
+        }
+
+        let permit = CloseIssuePermit {
+            task_id,
+            operation_id: PullRequestIntent::key(task_id),
+            close_operation_id: reservation.operation_key(),
+            issue_number: task.issue_number,
+            pull_number,
+            fencing_token: u64::try_from(lease.fencing_token)
+                .map_err(|_| GitHubError::InvalidTaskReference)?,
+            pinned_base_sha: policy.base_sha.clone(),
+            trusted_head_sha: facts.head_sha.clone(),
+            merge_commit_sha: merge_commit_sha.to_owned(),
+        };
+        self.close_merged_pull_request_issue_after(permit, authorize_send)
+            .await
+    }
+
+    async fn close_merged_pull_request_issue_after<F>(
+        &self,
+        permit: CloseIssuePermit,
+        authorize_send: F,
+    ) -> Result<u64, GitHubError>
+    where
+        F: Future<Output = Result<(), GitHubError>> + Send,
+    {
         if permit.task_id.is_nil()
             || permit.operation_id.is_nil()
             || permit.close_operation_id.is_nil()
@@ -1135,6 +1228,7 @@ impl GitHubAdapter {
         let before = self
             .observe_issue_close_target(&permit, &branch, IssueExpectation::Open)
             .await?;
+        authorize_send.await?;
         let root = format!("{}/repos/{}", self.api_root, self.policy.repository);
         let response = self
             .branch_write_client
@@ -2167,6 +2261,8 @@ impl GitHubAdapter {
                 .login
                 .eq_ignore_ascii_case(&pull.user.login)
             || latest_pull.user.id != pull.user.id
+            || (expected_pull == PullExpectation::Merged
+                && latest_pull.merge_commit_sha != pull.merge_commit_sha)
             || latest_pull.head.repo.full_name != self.policy.head_repository
             || !latest_pull
                 .user
@@ -4397,7 +4493,7 @@ fn select_failed_action_job(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::{
         io::{Read, Write},
@@ -5162,7 +5258,7 @@ mod tests {
         );
         worker.join().unwrap();
     }
-    fn issue() -> &'static str {
+    pub(crate) fn issue() -> &'static str {
         r#"{"number":5,"state":"open"}"#
     }
     fn base() -> &'static str {
@@ -5197,6 +5293,13 @@ mod tests {
             task_id,
             &format!("<!-- mipsorcu-operation:{operation_id} -->"),
         )
+    }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn close_pull_for_operation(
+        task_id: uuid::Uuid,
+        operation_id: uuid::Uuid,
+    ) -> &'static str {
+        close_pull(task_id, operation_id)
     }
     fn close_pull_with_body(task_id: uuid::Uuid, body: &str) -> &'static str {
         close_pull_with_identity(
@@ -5266,7 +5369,7 @@ mod tests {
             "POST /graphql HTTP/1.1",
         ]
     }
-    fn close_observation(
+    pub(crate) fn close_observation(
         issue_response: &'static str,
         pull_response: &'static str,
     ) -> Vec<&'static str> {
@@ -5290,7 +5393,7 @@ mod tests {
             r#"{"status":"ahead"}"#,
         ]
     }
-    fn close_observation_requests() -> Vec<&'static str> {
+    pub(crate) fn close_observation_requests() -> Vec<&'static str> {
         vec![
             "GET /repos/org/repo/commits/develop HTTP/1.1",
             "GET /repos/org/repo/issues/5 HTTP/1.1",
@@ -5323,7 +5426,7 @@ mod tests {
         requests[11] = comparison;
         requests
     }
-    fn closed_issue() -> &'static str {
+    pub(crate) fn closed_issue() -> &'static str {
         r#"{"number":5,"state":"closed"}"#
     }
     fn linked_issue() -> &'static str {
@@ -9128,6 +9231,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn issue_close_rejected_after_preflight_sends_no_patch() {
+        let permit = CloseIssuePermit::synthetic();
+        let pull = close_pull(permit.task_id, permit.operation_id);
+        let responses = close_observation(issue(), pull)
+            .into_iter()
+            .map(|body| ("200 OK", body, ""))
+            .collect();
+        let (root, worker) =
+            mock_sequence_checked_exact(responses, false, close_observation_requests());
+        let result = GitHubAdapter::build(close_adapter(), "test-token", &root)
+            .unwrap()
+            .close_merged_pull_request_issue_after(
+                permit,
+                ready(Err(GitHubError::InvalidTaskReference)),
+            )
+            .await;
+        worker.join().unwrap();
+        assert_eq!(result, Err(GitHubError::InvalidTaskReference));
+    }
+
+    #[tokio::test]
     async fn rejects_issue_close_preflight_identity_before_patch() {
         let task_id = uuid::Uuid::from_u128(1);
         let operation_id = uuid::Uuid::from_u128(2);
@@ -9190,6 +9314,37 @@ mod tests {
         let operation_id = uuid::Uuid::from_u128(2);
         let pull = close_pull(task_id, operation_id);
         let changed_pull = close_pull_with_body(task_id, "changed body without operation marker");
+        let mut responses = close_observation(issue(), pull);
+        responses[8] = changed_pull;
+        let expected = close_observation_requests().into_iter().take(9).collect();
+        let (root, worker) = mock_sequence_checked(
+            responses
+                .into_iter()
+                .take(9)
+                .map(|body| ("200 OK", body, ""))
+                .collect(),
+            false,
+            Some(expected),
+        );
+        let result = GitHubAdapter::build(close_adapter(), "test-token", &root)
+            .unwrap()
+            .close_merged_pull_request_issue(CloseIssuePermit::synthetic())
+            .await;
+        worker.join().unwrap();
+        assert_eq!(result, Err(GitHubError::StaleRevision));
+    }
+
+    #[tokio::test]
+    async fn issue_close_rejects_changed_merge_sha_between_pr_observations() {
+        let task_id = uuid::Uuid::from_u128(1);
+        let operation_id = uuid::Uuid::from_u128(2);
+        let pull = close_pull(task_id, operation_id);
+        let changed_pull = close_pull_with_identity(
+            task_id,
+            &format!("<!-- mipsorcu-operation:{operation_id} -->"),
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        );
         let mut responses = close_observation(issue(), pull);
         responses[8] = changed_pull;
         let expected = close_observation_requests().into_iter().take(9).collect();
@@ -9312,8 +9467,195 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn explicit_issue_link_intent_requires_nondefault_branch_and_exact_link() {
+        use crate::pr_effect::PullRequestLinkMode;
+
+        const TASK_ID: uuid::Uuid = uuid::Uuid::from_u128(0x202612060001);
+        let intent = synthetic_pull_request_intent(TASK_ID, PullRequestLinkMode::ExplicitIssueLink);
+
+        let responses = intent_observation_responses_for(
+            TASK_ID,
+            intent.issue_number,
+            &intent.base_head,
+            &intent.head,
+            23,
+            intent.link_mode,
+            "main",
+        );
+        let expected = intent_observation_requests(TASK_ID);
+        let (root, worker) = mock_sequence_checked_exact(responses, false, expected);
+        let adapter = GitHubAdapter::build(
+            branch_policy("org/repo", "orchestrator"),
+            "test-token",
+            &root,
+        )
+        .unwrap();
+        assert_eq!(
+            adapter
+                .verify_pull_request_intent(&intent, GitHubUserId::new(42).unwrap())
+                .await
+                .map(|receipt| receipt.map(|verified| verified.number())),
+            Ok(Some(23))
+        );
+        worker.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn explicit_issue_link_intent_rejects_keyword_mode_and_unlinked_candidate() {
+        use crate::pr_effect::PullRequestLinkMode;
+
+        const TASK_ID: uuid::Uuid = uuid::Uuid::from_u128(0x202612060002);
+        let intent = synthetic_pull_request_intent(TASK_ID, PullRequestLinkMode::ExplicitIssueLink);
+
+        let keyword_responses = intent_observation_responses_for(
+            TASK_ID,
+            intent.issue_number,
+            &intent.base_head,
+            &intent.head,
+            23,
+            PullRequestLinkMode::DefaultBranchKeyword,
+            "main",
+        );
+        let (keyword_root, keyword_worker) = mock_sequence_checked_exact(
+            keyword_responses.into_iter().take(13).collect(),
+            false,
+            intent_observation_requests(TASK_ID)
+                .into_iter()
+                .take(13)
+                .collect(),
+        );
+        let keyword_adapter = GitHubAdapter::build(
+            branch_policy("org/repo", "orchestrator"),
+            "test-token",
+            &keyword_root,
+        )
+        .unwrap();
+        assert!(matches!(
+            keyword_adapter
+                .verify_pull_request_intent(&intent, GitHubUserId::new(42).unwrap())
+                .await,
+            Err(GitHubError::InvalidResponse)
+        ));
+        keyword_worker.join().unwrap();
+
+        let mut unlinked_responses = intent_observation_responses_for(
+            TASK_ID,
+            intent.issue_number,
+            &intent.base_head,
+            &intent.head,
+            23,
+            PullRequestLinkMode::ExplicitIssueLink,
+            "main",
+        );
+        unlinked_responses[6] = (
+            "200 OK",
+            r#"{"data":{"repository":{"nameWithOwner":"org/repo","pullRequest":{"number":23,"closingIssuesReferences":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}}"#,
+            "",
+        );
+        let (unlinked_root, unlinked_worker) = mock_sequence_checked_exact(
+            unlinked_responses.into_iter().take(7).collect(),
+            false,
+            intent_observation_requests(TASK_ID)
+                .into_iter()
+                .take(7)
+                .collect(),
+        );
+        let unlinked_adapter = GitHubAdapter::build(
+            branch_policy("org/repo", "orchestrator"),
+            "test-token",
+            &unlinked_root,
+        )
+        .unwrap();
+        assert!(matches!(
+            unlinked_adapter
+                .verify_pull_request_intent(&intent, GitHubUserId::new(42).unwrap())
+                .await,
+            Err(GitHubError::IssuePullMismatch)
+        ));
+        unlinked_worker.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn explicit_issue_link_intent_rejects_default_branch_change_and_keyword_default() {
+        use crate::pr_effect::PullRequestLinkMode;
+
+        const TASK_ID: uuid::Uuid = uuid::Uuid::from_u128(0x202612060003);
+        let intent = synthetic_pull_request_intent(TASK_ID, PullRequestLinkMode::ExplicitIssueLink);
+
+        let mut changed_default = intent_observation_responses_for(
+            TASK_ID,
+            intent.issue_number,
+            &intent.base_head,
+            &intent.head,
+            23,
+            intent.link_mode,
+            "main",
+        );
+        changed_default[14] = ("200 OK", r#"{"default_branch":"develop"}"#, "");
+        let (root, worker) = mock_sequence_checked_exact(
+            changed_default.into_iter().take(15).collect(),
+            false,
+            intent_observation_requests(TASK_ID)
+                .into_iter()
+                .take(15)
+                .collect(),
+        );
+        let adapter = GitHubAdapter::build(
+            branch_policy("org/repo", "orchestrator"),
+            "test-token",
+            &root,
+        )
+        .unwrap();
+        assert!(matches!(
+            adapter
+                .verify_pull_request_intent(&intent, GitHubUserId::new(42).unwrap())
+                .await,
+            Err(GitHubError::StaleRevision)
+        ));
+        worker.join().unwrap();
+
+        let responses = vec![("200 OK", r#"{"default_branch":"develop"}"#, "")];
+        let (root, worker) =
+            mock_sequence_checked_exact(responses, false, vec!["GET /repos/org/repo HTTP/1.1"]);
+        let adapter = GitHubAdapter::build(
+            branch_policy("org/repo", "orchestrator"),
+            "test-token",
+            &root,
+        )
+        .unwrap();
+        assert!(matches!(
+            adapter
+                .verify_pull_request_intent(&intent, GitHubUserId::new(42).unwrap())
+                .await,
+            Err(GitHubError::DefaultBranchMismatch)
+        ));
+        worker.join().unwrap();
+    }
+
+    #[tokio::test]
     #[ignore = "requires the disposable network-none PostgreSQL runner"]
     async fn pull_request_intent_reconciliation_uses_persisted_receipt_and_rejects_mismatch() {
+        run_pull_request_intent_reconciliation(
+            crate::pr_effect::PullRequestLinkMode::DefaultBranchKeyword,
+            "orchestrator_test_github_pr_recovery",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the disposable network-none PostgreSQL runner"]
+    async fn explicit_issue_link_pr_intent_recovers_before_validation() {
+        run_pull_request_intent_reconciliation(
+            crate::pr_effect::PullRequestLinkMode::ExplicitIssueLink,
+            "orchestrator_test_github_explicit_pr_recovery",
+        )
+        .await;
+    }
+
+    async fn run_pull_request_intent_reconciliation(
+        link_mode: crate::pr_effect::PullRequestLinkMode,
+        expected_database: &str,
+    ) {
         const TASK_ID: uuid::Uuid = uuid::Uuid::from_u128(0x202612030001);
         const OWNER: &str = "pr-recovery-original";
         const RECOVERY_OWNER: &str = "pr-recovery-new";
@@ -9330,10 +9672,7 @@ mod tests {
             matches!(config.get_hosts(), [tokio_postgres::config::Host::Tcp(host)] if host == "127.0.0.1")
         );
         assert!(config.get_hostaddrs().is_empty());
-        assert_eq!(
-            config.get_dbname(),
-            Some("orchestrator_test_github_pr_recovery")
-        );
+        assert_eq!(config.get_dbname(), Some(expected_database));
         assert_eq!(config.get_user(), Some("orchestrator_test"));
 
         let (bootstrap, connection) = config
@@ -9494,14 +9833,12 @@ mod tests {
             GitHubAdapter::build(github_policy.clone(), "test-token", "http://127.0.0.1:1")
                 .expect("construct adapter without sending a request");
         assert!(
-            store
-                .prepare_pull_request_creation(&original_lease, &seed_adapter)
+            prepare_pull_request_intent(&mut store, &original_lease, &seed_adapter, link_mode,)
                 .await
                 .expect("persist initial immutable creation intent")
         );
         assert!(
-            !store
-                .prepare_pull_request_creation(&original_lease, &seed_adapter)
+            !prepare_pull_request_intent(&mut store, &original_lease, &seed_adapter, link_mode,)
                 .await
                 .expect("recognize an exact duplicate pending reservation")
         );
@@ -9514,8 +9851,7 @@ mod tests {
             .await
             .expect("change the requested head in the disposable fixture");
         assert!(matches!(
-            store
-                .prepare_pull_request_creation(&original_lease, &seed_adapter)
+            prepare_pull_request_intent(&mut store, &original_lease, &seed_adapter, link_mode,)
                 .await,
             Err(crate::postgres::StoreError::OperationConflict)
         ));
@@ -9625,19 +9961,23 @@ mod tests {
             .expect("acquire later fence after stopped-worker proof");
         assert!(recovery_lease.fencing_token > fencing_token);
 
-        let bad_pull = intent_pull_response(TASK_ID, ISSUE, 23, wrong_head);
-        let bad_responses = vec![
-            ("200 OK", r#"{"default_branch":"develop"}"#, ""),
-            ("200 OK", issue_assignees_response(ISSUE), ""),
-            (
-                "200 OK",
-                leak_intent_response(format!(r#"{{"sha":"{BASE_SHA}"}}"#)),
-                "",
-            ),
-            ("200 OK", issue_response(ISSUE), ""),
-            ("200 OK", intent_pull_list_response(TASK_ID, ISSUE, 23), ""),
-            ("200 OK", bad_pull, ""),
-        ];
+        let bad_pull = intent_pull_response_for(TASK_ID, ISSUE, 23, wrong_head, link_mode);
+        let mut bad_responses = intent_observation_responses_for(
+            TASK_ID,
+            ISSUE,
+            BASE_SHA,
+            HEAD_SHA,
+            23,
+            link_mode,
+            match link_mode {
+                crate::pr_effect::PullRequestLinkMode::DefaultBranchKeyword => "develop",
+                crate::pr_effect::PullRequestLinkMode::ExplicitIssueLink => "main",
+            },
+        )
+        .into_iter()
+        .take(6)
+        .collect::<Vec<_>>();
+        bad_responses[5] = ("200 OK", bad_pull, "");
         let expected_bad = intent_observation_requests(TASK_ID)
             .into_iter()
             .take(6)
@@ -9681,7 +10021,18 @@ mod tests {
             .await
             .expect("expire the intermediate synthetic recovery lease");
 
-        let good_responses = intent_observation_responses(TASK_ID, ISSUE, BASE_SHA, HEAD_SHA, 23);
+        let good_responses = intent_observation_responses_for(
+            TASK_ID,
+            ISSUE,
+            BASE_SHA,
+            HEAD_SHA,
+            23,
+            link_mode,
+            match link_mode {
+                crate::pr_effect::PullRequestLinkMode::DefaultBranchKeyword => "develop",
+                crate::pr_effect::PullRequestLinkMode::ExplicitIssueLink => "main",
+            },
+        );
         let expected_good = intent_observation_requests(TASK_ID);
         let (good_root, good_worker) =
             mock_sequence_checked_exact(good_responses, false, expected_good);
@@ -9731,6 +10082,24 @@ mod tests {
         );
     }
 
+    async fn prepare_pull_request_intent(
+        store: &mut crate::postgres::TaskStore,
+        lease: &crate::postgres::Lease,
+        github: &GitHubAdapter,
+        link_mode: crate::pr_effect::PullRequestLinkMode,
+    ) -> Result<bool, crate::postgres::StoreError> {
+        match link_mode {
+            crate::pr_effect::PullRequestLinkMode::DefaultBranchKeyword => {
+                store.prepare_pull_request_creation(lease, github).await
+            }
+            crate::pr_effect::PullRequestLinkMode::ExplicitIssueLink => {
+                store
+                    .prepare_explicitly_linked_pull_request_creation(lease, github)
+                    .await
+            }
+        }
+    }
+
     #[cfg(target_os = "linux")]
     struct PrivateSupervisorState(std::path::PathBuf);
 
@@ -9775,23 +10144,32 @@ mod tests {
         ]
     }
 
-    fn intent_observation_responses(
+    fn intent_observation_responses_for(
         task_id: uuid::Uuid,
         issue_number: u64,
         base_sha: &str,
         head_sha: &str,
         pull_number: u64,
+        link_mode: crate::pr_effect::PullRequestLinkMode,
+        default_branch: &str,
     ) -> Vec<(&'static str, &'static str, &'static str)> {
         let issue_assignees = issue_assignees_response(issue_number);
         let issue = issue_response(issue_number);
         let base = leak_intent_response(format!(r#"{{"sha":"{base_sha}"}}"#));
-        let pull = intent_pull_response(task_id, issue_number, pull_number, head_sha);
-        let list = intent_pull_list_response(task_id, issue_number, pull_number);
+        let pull =
+            intent_pull_response_for(task_id, issue_number, pull_number, head_sha, link_mode);
+        let list = intent_pull_list_response_for(task_id, issue_number, pull_number, link_mode);
         let graphql = leak_intent_response(format!(
             r#"{{"data":{{"repository":{{"nameWithOwner":"org/repo","pullRequest":{{"number":{pull_number},"closingIssuesReferences":{{"nodes":[{{"number":{issue_number},"repository":{{"nameWithOwner":"org/repo"}}}}],"pageInfo":{{"hasNextPage":false}}}}}}}}}}}}"#
         ));
+        let default_branch = leak_intent_response(
+            serde_json::json!({
+                "default_branch": default_branch
+            })
+            .to_string(),
+        );
         vec![
-            ("200 OK", r#"{"default_branch":"develop"}"#, ""),
+            ("200 OK", default_branch, ""),
             ("200 OK", issue_assignees, ""),
             ("200 OK", base, ""),
             ("200 OK", issue, ""),
@@ -9805,7 +10183,7 @@ mod tests {
             ("200 OK", base, ""),
             ("200 OK", pull, ""),
             ("200 OK", issue_assignees, ""),
-            ("200 OK", r#"{"default_branch":"develop"}"#, ""),
+            ("200 OK", default_branch, ""),
             ("200 OK", graphql, ""),
         ]
     }
@@ -9820,28 +10198,24 @@ mod tests {
         leak_intent_response(format!(r#"{{"number":{issue_number},"state":"open"}}"#))
     }
 
-    fn intent_pull_list_response(
+    fn intent_pull_list_response_for(
         task_id: uuid::Uuid,
         issue_number: u64,
         pull_number: u64,
+        link_mode: crate::pr_effect::PullRequestLinkMode,
     ) -> &'static str {
-        let body = format!(
-            "Closes #{issue_number}\n\n<!-- mipsorcu-operation:{} -->",
-            crate::pr_effect::PullRequestIntent::key(task_id)
-        );
+        let body = intent_pr_body(task_id, issue_number, link_mode);
         leak_intent_response(serde_json::json!([{"number":pull_number,"body":body}]).to_string())
     }
 
-    fn intent_pull_response(
+    fn intent_pull_response_for(
         task_id: uuid::Uuid,
         issue_number: u64,
         pull_number: u64,
         head_sha: &str,
+        link_mode: crate::pr_effect::PullRequestLinkMode,
     ) -> &'static str {
-        let body = format!(
-            "Closes #{issue_number}\n\n<!-- mipsorcu-operation:{} -->",
-            crate::pr_effect::PullRequestIntent::key(task_id)
-        );
+        let body = intent_pr_body(task_id, issue_number, link_mode);
         leak_intent_response(serde_json::json!({
             "number": pull_number,
             "state": "open",
@@ -9854,6 +10228,44 @@ mod tests {
             "head": {"ref": format!("orchestrator/{task_id}"), "sha": head_sha, "repo": {"full_name": "org/repo"}}
         })
         .to_string())
+    }
+
+    fn intent_pr_body(
+        task_id: uuid::Uuid,
+        issue_number: u64,
+        link_mode: crate::pr_effect::PullRequestLinkMode,
+    ) -> String {
+        match link_mode {
+            crate::pr_effect::PullRequestLinkMode::DefaultBranchKeyword => {
+                crate::pr_effect::default_develop_pr_body(
+                    issue_number,
+                    crate::pr_effect::PullRequestIntent::key(task_id),
+                )
+            }
+            crate::pr_effect::PullRequestLinkMode::ExplicitIssueLink => {
+                crate::pr_effect::explicit_develop_pr_body(
+                    crate::pr_effect::PullRequestIntent::key(task_id),
+                )
+            }
+        }
+    }
+
+    fn synthetic_pull_request_intent(
+        task_id: uuid::Uuid,
+        link_mode: crate::pr_effect::PullRequestLinkMode,
+    ) -> crate::pr_effect::PullRequestIntent {
+        crate::pr_effect::PullRequestIntent {
+            task_id,
+            attempt: 1,
+            dispatch_fence: 7,
+            repository: "org/repo".to_owned(),
+            issue_number: 17,
+            issue_assignee: "worker-login".to_owned(),
+            base_head: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+            head_ref: format!("orchestrator/{task_id}"),
+            head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+            link_mode,
+        }
     }
 
     struct PrRecoveryPolicy;

@@ -46,7 +46,9 @@ use crate::{
 
 #[cfg(target_os = "linux")]
 use crate::docker_preflight::DockerContainerStatus;
+mod published_revision;
 pub use crate::supervisor_lock::CandidateCompileStatus;
+pub use published_revision::{PublishedRevisionConfig, PublishedRevisionValidator};
 
 const DOCKER_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CANDIDATE_CHECK_RUNTIME: Duration = Duration::from_secs(45 * 60);
@@ -4268,9 +4270,11 @@ mod tests {
         use crate::{
             agent::AutonomyConfig,
             engine::{
-                StageFailure, StageRunner,
+                ExecutionBudget, StageFailure, StageRunner,
                 provider_runner::{ProviderStageRunner, UnavailableSupervisor},
+                unpublished_candidate_validation_key,
             },
+            postgres::Lease,
         };
         let task = store.get(task_id).await.unwrap();
         assert_eq!(task.state, State::Planning);

@@ -23,8 +23,8 @@ use crate::{
     },
     policy::PolicyBundle,
     postgres::{
-        Lease, LocalCandidateHint, LocalCandidateHintExpectation, OperationStatus,
-        RecoveryVerifier, StoreError, TaskStore,
+        IssueClosePreparation, IssueCloseReservation, Lease, LocalCandidateHint,
+        LocalCandidateHintExpectation, OperationStatus, RecoveryVerifier, StoreError, TaskStore,
     },
     pr_effect::PullRequestIntent,
     provider_protocol::{ProviderResult, ProviderUsage, TotalTokenUsage},
@@ -717,7 +717,7 @@ pub trait EngineStore {
         _lease: &Lease,
         _policy: &TrustedPolicy,
         _facts: &ObservedFacts,
-    ) -> impl Future<Output = Result<Option<OperationLookup>, StoreError>> + Send {
+    ) -> impl Future<Output = Result<Option<IssueClosePreparation>, StoreError>> + Send {
         async { Err(StoreError::RecoveryRejected) }
     }
     /// Reconciles only fresh remote evidence against an existing close intent.
@@ -749,7 +749,7 @@ pub trait IssueCloseController: issue_close_controller_sealed::Sealed {
         _task: &TaskRecord,
         _policy: &TrustedPolicy,
         _facts: &ObservedFacts,
-        _operation_id: Uuid,
+        _reservation: IssueCloseReservation,
     ) -> impl Future<Output = Result<(), ()>> + Send {
         async { Err(()) }
     }
@@ -760,6 +760,115 @@ struct RejectIssueCloseController;
 impl issue_close_controller_sealed::Sealed for RejectIssueCloseController {}
 
 impl IssueCloseController for RejectIssueCloseController {}
+
+/// Host-side post-merge writer. The host supplies operator-controlled policy,
+/// a write credential, and the same supervisor used for local validation.
+#[cfg(target_os = "linux")]
+pub struct GitHubIssueCloseController {
+    store: PostgresEngineStore,
+    supervisor: std::sync::Arc<crate::supervisor_lock::SupervisorLock>,
+    policy: TrustedPolicy,
+    github: GitHubAdapter,
+}
+
+#[cfg(target_os = "linux")]
+impl GitHubIssueCloseController {
+    pub fn new(
+        store: PostgresEngineStore,
+        supervisor: std::sync::Arc<crate::supervisor_lock::SupervisorLock>,
+        bundle: &PolicyBundle,
+        token: &str,
+    ) -> Result<Self, crate::github::GitHubError> {
+        let github = GitHubAdapter::new(bundle.github_policy().clone(), token)?;
+        Self::with_adapter(store, supervisor, bundle, github)
+    }
+
+    fn with_adapter(
+        store: PostgresEngineStore,
+        supervisor: std::sync::Arc<crate::supervisor_lock::SupervisorLock>,
+        bundle: &PolicyBundle,
+        github: GitHubAdapter,
+    ) -> Result<Self, crate::github::GitHubError> {
+        if !bundle.close_issue_on_merge() || github.policy() != bundle.github_policy() {
+            return Err(crate::github::GitHubError::InvalidPolicy);
+        }
+        Ok(Self {
+            store,
+            supervisor,
+            policy: bundle.task_policy().clone(),
+            github,
+        })
+    }
+
+    async fn close_reserved_issue(
+        &self,
+        lease: &Lease,
+        task: &TaskRecord,
+        policy: &TrustedPolicy,
+        facts: &ObservedFacts,
+        reservation: IssueCloseReservation,
+    ) -> Result<(), crate::github::GitHubError> {
+        use crate::github::GitHubError;
+
+        if policy != &self.policy || reservation.lease() != lease {
+            return Err(GitHubError::InvalidTaskReference);
+        }
+        let validation_key = operation_key(
+            lease.task_id,
+            task.attempts,
+            State::Validating,
+            Stage::Validate,
+        );
+        let repository = self.github.policy().repository();
+        let authorize_send = async {
+            self.store
+                .inner
+                .lock()
+                .await
+                .verify_issue_close_reservation(&reservation, repository, policy, facts)
+                .await
+                .map_err(|_| GitHubError::InvalidTaskReference)?;
+            let supervisor = std::sync::Arc::clone(&self.supervisor);
+            let lease = lease.clone();
+            let seal = tokio::task::spawn_blocking(move || {
+                supervisor.seal_worker_lease_for_recovery(&lease, validation_key)
+            })
+            .await
+            .map_err(|_| GitHubError::InvalidTaskReference)?
+            .map_err(|_| GitHubError::InvalidTaskReference)?;
+            self.store
+                .inner
+                .lock()
+                .await
+                .verify_reserved_issue_close_send(&reservation, repository, policy, facts, &seal)
+                .await
+                .map_err(|_| GitHubError::InvalidTaskReference)
+        };
+        self.github
+            .close_reserved_merged_issue(&reservation, task, policy, facts, authorize_send)
+            .await
+            .map(|_| ())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl issue_close_controller_sealed::Sealed for GitHubIssueCloseController {}
+
+#[cfg(target_os = "linux")]
+impl IssueCloseController for GitHubIssueCloseController {
+    async fn close_issue_once(
+        &self,
+        lease: &Lease,
+        task: &TaskRecord,
+        policy: &TrustedPolicy,
+        facts: &ObservedFacts,
+        reservation: IssueCloseReservation,
+    ) -> Result<(), ()> {
+        self.close_reserved_issue(lease, task, policy, facts, reservation)
+            .await
+            .map_err(|_| ())
+    }
+}
 
 /// Serializes the mutable PostgreSQL client while allowing the engine to keep
 /// its adapter interfaces shared across asynchronous evidence and runner calls.
@@ -798,6 +907,19 @@ impl PostgresEngineStore {
             .lock()
             .await
             .verify_worker_supervisor_lease(lease, fingerprint)
+            .await
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn verify_worker_supervisor_receipt_scope(
+        &self,
+        lease: &Lease,
+        fingerprint: &[u8; 32],
+    ) -> Result<(), StoreError> {
+        self.inner
+            .lock()
+            .await
+            .verify_worker_supervisor_receipt_scope(lease, fingerprint)
             .await
     }
 }
@@ -1029,13 +1151,12 @@ impl EngineStore for PostgresEngineStore {
         lease: &Lease,
         policy: &TrustedPolicy,
         facts: &ObservedFacts,
-    ) -> Result<Option<OperationLookup>, StoreError> {
+    ) -> Result<Option<IssueClosePreparation>, StoreError> {
         self.inner
             .lock()
             .await
-            .prepare_issue_close(lease, policy, facts)
+            .reserve_issue_close(lease, policy, facts)
             .await
-            .map(|status| status.map(operation_status_to_lookup))
     }
 
     async fn reconcile_pending_pull_request_creation(
@@ -1474,6 +1595,26 @@ impl<
     /// completes in mock mode or reaches the human merge handoff. Recovery requires a
     /// separately verified supervisor-issued lease.
     pub async fn run_one(&self, task_id: Uuid, owner: &str) -> Result<StepResult, EngineError> {
+        self.run_one_inner(task_id, owner, None::<&RejectIssueCloseController>)
+            .await
+    }
+
+    /// Runs a queued task with a host controller for the single post-merge close attempt.
+    pub async fn run_one_with_issue_close<C: IssueCloseController>(
+        &self,
+        task_id: Uuid,
+        owner: &str,
+        controller: &C,
+    ) -> Result<StepResult, EngineError> {
+        self.run_one_inner(task_id, owner, Some(controller)).await
+    }
+
+    async fn run_one_inner<C: IssueCloseController>(
+        &self,
+        task_id: Uuid,
+        owner: &str,
+        controller: Option<&C>,
+    ) -> Result<StepResult, EngineError> {
         self.validate_runner()?;
         let snapshot = self.store.get(task_id).await?;
         snapshot.validate().map_err(|_| EngineError::InvalidTask)?;
@@ -1495,12 +1636,32 @@ impl<
             .store
             .claim(task_id, owner, self.lease_ttl, &policy, &facts)
             .await?;
-        self.run_claimed(&lease).await
+        self.run_claimed_inner(&lease, controller).await
     }
 
     /// Explicitly resumes a persisted pause/block after fresh policy and
     /// GitHub evidence are checked by the store's fenced transition.
     pub async fn resume(&self, task_id: Uuid, owner: &str) -> Result<StepResult, EngineError> {
+        self.resume_inner(task_id, owner, None::<&RejectIssueCloseController>)
+            .await
+    }
+
+    /// Resumes a paused task with a host controller for the single post-merge close attempt.
+    pub async fn resume_with_issue_close<C: IssueCloseController>(
+        &self,
+        task_id: Uuid,
+        owner: &str,
+        controller: &C,
+    ) -> Result<StepResult, EngineError> {
+        self.resume_inner(task_id, owner, Some(controller)).await
+    }
+
+    async fn resume_inner<C: IssueCloseController>(
+        &self,
+        task_id: Uuid,
+        owner: &str,
+        controller: Option<&C>,
+    ) -> Result<StepResult, EngineError> {
         self.validate_runner()?;
         let task = self.store.get(task_id).await?;
         task.validate().map_err(|_| EngineError::InvalidTask)?;
@@ -1518,7 +1679,7 @@ impl<
             .await
             .map_err(|_| EngineError::EvidenceUnavailable)?;
         if task.checkpoint == Some(State::Merging) && facts.pr_merged {
-            validate_merged_resume(&task, &policy, &facts)?;
+            merged_resume_task(&task, &policy, &facts)?;
         } else {
             verify_base(&task, &policy, &facts)?;
         }
@@ -1526,7 +1687,7 @@ impl<
             .store
             .claim_resume(task_id, owner, self.lease_ttl, &policy, &facts)
             .await?;
-        self.run_claimed(&lease).await
+        self.run_claimed_inner(&lease, controller).await
     }
 
     /// Rechecks a human-completed merge under a lease before recording completion.
@@ -1597,6 +1758,28 @@ impl<
         prior: &Lease,
         owner: &str,
     ) -> Result<StepResult, EngineError> {
+        self.recover_and_run_inner(prior, owner, None::<&RejectIssueCloseController>)
+            .await
+    }
+
+    /// Recovers after verified worker stop and allows a fresh post-merge close attempt.
+    /// Recovery of a previously prepared close only reconciles GitHub evidence.
+    pub async fn recover_and_run_with_issue_close<C: IssueCloseController>(
+        &self,
+        prior: &Lease,
+        owner: &str,
+        controller: &C,
+    ) -> Result<StepResult, EngineError> {
+        self.recover_and_run_inner(prior, owner, Some(controller))
+            .await
+    }
+
+    async fn recover_and_run_inner<C: IssueCloseController>(
+        &self,
+        prior: &Lease,
+        owner: &str,
+        controller: Option<&C>,
+    ) -> Result<StepResult, EngineError> {
         self.validate_runner()?;
         let snapshot = self.store.get(prior.task_id).await?;
         snapshot.validate().map_err(|_| EngineError::InvalidTask)?;
@@ -1643,7 +1826,7 @@ impl<
                 )
                 .await?
         };
-        self.run_claimed(&lease).await
+        self.run_claimed_inner(&lease, controller).await
     }
 
     /// Runs an already held or supervisor-recovered lease without claiming a
@@ -1651,6 +1834,15 @@ impl<
     pub async fn run_claimed(&self, lease: &Lease) -> Result<StepResult, EngineError> {
         self.run_claimed_inner(lease, None::<&RejectIssueCloseController>)
             .await
+    }
+
+    /// Runs a held lease with a host controller for the single post-merge close attempt.
+    pub async fn run_claimed_with_issue_close<C: IssueCloseController>(
+        &self,
+        lease: &Lease,
+        controller: &C,
+    ) -> Result<StepResult, EngineError> {
+        self.run_claimed_inner(lease, Some(controller)).await
     }
 
     async fn run_claimed_inner<C: IssueCloseController>(
@@ -1805,36 +1997,33 @@ impl<
                             .store
                             .prepare_issue_close(lease, &policy, &before)
                             .await?;
-                        match &prepared {
+                        let needs_reconciliation = prepared.is_some();
+                        match prepared {
                             None if !before.issue_open => {}
                             None => return Err(EngineError::InvalidOperationResult),
-                            Some(OperationLookup::New)
-                                if before.issue_open && issue_close_controller.is_some() =>
-                            {
-                                if let Some(controller) = issue_close_controller {
-                                    let task_id = Uuid::parse_str(&task.task_id)
-                                        .map_err(|_| EngineError::InvalidTask)?;
-                                    let operation_id =
-                                        crate::postgres::issue_close_operation_key(task_id);
-                                    let timeout = Duration::from_secs(5).min(self.lease_ttl / 2);
-                                    let _ = tokio::time::timeout(
-                                        timeout,
-                                        controller.close_issue_once(
-                                            lease,
-                                            &task,
-                                            &policy,
-                                            &before,
-                                            operation_id,
-                                        ),
-                                    )
-                                    .await;
+                            Some(IssueClosePreparation::Reserved(reservation)) => {
+                                let Some(controller) = issue_close_controller else {
+                                    return Err(EngineError::InvalidOperationResult);
+                                };
+                                if !before.issue_open || reservation.lease() != lease {
+                                    return Err(EngineError::InvalidOperationResult);
                                 }
+                                let timeout = Duration::from_secs(5).min(self.lease_ttl / 2);
+                                let _ = tokio::time::timeout(
+                                    timeout,
+                                    controller.close_issue_once(
+                                        lease,
+                                        &task,
+                                        &policy,
+                                        &before,
+                                        reservation,
+                                    ),
+                                )
+                                .await;
                             }
-                            Some(OperationLookup::New)
-                            | Some(OperationLookup::Ambiguous)
-                            | Some(OperationLookup::Completed { .. }) => {}
+                            Some(IssueClosePreparation::Existing(_)) => {}
                         }
-                        if prepared.is_some() {
+                        if needs_reconciliation {
                             // A durable intent may outlive a successful remote write.
                             // Always observe again before reconciling it, even when this
                             // invocation starts with the Issue already closed.
@@ -4083,11 +4272,11 @@ fn validate_authority_evidence(
     }
 }
 
-fn validate_merged_resume(
+pub(crate) fn merged_resume_task(
     task: &TaskRecord,
     policy: &TrustedPolicy,
     facts: &ObservedFacts,
-) -> Result<(), EngineError> {
+) -> Result<TaskRecord, EngineError> {
     if !matches!(task.state, State::Paused | State::Blocked)
         || task.checkpoint != Some(State::Merging)
         || !facts.pr_merged
@@ -4098,9 +4287,21 @@ fn validate_merged_resume(
     merging.state = State::Merging;
     merging.checkpoint = None;
     merging.validate().map_err(|_| EngineError::InvalidTask)?;
-    let mut completed = merging.clone();
-    domain::transition_from(&merging, &mut completed, State::Completed, policy, facts)
-        .map_err(EngineError::InvalidTransition)
+    if facts.validated_head_sha.is_none()
+        && merging.mock_runtime_fingerprint.is_none()
+        && merging.mock_github_journal.is_none()
+    {
+        // Restoring the checkpoint only claims a lease. The Engine verifies
+        // local validation under that lease before closing or completing.
+        validate_execution_policy(policy)?;
+        domain::validate_policy(policy).map_err(EngineError::InvalidTransition)?;
+        validate_remote_completed_evidence(&merging, policy, facts)?;
+    } else {
+        let mut completed = merging.clone();
+        domain::transition_from(&merging, &mut completed, State::Completed, policy, facts)
+            .map_err(EngineError::InvalidTransition)?;
+    }
+    Ok(merging)
 }
 
 fn stage_failure_from_engine_error(error: EngineError) -> StageFailure {
@@ -4968,12 +5169,7 @@ mod tests {
             let checkpoint = db.task.checkpoint.ok_or(StoreError::InvalidRecord)?;
             let mut candidate = db.task.clone();
             if checkpoint == State::Merging && facts.pr_merged {
-                validate_merged_resume(&candidate, policy, facts)
-                    .map_err(|_| StoreError::InvalidRecord)?;
-                candidate.state = State::Merging;
-                candidate.checkpoint = None;
-                candidate
-                    .validate()
+                candidate = merged_resume_task(&candidate, policy, facts)
                     .map_err(|_| StoreError::InvalidRecord)?;
             } else {
                 domain::transition(&mut candidate, checkpoint, policy, facts)
@@ -5132,7 +5328,7 @@ mod tests {
             lease: &Lease,
             policy: &TrustedPolicy,
             facts: &ObservedFacts,
-        ) -> Result<Option<OperationLookup>, StoreError> {
+        ) -> Result<Option<IssueClosePreparation>, StoreError> {
             if !facts.pr_merged {
                 return Err(StoreError::InvalidRecord);
             }
@@ -5145,16 +5341,27 @@ mod tests {
                 .map_err(|_| StoreError::InvalidRecord)?;
             let key = crate::postgres::issue_close_operation_key(lease.task_id);
             if let Some(status) = db.ops.get(&key) {
-                return Ok(Some(match status {
-                    OperationLookup::New => OperationLookup::Ambiguous,
-                    other => other.clone(),
-                }));
+                let status = match status {
+                    OperationLookup::New | OperationLookup::Ambiguous => OperationStatus::Ambiguous,
+                    OperationLookup::Completed {
+                        result,
+                        fencing_token,
+                    } => OperationStatus::Completed {
+                        result: result.clone(),
+                        fencing_token: *fencing_token,
+                    },
+                };
+                return Ok(Some(IssueClosePreparation::Existing(status)));
             }
             if !facts.issue_open {
                 return Ok(None);
             }
+            let issue_number = db.task.issue_number;
+            let pull_request = db.task.pull_request.ok_or(StoreError::InvalidRecord)?;
             db.ops.insert(key, OperationLookup::Ambiguous);
-            Ok(Some(OperationLookup::New))
+            Ok(Some(IssueClosePreparation::Reserved(
+                IssueCloseReservation::synthetic(lease, issue_number, pull_request),
+            )))
         }
         async fn reconcile_issue_close(
             &self,
@@ -5240,7 +5447,7 @@ mod tests {
             task: &TaskRecord,
             policy: &TrustedPolicy,
             facts: &ObservedFacts,
-            operation_id: Uuid,
+            reservation: IssueCloseReservation,
         ) -> Result<(), ()> {
             if task.state != State::Merging
                 || lease.task_id.to_string() != task.task_id
@@ -5248,11 +5455,14 @@ mod tests {
                 || policy.base_ref != "develop"
                 || !facts.pr_merged
                 || !facts.issue_open
-                || operation_id != crate::postgres::issue_close_operation_key(lease.task_id)
+                || reservation.lease() != lease
             {
                 return Err(());
             }
-            self.sends.lock().map_err(|_| ())?.push(operation_id);
+            self.sends
+                .lock()
+                .map_err(|_| ())?
+                .push(reservation.operation_key());
             self.facts.lock().map_err(|_| ())?.issue_open = false;
             if self.response_lost { Err(()) } else { Ok(()) }
         }
@@ -7833,11 +8043,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn issue_close_response_loss_is_reconciled_from_fresh_closed_evidence() {
+    async fn merged_checkpoint_resumes_with_issue_close_and_reconciles_response_loss() {
         let (engine, db, id, facts) = fixture();
         {
             let mut db = db.lock().unwrap();
-            db.task.state = State::Merging;
+            db.task.state = State::Paused;
+            db.task.checkpoint = Some(State::Merging);
             db.task.attempts = 1;
             db.task.head_sha = Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into());
             db.task.pull_request = Some(7);
@@ -7845,6 +8056,7 @@ mod tests {
         }
         {
             let mut facts = facts.lock().unwrap();
+            facts.validated_head_sha = None;
             facts.pr_merged = true;
             facts.merge_commit_sha = Some("cccccccccccccccccccccccccccccccccccccccc".into());
             facts.base_contains_merge_commit = true;
@@ -7856,9 +8068,21 @@ mod tests {
             response_lost: true,
         };
 
+        facts.lock().unwrap().ci.as_mut().unwrap().status = domain::CiStatus::Pending;
+        assert!(matches!(
+            engine
+                .resume_with_issue_close(id, "resume-worker", &controller)
+                .await,
+            Err(EngineError::InvalidTransition(_))
+        ));
+        assert_eq!(db.lock().unwrap().task.state, State::Paused);
+        assert!(db.lock().unwrap().ops.is_empty());
+        assert!(sends.lock().unwrap().is_empty());
+
+        facts.lock().unwrap().ci.as_mut().unwrap().status = domain::CiStatus::Passed;
         assert_eq!(
             engine
-                .complete_handoff_with_issue_close(id, "handoff-worker", &controller)
+                .resume_with_issue_close(id, "resume-worker", &controller)
                 .await
                 .unwrap(),
             StepResult::Finished
@@ -7871,36 +8095,45 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     const ISSUE_CLOSE_CRASH_DATABASE: &str = "orchestrator_test_engine_issue_close_crash";
+    #[cfg(target_os = "linux")]
     const ISSUE_CLOSE_CRASH_PHASE: &str = "MIPSORCU_ISSUE_CLOSE_CRASH_PHASE";
+    #[cfg(target_os = "linux")]
     const ISSUE_CLOSE_CRASH_API_ROOT: &str = "MIPSORCU_ISSUE_CLOSE_CRASH_API_ROOT";
+    #[cfg(target_os = "linux")]
     const ISSUE_CLOSE_CRASH_MARKER: &str = "MIPSORCU_ISSUE_CLOSE_CRASH_MARKER";
+    #[cfg(target_os = "linux")]
     const ISSUE_CLOSE_CRASH_TASK_ID: Uuid = Uuid::from_u128(0x20261123000100000000000000000001);
+    #[cfg(target_os = "linux")]
     const ISSUE_CLOSE_CRASH_OWNER: &str = "issue-close-crash-child";
+    #[cfg(target_os = "linux")]
     const ISSUE_CLOSE_CRASH_BASE_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    #[cfg(target_os = "linux")]
     const ISSUE_CLOSE_CRASH_HEAD_SHA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    const ISSUE_CLOSE_CRASH_MERGE_SHA: &str = "cccccccccccccccccccccccccccccccccccccccc";
+    #[cfg(target_os = "linux")]
+    const ISSUE_CLOSE_CRASH_MERGE_SHA: &str = "dddddddddddddddddddddddddddddddddddddddd";
+    #[cfg(target_os = "linux")]
+    const ISSUE_CLOSE_CRASH_SCOPE: &str = "MIPSORCU_ISSUE_CLOSE_CRASH_SCOPE";
+    #[cfg(target_os = "linux")]
+    const ISSUE_CLOSE_CRASH_POLICY: &str = "MIPSORCU_ISSUE_CLOSE_CRASH_POLICY";
 
+    #[cfg(target_os = "linux")]
     #[derive(Clone)]
-    struct IssueCloseCrashPolicy;
+    struct IssueCloseCrashPolicy(PolicyBundle);
 
+    #[cfg(target_os = "linux")]
     impl TrustedPolicySource for IssueCloseCrashPolicy {
         async fn load_policy(&self, _: &TaskRecord) -> Result<TrustedPolicy, ()> {
-            Ok(TrustedPolicy {
-                base_ref: "develop".to_owned(),
-                base_sha: ISSUE_CLOSE_CRASH_BASE_SHA.to_owned(),
-                allowed_assignee: "worker".to_owned(),
-                required_checks: vec!["ci".to_owned()],
-                max_attempts: 3,
-                max_runtime: Duration::from_secs(60),
-                max_model_tokens: 100,
-            })
+            Ok(self.0.task_policy().clone())
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[derive(Clone)]
     struct IssueCloseCrashEvidence(Arc<std::sync::atomic::AtomicBool>);
 
+    #[cfg(target_os = "linux")]
     impl EvidenceSource for IssueCloseCrashEvidence {
         async fn observe(&self, _: &TaskRecord, _: &TrustedPolicy) -> Result<ObservedFacts, ()> {
             Ok(issue_close_crash_facts(
@@ -7910,8 +8143,14 @@ mod tests {
         }
     }
 
-    struct IssueCloseCrashRunner;
+    #[cfg(target_os = "linux")]
+    struct IssueCloseCrashRunner {
+        store: PostgresEngineStore,
+        supervisor: Arc<crate::supervisor_lock::SupervisorLock>,
+        bind_scope: bool,
+    }
 
+    #[cfg(target_os = "linux")]
     impl StageRunner for IssueCloseCrashRunner {
         fn validate_configuration(&self) -> Result<(), crate::agent::ConfigError> {
             Ok(())
@@ -7956,13 +8195,39 @@ mod tests {
             {
                 return Err(());
             }
+            if self.bind_scope {
+                self.store
+                    .register_worker_supervisor_scope(lease, &self.supervisor)
+                    .await
+                    .map_err(|_| ())?;
+                let intent = crate::supervisor_lock::SupervisorIntent {
+                    task_id,
+                    operation_id: key,
+                    attempt: task.attempts,
+                    fencing_token: u64::try_from(lease.fencing_token).map_err(|_| ())?,
+                };
+                self.supervisor.persist_intent(intent).map_err(|_| ())?;
+                let proof = self
+                    .supervisor
+                    .verify_never_dispatched(intent)
+                    .map_err(|_| ())?;
+                self.supervisor
+                    .resolve_never_dispatched(proof)
+                    .map_err(|_| ())?;
+            }
             Ok(true)
         }
     }
 
-    struct IssueCloseCrashRecovery;
+    #[cfg(target_os = "linux")]
+    struct IssueCloseCrashRecovery(Option<crate::supervisor_lock::SealedWorkerLease>);
 
+    #[cfg(target_os = "linux")]
     impl RecoveryVerifier for IssueCloseCrashRecovery {
+        fn sealed_worker_lease(&self) -> Option<&crate::supervisor_lock::SealedWorkerLease> {
+            self.0.as_ref()
+        }
+
         fn verify_stopped(
             &self,
             task_id: Uuid,
@@ -7976,10 +8241,13 @@ mod tests {
         }
     }
 
-    struct IssueCloseCrashController;
+    #[cfg(target_os = "linux")]
+    struct IssueCloseCrashController(GitHubIssueCloseController);
 
+    #[cfg(target_os = "linux")]
     impl issue_close_controller_sealed::Sealed for IssueCloseCrashController {}
 
+    #[cfg(target_os = "linux")]
     impl IssueCloseController for IssueCloseCrashController {
         async fn close_issue_once(
             &self,
@@ -7987,7 +8255,7 @@ mod tests {
             task: &TaskRecord,
             policy: &TrustedPolicy,
             facts: &ObservedFacts,
-            operation_id: Uuid,
+            reservation: IssueCloseReservation,
         ) -> Result<(), ()> {
             use std::{fs::OpenOptions, io::Write};
 
@@ -7996,73 +8264,19 @@ mod tests {
                 || lease.task_id != ISSUE_CLOSE_CRASH_TASK_ID
                 || lease.owner != ISSUE_CLOSE_CRASH_OWNER
                 || lease.fencing_token <= 0
-                || task.issue_number != 17
+                || task.issue_number != 5
                 || policy.base_ref != "develop"
                 || !facts.pr_merged
                 || !facts.issue_open
-                || operation_id != crate::postgres::issue_close_operation_key(lease.task_id)
+                || reservation.lease() != lease
             {
                 return Err(());
             }
 
-            let database_url = issue_close_crash_database_url().map_err(|_| ())?;
-            let (client, connection) =
-                tokio_postgres::connect(&database_url, tokio_postgres::NoTls)
-                    .await
-                    .map_err(|_| ())?;
-            tokio::spawn(async move {
-                let _ = connection.await;
-            });
-            let live_intent: bool = client
-                .query_one(
-                    "SELECT count(*) = 1 FROM orchestrator.task_operations o \
-                     JOIN orchestrator.tasks t ON t.id=o.task_id \
-                     JOIN orchestrator.execution_lease l ON l.task_id=t.id AND l.fencing_token=o.fencing_token \
-                     WHERE o.operation_key=$1 AND o.task_id=$2 AND o.fencing_token=$3 \
-                       AND o.result IS NULL AND o.operation='github_issue_close' \
-                       AND t.status::text='merging' AND t.issue_number=17 AND t.repository='org/repo' \
-                       AND l.owner=$4 AND l.expires_at > clock_timestamp()",
-                    &[
-                        &operation_id,
-                        &lease.task_id,
-                        &lease.fencing_token,
-                        &lease.owner,
-                    ],
-                )
+            self.0
+                .close_reserved_issue(lease, task, policy, facts, reservation)
                 .await
-                .map_err(|_| ())?
-                .get(0);
-            if !live_intent {
-                return Err(());
-            }
-
-            let api_root = std::env::var(ISSUE_CLOSE_CRASH_API_ROOT).map_err(|_| ())?;
-            let root = reqwest::Url::parse(&api_root).map_err(|_| ())?;
-            if root.scheme() != "http"
-                || root.host_str() != Some("127.0.0.1")
-                || root.port().is_none_or(|port| port == 0)
-                || !root.username().is_empty()
-                || root.password().is_some()
-                || root.path() != "/"
-                || root.query().is_some()
-                || root.fragment().is_some()
-            {
-                return Err(());
-            }
-            let response = reqwest::Client::new()
-                .patch(format!("{api_root}repos/org/repo/issues/17"))
-                .bearer_auth("synthetic-test-token")
-                .json(&serde_json::json!({"state": "closed"}))
-                .send()
-                .await
-                .map_err(|_| ())?;
-            if response.status() != reqwest::StatusCode::OK {
-                return Err(());
-            }
-            let body: serde_json::Value = response.json().await.map_err(|_| ())?;
-            if body != serde_json::json!({"number": 17, "state": "closed"}) {
-                return Err(());
-            }
+                .expect("guarded Issue close must complete before SIGKILL");
 
             let marker =
                 std::path::PathBuf::from(std::env::var(ISSUE_CLOSE_CRASH_MARKER).map_err(|_| ())?);
@@ -8080,13 +8294,14 @@ mod tests {
                 .create_new(true)
                 .open(marker)
                 .map_err(|_| ())?
-                .write_all(b"remote close response received")
+                .write_all(b"remote close postflight completed")
                 .map_err(|_| ())?;
             std::future::pending::<()>().await;
             Ok(())
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn issue_close_crash_facts(issue_open: bool, merged: bool) -> ObservedFacts {
         ObservedFacts {
             policy_base_ref: "develop".to_owned(),
@@ -8094,11 +8309,11 @@ mod tests {
             issue_open,
             base_sha: ISSUE_CLOSE_CRASH_BASE_SHA.to_owned(),
             head_sha: ISSUE_CLOSE_CRASH_HEAD_SHA.to_owned(),
-            validated_head_sha: Some(ISSUE_CLOSE_CRASH_HEAD_SHA.to_owned()),
-            pr_number: Some(42),
+            validated_head_sha: None,
+            pr_number: Some(7),
             pr_head_sha: Some(ISSUE_CLOSE_CRASH_HEAD_SHA.to_owned()),
             pr_base_ref: Some("develop".to_owned()),
-            pr_base_sha: Some(ISSUE_CLOSE_CRASH_BASE_SHA.to_owned()),
+            pr_base_sha: Some("cccccccccccccccccccccccccccccccccccccccc".to_owned()),
             pr_merged: merged,
             checks_passed: vec!["ci".to_owned()],
             reviewer_approved: true,
@@ -8107,12 +8322,13 @@ mod tests {
             base_contains_merge_commit: merged,
             ci: Some(domain::CiObservation {
                 head_sha: ISSUE_CLOSE_CRASH_HEAD_SHA.to_owned(),
-                pull_request: 42,
+                pull_request: 7,
                 status: domain::CiStatus::Passed,
             }),
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn require_issue_close_crash_network_isolation() -> Result<(), ()> {
         #[cfg(target_os = "linux")]
         {
@@ -8148,6 +8364,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn issue_close_crash_database_url() -> Result<String, ()> {
         require_issue_close_crash_network_isolation()?;
         let database_url =
@@ -8164,6 +8381,7 @@ mod tests {
         Ok(database_url)
     }
 
+    #[cfg(target_os = "linux")]
     type IssueCloseCrashEngine = Engine<
         PostgresEngineStore,
         IssueCloseCrashPolicy,
@@ -8172,30 +8390,39 @@ mod tests {
         IssueCloseCrashRecovery,
     >;
 
+    #[cfg(target_os = "linux")]
     async fn issue_close_crash_engine(
         database_url: &str,
         closed: Arc<std::sync::atomic::AtomicBool>,
         lease_ttl: Duration,
+        bundle: PolicyBundle,
+        supervisor: Arc<crate::supervisor_lock::SupervisorLock>,
+        bind_scope: bool,
     ) -> IssueCloseCrashEngine {
+        let store = PostgresEngineStore::new(
+            TaskStore::connect(database_url)
+                .await
+                .expect("connect dedicated disposable Issue-close test database"),
+        );
         IssueCloseCrashEngine {
-            store: PostgresEngineStore::new(
-                TaskStore::connect(database_url)
-                    .await
-                    .expect("connect dedicated disposable Issue-close test database"),
-            ),
-            policies: IssueCloseCrashPolicy,
+            store: store.clone(),
+            policies: IssueCloseCrashPolicy(bundle),
             evidence: IssueCloseCrashEvidence(closed),
-            runner: IssueCloseCrashRunner,
-            recovery: IssueCloseCrashRecovery,
+            runner: IssueCloseCrashRunner {
+                store,
+                supervisor,
+                bind_scope,
+            },
+            recovery: IssueCloseCrashRecovery(None),
             mock_github: None,
             lease_ttl,
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     struct IssueCloseCrashChild(std::process::Child);
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     impl Drop for IssueCloseCrashChild {
         fn drop(&mut self) {
             if self.0.try_wait().ok().flatten().is_none() {
@@ -8205,15 +8432,17 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     struct IssueCloseCrashFakeGitHub {
         address: String,
         closed: Arc<std::sync::atomic::AtomicBool>,
         patches: Arc<std::sync::atomic::AtomicUsize>,
+        requests: Arc<std::sync::atomic::AtomicUsize>,
+        requests_valid: Arc<std::sync::atomic::AtomicBool>,
         worker: Option<std::thread::JoinHandle<()>>,
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     impl IssueCloseCrashFakeGitHub {
         fn start() -> Self {
             use std::{
@@ -8229,80 +8458,129 @@ mod tests {
             );
             let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let patches = Arc::new(AtomicUsize::new(0));
+            let requests = Arc::new(AtomicUsize::new(0));
+            let requests_valid = Arc::new(std::sync::atomic::AtomicBool::new(true));
             let worker_closed = Arc::clone(&closed);
             let worker_patches = Arc::clone(&patches);
+            let worker_requests = Arc::clone(&requests);
+            let worker_valid = Arc::clone(&requests_valid);
             let worker = std::thread::spawn(move || {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    return;
-                };
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                let mut request = Vec::new();
-                let mut chunk = [0_u8; 1024];
-                let mut header_end = None;
-                let mut content_length = None;
-                while let Ok(size) = stream.read(&mut chunk) {
-                    if size == 0 {
+                let pull = crate::github::tests::close_pull_for_operation(
+                    ISSUE_CLOSE_CRASH_TASK_ID,
+                    crate::pr_effect::PullRequestIntent::key(ISSUE_CLOSE_CRASH_TASK_ID),
+                );
+                let mut bodies =
+                    crate::github::tests::close_observation(crate::github::tests::issue(), pull);
+                bodies.push(crate::github::tests::closed_issue());
+                let mut after = crate::github::tests::close_observation(
+                    crate::github::tests::closed_issue(),
+                    pull,
+                );
+                after[0] = r#"{"sha":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}"#;
+                after[4] = r#"{"status":"ahead"}"#;
+                after[10] = after[0];
+                after[11] = after[4];
+                bodies.extend(after);
+                let mut expected = crate::github::tests::close_observation_requests();
+                expected.push("PATCH /repos/org/repo/issues/5 HTTP/1.1");
+                expected.extend(crate::github::tests::close_observation_requests().into_iter().map(|line| {
+                    if line.contains("compare/dddddddddddddddddddddddddddddddddddddddd...") {
+                        "GET /repos/org/repo/compare/dddddddddddddddddddddddddddddddddddddddd...eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee HTTP/1.1"
+                    } else { line }
+                }));
+                for (index, body) in bodies.into_iter().enumerate() {
+                    let Ok((mut stream, _)) = listener.accept() else {
                         break;
-                    }
-                    request.extend_from_slice(&chunk[..size]);
-                    if header_end.is_none() {
-                        header_end = request
-                            .windows(4)
-                            .position(|window| window == b"\r\n\r\n")
-                            .map(|index| index + 4);
-                        if let Some(end) = header_end {
-                            let headers =
-                                String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
-                            content_length = headers.lines().find_map(|line| {
-                                line.strip_prefix("content-length:")?
-                                    .trim()
-                                    .parse::<usize>()
-                                    .ok()
-                            });
+                    };
+                    worker_requests.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut request = Vec::new();
+                    let mut chunk = [0_u8; 2048];
+                    let mut header_end = None;
+                    let mut content_length = 0;
+                    while let Ok(size) = stream.read(&mut chunk) {
+                        if size == 0 {
+                            break;
+                        }
+                        request.extend_from_slice(&chunk[..size]);
+                        if header_end.is_none() {
+                            header_end = request
+                                .windows(4)
+                                .position(|w| w == b"\r\n\r\n")
+                                .map(|n| n + 4);
+                            if let Some(end) = header_end {
+                                let headers =
+                                    String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                                content_length = headers
+                                    .lines()
+                                    .find_map(|line| {
+                                        line.strip_prefix("content-length:")?
+                                            .trim()
+                                            .parse::<usize>()
+                                            .ok()
+                                    })
+                                    .unwrap_or(0);
+                            }
+                        }
+                        if header_end.is_some_and(|end| {
+                            end.checked_add(content_length)
+                                .is_some_and(|total| request.len() >= total)
+                        }) {
+                            break;
+                        }
+                        if request.len() > 16 * 1024 {
+                            break;
                         }
                     }
-                    if header_end.zip(content_length).is_some_and(|(end, length)| {
-                        end.checked_add(length)
-                            .is_some_and(|total| request.len() >= total)
-                    }) {
+                    let valid = header_end.is_some_and(|end| {
+                        let first_line = String::from_utf8_lossy(&request[..end])
+                            .lines()
+                            .next()
+                            .unwrap_or_default()
+                            .to_owned();
+                        let auth_ok = String::from_utf8_lossy(&request[..end])
+                            .to_ascii_lowercase()
+                            .lines()
+                            .any(|line| line == "authorization: bearer synthetic-test-token");
+                        expected.get(index).is_some_and(|line| first_line == *line)
+                            && auth_ok
+                            && (index != 17 || {
+                                let parsed: Result<serde_json::Value, _> = request
+                                    .get(end..)
+                                    .and_then(|tail| tail.get(..content_length))
+                                    .ok_or(())
+                                    .and_then(|bytes| {
+                                        serde_json::from_slice(bytes).map_err(|_| ())
+                                    });
+                                parsed.is_ok_and(|value| {
+                                    value == serde_json::json!({"state":"closed"})
+                                })
+                            })
+                    });
+                    if !valid {
+                        worker_valid.store(false, Ordering::SeqCst);
+                    }
+                    if index == 17 && valid {
+                        worker_patches.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    if stream.write_all(response.as_bytes()).is_err() {
                         break;
                     }
-                    if request.len() > 16 * 1024 {
-                        break;
+                    if index == 17 {
+                        worker_closed.store(true, Ordering::SeqCst);
                     }
                 }
-
-                let valid = header_end.zip(content_length).is_some_and(|(end, length)| {
-                    let headers = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
-                    let body = request
-                        .get(end..)
-                        .and_then(|tail| tail.get(..length))
-                        .unwrap_or_default();
-                    let parsed_body: Result<serde_json::Value, _> = serde_json::from_slice(body);
-                    headers.starts_with("patch /repos/org/repo/issues/17 http/1.1\r\n")
-                        && headers
-                            .lines()
-                            .any(|line| line == "authorization: bearer synthetic-test-token")
-                        && parsed_body
-                            .is_ok_and(|value| value == serde_json::json!({"state": "closed"}))
-                });
-                let (status, body) = if valid {
-                    worker_patches.fetch_add(1, Ordering::SeqCst);
-                    worker_closed.store(true, Ordering::SeqCst);
-                    ("200 OK", r#"{"number":17,"state":"closed"}"#)
-                } else {
-                    ("400 Bad Request", "{}")
-                };
-                let response = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(response.as_bytes());
             });
             Self {
                 address,
                 closed,
                 patches,
+                requests,
+                requests_valid,
                 worker: Some(worker),
             }
         }
@@ -8314,7 +8592,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     #[ignore = "requires the disposable network-none PostgreSQL runner"]
     async fn postgres_issue_close_child_crash_recovers_without_replay() {
@@ -8355,21 +8633,50 @@ mod tests {
                         .is_some_and(|id| Uuid::parse_str(id).is_ok()),
                 "child marker must be a uniquely named temporary file"
             );
+            let scope = std::path::PathBuf::from(
+                std::env::var(ISSUE_CLOSE_CRASH_SCOPE).expect("parent supplies private scope"),
+            );
+            let policy_path = std::path::PathBuf::from(
+                std::env::var(ISSUE_CLOSE_CRASH_POLICY).expect("parent supplies operator policy"),
+            );
+            let bundle = PolicyBundle::load(&policy_path).expect("load operator policy fixture");
+            assert!(bundle.close_issue_on_merge());
+            let supervisor = Arc::new(
+                crate::supervisor_lock::acquire(&scope).expect("acquire worker supervisor scope"),
+            );
             let engine = issue_close_crash_engine(
                 &database_url,
                 Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 Duration::from_secs(30),
+                bundle.clone(),
+                Arc::clone(&supervisor),
+                true,
             )
             .await;
+            let adapter = GitHubAdapter::new_for_test(
+                bundle.github_policy().clone(),
+                "synthetic-test-token",
+                &api_root,
+            )
+            .expect("construct fake GitHub transport");
+            let controller = GitHubIssueCloseController::with_adapter(
+                engine.store.clone(),
+                supervisor,
+                &bundle,
+                adapter,
+            )
+            .expect("construct operator-configured host controller");
             let outcome = engine
-                .complete_handoff_with_issue_close(
+                .resume_with_issue_close(
                     ISSUE_CLOSE_CRASH_TASK_ID,
                     ISSUE_CLOSE_CRASH_OWNER,
-                    &IssueCloseCrashController,
+                    &IssueCloseCrashController(controller),
                 )
                 .await;
             let code = match outcome {
-                Ok(_) => 20,
+                Ok(StepResult::WaitingForHuman) => 20,
+                Ok(StepResult::BlockedStageFailure(_)) => 30,
+                Ok(_) => 31,
                 Err(EngineError::Store(StoreError::InvalidRecord)) => 21,
                 Err(EngineError::Store(StoreError::LeaseLost)) => 22,
                 Err(EngineError::Store(_)) => 23,
@@ -8425,6 +8732,32 @@ mod tests {
                 .expect("migrate only the empty dedicated test database");
         }
 
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        let private_root =
+            std::env::temp_dir().join(format!("mipsorcu-issue-close-crash-{}", Uuid::new_v4()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&private_root)
+            .expect("create private test fixture scope");
+        let scope = private_root.join("supervisor");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&scope)
+            .expect("create private worker supervisor scope");
+        let policy_path = private_root.join("operator-policy.json");
+        let policy_json = format!(
+            "{{\"version\":1,\"repository\":\"org/repo\",\"base_branch\":\"develop\",\"base_sha\":\"{ISSUE_CLOSE_CRASH_BASE_SHA}\",\"head_repository\":\"org/repo\",\"head_ref_prefix\":\"orchestrator\",\"pull_author\":\"bot\",\"allowed_assignee\":\"worker\",\"required_checks\":[{{\"name\":\"ci\",\"app_id\":4}}],\"minimum_approvals\":1,\"validation_check\":\"ci\",\"close_issue_on_merge\":true,\"limits\":{{\"max_attempts\":3,\"max_runtime_seconds\":60,\"max_model_tokens\":100}}}}"
+        );
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&policy_path)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, policy_json.as_bytes()))
+            .expect("write operator-controlled close-enabled policy fixture");
+        let bundle = PolicyBundle::load(&policy_path).expect("load operator policy fixture");
+        assert!(bundle.close_issue_on_merge());
+
         let mut task_store = TaskStore::connect(&database_url)
             .await
             .expect("connect isolated Issue-close task store");
@@ -8432,7 +8765,7 @@ mod tests {
             .create(&crate::postgres::NewTask {
                 task_id: ISSUE_CLOSE_CRASH_TASK_ID,
                 repository: "org/repo".to_owned(),
-                issue_number: 17,
+                issue_number: 5,
                 base_sha: ISSUE_CLOSE_CRASH_BASE_SHA.to_owned(),
                 max_attempts: 3,
                 execution_timeout: Duration::from_secs(60),
@@ -8441,10 +8774,7 @@ mod tests {
             })
             .await
             .expect("create disposable Merging task fixture");
-        let seed_policy = IssueCloseCrashPolicy
-            .load_policy(&task_store.get(ISSUE_CLOSE_CRASH_TASK_ID).await.unwrap())
-            .await
-            .expect("load fixture policy");
+        let seed_policy = bundle.task_policy().clone();
         let seed_lease = task_store
             .claim(
                 ISSUE_CLOSE_CRASH_TASK_ID,
@@ -8457,7 +8787,7 @@ mod tests {
             .expect("claim queued task before constructing Merging fixture");
         bootstrap
             .execute(
-                "UPDATE orchestrator.tasks SET status='blocked', head_sha=$2, pr_number=42, \
+                "UPDATE orchestrator.tasks SET status='blocked', head_sha=$2, pr_number=7, \
                  validation_result=$3, checkpoint=jsonb_build_object('state','planning'), \
                  resume_state='planning', issue_assignee='worker', implementer='codex', \
                  reviewer='claude', session_id='issue-close-crash-fixture' WHERE id=$1",
@@ -8468,7 +8798,7 @@ mod tests {
                         "passed": true,
                         "ci_observation": {
                             "head_sha": ISSUE_CLOSE_CRASH_HEAD_SHA,
-                            "pull_request": 42,
+                            "pull_request": 7,
                             "status": "passed"
                         }
                     }),
@@ -8476,17 +8806,33 @@ mod tests {
             )
             .await
             .expect("stage a valid task row before the Merging fixture");
+        bootstrap
+            .execute(
+                "INSERT INTO orchestrator.task_operations \
+                 (operation_key, task_id, fencing_token, operation, request_hash, result) \
+                 VALUES ($1, $2, $3, 'github_pull_request_create', $4, $5)",
+                &[
+                    &crate::pr_effect::PullRequestIntent::key(ISSUE_CLOSE_CRASH_TASK_ID),
+                    &ISSUE_CLOSE_CRASH_TASK_ID,
+                    &seed_lease.fencing_token,
+                    &&[7_u8; 32][..],
+                    &serde_json::json!({"pull_request": 7}),
+                ],
+            )
+            .await
+            .expect("seed exact settled pull-request creation receipt");
         task_store
             .release(&seed_lease)
             .await
             .expect("release fixture seed lease");
         bootstrap
             .execute(
-                "UPDATE orchestrator.tasks SET status='merging', checkpoint=NULL, resume_state=NULL WHERE id=$1",
+                "UPDATE orchestrator.tasks SET status='paused', \
+                 checkpoint=jsonb_build_object('state','merging'), resume_state='merging' WHERE id=$1",
                 &[&ISSUE_CLOSE_CRASH_TASK_ID],
             )
             .await
-            .expect("place disposable task at the human-merge handoff");
+            .expect("pause the disposable task at the Merging checkpoint");
         drop(task_store);
 
         let mut server = IssueCloseCrashFakeGitHub::start();
@@ -8507,16 +8853,22 @@ mod tests {
             .env(ISSUE_CLOSE_CRASH_PHASE, "post")
             .env(ISSUE_CLOSE_CRASH_API_ROOT, &server.address)
             .env(ISSUE_CLOSE_CRASH_MARKER, &marker)
+            .env(ISSUE_CLOSE_CRASH_SCOPE, &scope)
+            .env(ISSUE_CLOSE_CRASH_POLICY, &policy_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::inherit())
             .spawn()
             .expect("spawn only the synthetic Issue-close child");
         let mut child = IssueCloseCrashChild(child_process);
         tokio::time::timeout(Duration::from_secs(15), async {
             while !marker.exists() {
                 if let Some(status) = child.0.try_wait().expect("poll test child") {
-                    panic!("ISSUE_CLOSE_CHILD_STATUS={}", status.code().unwrap_or(0));
+                    panic!(
+                        "ISSUE_CLOSE_CHILD_STATUS={} ISSUE_CLOSE_HTTP_REQUESTS={}",
+                        status.code().unwrap_or(0),
+                        server.requests.load(Ordering::SeqCst),
+                    );
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -8532,6 +8884,7 @@ mod tests {
         );
         assert!(server.closed.load(Ordering::SeqCst));
         assert_eq!(server.patches.load(Ordering::SeqCst), 1);
+        assert!(server.requests_valid.load(Ordering::SeqCst));
 
         let (observer, connection) = tokio_postgres::connect(&database_url, tokio_postgres::NoTls)
             .await
@@ -8551,7 +8904,7 @@ mod tests {
             )
             .await
             .expect("read child durable Issue-close intent and lease");
-        let operation_key: Uuid = persisted.get(0);
+        let close_key: Uuid = persisted.get(0);
         let fencing_token: i64 = persisted.get(1);
         let result: Option<serde_json::Value> = persisted.get(2);
         assert_eq!(result, None);
@@ -8559,7 +8912,7 @@ mod tests {
         assert_eq!(persisted.get::<_, String>(4), ISSUE_CLOSE_CRASH_OWNER);
         assert!(persisted.get::<_, bool>(5));
         assert_eq!(
-            operation_key,
+            close_key,
             crate::postgres::issue_close_operation_key(ISSUE_CLOSE_CRASH_TASK_ID)
         );
 
@@ -8594,21 +8947,52 @@ mod tests {
             owner: ISSUE_CLOSE_CRASH_OWNER.to_owned(),
             fencing_token,
         };
-        let engine = issue_close_crash_engine(
+        let supervisor = Arc::new(
+            crate::supervisor_lock::acquire(&scope).expect("reopen the killed worker's scope"),
+        );
+        let mut engine = issue_close_crash_engine(
             &database_url,
             Arc::clone(&server.closed),
             Duration::from_secs(30),
+            bundle,
+            supervisor.clone(),
+            false,
         )
         .await;
+        let sealed = {
+            let store = engine.store.inner.lock().await;
+            let task = store
+                .get(prior.task_id)
+                .await
+                .expect("read interrupted task");
+            let validation_key = operation_key(
+                prior.task_id,
+                task.attempts,
+                State::Validating,
+                Stage::Validate,
+            );
+            store
+                .seal_worker_supervisor(&prior, &supervisor, validation_key)
+                .await
+                .expect("confirm the expired lease owns the sealed scope")
+        };
+        engine.recovery = IssueCloseCrashRecovery(Some(sealed));
+        let sends = Arc::new(Mutex::new(Vec::new()));
+        let controller = MockIssueCloseController {
+            facts: Arc::new(Mutex::new(issue_close_crash_facts(false, true))),
+            sends: sends.clone(),
+            response_lost: false,
+        };
         assert_eq!(
             engine
-                .recover_and_run(&prior, "issue-close-crash-recovery")
+                .recover_and_run_with_issue_close(&prior, "issue-close-crash-recovery", &controller)
                 .await
                 .expect("recover and reconcile closed Issue evidence"),
             StepResult::Finished
         );
         assert!(server.closed.load(Ordering::SeqCst));
         assert_eq!(server.patches.load(Ordering::SeqCst), 1);
+        assert!(sends.lock().unwrap().is_empty());
 
         let recovered = observer
             .query_one(
@@ -8617,7 +9001,7 @@ mod tests {
                  JOIN orchestrator.task_operations o ON o.task_id=t.id \
                  CROSS JOIN orchestrator.execution_lease l \
                  WHERE t.id=$1 AND o.operation_key=$2",
-                &[&ISSUE_CLOSE_CRASH_TASK_ID, &operation_key],
+                &[&ISSUE_CLOSE_CRASH_TASK_ID, &close_key],
             )
             .await
             .expect("inspect reconciled handoff after recovery");
@@ -8629,6 +9013,9 @@ mod tests {
         assert_eq!(recovered.get::<_, i64>(2), fencing_token);
         assert_eq!(recovered.get::<_, Option<Uuid>>(3), None);
         assert!(recovered.get::<_, i64>(4) > fencing_token);
+        drop(engine);
+        drop(supervisor);
+        fs::remove_dir_all(&private_root).expect("remove the private crash fixture directory");
     }
 
     #[tokio::test]
@@ -8659,9 +9046,14 @@ mod tests {
             response_lost: false,
         };
 
+        let lease = Lease {
+            task_id: id,
+            owner: "worker".into(),
+            fencing_token: 1,
+        };
         assert_eq!(
             engine
-                .complete_handoff_with_issue_close(id, "handoff-worker", &controller)
+                .run_claimed_with_issue_close(&lease, &controller)
                 .await
                 .unwrap(),
             StepResult::WaitingForHuman

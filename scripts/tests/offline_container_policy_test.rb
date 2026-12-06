@@ -137,6 +137,7 @@ class OfflineContainerPolicyTest < Minitest::Test
             %w[HOME=/tmp CARGO_HOME=/tmp/cargo CARGO_TARGET_DIR=/tmp/target CARGO_NET_OFFLINE=true]
     assert run_environment_guard('build', image, build).last.success?
     assert run_environment_guard('runtime', image, image + ['HOME=/tmp']).last.success?
+    assert run_environment_guard('runtime', image, image + ['HOME=/tmp'], security_options: ['no-new-privileges:true']).last.success?
   end
 
   def test_environment_guard_rejects_unexpected_values_and_capabilities
@@ -145,12 +146,14 @@ class OfflineContainerPolicyTest < Minitest::Test
     secret = 'PRIVATE_FIXTURE_KEY=synthetic-sensitive-value'
     altered = env.map { |entry| entry.start_with?('PATH=') ? 'PATH=/unexpected' : entry }
     [
-      [env + [secret], nil],
-      [env + ['HOME=/other'], nil],
-      [altered, nil],
-      [env, ['CAP_CHOWN']]
-    ].each do |actual, caps|
-      output, error, status = run_environment_guard('runtime', image, actual, caps: caps)
+      [env + [secret], {}],
+      [env + ['HOME=/other'], {}],
+      [altered, {}],
+      [env, { caps: ['CAP_CHOWN'] }],
+      [env, { cap_drops: [] }],
+      [env, { security_options: ['seccomp'] }]
+    ].each do |actual, options|
+      output, error, status = run_environment_guard('runtime', image, actual, **options)
       refute status.success?
       assert_empty output
       refute_includes error, 'synthetic-sensitive-value'
@@ -184,7 +187,8 @@ class OfflineContainerPolicyTest < Minitest::Test
        CARGO_HOME=/usr/local/cargo RUST_VERSION=1.99.0]
   end
 
-  def run_environment_guard(kind, image_env, actual_env, caps: nil, credential: '', matching_image: true)
+  def run_environment_guard(kind, image_env, actual_env, caps: nil, cap_drops: ['ALL'],
+                            security_options: ['no-new-privileges'], credential: '', matching_image: true)
     raise 'Container environment guard was not found' unless ENVIRONMENT_GUARD
 
     Dir.mktmpdir('mipsorcu-fake-inspect-') do |directory|
@@ -204,7 +208,8 @@ class OfflineContainerPolicyTest < Minitest::Test
         'PATH' => "#{directory}:#{ENV.fetch('PATH')}",
         'task_docker_endpoint' => 'unix:///not-used',
         'TASK_FAKE_IMAGE' => [image_id, image_env].map { |value| JSON.generate(value) }.join("\n"),
-        'TASK_FAKE_CONTAINER' => [actual_id, actual_env, caps].map { |value| JSON.generate(value) }.join("\n")
+        'TASK_FAKE_CONTAINER' => [actual_id, actual_env, caps, cap_drops, security_options]
+          .map { |value| JSON.generate(value) }.join("\n")
       }
       command = "#{ENVIRONMENT_GUARD}\ncredential=\"$(cat)\"\nassert_container_environment container \"$1\" image \"$credential\""
       Open3.capture3(env, 'bash', '-c', command, 'test', kind, stdin_data: credential)

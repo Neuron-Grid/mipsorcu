@@ -1,4 +1,4 @@
-use std::{fmt, net::IpAddr, str::FromStr, time::Duration};
+use std::{fmt, net::IpAddr, str::FromStr, sync::Arc, time::Duration};
 
 use crate::domain::{
     self, CiObservation, CiStatus, ObservedFacts, State, TaskRecord, TrustedPolicy,
@@ -6,7 +6,7 @@ use crate::domain::{
 use crate::engine::Stage;
 use crate::github::{GitHubAdapter, GitHubPolicy, GitHubUserId, VerifiedPullRequestIntent};
 use crate::mock_github::MockGitHubJournalEntry;
-use crate::pr_effect::PullRequestIntent;
+use crate::pr_effect::{PullRequestIntent, PullRequestLinkMode};
 use sha3::{Digest, Sha3_256};
 use tokio_postgres::{Client, Config, NoTls, Row, Transaction, config::Host};
 use uuid::Uuid;
@@ -119,6 +119,47 @@ pub enum OperationStatus {
     },
 }
 
+/// An in-process reservation returned only to the caller that inserted the
+/// pending close record. The originating store is the only one that can
+/// recheck it. Recovery cannot recreate it or authorize another send.
+pub struct IssueCloseReservation {
+    origin: Arc<()>,
+    lease: Lease,
+    request_hash: [u8; 32],
+    issue_number: u64,
+    pull_request: u64,
+}
+
+impl IssueCloseReservation {
+    pub fn lease(&self) -> &Lease {
+        &self.lease
+    }
+
+    pub fn operation_key(&self) -> Uuid {
+        issue_close_operation_key(self.lease.task_id)
+    }
+
+    pub(crate) fn matches_subject(&self, issue_number: u64, pull_request: u64) -> bool {
+        self.issue_number == issue_number && self.pull_request == pull_request
+    }
+
+    #[cfg(test)]
+    pub(crate) fn synthetic(lease: &Lease, issue_number: u64, pull_request: u64) -> Self {
+        Self {
+            origin: Arc::new(()),
+            lease: lease.clone(),
+            request_hash: [0; 32],
+            issue_number,
+            pull_request,
+        }
+    }
+}
+
+pub enum IssueClosePreparation {
+    Reserved(IssueCloseReservation),
+    Existing(OperationStatus),
+}
+
 impl fmt::Debug for OperationStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -164,6 +205,7 @@ pub trait RecoveryVerifier: Send + Sync {
 
 pub struct TaskStore {
     client: Client,
+    issue_close_origin: Arc<()>,
 }
 
 /// Deterministic task-scoped key for the one post-merge Issue-close attempt.
@@ -264,7 +306,10 @@ impl TaskStore {
         tokio::spawn(async move {
             let _ = connection.await;
         });
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            issue_close_origin: Arc::new(()),
+        })
     }
 
     pub async fn create(&self, task: &NewTask) -> Result<Uuid, StoreError> {
@@ -519,11 +564,7 @@ impl TaskStore {
         }
         let resume = task.checkpoint.ok_or(StoreError::InvalidRecord)?;
         if resume == State::Merging && facts.pr_merged {
-            task.state = State::Merging;
-            task.checkpoint = None;
-            task.validate().map_err(|_| StoreError::InvalidRecord)?;
-            let mut completed = task.clone();
-            domain::transition(&mut completed, State::Completed, policy, facts)
+            task = crate::engine::merged_resume_task(&task, policy, facts)
                 .map_err(|_| StoreError::InvalidRecord)?;
         } else {
             domain::transition(&mut task, resume, policy, facts)
@@ -705,6 +746,26 @@ impl TaskStore {
             return Err(StoreError::OperationConflict);
         }
         Ok(Duration::from_micros(remaining))
+    }
+
+    /// Checks scope ownership for a previously stopped worker's receipt. This
+    /// does not renew the lease or authorize new work past the work deadline.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn verify_worker_supervisor_receipt_scope(
+        &mut self,
+        lease: &Lease,
+        fingerprint: &[u8; 32],
+    ) -> Result<(), StoreError> {
+        let tx = self.client.transaction().await?;
+        require_live_lease(&tx, lease).await?;
+        if supervisor_scope_fingerprint(&tx, lease.task_id, lease.fencing_token).await?
+            != Some(*fingerprint)
+        {
+            return Err(StoreError::OperationConflict);
+        }
+        require_live_lease(&tx, lease).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Obtains a permanent supervisor seal for the exact expired database lease.
@@ -1534,11 +1595,41 @@ impl TaskStore {
         lease: &Lease,
         github: &GitHubAdapter,
     ) -> Result<bool, StoreError> {
+        self.prepare_pull_request_creation_with_link_mode(
+            lease,
+            github,
+            PullRequestLinkMode::DefaultBranchKeyword,
+        )
+        .await
+    }
+
+    /// Reserves a non-default-develop PR request that needs an explicit Issue link.
+    /// The reservation records identity only. Dispatch still requires separate
+    /// write authorization.
+    pub async fn prepare_explicitly_linked_pull_request_creation(
+        &mut self,
+        lease: &Lease,
+        github: &GitHubAdapter,
+    ) -> Result<bool, StoreError> {
+        self.prepare_pull_request_creation_with_link_mode(
+            lease,
+            github,
+            PullRequestLinkMode::ExplicitIssueLink,
+        )
+        .await
+    }
+
+    async fn prepare_pull_request_creation_with_link_mode(
+        &mut self,
+        lease: &Lease,
+        github: &GitHubAdapter,
+        link_mode: PullRequestLinkMode,
+    ) -> Result<bool, StoreError> {
         let policy = github.policy();
         let tx = self.client.transaction().await?;
         require_live_work_lease(&tx, lease).await?;
         let (intent, pr_number) =
-            pull_request_intent(&tx, lease, lease.fencing_token, policy).await?;
+            pull_request_intent(&tx, lease, lease.fencing_token, policy, link_mode).await?;
         if pr_number.is_some() {
             return Err(StoreError::OperationConflict);
         }
@@ -1710,26 +1801,29 @@ impl TaskStore {
         policy: &TrustedPolicy,
         facts: &ObservedFacts,
     ) -> Result<Option<OperationStatus>, StoreError> {
-        if !facts.pr_merged {
+        Ok(self
+            .reserve_issue_close(lease, policy, facts)
+            .await?
+            .map(|prepared| match prepared {
+                IssueClosePreparation::Reserved(_) => OperationStatus::NewlyPrepared,
+                IssueClosePreparation::Existing(status) => status,
+            }))
+    }
+
+    pub async fn reserve_issue_close(
+        &mut self,
+        lease: &Lease,
+        policy: &TrustedPolicy,
+        facts: &ObservedFacts,
+    ) -> Result<Option<IssueClosePreparation>, StoreError> {
+        if !facts.pr_merged || lease.fencing_token <= 0 {
             return Err(StoreError::InvalidRecord);
         }
         let key = issue_close_operation_key(lease.task_id);
         let tx = self.client.transaction().await?;
         require_live_lease(&tx, lease).await?;
-        let row = tx.query_opt("SELECT id, issue_number, base_sha, head_sha, status::text, repair_count, issue_assignee, COALESCE((validation_result->>'passed')::boolean, false), pr_number, checkpoint, COALESCE(extract(epoch from clock_timestamp() - execution_started_at)::bigint, 0), model_usage, resume_state::text, implementer, reviewer, session_id, mock_github_journal, repair_count, mock_runtime_fingerprint, max_attempts, model_budget FROM orchestrator.tasks WHERE id=$1 FOR UPDATE", &[&lease.task_id]).await?.ok_or(StoreError::TaskMissing)?;
-        let task = decode_task(&row)?;
-        if task.state != State::Merging {
-            return Err(StoreError::InvalidRecord);
-        }
-        validate_issue_close_evidence(&task, policy, facts)?;
-        let repository: String = tx
-            .query_one(
-                "SELECT repository FROM orchestrator.tasks WHERE id=$1",
-                &[&lease.task_id],
-            )
-            .await?
-            .get(0);
-        let request_hash = issue_close_request_hash(&task, &repository, policy, facts)?;
+        let (_, request_hash, issue_number, pull_request) =
+            load_issue_close_request(&tx, lease, policy, facts).await?;
         let inserted = if facts.issue_open {
             tx.execute("INSERT INTO orchestrator.task_operations(operation_key,task_id,fencing_token,operation,request_hash,result) VALUES($1,$2,$3,$4,$5,NULL) ON CONFLICT(operation_key) DO NOTHING", &[&key,&lease.task_id,&lease.fencing_token,&ISSUE_CLOSE_OPERATION,&&request_hash[..]]).await? == 1
         } else {
@@ -1738,7 +1832,15 @@ impl TaskStore {
         if inserted {
             require_live_lease(&tx, lease).await?;
             tx.commit().await?;
-            return Ok(Some(OperationStatus::NewlyPrepared));
+            return Ok(Some(IssueClosePreparation::Reserved(
+                IssueCloseReservation {
+                    origin: Arc::clone(&self.issue_close_origin),
+                    lease: lease.clone(),
+                    request_hash,
+                    issue_number,
+                    pull_request,
+                },
+            )));
         }
         let Some(operation) = tx.query_opt("SELECT task_id, fencing_token, operation, request_hash, result IS NOT NULL, CASE WHEN result IS NULL OR octet_length(result::text) <= $2 THEN result END FROM orchestrator.task_operations WHERE operation_key=$1 FOR UPDATE", &[&key,&MAX_OPERATION_RESULT_BYTES]).await? else {
             if facts.issue_open {
@@ -1770,20 +1872,157 @@ impl TaskStore {
             if facts.issue_open {
                 require_live_lease(&tx, lease).await?;
                 tx.commit().await?;
-                return Ok(Some(OperationStatus::Ambiguous));
+                return Ok(Some(IssueClosePreparation::Existing(
+                    OperationStatus::Ambiguous,
+                )));
             }
             let result = result.ok_or(StoreError::InvalidRecord)?;
             require_live_lease(&tx, lease).await?;
             tx.commit().await?;
-            Ok(Some(OperationStatus::Completed {
-                result,
-                fencing_token: original_fence,
-            }))
+            Ok(Some(IssueClosePreparation::Existing(
+                OperationStatus::Completed {
+                    result,
+                    fencing_token: original_fence,
+                },
+            )))
         } else {
             require_live_lease(&tx, lease).await?;
             tx.commit().await?;
-            Ok(Some(OperationStatus::Ambiguous))
+            Ok(Some(IssueClosePreparation::Existing(
+                OperationStatus::Ambiguous,
+            )))
         }
+    }
+
+    /// Rechecks the original live lease and pending request before the trusted
+    /// controller sends. The expected repository comes from its operator policy.
+    /// A matching record is never sufficient authorization.
+    pub async fn verify_issue_close_reservation(
+        &mut self,
+        reservation: &IssueCloseReservation,
+        expected_repository: &str,
+        policy: &TrustedPolicy,
+        facts: &ObservedFacts,
+    ) -> Result<(), StoreError> {
+        if !Arc::ptr_eq(&self.issue_close_origin, &reservation.origin) {
+            return Err(StoreError::RecoveryRejected);
+        }
+        if !facts.issue_open {
+            return Err(StoreError::InvalidRecord);
+        }
+        let lease = reservation.lease();
+        let tx = self.client.transaction().await?;
+        require_live_lease(&tx, lease).await?;
+        let (repository, request_hash, issue_number, pull_request) =
+            load_issue_close_request(&tx, lease, policy, facts).await?;
+        if repository != expected_repository
+            || request_hash != reservation.request_hash
+            || !reservation.matches_subject(issue_number, pull_request)
+        {
+            return Err(StoreError::OperationConflict);
+        }
+        let pending = tx.query_opt(
+            "SELECT 1 FROM orchestrator.task_operations WHERE operation_key=$1 AND task_id=$2
+              AND fencing_token=$3 AND operation=$4 AND request_hash=$5 AND result IS NULL FOR UPDATE",
+            &[&reservation.operation_key(), &lease.task_id, &lease.fencing_token,
+                &ISSUE_CLOSE_OPERATION, &&request_hash[..]],
+        ).await?;
+        if pending.is_none() {
+            return Err(StoreError::OperationConflict);
+        }
+        require_live_lease(&tx, lease).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Verifies the reserved close dispatch against its exact live supervisor
+    /// scope and the settled task PR receipt. This check does not perform or
+    /// authorize any network request by itself.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn verify_reserved_issue_close_send(
+        &mut self,
+        reservation: &IssueCloseReservation,
+        expected_repository: &str,
+        policy: &TrustedPolicy,
+        facts: &ObservedFacts,
+        seal: &crate::supervisor_lock::SealedWorkerLease,
+    ) -> Result<(), StoreError> {
+        if !Arc::ptr_eq(&self.issue_close_origin, &reservation.origin) {
+            return Err(StoreError::RecoveryRejected);
+        }
+        if !facts.issue_open {
+            return Err(StoreError::InvalidRecord);
+        }
+
+        let lease = reservation.lease();
+        let tx = self.client.transaction().await?;
+        require_live_lease(&tx, lease).await?;
+        if seal
+            .verify_stopped(lease.task_id, &lease.owner, lease.fencing_token)
+            .is_none()
+            || supervisor_scope_fingerprint(&tx, lease.task_id, lease.fencing_token).await?
+                != Some(*seal.scope_fingerprint())
+        {
+            return Err(StoreError::RecoveryRejected);
+        }
+
+        let (repository, request_hash, issue_number, pull_request) =
+            load_issue_close_request(&tx, lease, policy, facts).await?;
+        if repository != expected_repository
+            || request_hash != reservation.request_hash
+            || !reservation.matches_subject(issue_number, pull_request)
+        {
+            return Err(StoreError::OperationConflict);
+        }
+
+        let pending = tx
+            .query_opt(
+                "SELECT 1 FROM orchestrator.task_operations WHERE operation_key=$1 AND task_id=$2
+                  AND fencing_token=$3 AND operation=$4 AND request_hash=$5 AND result IS NULL FOR UPDATE",
+                &[
+                    &reservation.operation_key(),
+                    &lease.task_id,
+                    &lease.fencing_token,
+                    &ISSUE_CLOSE_OPERATION,
+                    &&request_hash[..],
+                ],
+            )
+            .await?;
+        if pending.is_none() {
+            return Err(StoreError::OperationConflict);
+        }
+
+        let task_pr_number = i64::try_from(pull_request).map_err(|_| StoreError::InvalidRecord)?;
+        let pr_key = PullRequestIntent::key(lease.task_id);
+        let pr_receipt = tx
+            .query_opt(
+                "SELECT task_id, fencing_token, operation, request_hash, result IS NOT NULL,
+                        CASE WHEN result IS NULL OR octet_length(result::text) <= $2 THEN result END
+                 FROM orchestrator.task_operations WHERE operation_key=$1 FOR UPDATE",
+                &[&pr_key, &MAX_OPERATION_RESULT_BYTES],
+            )
+            .await?
+            .ok_or(StoreError::OperationConflict)?;
+        let pr_task_id: Uuid = pr_receipt.try_get(0)?;
+        let pr_fencing_token: i64 = pr_receipt.try_get(1)?;
+        let pr_operation: String = pr_receipt.try_get(2)?;
+        let pr_request_hash: Vec<u8> = pr_receipt.try_get(3)?;
+        let pr_has_result: bool = pr_receipt.try_get(4)?;
+        let pr_result: Option<serde_json::Value> = pr_receipt.try_get(5)?;
+        if pr_task_id != lease.task_id
+            || pr_fencing_token <= 0
+            || pr_fencing_token > lease.fencing_token
+            || pr_operation != PULL_REQUEST_CREATE_OPERATION
+            || pr_request_hash.len() != 32
+            || !pr_has_result
+            || pr_result.as_ref() != Some(&serde_json::json!({"pull_request": task_pr_number}))
+        {
+            return Err(StoreError::OperationConflict);
+        }
+
+        require_live_lease(&tx, lease).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Records fresh evidence that the Issue is closed against a prepared close
@@ -1797,23 +2036,7 @@ impl TaskStore {
         let key = issue_close_operation_key(lease.task_id);
         let tx = self.client.transaction().await?;
         require_live_lease(&tx, lease).await?;
-        let row = tx.query_opt("SELECT id, issue_number, base_sha, head_sha, status::text, repair_count, issue_assignee, COALESCE((validation_result->>'passed')::boolean, false), pr_number, checkpoint, COALESCE(extract(epoch from clock_timestamp() - execution_started_at)::bigint, 0), model_usage, resume_state::text, implementer, reviewer, session_id, mock_github_journal, repair_count, mock_runtime_fingerprint, max_attempts, model_budget FROM orchestrator.tasks WHERE id=$1 FOR UPDATE", &[&lease.task_id]).await?.ok_or(StoreError::TaskMissing)?;
-        let task = decode_task(&row)?;
-        if task.state != State::Merging {
-            return Err(StoreError::InvalidRecord);
-        }
-        if !facts.pr_merged {
-            return Err(StoreError::InvalidRecord);
-        }
-        validate_issue_close_evidence(&task, policy, facts)?;
-        let repository: String = tx
-            .query_one(
-                "SELECT repository FROM orchestrator.tasks WHERE id=$1",
-                &[&lease.task_id],
-            )
-            .await?
-            .get(0);
-        let request_hash = issue_close_request_hash(&task, &repository, policy, facts)?;
+        let (_, request_hash, _, _) = load_issue_close_request(&tx, lease, policy, facts).await?;
         let operation = tx.query_opt("SELECT task_id, fencing_token, operation, request_hash, result IS NOT NULL, CASE WHEN result IS NULL OR octet_length(result::text) <= $2 THEN result END FROM orchestrator.task_operations WHERE operation_key=$1 FOR UPDATE", &[&key,&MAX_OPERATION_RESULT_BYTES]).await?.ok_or(StoreError::OperationConflict)?;
         if operation.get::<_, Uuid>(0) != lease.task_id
             || operation.get::<_, String>(2) != ISSUE_CLOSE_OPERATION
@@ -1886,6 +2109,41 @@ impl TaskStore {
         tx.commit().await?;
         Ok(())
     }
+}
+
+async fn load_issue_close_request(
+    tx: &Transaction<'_>,
+    lease: &Lease,
+    policy: &TrustedPolicy,
+    facts: &ObservedFacts,
+) -> Result<(String, [u8; 32], u64, u64), StoreError> {
+    let row = tx.query_opt(
+        "SELECT id, issue_number, base_sha, head_sha, status::text, repair_count, issue_assignee,
+                COALESCE((validation_result->>'passed')::boolean, false), pr_number, checkpoint,
+                COALESCE(extract(epoch from clock_timestamp() - execution_started_at)::bigint, 0),
+                model_usage, resume_state::text, implementer, reviewer, session_id, mock_github_journal,
+                repair_count, mock_runtime_fingerprint, max_attempts, model_budget
+           FROM orchestrator.tasks WHERE id=$1 FOR UPDATE",
+        &[&lease.task_id],
+    ).await?.ok_or(StoreError::TaskMissing)?;
+    let task = decode_task(&row)?;
+    if task.state != State::Merging {
+        return Err(StoreError::InvalidRecord);
+    }
+    validate_issue_close_evidence(&task, policy, facts)?;
+    let repository: String = tx
+        .query_one(
+            "SELECT repository FROM orchestrator.tasks WHERE id=$1",
+            &[&lease.task_id],
+        )
+        .await?
+        .try_get(0)?;
+    let hash = issue_close_request_hash(&task, &repository, policy, facts)?;
+    let pull_request = task.pull_request.ok_or(StoreError::InvalidRecord)?;
+    if task.issue_number == 0 || pull_request == 0 {
+        return Err(StoreError::InvalidRecord);
+    }
+    Ok((repository, hash, task.issue_number, pull_request))
 }
 
 fn validate_no_tls_target(config: &Config) -> Result<(), StoreError> {
@@ -1987,6 +2245,7 @@ async fn pull_request_intent(
     lease: &Lease,
     dispatch_fence: i64,
     policy: &GitHubPolicy,
+    link_mode: PullRequestLinkMode,
 ) -> Result<(PullRequestIntent, Option<i64>), StoreError> {
     let row = tx
         .query_opt(
@@ -2044,6 +2303,7 @@ async fn pull_request_intent(
             base_head,
             head_ref,
             head,
+            link_mode,
         },
         row.try_get(6)?,
     ))
@@ -2083,12 +2343,31 @@ async fn load_pull_request_creation(
     if lease.fencing_token <= dispatch_fence || !operation.try_get::<_, bool>(6)? {
         return Err(StoreError::RecoveryRejected);
     }
-    let (intent, pr_number) = pull_request_intent(tx, lease, dispatch_fence, policy).await?;
-    let request_hash = intent
-        .request_hash(policy.pull_request_creation_identity())
-        .map_err(|_| StoreError::InvalidRecord)?;
-    if operation.try_get::<_, Vec<u8>>(3)?.as_slice() != request_hash
-        || operation.try_get::<_, bool>(4)? != pr_number.is_none()
+    let stored_request_hash: Vec<u8> = operation.try_get(3)?;
+    let (mut intent, pr_number) = pull_request_intent(
+        tx,
+        lease,
+        dispatch_fence,
+        policy,
+        PullRequestLinkMode::DefaultBranchKeyword,
+    )
+    .await?;
+    let policy_identity = policy.pull_request_creation_identity();
+    if stored_request_hash.as_slice()
+        != intent
+            .request_hash(policy_identity)
+            .map_err(|_| StoreError::InvalidRecord)?
+    {
+        intent.link_mode = PullRequestLinkMode::ExplicitIssueLink;
+        if stored_request_hash.as_slice()
+            != intent
+                .request_hash(policy_identity)
+                .map_err(|_| StoreError::InvalidRecord)?
+        {
+            return Err(StoreError::OperationConflict);
+        }
+    }
+    if operation.try_get::<_, bool>(4)? != pr_number.is_none()
         || (pr_number.is_some() && !operation.try_get::<_, bool>(5)?)
     {
         return Err(StoreError::OperationConflict);
@@ -2387,6 +2666,25 @@ fn is_fingerprint(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+#[cfg(test)]
+mod issue_close_reservation_tests {
+    use super::{IssueCloseReservation, Lease};
+
+    #[test]
+    fn reservation_subject_matches_only_exact_issue_and_pull_request() {
+        let lease = Lease {
+            task_id: uuid::Uuid::new_v4(),
+            owner: "worker".to_owned(),
+            fencing_token: 1,
+        };
+        let reservation = IssueCloseReservation::synthetic(&lease, 42, 7);
+
+        assert!(reservation.matches_subject(42, 7));
+        assert!(!reservation.matches_subject(43, 7));
+        assert!(!reservation.matches_subject(42, 8));
+    }
 }
 
 #[cfg(test)]

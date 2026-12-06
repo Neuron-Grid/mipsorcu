@@ -362,14 +362,12 @@ print(f"Prepared {copied} target-selected crates.io archives; all SHA-256 checks
 PY
 
 assert_container() {
-    local name="$1" kind="$2" memory pids mounts tmpfs isolation security
+    local name="$1" kind="$2" memory pids mounts tmpfs isolation
     if [[ "$kind" == build ]]; then memory=2147483648; pids=128
     else memory=268435456; pids=32
     fi
-    isolation="$(docker inspect --format '{{.HostConfig.NetworkMode}}|{{.HostConfig.ReadonlyRootfs}}|{{.Config.User}}|{{.HostConfig.NanoCpus}}|{{.HostConfig.Memory}}|{{.HostConfig.PidsLimit}}|{{join .HostConfig.CapDrop ","}}|{{.HostConfig.Privileged}}|{{.HostConfig.LogConfig.Type}}' "$name")"
-    security="$(docker inspect --format '{{join .HostConfig.SecurityOpt ","}}' "$name")"
-    [[ "$isolation" == "none|true|$uid:$gid|1000000000|$memory|$pids|ALL|false|none" &&
-        ( "$security" == no-new-privileges || "$security" == no-new-privileges:true ) ]] || {
+    isolation="$(docker inspect --format '{{.HostConfig.NetworkMode}}|{{.HostConfig.ReadonlyRootfs}}|{{.Config.User}}|{{.HostConfig.NanoCpus}}|{{.HostConfig.Memory}}|{{.HostConfig.PidsLimit}}|{{.HostConfig.Privileged}}|{{.HostConfig.LogConfig.Type}}' "$name")"
+    [[ "$isolation" == "none|true|$uid:$gid|1000000000|$memory|$pids|false|none" ]] || {
         printf 'Container isolation or resource limits differ from policy: %s\n' "$name" >&2; return 1;
     }
     assert_container_environment "$name" "$kind" "$image"
@@ -441,8 +439,10 @@ def environment(entries):
 def check(expected_credential):
     image_id, image_env = inspect(["image", "inspect", "--format",
         "{{json .Id}}\n{{json .Config.Env}}"], image)
-    actual_image_id, actual_env, added_caps = inspect(["container", "inspect", "--format",
-        "{{json .Image}}\n{{json .Config.Env}}\n{{json .HostConfig.CapAdd}}"], container)
+    # Keep list fields as JSON across Docker CLI versions with different template types.
+    actual_image_id, actual_env, added_caps, dropped_caps, security_options = inspect(["container", "inspect", "--format",
+        "{{json .Image}}\n{{json .Config.Env}}\n{{json .HostConfig.CapAdd}}\n"
+        "{{json .HostConfig.CapDrop}}\n{{json .HostConfig.SecurityOpt}}"], container)
     if not isinstance(image_id, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
         raise ValueError()
     expected_env = environment(image_env)
@@ -458,9 +458,10 @@ def check(expected_credential):
         if not re.fullmatch(r"[0-9a-f]{48}", expected_credential):
             raise ValueError()
         expected_env["POSTGRES_PASSWORD"] = expected_credential
-        # The PostgreSQL HostConfig guard checks its four required capabilities.
+        # The PostgreSQL HostConfig guard checks its required capabilities and security options.
     else:
-        if added_caps not in (None, []):
+        if (added_caps not in (None, []) or dropped_caps != ["ALL"]
+                or security_options not in (["no-new-privileges"], ["no-new-privileges:true"])):
             raise ValueError()
         expected_env["HOME"] = "/tmp"
         if kind == "build" and not expected_credential:
@@ -479,7 +480,7 @@ def check(expected_credential):
 try:
     check(sys.stdin.read(1024))
 except (AttributeError, OSError, TypeError, ValueError, subprocess.SubprocessError):
-    raise SystemExit("Container image, environment, or added capabilities differ from policy") from None
+    raise SystemExit("Container image, environment, capabilities, or security options differ from policy") from None
 ' "$task_docker_endpoint" "$container" "$kind" "$expected_image"
 }
 
@@ -505,6 +506,7 @@ if [[ "$mode" == postgres-tests ]]; then
                 printf "%s\n" "$selected_listing" | grep -Fx "docker_preflight::tests::container_inspect_rejects_ambiguous_or_unbounded_responses: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "github::tests::observes_one_stable_pull_request_candidate_without_granting_authority: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "github::tests::candidate_observation_requires_list_and_detail_bodies_to_match: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "github::tests::explicit_issue_link_intent_requires_nondefault_branch_and_exact_link: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "github::tests::conditional_merge_verifies_pinned_head_and_merged_commit: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "github::tests::develop_rule_observation_compares_parameters_before_after_and_with_detail: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "github::tests::unknown_rule_parameter_keys_make_the_affected_projection_unknown: test" >/dev/null
@@ -521,7 +523,9 @@ if [[ "$mode" == postgres-tests ]]; then
                 printf "%s\n" "$selected_listing" | grep -Fx "github::tests::branch_post_success_then_child_crash_recovers_ambiguous_without_replay: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "github::tests::pull_request_post_success_then_child_crash_recovers_ambiguous_without_replay: test" >/dev/null
                 "$selected" --list --ignored | grep -Fx "github::tests::pull_request_intent_reconciliation_uses_persisted_receipt_and_rejects_mismatch: test" >/dev/null
+                "$selected" --list --ignored | grep -Fx "github::tests::explicit_issue_link_pr_intent_recovers_before_validation: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "engine::tests::postgres_issue_close_child_crash_recovers_without_replay: test" >/dev/null
+                "$selected" --list --ignored | grep -Fx "supervisor::published_revision::tests::published_revision_receipt_is_reused_for_exact_validated_head_without_launching_docker: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor_lock::tests::serializes_processes_and_releases_after_process_death: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor_lock::tests::persisted_intent_remains_single_slot_after_process_kill: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor_lock::tests::recorded_stop_resolves_after_restart_and_cgroup_removal: test" >/dev/null
@@ -555,6 +559,7 @@ if [[ "$mode" == postgres-tests ]]; then
                 "$selected" artifact_receiver::tests::completed_staging_reopens_after_process_restart_and_rejects_tampering --exact --ignored
                 "$selected" github::tests::observes_one_stable_pull_request_candidate_without_granting_authority --exact
                 "$selected" github::tests::candidate_observation --test-threads=1
+                "$selected" github::tests::explicit_issue_link_intent_ --test-threads=1
                 "$selected" github::tests::conditional_merge --test-threads=1
                 "$selected" claude_adapter::tests --test-threads=1
                 "$selected" provider_protocol::tests --test-threads=1
@@ -795,7 +800,9 @@ CREATE DATABASE orchestrator_test_active_crash OWNER orchestrator_test;
 CREATE DATABASE orchestrator_test_github_crash OWNER orchestrator_test;
 CREATE DATABASE orchestrator_test_github_pr_crash OWNER orchestrator_test;
 CREATE DATABASE orchestrator_test_github_pr_recovery OWNER orchestrator_test;
+CREATE DATABASE orchestrator_test_github_explicit_pr_recovery OWNER orchestrator_test;
 CREATE DATABASE orchestrator_test_engine_issue_close_crash OWNER orchestrator_test;
+CREATE DATABASE orchestrator_test_published_revision OWNER orchestrator_test;
 CREATE DATABASE orchestrator_test_supervisor_dispatch OWNER orchestrator_test;
 CREATE DATABASE orchestrator_test_supervisor_preflight OWNER orchestrator_test;
 CREATE DATABASE orchestrator_test_supervisor_recovery OWNER orchestrator_test;
@@ -835,7 +842,9 @@ SQL
         'mipsorcu_orchestrator:orchestrator_test_github_crash:github::tests::branch_post_success_then_child_crash_recovers_ambiguous_without_replay' \
         'mipsorcu_orchestrator:orchestrator_test_github_pr_crash:github::tests::pull_request_post_success_then_child_crash_recovers_ambiguous_without_replay' \
         'mipsorcu_orchestrator:orchestrator_test_github_pr_recovery:github::tests::pull_request_intent_reconciliation_uses_persisted_receipt_and_rejects_mismatch' \
+        'mipsorcu_orchestrator:orchestrator_test_github_explicit_pr_recovery:github::tests::explicit_issue_link_pr_intent_recovers_before_validation' \
         'mipsorcu_orchestrator:orchestrator_test_engine_issue_close_crash:engine::tests::postgres_issue_close_child_crash_recovers_without_replay' \
+        'mipsorcu_orchestrator:orchestrator_test_published_revision:supervisor::published_revision::tests::published_revision_receipt_is_reused_for_exact_validated_head_without_launching_docker' \
         'mipsorcu_orchestrator:orchestrator_test_supervisor_dispatch:supervisor::tests::expired_worker_cannot_dispatch_and_recovered_lease_reuses_workspace' \
         'mipsorcu_orchestrator:orchestrator_test_supervisor_preflight:supervisor::tests::isolated_mock_runtime_blocks_before_cgroup_on_rootless_preflight_rejection' \
         'mipsorcu_orchestrator:orchestrator_test_supervisor_recovery:supervisor::tests::expired_active_mock_operation_recovers_only_with_pinned_socket_and_stop_receipt' \
@@ -870,9 +879,8 @@ SQL
             exit 1
         fi
         runner_created=1
-        runner_settings="$(docker inspect --format '{{.HostConfig.NetworkMode}}|{{.HostConfig.ReadonlyRootfs}}|{{.Config.User}}|{{.HostConfig.NanoCpus}}|{{.HostConfig.Memory}}|{{.HostConfig.PidsLimit}}|{{join .HostConfig.CapDrop ","}}|{{join .HostConfig.SecurityOpt ","}}|{{.HostConfig.LogConfig.Type}}|{{.HostConfig.Privileged}}' "$runner_id")"
-        [[ "$runner_settings" == "container:$postgres_id|true|$uid:$gid|1000000000|268435456|32|ALL|no-new-privileges|none|false" || \
-           "$runner_settings" == "container:$postgres_id|true|$uid:$gid|1000000000|268435456|32|ALL|no-new-privileges:true|none|false" ]] || {
+        runner_settings="$(docker inspect --format '{{.HostConfig.NetworkMode}}|{{.HostConfig.ReadonlyRootfs}}|{{.Config.User}}|{{.HostConfig.NanoCpus}}|{{.HostConfig.Memory}}|{{.HostConfig.PidsLimit}}|{{.HostConfig.LogConfig.Type}}|{{.HostConfig.Privileged}}' "$runner_id")"
+        [[ "$runner_settings" == "container:$postgres_id|true|$uid:$gid|1000000000|268435456|32|none|false" ]] || {
             printf '%s\n' 'Test runner does not match the isolated configuration' >&2
             exit 1
         }
@@ -957,6 +965,12 @@ if match:
 status = re.search(rb"ISSUE_CLOSE_CHILD_STATUS=([0-9]{1,3})", data)
 if status:
     print("Test child exit status:", status.group(1).decode("ascii"), file=sys.stderr)
+requests = re.search(rb"ISSUE_CLOSE_HTTP_REQUESTS=([0-9]{1,2})\b", data)
+if requests:
+    print("Fake GitHub requests before failure:", requests.group(1).decode("ascii"), file=sys.stderr)
+close_error = re.search(rb"guarded Issue close must complete before SIGKILL: ([A-Za-z]{1,48})\b", data)
+if close_error:
+    print("Guarded Issue close error:", close_error.group(1).decode("ascii"), file=sys.stderr)
 PY
             exit 1
         }

@@ -15,6 +15,7 @@ use crate::{
 
 const MAX_POLICY_BYTES: u64 = 64 * 1024;
 const CONFIGURATION_FINGERPRINT_DOMAIN: &[u8] = b"mipsorcu:operator-configuration-snapshot:v1";
+const CONFIGURATION_FINGERPRINT_DOMAIN_V2: &[u8] = b"mipsorcu:operator-configuration-snapshot:v2";
 
 #[derive(Clone)]
 pub struct PolicyBundle {
@@ -22,6 +23,7 @@ pub struct PolicyBundle {
     github: GitHubPolicy,
     validation_check: String,
     log_destination: Option<TrustedLogDestination>,
+    close_issue_on_merge: bool,
     configuration_fingerprint: [u8; 32],
 }
 
@@ -49,6 +51,8 @@ struct PolicyFile {
     minimum_approvals: usize,
     validation_check: String,
     log_destination: Option<LogDestinationFile>,
+    #[serde(default)]
+    close_issue_on_merge: bool,
     limits: LimitsFile,
 }
 
@@ -103,6 +107,12 @@ impl PolicyBundle {
 
     pub fn validation_check(&self) -> &str {
         &self.validation_check
+    }
+
+    /// Whether the operator enables a separate post-merge Issue-close effect.
+    /// This operator-file setting never comes from task or database state.
+    pub fn close_issue_on_merge(&self) -> bool {
+        self.close_issue_on_merge
     }
 
     /// Identifies the validated operator configuration values loaded into this bundle.
@@ -195,6 +205,7 @@ impl PolicyBundle {
             github,
             validation_check: file.validation_check,
             log_destination,
+            close_issue_on_merge: file.close_issue_on_merge,
             configuration_fingerprint,
         })
     }
@@ -217,6 +228,7 @@ fn fingerprint_policy_file(file: &PolicyFile) -> Result<[u8; 32], PolicyError> {
         minimum_approvals,
         validation_check,
         log_destination,
+        close_issue_on_merge,
         limits,
     } = file;
     let LimitsFile {
@@ -226,7 +238,13 @@ fn fingerprint_policy_file(file: &PolicyFile) -> Result<[u8; 32], PolicyError> {
     } = limits;
 
     let mut digest = Sha3_256::new();
-    digest.update(CONFIGURATION_FINGERPRINT_DOMAIN);
+    // Keep existing configurations byte-for-byte on the v1 fingerprint. Enabling
+    // the new operator setting selects a new domain and hashes an explicit field tag.
+    digest.update(if *close_issue_on_merge {
+        CONFIGURATION_FINGERPRINT_DOMAIN_V2
+    } else {
+        CONFIGURATION_FINGERPRINT_DOMAIN
+    });
 
     hash_u64_field(&mut digest, b"file_version", u64::from(*version))?;
     hash_bytes_field(&mut digest, b"repository", repository.as_bytes())?;
@@ -301,6 +319,10 @@ fn fingerprint_policy_file(file: &PolicyFile) -> Result<[u8; 32], PolicyError> {
                 )?;
             }
         }
+    }
+
+    if *close_issue_on_merge {
+        hash_u64_field(&mut digest, b"close_issue_on_merge", 1)?;
     }
 
     Ok(digest.finalize().into())
@@ -396,7 +418,55 @@ mod tests {
         assert_eq!(policy.max_runtime.as_secs(), 600);
         assert_eq!(policy.max_model_tokens, 10_000);
         let _github_policy = bundle.github_policy();
+        assert!(!bundle.close_issue_on_merge());
         assert!(bundle.log_destination().is_none());
+    }
+
+    #[test]
+    fn close_issue_on_merge_is_opt_in_and_versions_only_enabled_fingerprints() {
+        let absent = PolicyBundle::parse(VALID.as_bytes()).expect("valid v1 fixture");
+        let explicitly_disabled = VALID.replace(
+            "\"validation_check\": \"ci\",",
+            "\"validation_check\": \"ci\",\n        \"close_issue_on_merge\": false,",
+        );
+        let explicitly_disabled =
+            PolicyBundle::parse(explicitly_disabled.as_bytes()).expect("false option parses");
+        let enabled = VALID.replace(
+            "\"validation_check\": \"ci\",",
+            "\"validation_check\": \"ci\",\n        \"close_issue_on_merge\": true,",
+        );
+        let enabled = PolicyBundle::parse(enabled.as_bytes()).expect("true option parses");
+
+        assert!(!absent.close_issue_on_merge());
+        assert!(!explicitly_disabled.close_issue_on_merge());
+        assert!(enabled.close_issue_on_merge());
+        assert_eq!(
+            absent.operator_configuration_fingerprint(),
+            explicitly_disabled.operator_configuration_fingerprint(),
+            "absent and explicit false retain the historical v1 fingerprint"
+        );
+        assert_ne!(
+            absent.operator_configuration_fingerprint(),
+            enabled.operator_configuration_fingerprint(),
+            "enabled setting is stamped under a distinct v2 fingerprint domain"
+        );
+    }
+
+    #[test]
+    fn close_issue_on_merge_rejects_non_boolean_values() {
+        for value in ["null", "0", "\"true\"", "[]", "{}"] {
+            let invalid = VALID.replace(
+                "\"validation_check\": \"ci\",",
+                &format!(
+                    "\"validation_check\": \"ci\",\n        \"close_issue_on_merge\": {value},"
+                ),
+            );
+            assert_eq!(
+                PolicyBundle::parse(invalid.as_bytes()).err(),
+                Some(PolicyError::InvalidFormat),
+                "value {value} must not be coerced to a boolean"
+            );
+        }
     }
 
     #[test]

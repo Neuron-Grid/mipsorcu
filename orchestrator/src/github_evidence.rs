@@ -141,7 +141,7 @@ impl EvidenceSource for GitHubEvidenceSource {
 
         let pull_number = task.pull_request;
         let Some(pull_number) = pull_number else {
-            if task.state == State::Completed {
+            if task.state == State::Completed || is_merging_resume_checkpoint(task) {
                 return Err(());
             }
             let issue = self
@@ -260,7 +260,7 @@ impl GitHubEvidenceSource {
         pull_number: u64,
         head_sha: &str,
     ) -> Result<(IssueExpectation, PullExpectation), ()> {
-        for &(issue, pull) in expected_state_candidates(task.state) {
+        for &(issue, pull) in expected_state_candidates(task) {
             match self
                 .adapter
                 .observe_task(
@@ -282,14 +282,21 @@ impl GitHubEvidenceSource {
     }
 }
 
-fn expected_state_candidates(state: State) -> &'static [(IssueExpectation, PullExpectation)] {
+fn expected_state_candidates(task: &TaskRecord) -> &'static [(IssueExpectation, PullExpectation)] {
     use IssueExpectation::{Closed, Open};
     use PullExpectation::{Merged, Open as PullOpen};
-    match state {
+    match task.state {
         State::Completed => &[(Open, Merged), (Closed, Merged)],
         State::Merging => &[(Open, PullOpen), (Open, Merged), (Closed, Merged)],
+        State::Paused | State::Blocked if is_merging_resume_checkpoint(task) => {
+            &[(Open, PullOpen), (Open, Merged), (Closed, Merged)]
+        }
         _ => &[(Open, PullOpen)],
     }
+}
+
+fn is_merging_resume_checkpoint(task: &TaskRecord) -> bool {
+    matches!(task.state, State::Paused | State::Blocked) && task.checkpoint == Some(State::Merging)
 }
 
 fn local_head_matches_task(
@@ -403,7 +410,8 @@ fn facts_from_pull(
     } else {
         Vec::new()
     };
-    if matches!(task.state, State::Merging | State::Completed) {
+    if matches!(task.state, State::Merging | State::Completed) || is_merging_resume_checkpoint(task)
+    {
         if ci_status != DomainCiStatus::Passed
             || !policy
                 .required_checks
@@ -1226,9 +1234,36 @@ mod tests {
         use crate::github::PullExpectation::Merged;
 
         assert_eq!(
-            expected_state_candidates(State::Completed),
+            expected_state_candidates(&TaskRecord {
+                state: State::Completed,
+                ..task()
+            }),
             &[(Open, Merged), (Closed, Merged)]
         );
+    }
+
+    #[test]
+    fn paused_or_blocked_merging_checkpoint_reuses_merge_observations_only() {
+        use crate::github::IssueExpectation::{Closed, Open};
+        use crate::github::PullExpectation::{Merged, Open as PullOpen};
+
+        let merging_candidates = &[(Open, PullOpen), (Open, Merged), (Closed, Merged)];
+        for state in [State::Paused, State::Blocked] {
+            let mut resumed_merge = task();
+            resumed_merge.state = state;
+            resumed_merge.checkpoint = Some(State::Merging);
+            assert_eq!(
+                expected_state_candidates(&resumed_merge),
+                merging_candidates
+            );
+
+            let mut other_checkpoint = resumed_merge.clone();
+            other_checkpoint.checkpoint = Some(State::Reviewing);
+            assert_eq!(
+                expected_state_candidates(&other_checkpoint),
+                &[(Open, PullOpen)]
+            );
+        }
     }
 
     #[test]

@@ -456,6 +456,59 @@ async fn unavailable_route_fails_before_prompt_or_dispatch() {
 }
 
 #[tokio::test]
+async fn validation_without_published_validator_fails_closed_before_model_quota_or_route() {
+    let supervisor = FakeSupervisor::new(true);
+    let runner = runner(supervisor);
+    let lease = lease();
+    let mut task = task(State::Validating);
+    task.head_sha = Some(IMPLEMENTED_SHA.to_owned());
+    let result = runner
+        .execute_with_provider_context(
+            &lease,
+            operation_key(
+                lease.task_id,
+                task.attempts,
+                State::Validating,
+                Stage::Validate,
+            ),
+            Stage::Validate,
+            &task,
+            &policy(),
+            ExecutionBudget {
+                remaining_runtime: Duration::from_secs(120),
+                remaining_model_tokens: 0,
+            },
+            None,
+            Cancellation::default(),
+        )
+        .await;
+
+    assert!(matches!(
+        result,
+        Err(StageFailure::Agent(Failure::Unavailable))
+    ));
+    let calls = runner.supervisor.calls();
+    assert!(calls.routes.is_empty());
+    assert!(calls.prompts.is_empty());
+    assert!(calls.dispatches.is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn validation_stop_does_not_fall_back_to_provider_supervisor() {
+    let runner = runner(FakeSupervisor::new(true));
+    let lease = lease();
+    let validation_key = operation_key(lease.task_id, 1, State::Validating, Stage::Validate);
+    let ordinary_key = operation_key(lease.task_id, 1, State::Planning, Stage::Plan);
+
+    assert_eq!(
+        runner.stop_and_verify(&lease, validation_key).await,
+        Err(())
+    );
+    assert_eq!(runner.stop_and_verify(&lease, ordinary_key).await, Ok(()));
+}
+
+#[tokio::test]
 async fn pre_cancelled_stage_does_not_check_route_read_prompt_or_dispatch() {
     let supervisor = FakeSupervisor::new(true);
     let runner = runner(supervisor);

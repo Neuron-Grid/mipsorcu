@@ -2655,7 +2655,7 @@ fn same_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -3272,7 +3272,7 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn resolve_started_compile_intent(
+    pub(crate) fn resolve_started_compile_intent(
         lock: &SupervisorLock,
         intent: SupervisorIntent,
         cgroup_root: &Path,

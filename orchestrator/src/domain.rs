@@ -164,7 +164,7 @@ pub enum Error {
     MissingCheckpoint,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TrustedPolicy {
     pub base_ref: String,
     pub base_sha: String,

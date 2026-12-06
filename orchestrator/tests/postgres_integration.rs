@@ -5,8 +5,8 @@ use mipsorcu_orchestrator::{
     engine::{Stage, request_hash},
     mock_github::{MockGitHubAdapter, MockGitHubPolicy, MockGitHubRequest},
     postgres::{
-        Lease, LocalCandidateHintExpectation, NewTask, OperationStatus, RecoveryVerifier,
-        StoreError, TaskStore, issue_close_operation_key,
+        IssueClosePreparation, Lease, LocalCandidateHintExpectation, NewTask, OperationStatus,
+        RecoveryVerifier, StoreError, TaskStore, issue_close_operation_key,
     },
 };
 use sha3::{Digest, Sha3_256};
@@ -1992,14 +1992,71 @@ async fn postgres_claim_idempotency_expiry_fencing_and_recovery() {
     );
     let mut merged_open_facts = closed_merged_facts.clone();
     merged_open_facts.issue_open = true;
-    assert_eq!(
-        restarted
-            .prepare_issue_close(&merge_lease, &close_policy, &merged_open_facts)
-            .await
-            .expect("prepare the one close attempt under the original active fence"),
-        Some(OperationStatus::NewlyPrepared)
-    );
+    let Some(IssueClosePreparation::Reserved(reservation)) = restarted
+        .reserve_issue_close(&merge_lease, &close_policy, &merged_open_facts)
+        .await
+        .expect("reserve the one close attempt under the original active fence")
+    else {
+        panic!("the first reservation must be passed to the controller");
+    };
     let close_key = issue_close_operation_key(task_c.task_id);
+    assert_eq!(reservation.operation_key(), close_key);
+    restarted
+        .verify_issue_close_reservation(
+            &reservation,
+            "owner/repo",
+            &close_policy,
+            &merged_open_facts,
+        )
+        .await
+        .expect("live, unchanged pending reservation can be checked before dispatch");
+    let mut other_store = TaskStore::connect(&database_url)
+        .await
+        .expect("open a second connection to the same disposable database");
+    assert!(matches!(
+        other_store
+            .verify_issue_close_reservation(
+                &reservation,
+                "owner/repo",
+                &close_policy,
+                &merged_open_facts
+            )
+            .await,
+        Err(StoreError::RecoveryRejected)
+    ));
+    drop(other_store);
+    assert!(matches!(
+        restarted
+            .verify_issue_close_reservation(
+                &reservation,
+                "other/repo",
+                &close_policy,
+                &merged_open_facts
+            )
+            .await,
+        Err(StoreError::OperationConflict)
+    ));
+    let mut changed_merge = merged_open_facts.clone();
+    changed_merge.merge_commit_sha = Some("f".repeat(40));
+    assert!(matches!(
+        restarted
+            .verify_issue_close_reservation(
+                &reservation,
+                "owner/repo",
+                &close_policy,
+                &changed_merge
+            )
+            .await,
+        Err(StoreError::OperationConflict)
+    ));
+    assert!(matches!(
+        restarted
+            .reserve_issue_close(&merge_lease, &close_policy, &merged_open_facts)
+            .await,
+        Ok(Some(IssueClosePreparation::Existing(
+            OperationStatus::Ambiguous
+        )))
+    ));
     assert!(matches!(
         restarted
             .prepare_operation(&merge_lease, close_key, "github_issue_close", &[9; 32])
@@ -2101,6 +2158,17 @@ async fn postgres_claim_idempotency_expiry_fencing_and_recovery() {
     assert!(matches!(
         restarted
             .prepare_issue_close(&merge_lease, &close_policy, &merged_open_facts)
+            .await,
+        Err(StoreError::LeaseLost)
+    ));
+    assert!(matches!(
+        restarted
+            .verify_issue_close_reservation(
+                &reservation,
+                "owner/repo",
+                &close_policy,
+                &merged_open_facts
+            )
             .await,
         Err(StoreError::LeaseLost)
     ));
