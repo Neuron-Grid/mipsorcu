@@ -168,8 +168,10 @@ def _base_claims(role: str, expires_at: int) -> dict[str, object]:
     }
 
 
-def create_auth() -> tuple[dict[str, object], dict[str, str], dict[str, str]]:
-    """Return one ephemeral JWKS, four JWTs, and the owner/auditor user IDs."""
+def create_auth(
+    *, include_other_user: bool
+) -> tuple[dict[str, object], dict[str, str], dict[str, str]]:
+    """Return an ephemeral JWKS, synthetic JWTs, and their user IDs."""
     openssl = _openssl_path()
     private_key = _generate_private_key(openssl)
     try:
@@ -199,6 +201,11 @@ def create_auth() -> tuple[dict[str, object], dict[str, str], dict[str, str]]:
                 openssl, private_key, kid, _base_claims("anon", expires_at)
             ),
         }
+        if include_other_user:
+            users["other_user"] = str(uuid.uuid4())
+            other_claims = _base_claims("authenticated", expires_at)
+            other_claims.update({"sub": users["other_user"], "mipsorcu_roles": []})
+            tokens["other_user"] = _sign_jwt(openssl, private_key, kid, other_claims)
         return jwks, tokens, users
     finally:
         for index in range(len(private_key)):

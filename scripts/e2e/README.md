@@ -70,3 +70,18 @@ python3 -B "scripts/e2e/disposable.py" --binary "target/debug/mipsorcu" --pull-i
 使い捨て DB には Supabase Auth のマイグレーションを適用し、PostgREST が渡す JWT の claims を `auth.uid()` で参照できるようにします。認証にはテスト内で生成した JWT と JWKS を使います。最初の ledger 公開鍵は製品バイナリで導出し、使い捨て DB の owner role から `rpc_register_ledger_signing_public_key` を呼び出して登録します。検証範囲は、この初期設定後の製品 API と CLI です。
 
 現行の製品コードでは、シークレット作成後、alias 作成で停止します。PostgREST の `PGRST201` が原因で、E2E ジョブは失敗します。
+
+## 使い捨て環境での障害注入
+
+同じ Linux バイナリで、認証・認可のシナリオ 01〜04 と Supabase 停止・復旧のシナリオ 05 を実行できます。
+
+```sh
+python3 -B "scripts/e2e/disposable.py" --binary "target/debug/mipsorcu" --pull-images --failure-injection-auth
+python3 -B "scripts/e2e/disposable.py" --binary "target/debug/mipsorcu" --pull-images --failure-injection-outage
+```
+
+runner は owner、別ユーザー、auditor の JWT を生成し、拒否応答に対応する監査イベントを `request_id` で照合します。シナリオごとに実行結果を表示し、1 件でも失敗すれば終了コード 1 を返します。
+
+シナリオ 05 は使い捨ての PostgREST コンテナを停止し、PostgreSQL と製品サーバーが動いたまま `/ready` が HTTP 503 を返すことを確認します。停止中の作成と復号は HTTP 502、PostgREST の再起動後は `/ready` が HTTP 200、作成が HTTP 201 になることを検証します。
+
+現行の製品コードでは 01・02・04・05 が通り、03 は PostgREST の `PGRST201` により HTTP 502 で失敗します。シナリオ 06〜10 は使い捨て runner で未実装です。必須の障害注入ジョブは全シナリオが成功するまで失敗します。

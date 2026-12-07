@@ -11,6 +11,7 @@ fi
 
 image='rust@sha256:d7482085ff5b415f84dba5647ae71606650bdef00db7aeb69f4b3d170c3e4082'
 postgres_image='postgres@sha256:a77aa70e641402a21411b92b721c58d10f23b50ae5fdd2333efd22d166e1e5f7'
+builder_memory_bytes=$((3 * 1024 * 1024 * 1024))
 uid="$(id -u)"
 gid="$(id -g)"
 if [[ "$uid" == 0 ]]; then
@@ -363,7 +364,7 @@ PY
 
 assert_container() {
     local name="$1" kind="$2" memory pids mounts tmpfs isolation
-    if [[ "$kind" == build ]]; then memory=2147483648; pids=128
+    if [[ "$kind" == build ]]; then memory="$builder_memory_bytes"; pids=128
     else memory=268435456; pids=32
     fi
     isolation="$(docker inspect --format '{{.HostConfig.NetworkMode}}|{{.HostConfig.ReadonlyRootfs}}|{{.Config.User}}|{{.HostConfig.NanoCpus}}|{{.HostConfig.Memory}}|{{.HostConfig.PidsLimit}}|{{.HostConfig.Privileged}}|{{.HostConfig.LogConfig.Type}}' "$name")"
@@ -596,7 +597,7 @@ else
     build_command='exec 3>&1 1>&2; touch /output/.uid-probe; rm /output/.uid-probe; mkdir -p /tmp/cargo; cp -R /input/registry /tmp/cargo/registry; cargo build --offline --locked --release --bin mipsorcu-orchestrator; install -m 0500 /tmp/target/release/mipsorcu-orchestrator /output/mipsorcu-orchestrator; tar --format=ustar -C /output -cf - mipsorcu-orchestrator >&3'
 fi
 builder_id="$(docker create --pull=never --name "$builder" --init --network none --read-only --user "$uid:$gid" --log-driver none \
-    --cap-drop ALL --security-opt no-new-privileges --pids-limit 128 --cpus 1 --memory 2g \
+    --cap-drop ALL --security-opt no-new-privileges --pids-limit 128 --cpus 1 --memory "$builder_memory_bytes" \
     --tmpfs "/tmp:rw,exec,nosuid,nodev,uid=$uid,gid=$gid,mode=0700,size=2g" \
     --tmpfs "/output:rw,noexec,nosuid,nodev,uid=$uid,gid=$gid,mode=0700,size=512m" \
     --mount "type=bind,src=$task_dir/source,dst=/input/source,readonly" \
@@ -673,7 +674,8 @@ wait "$watchdog_pid" 2>/dev/null || true
 watchdog_pid=''
 state="$(docker inspect --format '{{.State.Status}}:{{.State.ExitCode}}' "$builder_id")"
 [[ "${build_statuses[0]}" == 0 && "${build_statuses[1]}" == 0 && "$capture_status" == 0 && "$state" == exited:0 ]] || {
-    printf 'Build or bounded artifact transfer failed (state %s)\n' "$state" >&2
+    oom_killed="$(docker inspect --format '{{.State.OOMKilled}}' "$builder_id" 2>/dev/null || printf unknown)"
+    printf 'Build or bounded artifact transfer failed (state %s, OOM killed %s)\n' "$state" "$oom_killed" >&2
     tail -n 80 "$task_dir/build.log" >&2 || true
     exit 1
 }
@@ -723,7 +725,8 @@ if [[ "$mode" == postgres-tests ]]; then
             remaining=$((deadline - SECONDS))
             (( remaining > 0 )) || break
             (( remaining <= 5 )) || remaining=5
-            if bounded_docker_control "$remaining" exec "$postgres_id" pg_isready -U postgres -d postgres >/dev/null 2>&1; then
+            # The image's temporary initialization server accepts only Unix socket connections.
+            if bounded_docker_control "$remaining" exec "$postgres_id" pg_isready -h 127.0.0.1 -U postgres -d postgres >/dev/null 2>&1; then
                 return 0
             fi
             sleep 1
@@ -787,7 +790,7 @@ if (config.get("NanoCpus") != 1_000_000_000 or config.get("Memory") != 536_870_9
 PY
     docker start "$postgres_id" >/dev/null
     wait_for_test_postgres || { printf '%s\n' 'Disposable PostgreSQL did not become ready' >&2; exit 1; }
-    POSTGRES_PASSWORD="$task_pg_password" docker exec -i -e POSTGRES_PASSWORD "$postgres_id" \
+    if ! POSTGRES_PASSWORD="$task_pg_password" bounded_docker_control 60 exec -i -e POSTGRES_PASSWORD "$postgres_id" \
         psql -U postgres -d postgres -v ON_ERROR_STOP=1 >/dev/null 2>&1 <<'SQL'
 \getenv password POSTGRES_PASSWORD
 CREATE ROLE orchestrator_test LOGIN PASSWORD :'password';
@@ -807,6 +810,10 @@ CREATE DATABASE orchestrator_test_supervisor_dispatch OWNER orchestrator_test;
 CREATE DATABASE orchestrator_test_supervisor_preflight OWNER orchestrator_test;
 CREATE DATABASE orchestrator_test_supervisor_recovery OWNER orchestrator_test;
 SQL
+    then
+        printf '%s\n' 'Could not initialize the disposable orchestrator PostgreSQL databases' >&2
+        exit 1
+    fi
 
     crash_test_postgres() {
         local identity

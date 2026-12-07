@@ -115,7 +115,7 @@ docker start "$container_id" >/dev/null 2>&1 || {
 
 ready=0
 for _ in {1..60}; do
-    if docker exec "$container_id" pg_isready -U postgres -d postgres >/dev/null 2>&1; then
+    if docker exec "$container_id" pg_isready -h 127.0.0.1 -U postgres -d postgres >/dev/null 2>&1; then
         ready=1
         break
     fi

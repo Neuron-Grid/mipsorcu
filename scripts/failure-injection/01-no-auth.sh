@@ -10,7 +10,6 @@ require_env "MIPSORCU_AUDITOR_JWT"
 
 log_info "Scenario 1: POST /v1/secrets without Authorization"
 
-start_time="$(utc_now)"
 result="$(
     http_request \
         -X POST \
@@ -24,7 +23,7 @@ body="${result#*|}"
 assert_status_exact "401" "${status}"
 assert_no_forbidden_material "no-auth response body" "${body}"
 
-sleep 2
-assert_auth_failure_audit_recorded_since "${start_time}"
+request_id="$(error_request_id "${body}")"
+assert_auth_failure_audit_recorded "${request_id}"
 
 log_ok "Scenario 1 passed"

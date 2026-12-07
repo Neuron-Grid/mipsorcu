@@ -11,8 +11,6 @@ require_env "MIPSORCU_AUDITOR_JWT"
 
 log_info "Scenario 4: non-auditor user attempts to read /audit/v1 endpoints"
 
-start_time="$(utc_now)"
-
 result="$(
     http_request \
         -X GET \
@@ -24,6 +22,7 @@ body="${result#*|}"
 
 assert_status_exact "403" "${status}"
 assert_no_forbidden_material "audit-events non-auditor response body" "${body}"
+events_request_id="$(error_request_id "${body}")"
 
 result="$(
     http_request \
@@ -36,8 +35,11 @@ body="${result#*|}"
 
 assert_status_exact "403" "${status}"
 assert_no_forbidden_material "ledger-entries non-auditor response body" "${body}"
+ledger_request_id="$(error_request_id "${body}")"
 
-sleep 2
-assert_audit_ui_read_failure_recorded_since "${start_time}"
+[[ "${events_request_id}" != "${ledger_request_id}" ]] \
+    || fail "non-auditor responses reused a request ID"
+assert_audit_ui_read_failure_recorded "${events_request_id}"
+assert_audit_ui_read_failure_recorded "${ledger_request_id}"
 
 log_ok "Scenario 4 passed"

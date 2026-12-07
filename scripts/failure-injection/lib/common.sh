@@ -41,10 +41,6 @@ require_env() {
         || fail "required environment variable is empty: ${variable_name}"
 }
 
-utc_now() {
-    date -u '+%Y-%m-%dT%H:%M:%SZ'
-}
-
 valid_create_body() {
     local plaintext_hex="${1:-6661696c7572652d696e6a656374696f6e}"
 
@@ -236,16 +232,25 @@ fetch_audit_events() {
         "${url}"
 }
 
-assert_auth_failure_audit_recorded_since() {
-    local start_time="$1"
+error_request_id() {
+    printf '%s' "$1" | jq -er '
+        .request_id | strings
+        | select(test("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"))
+        | select(. != "00000000-0000-0000-0000-000000000000")
+    ' || fail "error response has no valid request ID"
+}
+
+assert_auth_failure_audit_recorded() {
+    local request_id="$1"
     local events
 
     events="$(fetch_audit_events "auth_failure" "failure")"
     assert_no_forbidden_material "auth_failure audit response" "${events}"
     printf '%s' "${events}" \
-        | jq -e --arg start_time "${start_time}" \
+        | jq -e --arg request_id "${request_id}" \
             '.items | any(
-                .action == "auth_failure"
+                .request_id == $request_id
+                and .action == "auth_failure"
                 and .result == "failure"
                 and .actor_user_id == null
                 and .actor_device_id == null
@@ -253,35 +258,34 @@ assert_auth_failure_audit_recorded_since() {
                 and .key_version == null
                 and (.metadata_json | type == "object")
                 and (.metadata_json.source_event_at | type == "string")
-                and .metadata_json.source_event_at >= $start_time
                 and (.metadata_json.error_code | type == "string")
             )' \
         >/dev/null \
-        || fail "auth_failure audit event was not recorded with minimum information since ${start_time}"
+        || fail "auth_failure audit event was not recorded with minimum information for this request"
 
-    log_ok "auth_failure audit event recorded with minimum information since ${start_time}"
+    log_ok "auth_failure audit event recorded with minimum information for this request"
 }
 
-assert_audit_ui_read_failure_recorded_since() {
-    local start_time="$1"
+assert_audit_ui_read_failure_recorded() {
+    local request_id="$1"
     local events
 
     events="$(fetch_audit_events "audit_ui_read" "failure")"
     assert_no_forbidden_material "audit_ui_read failure audit response" "${events}"
     printf '%s' "${events}" \
-        | jq -e --arg start_time "${start_time}" \
+        | jq -e --arg request_id "${request_id}" \
             '.items | any(
-                .action == "audit_ui_read"
+                .request_id == $request_id
+                and .action == "audit_ui_read"
                 and .result == "failure"
                 and (.metadata_json | type == "object")
                 and (.metadata_json.source_event_at | type == "string")
-                and .metadata_json.source_event_at >= $start_time
                 and .metadata_json.error_code == "auditor_role_required"
             )' \
         >/dev/null \
-        || fail "audit_ui_read failure audit event was not recorded since ${start_time}"
+        || fail "audit_ui_read failure audit event was not recorded for this request"
 
-    log_ok "audit_ui_read failure audit event recorded since ${start_time}"
+    log_ok "audit_ui_read failure audit event recorded for this request"
 }
 
 psql_scalar() {

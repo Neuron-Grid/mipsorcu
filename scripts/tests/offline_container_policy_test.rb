@@ -13,9 +13,32 @@ class OfflineContainerPolicyTest < Minitest::Test
   SOURCE = File.read(SCRIPT)
   CAPTURE_FUNCTION = SOURCE[/^capture_bounded\(\) \{.*?^\}/m]
   DOCKER_CONTROL_FUNCTION = SOURCE[/^bounded_docker_control\(\) \{.*?^\}/m]
+  POSTGRES_READY_FUNCTION = SOURCE[/^    wait_for_test_postgres\(\) \{.*?^    \}/m]
   ENVIRONMENT_GUARD = SOURCE[/^assert_container_environment\(\) \{.*?^\}/m]
   POSTGRES_GUARD = SOURCE[/python3 - "\$postgres_host_config" <<'PY'\n(.*?)^PY$/m, 1]
   LIMIT = 4 * 1024 * 1024
+
+  def test_postgres_readiness_waits_past_socket_only_initialization
+    script = <<~BASH
+      #{POSTGRES_READY_FUNCTION}
+      postgres_id=disposable
+      tcp_probes=0
+      bounded_docker_control() {
+        case " $* " in
+          *" -h 127.0.0.1 "*)
+            tcp_probes=$((tcp_probes + 1))
+            (( tcp_probes >= 2 ))
+            ;;
+          *) return 0 ;;
+        esac
+      }
+      sleep() { :; }
+      wait_for_test_postgres && test "$tcp_probes" -eq 2
+    BASH
+    _output, error, status = Open3.capture3('bash', '-c', script)
+
+    assert status.success?, error
+  end
 
   def test_capture_redacts_synthetic_secret
     output, _error, status = run_capture('prefix-secret-suffix', 'secret')

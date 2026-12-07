@@ -1,4 +1,4 @@
-"""Run the product E2E suite inside a disposable, loopback-only Docker network namespace."""
+"""Run product checks inside a disposable, loopback-only Docker network namespace."""
 
 import argparse
 import json
@@ -14,7 +14,8 @@ import sys
 import tempfile
 import threading
 import time
-from contextlib import ExitStack, closing
+import uuid
+from contextlib import ExitStack, closing, suppress
 from functools import partial
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -32,6 +33,12 @@ JWKS_ROUTE = "/auth/v1/.well-known/jwks.json"
 INPUTS = Path("/inputs")
 LABEL = "mipsorcu.disposable-e2e"
 CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
+AUTH_FAILURE_SCENARIOS = (
+    "01-no-auth.sh",
+    "02-invalid-jwt.sh",
+    "03-cross-user.sh",
+    "04-non-auditor-audit-api.sh",
+)
 
 
 def checked(stage, command, *, env=None, data=None, timeout=30, visible=False):
@@ -213,22 +220,116 @@ def create_container(
 def derive_public_key(docker, runner, config):
     result = checked(
         "derive test ledger public key",
-        [
-            *docker,
-            "exec",
-            "-i",
-            runner,
-            "python3",
-            "-B",
-            "/inputs/disposable.py",
-            "_public_key",
-        ],
+        runner_command(docker, runner, "_public_key"),
         data=json.dumps(config).encode(),
     )
     key = json.loads(result)["public_key_hex"]
     if not re.fullmatch(r"[0-9a-f]{64}", key):
         raise RuntimeError("invalid test ledger public key")
     return key
+
+
+def runner_command(docker, runner, *args):
+    return [
+        *docker,
+        "exec",
+        "-i",
+        runner,
+        "python3",
+        "-B",
+        "/inputs/disposable.py",
+        *args,
+    ]
+
+
+def run_outage_scenario(docker, runner, postgres, postgrest, run_id, config):
+    expected_identity = [
+        postgrest,
+        f"/mipsorcu-e2e-{run_id}-postgrest",
+        POSTGREST,
+        f"container:{postgres}",
+        run_id,
+    ]
+    inspect_fields = (
+        "{{.Id}}|{{.Name}}|{{.Config.Image}}|{{.HostConfig.NetworkMode}}|"
+        f'{{{{index .Config.Labels "{LABEL}"}}}}|{{{{.State.Running}}}}'
+    )
+
+    def postgrest_running():
+        fields = (
+            checked(
+                "inspect disposable PostgREST before lifecycle action",
+                [*docker, "inspect", "--format", inspect_fields, postgrest],
+            )
+            .decode()
+            .strip()
+            .split("|")
+        )
+        if fields[:-1] != expected_identity or fields[-1] not in {"true", "false"}:
+            raise RuntimeError("disposable PostgREST identity changed")
+        if (
+            checked(
+                "confirm disposable PostgreSQL is still running",
+                [*docker, "inspect", "--format", "{{.State.Running}}", postgres],
+            ).strip()
+            != b"true"
+        ):
+            raise RuntimeError("disposable PostgreSQL is no longer running")
+        return fields[-1] == "true"
+
+    def probe(phase, **data):
+        return checked(
+            f"Supabase outage probe {phase}",
+            runner_command(docker, runner, "_outage_probe", phase),
+            data=json.dumps({"owner": config["owner"], **data}).encode(),
+            timeout=90,
+        )
+
+    with subprocess.Popen(
+        runner_command(docker, runner, "_outage_server"),
+        stdin=subprocess.PIPE,
+    ) as service:
+        try:
+            service.stdin.write(json.dumps(config).encode() + b"\n")
+            service.stdin.flush()
+            secret_id = str(uuid.UUID(probe("before").decode().strip()))
+            print("Supabase available: readiness 200, create 201", flush=True)
+            if not postgrest_running():
+                raise RuntimeError("disposable PostgREST is already stopped")
+            try:
+                checked(
+                    "stop disposable PostgREST",
+                    [*docker, "stop", "--time", "5", postgrest],
+                    timeout=15,
+                )
+                if postgrest_running():
+                    raise RuntimeError("disposable PostgREST did not stop")
+                probe("down", secret_id=secret_id)
+                print(
+                    "Supabase unavailable: readiness 503, create/decrypt 502",
+                    flush=True,
+                )
+            finally:
+                if not postgrest_running():
+                    checked(
+                        "restart disposable PostgREST", [*docker, "start", postgrest]
+                    )
+                if not postgrest_running():
+                    raise RuntimeError("disposable PostgREST did not restart")
+                probe("after")
+                print("Supabase recovered: readiness 200, create 201", flush=True)
+        finally:
+            with suppress(BrokenPipeError):
+                service.stdin.close()
+            try:
+                service.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                service.kill()
+                service.wait(timeout=5)
+                raise RuntimeError("outage test server did not exit")
+        if service.returncode:
+            raise RuntimeError("outage test server failed")
+    print("Passed Supabase outage scenario 05", flush=True)
 
 
 def remove_test_image(docker, image, run_id):
@@ -249,7 +350,7 @@ def remove_test_image(docker, image, run_id):
         checked("remove disposable test image", [*docker, "image", "rm", image])
 
 
-def run(binary, pull):
+def run(binary, pull, stage_command):
     from disposable_auth import ISSUER, create_auth
 
     docker = local_docker()
@@ -276,7 +377,9 @@ def run(binary, pull):
     run_id = secrets.token_hex(12)
     image = f"mipsorcu-disposable-e2e:{run_id}"
     password = secrets.token_hex(24)
-    jwks, tokens, users = create_auth()
+    jwks, tokens, users = create_auth(
+        include_other_user=stage_command == "_failure_injection_auth",
+    )
     config = {
         "jwks": jwks,
         "environment": {
@@ -299,6 +402,12 @@ def run(binary, pull):
         "owner": tokens["owner"],
         "auditor": tokens["auditor"],
     }
+    if stage_command == "_failure_injection_auth":
+        config["other_user"] = tokens["other_user"]
+    if stage_command == "_outage_server":
+        config["environment"]["MIPSORCU_HEALTH_READINESS_POLL_INTERVAL_SECONDS"] = "1"
+    if stage_command == "_failure_injection_audit":
+        config["environment"]["MIPSORCU_AUDIT_RESEND_INTERVAL_SECONDS"] = "2"
 
     # Only test assets are copied into the runner's read-only mount.
     with (
@@ -306,15 +415,30 @@ def run(binary, pull):
         ExitStack() as cleanup,
     ):
         shutil.copy2(binary, Path(stage) / "mipsorcu")
-        for file in [
-            *source.glob("0[0-7]-*.sh"),
-            source / "lib.sh",
-            source / "run-all.sh",
-            source / "disposable.py",
-        ]:
-            if file.is_symlink() or not file.is_file():
-                raise RuntimeError(f"unexpected product E2E input: {file.name}")
-            shutil.copy2(file, stage)
+        shutil.copy2(source / "disposable.py", stage)
+        if stage_command == "_failure_injection_auth":
+            test_source = source.parent / "failure-injection"
+            test_stage = Path(stage) / "failure-injection"
+            paths = (*AUTH_FAILURE_SCENARIOS, "lib/common.sh")
+        else:
+            test_source = source
+            test_stage = Path(stage)
+            paths = {
+                "_outage_server": (),
+                "_failure_injection_audit": ("disposable_audit.py",),
+                "_suite": (
+                    *(file.name for file in source.glob("0[0-7]-*.sh")),
+                    "lib.sh",
+                    "run-all.sh",
+                ),
+            }[stage_command]
+        for path in paths:
+            file = test_source / path
+            if not file.is_file() or file.resolve() != file:
+                raise RuntimeError(f"unexpected disposable test input: {path}")
+            destination = test_stage / path
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(file, destination)
 
         cleanup.callback(remove_test_image, docker, image, run_id)
         with tempfile.TemporaryDirectory(prefix="mipsorcu-e2e-buildx-") as build_config:
@@ -464,7 +588,8 @@ def run(binary, pull):
 \getenv password POSTGRES_PASSWORD
 BEGIN;
 ALTER ROLE authenticator PASSWORD :'password';
-INSERT INTO auth.users (id) VALUES (:'owner'), (:'auditor');
+INSERT INTO auth.users (id)
+SELECT value::uuid FROM json_array_elements_text(:'users'::json);
 DO $fixture$
 BEGIN
   IF EXISTS (SELECT FROM public.ledger_signing_public_keys)
@@ -482,9 +607,7 @@ COMMIT;
             [
                 *psql,
                 "-v",
-                f"owner={users['owner']}",
-                "-v",
-                f"auditor={users['auditor']}",
+                f"users={json.dumps(list(users.values()))}",
                 "-v",
                 f"public_key={key}",
             ],
@@ -492,7 +615,7 @@ COMMIT;
         )
         if result.strip() != b"active:false":
             raise RuntimeError("initial test signing key was not newly activated")
-        create_container(
+        postgrest = create_container(
             docker,
             cleanup,
             run_id,
@@ -510,28 +633,31 @@ COMMIT;
             },
             [],
         )
-        checked(
-            "product E2E",
-            [
-                *docker,
-                "exec",
-                "-i",
-                runner,
-                "python3",
-                "-B",
-                "/inputs/disposable.py",
-                "_suite",
-            ],
-            data=json.dumps(config).encode(),
-            timeout=420,
-            visible=True,
-        )
+        if stage_command == "_outage_server":
+            run_outage_scenario(docker, runner, postgres, postgrest, run_id, config)
+        else:
+            label = {
+                "_suite": "product E2E",
+                "_failure_injection_auth": "disposable auth failure injection",
+                "_failure_injection_audit": "disposable audit failure injection",
+            }[stage_command]
+            checked(
+                label,
+                runner_command(docker, runner, stage_command),
+                data=json.dumps(config).encode(),
+                timeout=420,
+                visible=True,
+            )
     print("Disposable E2E resources removed.")
 
 
 class Gateway(BaseHTTPRequestHandler):
-    def __init__(self, *args, jwks, **kwargs):
+    def __init__(
+        self, *args, jwks, audit_append_unavailable, audit_append_rejected, **kwargs
+    ):
         self.jwks = jwks
+        self.audit_append_unavailable = audit_append_unavailable
+        self.audit_append_rejected = audit_append_rejected
         super().__init__(*args, **kwargs)
 
     def log_message(self, *_args):
@@ -567,12 +693,16 @@ class Gateway(BaseHTTPRequestHandler):
             if name in self.headers
         }
         with closing(HTTPConnection(LOOPBACK, REST_PORT, timeout=5)) as upstream:
-            upstream.request(
-                self.command,
-                self.path.removeprefix("/rest/v1"),
-                body=self.rfile.read(length),
-                headers=headers,
-            )
+            try:
+                upstream.request(
+                    self.command,
+                    self.path.removeprefix("/rest/v1"),
+                    body=self.rfile.read(length),
+                    headers=headers,
+                )
+            except ConnectionRefusedError:
+                self.send_error(502)
+                return
             response = upstream.getresponse()
             body = response.read()
             if response.status >= 300:
@@ -596,15 +726,116 @@ class Gateway(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     do_HEAD = forward
-    do_POST = forward
+
+    def do_POST(self):
+        if (
+            self.path == "/rest/v1/rpc/rpc_append_audit_event"
+            and self.audit_append_unavailable.is_set()
+        ):
+            self.audit_append_rejected.set()
+            self.send_error(503)
+            return
+        self.forward()
 
 
-def suite(stage):
+def require_isolated_runner():
     if os.getuid() == 0 or {name for _, name in socket.if_nameindex()} != {"lo"}:
         raise RuntimeError(
             "product runner requires non-root execution and loopback-only networking"
         )
+
+
+def loopback_request(port, method, route, *, body=None, bearer=None):
+    headers = {}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    if bearer is not None:
+        headers["Authorization"] = f"Bearer {bearer}"
+    with closing(HTTPConnection(LOOPBACK, port, timeout=10)) as connection:
+        connection.request(method, route, body=body, headers=headers)
+        response = connection.getresponse()
+        if port == REST_PORT:
+            return response.status, None
+        payload = response.read(65537)
+        if len(payload) > 65536:
+            raise RuntimeError("test request received an oversized response")
+        try:
+            return response.status, json.loads(payload)
+        except ValueError as error:
+            raise RuntimeError(
+                "test request received an invalid JSON response"
+            ) from error
+
+
+def outage_probe(phase):
+    require_isolated_runner()
     config = json.load(sys.stdin)
+    request = partial(loopback_request, bearer=config["owner"])
+
+    def ready(status, state, supabase):
+        actual, report = request(APP_PORT, "GET", "/ready")
+        return (
+            actual == status
+            and isinstance(report, dict)
+            and report.get("status") == state
+            and report.get("supabase") == supabase
+        )
+
+    payload = json.dumps(
+        {
+            "classification": "failure-injection",
+            "device_id": "failure-injection-sbc",
+            "plaintext_hex": secrets.token_hex(16),
+        },
+    )
+    if phase == "down":
+        try:
+            with socket.create_connection((LOOPBACK, REST_PORT), timeout=3):
+                raise RuntimeError("PostgREST listener remained reachable")
+        except ConnectionRefusedError:
+            pass
+        eventually(
+            "product readiness after Supabase outage",
+            lambda: ready(503, "not_ready", "ng"),
+        )
+        secret_id = uuid.UUID(config["secret_id"])
+        for route, body, expected_code in (
+            ("/v1/secrets", payload, "ledger_append_failed"),
+            (f"/v1/secrets/{secret_id}/decrypt", "{}", "upstream_dependency_failed"),
+        ):
+            status, result = request(APP_PORT, "POST", route, body=body)
+            if (
+                status != 502
+                or not isinstance(result, dict)
+                or result.keys() != {"code", "request_id"}
+                or result["code"] != expected_code
+                or not isinstance(result["request_id"], str)
+                or str(uuid.UUID(result["request_id"])) != result["request_id"]
+            ):
+                raise RuntimeError(
+                    "secret operation did not fail closed during Supabase outage"
+                )
+    else:
+        eventually(
+            "PostgREST listener", lambda: request(REST_PORT, "GET", "/")[0] == 200
+        )
+        eventually(
+            "product readiness with Supabase available",
+            lambda: ready(200, "ready", "ok"),
+        )
+        status, result = request(APP_PORT, "POST", "/v1/secrets", body=payload)
+        if status != 201 or not isinstance(result, dict):
+            raise RuntimeError("could not create a secret with Supabase available")
+        print(uuid.UUID(result["secret_id"]))
+
+
+def suite(stage):
+    require_isolated_runner()
+    config = (
+        json.loads(sys.stdin.buffer.readline(65537))
+        if stage == "_outage_server"
+        else json.load(sys.stdin)
+    )
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="mipsorcu-") as scratch:
         os.chdir(scratch)
@@ -647,9 +878,16 @@ def suite(stage):
                 is not None
             ),
         )
+        audit_append_unavailable = threading.Event()
+        audit_append_rejected = threading.Event()
         with ThreadingHTTPServer(
             (LOOPBACK, API_PORT),
-            partial(Gateway, jwks=json.dumps(config["jwks"]).encode()),
+            partial(
+                Gateway,
+                jwks=json.dumps(config["jwks"]).encode(),
+                audit_append_unavailable=audit_append_unavailable,
+                audit_append_rejected=audit_append_rejected,
+            ),
         ) as gateway:
             threading.Thread(target=gateway.serve_forever, daemon=True).start()
             server = subprocess.Popen(
@@ -674,20 +912,61 @@ def suite(stage):
                         == "ready"
                     ),
                 )
-                checked(
-                    "run existing product E2E scenarios",
-                    ["bash", "/inputs/run-all.sh"],
-                    env=app_env
-                    | {
+                if stage == "_outage_server":
+                    if sys.stdin.buffer.read(1):
+                        raise RuntimeError(
+                            "unexpected data on outage test server input"
+                        )
+                elif stage == "_failure_injection_auth":
+                    scenario_env = env | {
                         "MIPSORCU_BASE_URL": url,
-                        "MIPSORCU_E2E_MODE": "host",
-                        "MIPSORCU_E2E_STATE_DIR": f"{scratch}/state",
                         "MIPSORCU_JWT": config["owner"],
                         "MIPSORCU_AUDITOR_JWT": config["auditor"],
-                    },
-                    timeout=300,
-                    visible=True,
-                )
+                        "MIPSORCU_OTHER_USER_JWT": config["other_user"],
+                    }
+                    failed = False
+                    for name in AUTH_FAILURE_SCENARIOS:
+                        # On failure the existing scripts can include response bodies.
+                        try:
+                            checked(
+                                f"auth failure scenario {name}",
+                                ["bash", str(INPUTS / "failure-injection" / name)],
+                                env=scenario_env,
+                                timeout=60,
+                            )
+                        except RuntimeError as error:
+                            print(error, file=sys.stderr, flush=True)
+                            failed = True
+                        else:
+                            print(f"Passed auth failure scenario {name}", flush=True)
+                    if failed:
+                        raise RuntimeError("one or more auth failure scenarios failed")
+                elif stage == "_failure_injection_audit":
+                    from disposable_audit import run_audit_fallback_scenario
+
+                    run_audit_fallback_scenario(
+                        partial(loopback_request, APP_PORT),
+                        eventually,
+                        audit_append_unavailable,
+                        audit_append_rejected,
+                        config["auditor"],
+                        Path(app_env["MIPSORCU_AUDIT_FALLBACK_PATH"]),
+                    )
+                else:
+                    checked(
+                        "run existing product E2E scenarios",
+                        ["bash", "/inputs/run-all.sh"],
+                        env=app_env
+                        | {
+                            "MIPSORCU_BASE_URL": url,
+                            "MIPSORCU_E2E_MODE": "host",
+                            "MIPSORCU_E2E_STATE_DIR": f"{scratch}/state",
+                            "MIPSORCU_JWT": config["owner"],
+                            "MIPSORCU_AUDITOR_JWT": config["auditor"],
+                        },
+                        timeout=300,
+                        visible=True,
+                    )
             finally:
                 server.terminate()
                 try:
@@ -699,11 +978,52 @@ def suite(stage):
 
 
 def main():
-    if sys.argv[1:] in (["_public_key"], ["_suite"]):
+    if sys.argv[1:] in (
+        ["_public_key"],
+        ["_suite"],
+        ["_failure_injection_auth"],
+        ["_failure_injection_audit"],
+        ["_outage_server"],
+    ):
         suite(sys.argv[1])
+        return
+    if (
+        len(sys.argv) == 3
+        and sys.argv[1] == "_outage_probe"
+        and sys.argv[2]
+        in {
+            "before",
+            "down",
+            "after",
+        }
+    ):
+        outage_probe(sys.argv[2])
         return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--failure-injection-auth",
+        dest="stage_command",
+        action="store_const",
+        const="_failure_injection_auth",
+        help="run only the four authentication and authorization failure scenarios",
+    )
+    modes.add_argument(
+        "--failure-injection-outage",
+        dest="stage_command",
+        action="store_const",
+        const="_outage_server",
+        help="run only the Supabase outage and recovery scenario",
+    )
+    modes.add_argument(
+        "--failure-injection-audit",
+        dest="stage_command",
+        action="store_const",
+        const="_failure_injection_audit",
+        help="run only the audit RPC failure and fallback resend scenario",
+    )
+    parser.set_defaults(stage_command="_suite")
     parser.add_argument(
         "--pull-images",
         action="store_true",
@@ -712,7 +1032,7 @@ def main():
     args = parser.parse_args()
     if os.getuid() == 0:
         raise RuntimeError("refusing to run disposable E2E as host root")
-    run(args.binary, args.pull_images)
+    run(args.binary, args.pull_images, args.stage_command)
 
 
 def interrupted(_signum, _frame):

@@ -12,7 +12,6 @@ readonly INVALID_JWT="eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSJ9.eyJzdWIiOiI1NTBlODQwM
 
 log_info "Scenario 2: POST /v1/secrets with invalid JWT"
 
-start_time="$(utc_now)"
 result="$(
     http_request \
         -X POST \
@@ -27,7 +26,7 @@ body="${result#*|}"
 assert_status_exact "401" "${status}"
 assert_no_forbidden_material "invalid-jwt response body" "${body}"
 
-sleep 2
-assert_auth_failure_audit_recorded_since "${start_time}"
+request_id="$(error_request_id "${body}")"
+assert_auth_failure_audit_recorded "${request_id}"
 
 log_ok "Scenario 2 passed"
