@@ -13,7 +13,7 @@ use crate::{
     },
     postgres::{Lease, NewTask, TaskStore},
     source_snapshot::synthetic_snapshot,
-    supervisor_lock::{SupervisorIntent, SupervisorLock, acquire},
+    supervisor_lock::{SupervisorIntent, acquire},
 };
 use std::{fs, os::unix::fs::DirBuilderExt, path::PathBuf, sync::Arc, time::Duration};
 use uuid::Uuid;

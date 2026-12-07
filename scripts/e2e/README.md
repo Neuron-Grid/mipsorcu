@@ -51,3 +51,22 @@ bash "scripts/e2e/run-all.sh"
 | `07-auditor-verify.sh` | `mipsorcu auditor verify` が `valid: true` かつ `checked_count > 0` を返すことを確認する |
 
 API と CLI の仕様は docs repo の `reference/http-api.md` と `reference/cli.md`、テスト全体は `development/testing.md` を参照してください。
+
+## 使い捨て環境での製品 E2E
+
+`disposable.py` は、既存の E2E シナリオを使い捨ての PostgreSQL・PostgREST・製品 runner で実行します。実行前に Linux 上で、この checkout の `mipsorcu` バイナリをビルドします。
+
+```sh
+cargo build --locked --bin mipsorcu
+python3 -B "scripts/e2e/disposable.py" --binary "target/debug/mipsorcu" --pull-images
+```
+
+必要なのは Linux ELF をビルドできる Rust toolchain、Python 3.10 以降、OpenSSL、Docker CLI と、ローカル Unix socket で接続する Docker Engine です。リモート Docker context や `DOCKER_HOST` などの接続 override がある環境では実行できません。
+
+`--pull-images` を付けると、digest で固定した PostgreSQL、Supabase Auth、PostgREST、Debian のイメージを取得します。省略時はこれらのイメージがローカルに必要です。依存 crate がローカルにない場合、`cargo build` は設定済みの registry から取得します。E2E 用ツールのイメージを作る際は、ビルドキャッシュにないパッケージを Debian の公開 apt リポジトリから取得します。
+
+製品 E2E の container は `network none` と PostgreSQL の network namespace を使い、アプリ、PostgREST、認証 gateway を loopback にだけ bind します。実行時の外部 network route はありません。ホストの環境変数、Docker socket、production の DB やデータは test container に渡しません。入力 mount は read-only です。通常の終了経路では test 用の一時ファイル、container、image を削除します。強制終了後の cleanup は保証しません。
+
+使い捨て DB には Supabase Auth のマイグレーションを適用し、PostgREST が渡す JWT の claims を `auth.uid()` で参照できるようにします。認証にはテスト内で生成した JWT と JWKS を使います。最初の ledger 公開鍵は製品バイナリで導出し、使い捨て DB の owner role から `rpc_register_ledger_signing_public_key` を呼び出して登録します。検証範囲は、この初期設定後の製品 API と CLI です。
+
+現行の製品コードでは、シークレット作成後、alias 作成で停止します。PostgREST の `PGRST201` が原因で、E2E ジョブは失敗します。

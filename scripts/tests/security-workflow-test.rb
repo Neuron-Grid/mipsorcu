@@ -55,9 +55,18 @@ class SecurityWorkflowTest < Minitest::Test
     assert_includes validation_commands, 'python3 -B scripts/tests/test_receive_orchestrator_artifacts.py'
   end
 
-  def test_e2e_and_failure_injection_fail_closed_until_isolated_runners_exist
+  def test_e2e_runs_the_disposable_product_suite
     jobs = workflow
-    assert_match(/exit 1/, jobs.fetch('e2e').fetch('steps').first.fetch('run'))
+    steps = jobs.fetch('e2e').fetch('steps')
+    assert_equal false, steps.first.fetch('with').fetch('persist-credentials')
+    assert_equal 'cargo build --locked --bin mipsorcu', steps[-2].fetch('run')
+    assert_equal 'python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --pull-images',
+                 steps.last.fetch('run')
+    refute steps.last.key?('if')
+  end
+
+  def test_failure_injection_still_fails_closed
+    jobs = workflow
     assert_match(/exit 1/, jobs.fetch('failure_injection').fetch('steps').first.fetch('run'))
   end
 
