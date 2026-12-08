@@ -7,15 +7,15 @@
 use reqwest::{Client, Response, StatusCode, header};
 use serde::{Deserialize, Deserializer, de::IgnoredAny, de::SeqAccess, de::Visitor};
 use std::{
-    collections::BTreeMap,
-    fmt,
+    collections::{BTreeMap, BTreeSet},
+    fmt::{self, Write},
     future::{Future, ready},
     net::{IpAddr, SocketAddr},
     num::NonZeroU64,
     time::Duration,
 };
 
-use crate::pr_effect::PullRequestIntent;
+use crate::pr_effect::{PullRequestIntent, PullRequestLinkMode};
 
 const API_ROOT: &str = "https://api.github.com";
 const MAX_RESPONSE_BYTES: usize = 1_048_576;
@@ -113,6 +113,44 @@ pub struct DevelopBranchRulesObservation {
     pub effective_rules: Vec<EffectiveBranchRuleObservation>,
     pub rulesets: Vec<BranchRulesetObservation>,
     pub classic_protection: ClassicBranchProtectionObservation,
+}
+
+impl DevelopBranchRulesObservation {
+    fn enforces_merge_requirements(&self, policy: &GitHubPolicy) -> bool {
+        if self.branch != policy.base_branch {
+            return false;
+        }
+        let mut enforced = self.effective_rules.iter().filter(|rule| {
+            self.rulesets.iter().any(|ruleset| {
+                ruleset.id == rule.ruleset_id
+                    && ruleset.enforcement == "active"
+                    && ruleset.bypass_actors == BypassActorsObservation::KnownEmpty
+            })
+        });
+        let required_checks_enforced = policy.required_checks.iter().all(|required| {
+            enforced.clone().any(|rule| {
+                matches!(
+                    &rule.parameters,
+                    RuleParametersObservation::RequiredStatusChecks(checks)
+                        if checks.strict_required_status_checks_policy
+                            && checks.checks.iter().any(|check| {
+                                check.context == required.name
+                                    && check.integration_id == IntegrationIdObservation::Specific(required.app_id)
+                            })
+                )
+            })
+        });
+        let required_reviews_enforced = enforced.any(|rule| {
+            matches!(
+                &rule.parameters,
+                RuleParametersObservation::PullRequest(review)
+                    if review.dismiss_stale_reviews_on_push
+                        && usize::try_from(review.required_approving_review_count)
+                            .is_ok_and(|count| count >= policy.minimum_approvals)
+            )
+        });
+        required_checks_enforced && required_reviews_enforced
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -466,6 +504,8 @@ pub struct MergePullRequestPermit {
     fencing_token: u64,
     pinned_base_sha: String,
     trusted_head_sha: String,
+    // A production issuer must bind this to the settled PR creation receipt.
+    link_mode: PullRequestLinkMode,
 }
 
 #[cfg(test)]
@@ -552,6 +592,7 @@ impl MergePullRequestPermit {
             fencing_token: 8,
             pinned_base_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
             trusted_head_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+            link_mode: PullRequestLinkMode::DefaultBranchKeyword,
         }
     }
 }
@@ -605,8 +646,6 @@ impl GitHubAdapter {
         intent: &PullRequestIntent,
         expected_assignee_id: GitHubUserId,
     ) -> Result<Option<VerifiedPullRequestIntent>, GitHubError> {
-        use crate::pr_effect::PullRequestLinkMode;
-
         let expected_branch = format!("orchestrator/{}", intent.task_id);
         if intent.repository != self.policy.repository
             || self.policy.repository != self.policy.head_repository
@@ -627,16 +666,7 @@ impl GitHubAdapter {
 
         let root = format!("{}/repos/{}", self.api_root, self.policy.repository);
         let default_branch_before: RepositoryDefaultBranch = self.get_json(&root).await?;
-        let valid_default_branch = match intent.link_mode {
-            PullRequestLinkMode::DefaultBranchKeyword => {
-                default_branch_before.default_branch == "develop"
-            }
-            PullRequestLinkMode::ExplicitIssueLink => {
-                valid_branch(&default_branch_before.default_branch)
-                    && default_branch_before.default_branch != "develop"
-            }
-        };
-        if !valid_default_branch {
+        if !default_branch_before.supports_link_mode(intent.link_mode) {
             return Err(GitHubError::DefaultBranchMismatch);
         }
         self.verify_pull_request_assignee(&root, intent, expected_assignee_id)
@@ -1258,11 +1288,10 @@ impl GitHubAdapter {
     }
 
     /// Request one synchronous conditional merge after fresh CI, review, identity,
-    /// and SHA checks. This transport stays unreachable from production until a
-    /// durable one-shot merge intent and non-bypass policy are independently proven.
-    /// GitHub compares the supplied head SHA atomically; it does not pin the base SHA.
-    /// The ancestry check after merge detects observed divergence but cannot prove
-    /// which base was current at the server's merge instant.
+    /// and SHA checks. Production issuance also requires a durable one-shot merge
+    /// intent and a server-side policy confining the merge credential to `develop`.
+    /// GitHub compares the head SHA atomically. Neither the target branch nor the
+    /// base SHA is pinned by the API, so the final reads cannot eliminate races.
     /// Every uncertain result after the PUT is ambiguous and must not be replayed.
     /// Dropping this future after the PUT can also leave an unknown remote outcome;
     /// a production caller must retain a durable intent across that cancellation.
@@ -1310,9 +1339,31 @@ impl GitHubAdapter {
             .get_json(&root)
             .await
             .map_err(|_| GitHubError::DefaultBranchMismatch)?;
-        if repository.default_branch != self.policy.base_branch {
+        if !repository.supports_link_mode(permit.link_mode) {
             return Err(GitHubError::DefaultBranchMismatch);
         }
+        let rules = self.observe_develop_branch_rules().await?;
+        if !rules.enforces_merge_requirements(&self.policy) {
+            return Err(GitHubError::MergeRulesInsufficient);
+        }
+        let current_base = self.fetch_base_sha(&root).await?;
+        if !current_base.eq_ignore_ascii_case(&permit.pinned_base_sha) {
+            return Err(GitHubError::StaleRevision);
+        }
+        let final_pull: PullResponse = self
+            .get_json(&format!("{root}/pulls/{}", permit.pull_number))
+            .await?;
+        if final_pull.number != permit.pull_number {
+            return Err(GitHubError::InvalidResponse);
+        }
+        validate_pull_candidate(
+            &final_pull,
+            &permit.pinned_base_sha,
+            &branch,
+            &permit.trusted_head_sha,
+            permit.operation_id,
+            &self.policy,
+        )?;
         let response = self
             .branch_write_client
             .put(format!("{root}/pulls/{}/merge", permit.pull_number))
@@ -1872,6 +1923,7 @@ impl GitHubAdapter {
             return Err(GitHubError::IncompleteEvidence);
         }
         let mut checks = Vec::with_capacity(failed.len());
+        let mut job_ids = BTreeSet::new();
         for check in failed {
             let check_id = check.id.ok_or(GitHubError::IncompleteEvidence)?;
             let suite_id = check
@@ -1889,6 +1941,9 @@ impl GitHubAdapter {
             let jobs = self
                 .fetch_actions_jobs(&root, &run, check_id, expected_head_sha)
                 .await?;
+            if jobs.iter().any(|job| !job_ids.insert(job.id)) {
+                return Err(GitHubError::IncompleteEvidence);
+            }
             if self
                 .fetch_actions_run(
                     &root,
@@ -1964,6 +2019,61 @@ impl GitHubAdapter {
         if &before != evidence {
             return Err(GitHubError::StaleRevision);
         }
+        let log = self.download_failed_job_log(job_id, destination).await?;
+        if self.refresh_failed_actions(evidence).await? != before {
+            return Err(GitHubError::StaleRevision);
+        }
+        Ok(log)
+    }
+
+    /// Collect diagnostic hints for matching failed jobs. Log contents and
+    /// names are untrusted and never part of the returned prompt input.
+    pub(crate) async fn diagnose_failed_actions(
+        &self,
+        evidence: FailedActionsEvidence,
+        destination: Option<&TrustedLogDestination>,
+    ) -> Result<ActionsFailureSummary, GitHubError> {
+        if evidence.repository != self.policy.repository {
+            return Err(GitHubError::RepositoryMismatch);
+        }
+        let mut summary = String::new();
+        for check in &evidence.checks {
+            for job in &check.jobs {
+                write!(
+                    summary,
+                    "\n- Check run {}, workflow run {}, attempt {}, job {}",
+                    check.check_run_id, check.run_id, check.run_attempt, job.id
+                )
+                .map_err(|_| GitHubError::InvalidResponse)?;
+                if let Some(step) = job
+                    .steps
+                    .iter()
+                    .find(|step| step.conclusion.as_deref() == Some("failure"))
+                {
+                    write!(summary, ", first failed step {}", step.number)
+                        .map_err(|_| GitHubError::InvalidResponse)?;
+                }
+                if let Some(destination) = destination {
+                    let log = self.download_failed_job_log(job.id, destination).await?;
+                    summary.push_str(log.cargo_failure_hint());
+                }
+            }
+        }
+        if destination.is_some() && self.refresh_failed_actions(&evidence).await? != evidence {
+            return Err(GitHubError::StaleRevision);
+        }
+        Ok(ActionsFailureSummary {
+            pull_number: evidence.pull_number,
+            head_sha: evidence.head_sha,
+            prompt: summary,
+        })
+    }
+
+    async fn download_failed_job_log(
+        &self,
+        job_id: u64,
+        destination: &TrustedLogDestination,
+    ) -> Result<SensitiveJobLog, GitHubError> {
         let endpoint = format!(
             "{}/repos/{}/actions/jobs/{job_id}/logs",
             self.api_root, self.policy.repository
@@ -2003,11 +2113,7 @@ impl GitHubAdapter {
             .send()
             .await
             .map_err(|_| GitHubError::Unavailable)?;
-        let bytes = read_bounded_job_log(response).await?;
-        if self.refresh_failed_actions(evidence).await? != before {
-            return Err(GitHubError::StaleRevision);
-        }
-        Ok(SensitiveJobLog(bytes))
+        read_bounded_job_log(response).await.map(SensitiveJobLog)
     }
 
     async fn refresh_failed_actions(
@@ -3122,6 +3228,51 @@ impl SensitiveJobLog {
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
+
+    fn cargo_failure_hint(&self) -> &'static str {
+        let mut compiler_error = false;
+        let mut test_failure = false;
+        for line in self.0.split(|byte| *byte == b'\n') {
+            // Actions prefixes each job log line with a UTC timestamp.
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let mut fields = line.splitn(2, |byte| *byte == b' ');
+            let line = fields
+                .next()
+                .zip(fields.next())
+                .filter(|(prefix, _)| prefix.ends_with(b"Z") && prefix.contains(&b'T'))
+                .map_or(line, |(_, text)| text);
+            compiler_error |= line.starts_with(b"error[E")
+                && line
+                    .get(7..11)
+                    .is_some_and(|digits| digits.iter().all(u8::is_ascii_digit))
+                && line.get(11..14) == Some(b"]: ");
+            test_failure |= line.starts_with(b"test result: FAILED.");
+        }
+        match (compiler_error, test_failure) {
+            (true, true) => ", log hints: Rust compiler error and Rust test failure",
+            (true, false) => ", log hint: Rust compiler error",
+            (false, true) => ", log hint: Rust test failure",
+            (false, false) => ", no recognized Cargo diagnostic in log",
+        }
+    }
+}
+
+/// CI repair input. The prompt consists only of numeric IDs and fixed labels.
+#[derive(Clone, Eq, PartialEq)]
+pub struct ActionsFailureSummary {
+    pull_number: u64,
+    head_sha: String,
+    prompt: String,
+}
+
+impl ActionsFailureSummary {
+    pub(crate) fn matches_revision(&self, pull_number: u64, head_sha: &str) -> bool {
+        self.pull_number == pull_number && self.head_sha.eq_ignore_ascii_case(head_sha)
+    }
+
+    pub(crate) fn for_repair_prompt(&self) -> &str {
+        &self.prompt
+    }
 }
 
 impl fmt::Debug for SensitiveJobLog {
@@ -3346,6 +3497,7 @@ pub enum GitHubError {
     PullCandidateNotFound,
     AmbiguousPullCandidate,
     MergeNotOnBase,
+    MergeRulesInsufficient,
 }
 
 #[derive(Deserialize)]
@@ -3522,6 +3674,17 @@ struct CommitResponse {
 #[derive(Deserialize)]
 struct RepositoryDefaultBranch {
     default_branch: String,
+}
+
+impl RepositoryDefaultBranch {
+    fn supports_link_mode(&self, link_mode: PullRequestLinkMode) -> bool {
+        match link_mode {
+            PullRequestLinkMode::DefaultBranchKeyword => self.default_branch == "develop",
+            PullRequestLinkMode::ExplicitIssueLink => {
+                self.default_branch != "develop" && valid_branch(&self.default_branch)
+            }
+        }
+    }
 }
 #[derive(Deserialize)]
 struct EffectiveBranchRuleResponse {
@@ -5201,6 +5364,10 @@ pub(crate) mod tests {
         worker.join().unwrap();
         assert_eq!(log.as_bytes(), b"confidential log");
         assert!(!format!("{log:?}").contains("confidential"));
+        assert_eq!(
+            log.cargo_failure_hint(),
+            ", no recognized Cargo diagnostic in log"
+        );
 
         let oversized = Box::leak("x".repeat(MAX_JOB_LOG_BYTES + 1).into_boxed_str());
         let (root, worker) = mock(vec![oversized]);
@@ -5257,6 +5424,24 @@ pub(crate) mod tests {
             Err(GitHubError::Unavailable)
         );
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn cargo_log_diagnostics_contain_only_fixed_hints() {
+        let log = SensitiveJobLog(
+            b"2026-01-01T01:02:03.0000000Z error[E0308]: private path or secret value\r\n\
+              2026-01-01T01:02:04.0000000Z test result: FAILED. private test output\n"
+                .to_vec(),
+        );
+        assert_eq!(
+            log.cargo_failure_hint(),
+            ", log hints: Rust compiler error and Rust test failure"
+        );
+        let malformed = SensitiveJobLog(b"error[Esecret]: arbitrary text\n\xff".to_vec());
+        assert_eq!(
+            malformed.cargo_failure_hint(),
+            ", no recognized Cargo diagnostic in log"
+        );
     }
     pub(crate) fn issue() -> &'static str {
         r#"{"number":5,"state":"open"}"#
@@ -5368,6 +5553,90 @@ pub(crate) mod tests {
             "GET /repos/org/repo/pulls/7/reviews?per_page=100 HTTP/1.1",
             "POST /graphql HTTP/1.1",
         ]
+    }
+
+    const MERGE_RULES_REQUESTS: [&str; 4] = [
+        "GET /repos/org/repo/rules/branches/develop?per_page=100 HTTP/1.1",
+        "GET /repos/org/repo/rulesets/42?includes_parents=true HTTP/1.1",
+        "GET /repos/org/repo/rules/branches/develop?per_page=100 HTTP/1.1",
+        "GET /repos/org/repo/branches/develop/protection HTTP/1.1",
+    ];
+
+    fn merge_rules_parameters() -> [serde_json::Value; 2] {
+        [
+            serde_json::json!({
+                "type": "required_status_checks",
+                "parameters": {
+                    "strict_required_status_checks_policy": true,
+                    "required_status_checks": [{"context": "ci", "integration_id": 4}]
+                }
+            }),
+            serde_json::json!({
+                "type": "pull_request",
+                "parameters": {
+                    "dismiss_stale_reviews_on_push": true,
+                    "require_code_owner_review": false,
+                    "require_last_push_approval": false,
+                    "required_approving_review_count": 1,
+                    "required_review_thread_resolution": false
+                }
+            }),
+        ]
+    }
+
+    fn merge_rules_responses(
+        rules: &[serde_json::Value],
+        bypass_actors: Option<serde_json::Value>,
+    ) -> [(&'static str, &'static str, &'static str); 4] {
+        let mut effective = rules.to_vec();
+        for rule in &mut effective {
+            rule["ruleset_source_type"] = serde_json::json!("Repository");
+            rule["ruleset_source"] = serde_json::json!("org/repo");
+            rule["ruleset_id"] = serde_json::json!(42);
+        }
+        let mut detail = serde_json::json!({
+            "id": 42,
+            "source_type": "Repository",
+            "source": "org/repo",
+            "target": "branch",
+            "enforcement": "active",
+            "rules": rules
+        });
+        if let Some(bypass_actors) = bypass_actors {
+            detail["bypass_actors"] = bypass_actors;
+        }
+        let effective = Box::leak(serde_json::to_string(&effective).unwrap().into_boxed_str());
+        let detail = Box::leak(serde_json::to_string(&detail).unwrap().into_boxed_str());
+        [
+            ("200 OK", effective, ""),
+            ("200 OK", detail, ""),
+            ("200 OK", effective, ""),
+            ("404 Not Found", "{}", ""),
+        ]
+    }
+
+    fn merge_ready_observation(
+        open: &'static str,
+    ) -> [(&'static str, &'static str, &'static str); 6] {
+        let [before, detail, after, classic] =
+            merge_rules_responses(&merge_rules_parameters(), Some(serde_json::json!([])));
+        [
+            before,
+            detail,
+            after,
+            classic,
+            ("200 OK", base(), ""),
+            ("200 OK", open, ""),
+        ]
+    }
+
+    fn merge_requests_before_put() -> Vec<&'static str> {
+        let mut requests = merge_open_observation_requests();
+        requests.push("GET /repos/org/repo HTTP/1.1");
+        requests.extend(MERGE_RULES_REQUESTS);
+        requests.push("GET /repos/org/repo/commits/develop HTTP/1.1");
+        requests.push("GET /repos/org/repo/pulls/7 HTTP/1.1");
+        requests
     }
     pub(crate) fn close_observation(
         issue_response: &'static str,
@@ -5546,6 +5815,26 @@ pub(crate) mod tests {
             linked_issue(),
         ]);
         responses
+    }
+
+    pub(crate) async fn failed_actions_diagnostics_fixture() -> ActionsFailureSummary {
+        let (root, worker) = mock(failed_actions_responses(actions_run()));
+        let adapter = adapter(&root);
+        let evidence = adapter
+            .read_failed_actions_evidence(
+                5,
+                7,
+                &"a".repeat(40),
+                &"b".repeat(40),
+                IssueExpectation::Open,
+            )
+            .await
+            .unwrap();
+        worker.join().unwrap();
+        adapter
+            .diagnose_failed_actions(evidence, None)
+            .await
+            .unwrap()
     }
     async fn verify_open_review_change(
         final_reviews: &'static str,
@@ -7163,6 +7452,14 @@ pub(crate) mod tests {
             assert!(!debug.contains("build job"));
             assert!(!debug.contains("setup"));
             assert!(!debug.contains("test"));
+            let diagnostics = adapter(&root)
+                .diagnose_failed_actions(evidence, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                diagnostics.for_repair_prompt(),
+                "\n- Check run 10, workflow run 77, attempt 2, job 999, first failed step 2"
+            );
         }
     }
 
@@ -9005,8 +9302,25 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn conditional_merge_verifies_pinned_head_and_merged_commit() {
-        for issue_state in [issue(), closed_issue()] {
-            let permit = MergePullRequestPermit::synthetic();
+        for (link_mode, repository, issue_state) in [
+            (
+                PullRequestLinkMode::DefaultBranchKeyword,
+                r#"{"default_branch":"develop"}"#,
+                issue(),
+            ),
+            (
+                PullRequestLinkMode::DefaultBranchKeyword,
+                r#"{"default_branch":"develop"}"#,
+                closed_issue(),
+            ),
+            (
+                PullRequestLinkMode::ExplicitIssueLink,
+                r#"{"default_branch":"main"}"#,
+                issue(),
+            ),
+        ] {
+            let mut permit = MergePullRequestPermit::synthetic();
+            permit.link_mode = link_mode;
             let open = open_merge_pull(permit.task_id, permit.operation_id);
             let merged = close_pull_with_identity(
                 permit.task_id,
@@ -9018,7 +9332,8 @@ pub(crate) mod tests {
                 .into_iter()
                 .map(|body| ("200 OK", body, ""))
                 .collect::<Vec<_>>();
-            responses.push(("200 OK", r#"{"default_branch":"develop"}"#, ""));
+            responses.push(("200 OK", repository, ""));
+            responses.extend(merge_ready_observation(open));
             responses.push((
                 "200 OK",
                 r#"{"sha":"dddddddddddddddddddddddddddddddddddddddd","merged":true,"message":"Pull Request successfully merged"}"#,
@@ -9032,8 +9347,7 @@ pub(crate) mod tests {
                     .take(16)
                     .map(|body| ("200 OK", body, "")),
             );
-            let mut expected = merge_open_observation_requests();
-            expected.push("GET /repos/org/repo HTTP/1.1");
+            let mut expected = merge_requests_before_put();
             expected.push("PUT /repos/org/repo/pulls/7/merge HTTP/1.1");
             expected.push("GET /repos/org/repo/compare/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa...dddddddddddddddddddddddddddddddddddddddd HTTP/1.1");
             expected.push("GET /repos/org/repo/issues/5 HTTP/1.1");
@@ -9061,9 +9375,9 @@ pub(crate) mod tests {
             .map(|body| ("200 OK", body, ""))
             .collect::<Vec<_>>();
         responses.push(("200 OK", r#"{"default_branch":"develop"}"#, ""));
+        responses.extend(merge_ready_observation(open));
         responses.push(("409 Conflict", "{}", ""));
-        let mut expected = merge_open_observation_requests();
-        expected.push("GET /repos/org/repo HTTP/1.1");
+        let mut expected = merge_requests_before_put();
         expected.push("PUT /repos/org/repo/pulls/7/merge HTTP/1.1");
         let (root, worker) = mock_sequence_checked_exact(responses, false, expected);
         let result = GitHubAdapter::build(close_adapter(), "test-token", &root)
@@ -9087,9 +9401,9 @@ pub(crate) mod tests {
                 .map(|body| ("200 OK", body, ""))
                 .collect::<Vec<_>>();
             responses.push(("200 OK", r#"{"default_branch":"develop"}"#, ""));
+            responses.extend(merge_ready_observation(open));
             responses.push(("200 OK", merge_response, ""));
-            let mut expected = merge_open_observation_requests();
-            expected.push("GET /repos/org/repo HTTP/1.1");
+            let mut expected = merge_requests_before_put();
             expected.push("PUT /repos/org/repo/pulls/7/merge HTTP/1.1");
             assert_eq!(
                 expected
@@ -9118,14 +9432,14 @@ pub(crate) mod tests {
             .map(|body| ("200 OK", body, ""))
             .collect::<Vec<_>>();
         responses.push(("200 OK", r#"{"default_branch":"develop"}"#, ""));
+        responses.extend(merge_ready_observation(open));
         responses.push((
             "200 OK",
             r#"{"sha":"dddddddddddddddddddddddddddddddddddddddd","merged":true,"message":"Pull Request successfully merged"}"#,
             "",
         ));
         responses.push(("200 OK", r#"{"status":"diverged"}"#, ""));
-        let mut expected = merge_open_observation_requests();
-        expected.push("GET /repos/org/repo HTTP/1.1");
+        let mut expected = merge_requests_before_put();
         expected.push("PUT /repos/org/repo/pulls/7/merge HTTP/1.1");
         expected.push("GET /repos/org/repo/compare/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa...dddddddddddddddddddddddddddddddddddddddd HTTP/1.1");
         let (root, worker) = mock_sequence_checked_exact(responses, false, expected);
@@ -9138,23 +9452,160 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn conditional_merge_requires_develop_to_remain_the_default_branch() {
+    async fn conditional_merge_rejects_default_branch_that_conflicts_with_link_mode() {
+        for (link_mode, repository) in [
+            (
+                PullRequestLinkMode::DefaultBranchKeyword,
+                r#"{"default_branch":"main"}"#,
+            ),
+            (
+                PullRequestLinkMode::ExplicitIssueLink,
+                r#"{"default_branch":"develop"}"#,
+            ),
+        ] {
+            let mut permit = MergePullRequestPermit::synthetic();
+            permit.link_mode = link_mode;
+            let open = open_merge_pull(permit.task_id, permit.operation_id);
+            let mut responses = merge_open_observation(open)
+                .into_iter()
+                .map(|body| ("200 OK", body, ""))
+                .collect::<Vec<_>>();
+            responses.push(("200 OK", repository, ""));
+            let mut expected = merge_open_observation_requests();
+            expected.push("GET /repos/org/repo HTTP/1.1");
+            let (root, worker) = mock_sequence_checked_exact(responses, false, expected);
+            let result = GitHubAdapter::build(close_adapter(), "test-token", &root)
+                .unwrap()
+                .merge_pull_request(permit)
+                .await;
+            worker.join().unwrap();
+            assert_eq!(result, Err(GitHubError::DefaultBranchMismatch));
+        }
+    }
+
+    #[tokio::test]
+    async fn conditional_merge_rejects_insufficient_rules_before_put() {
+        use serde_json::json;
+
+        for (policy_path, value, bypass_actors) in [
+            (
+                "/0/parameters/required_status_checks/0/integration_id",
+                json!(99),
+                Some(json!([])),
+            ),
+            (
+                "/0/parameters/required_status_checks/0/integration_id",
+                json!(null),
+                Some(json!([])),
+            ),
+            (
+                "/0/parameters/strict_required_status_checks_policy",
+                json!(false),
+                Some(json!([])),
+            ),
+            (
+                "/1/parameters/required_approving_review_count",
+                json!(0),
+                Some(json!([])),
+            ),
+            (
+                "/1/parameters/dismiss_stale_reviews_on_push",
+                json!(false),
+                Some(json!([])),
+            ),
+            ("", json!(null), None),
+            (
+                "",
+                json!(null),
+                Some(
+                    json!([{"actor_id": 8, "actor_type": "Integration", "bypass_mode": "always"}]),
+                ),
+            ),
+        ] {
+            let mut rules = json!(merge_rules_parameters());
+            if !policy_path.is_empty() {
+                *rules.pointer_mut(policy_path).unwrap() = value;
+            }
+            let mut permit = MergePullRequestPermit::synthetic();
+            permit.link_mode = PullRequestLinkMode::ExplicitIssueLink;
+            let open = open_merge_pull(permit.task_id, permit.operation_id);
+            let mut responses = merge_open_observation(open)
+                .into_iter()
+                .map(|body| ("200 OK", body, ""))
+                .collect::<Vec<_>>();
+            responses.push(("200 OK", r#"{"default_branch":"main"}"#, ""));
+            responses.extend(merge_rules_responses(
+                rules.as_array().unwrap(),
+                bypass_actors,
+            ));
+            let mut expected = merge_open_observation_requests();
+            expected.push("GET /repos/org/repo HTTP/1.1");
+            expected.extend(MERGE_RULES_REQUESTS);
+            let (root, worker) = mock_sequence_checked_exact(responses, false, expected);
+            let result = GitHubAdapter::build(close_adapter(), "test-token", &root)
+                .unwrap()
+                .merge_pull_request(permit)
+                .await;
+            worker.join().unwrap();
+            assert_eq!(
+                result,
+                Err(GitHubError::MergeRulesInsufficient),
+                "{policy_path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn conditional_merge_rejects_base_change_after_rules_verification() {
         let permit = MergePullRequestPermit::synthetic();
         let open = open_merge_pull(permit.task_id, permit.operation_id);
         let mut responses = merge_open_observation(open)
             .into_iter()
             .map(|body| ("200 OK", body, ""))
             .collect::<Vec<_>>();
-        responses.push(("200 OK", r#"{"default_branch":"main"}"#, ""));
-        let mut expected = merge_open_observation_requests();
-        expected.push("GET /repos/org/repo HTTP/1.1");
+        responses.push(("200 OK", r#"{"default_branch":"develop"}"#, ""));
+        let [before, detail, after, classic, _, _] = merge_ready_observation(open);
+        responses.extend([
+            before,
+            detail,
+            after,
+            classic,
+            ("200 OK", advanced_base(), ""),
+        ]);
+        let mut expected = merge_requests_before_put();
+        expected.pop();
         let (root, worker) = mock_sequence_checked_exact(responses, false, expected);
         let result = GitHubAdapter::build(close_adapter(), "test-token", &root)
             .unwrap()
             .merge_pull_request(permit)
             .await;
         worker.join().unwrap();
-        assert_eq!(result, Err(GitHubError::DefaultBranchMismatch));
+        assert_eq!(result, Err(GitHubError::StaleRevision));
+    }
+
+    #[tokio::test]
+    async fn conditional_merge_rejects_pr_retargeted_to_main_after_rules_verification() {
+        let mut permit = MergePullRequestPermit::synthetic();
+        permit.link_mode = PullRequestLinkMode::ExplicitIssueLink;
+        let open = open_merge_pull(permit.task_id, permit.operation_id);
+        let mut responses = merge_open_observation(open)
+            .into_iter()
+            .map(|body| ("200 OK", body, ""))
+            .collect::<Vec<_>>();
+        responses.push(("200 OK", r#"{"default_branch":"main"}"#, ""));
+        let retargeted = Box::leak(
+            open.replace(r#""ref":"develop""#, r#""ref":"main""#)
+                .into_boxed_str(),
+        );
+        responses.extend(merge_ready_observation(retargeted));
+        let (root, worker) =
+            mock_sequence_checked_exact(responses, false, merge_requests_before_put());
+        let result = GitHubAdapter::build(close_adapter(), "test-token", &root)
+            .unwrap()
+            .merge_pull_request(permit)
+            .await;
+        worker.join().unwrap();
+        assert_eq!(result, Err(GitHubError::RepositoryMismatch));
     }
 
     #[tokio::test]

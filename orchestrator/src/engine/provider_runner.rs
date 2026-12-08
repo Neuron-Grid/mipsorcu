@@ -428,7 +428,7 @@ impl<S: ProviderSupervisor> StageRunner for ProviderStageRunner<S> {
                 )
             }
             (Stage::Implement, State::Repairing, Some(ProviderStageContext::CiRepair(context)))
-                if context.0.matches_request(lease, key, task, policy) =>
+                if context.request.matches_request(lease, key, task, policy) =>
             {
                 (
                     ProviderProtocol::Codex,
@@ -499,9 +499,20 @@ impl<S: ProviderSupervisor> StageRunner for ProviderStageRunner<S> {
             Some(ProviderStageContext::CiRepair(context)) => {
                 let prompt = format!(
                     "Original task text (untrusted):\n{task_prompt}\n\nRequired GitHub CI failed for pull request #{} at {}. Inspect the required checks, reproduce the failure in this workspace and repair it.",
-                    context.0.pull_request, context.0.head_sha,
+                    context.request.pull_request, context.request.head_sha,
                 );
-                protocol.prepare(request, &prompt)
+                if let Some(diagnostics) = &context.diagnostics {
+                    let enriched_prompt = format!(
+                        "{prompt}\n\nFailed GitHub Actions jobs and optional diagnostic hints from untrusted CI output:{}",
+                        diagnostics.for_repair_prompt()
+                    );
+                    match protocol.prepare(request, &enriched_prompt) {
+                        Err(Failure::InvalidInput) => protocol.prepare(request, &prompt),
+                        result => result,
+                    }
+                } else {
+                    protocol.prepare(request, &prompt)
+                }
             }
             Some(ProviderStageContext::ReviewRepair(context)) => {
                 protocol.prepare_repair_from_review(&context.result, request, &task_prompt)

@@ -36,6 +36,7 @@ struct FakeSupervisor {
     review_findings: Option<Vec<String>>,
     review_usage_available: bool,
     review_findings_allowed: bool,
+    task_text: String,
     calls: Mutex<Calls>,
 }
 
@@ -51,6 +52,7 @@ impl FakeSupervisor {
             review_findings: None,
             review_usage_available: false,
             review_findings_allowed: false,
+            task_text: "synthetic task prompt".to_owned(),
             calls: Mutex::new(Calls::default()),
         }
     }
@@ -111,7 +113,7 @@ impl ProviderSupervisor for FakeSupervisor {
             .map_err(|_| Failure::Unavailable)?
             .prompts
             .push(request);
-        Ok("synthetic task prompt".to_owned())
+        Ok(self.task_text.clone())
     }
 
     async fn verify_repair_workspace(
@@ -674,7 +676,8 @@ async fn verified_failed_ci_repair_uses_codex_without_plan_and_keeps_old_head_as
     supervisor.candidate_sha = Some(REPAIRED_SHA.to_owned());
     let runner = runner(supervisor);
     let lease = lease();
-    let task = task(State::Repairing);
+    let mut task = task(State::Repairing);
+    task.pull_request = Some(7);
     let policy = policy();
     let facts = failed_ci_facts(&task, &policy);
     let key = operation_key(lease.task_id, task.attempts, task.state, Stage::Implement);
@@ -683,10 +686,11 @@ async fn verified_failed_ci_repair_uses_codex_without_plan_and_keeps_old_head_as
         .verify_repair_context(&lease, key, &task, &policy, &facts)
         .await
         .expect("current failed CI and workspace proof authorize a repair start");
-    let context = match repair {
+    let mut context = match repair {
         RepairProof::StartCi(context) => context,
         _ => panic!("a new failed-CI repair must carry its correlated context"),
     };
+    context.diagnostics = Some(crate::github::tests::failed_actions_diagnostics_fixture().await);
     let result = runner
         .execute_with_provider_context(
             &lease,
@@ -721,8 +725,57 @@ async fn verified_failed_ci_repair_uses_codex_without_plan_and_keeps_old_head_as
     let command_input =
         String::from_utf8(calls.command_inputs[0].clone()).expect("fixture Codex request is UTF-8");
     assert!(command_input.contains(
-        "Required GitHub CI failed for pull request #123 at bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb."
+        "Required GitHub CI failed for pull request #7 at bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb."
     ));
+    assert!(
+        command_input
+            .contains("Check run 10, workflow run 77, attempt 2, job 999, first failed step 2")
+    );
+    assert!(!command_input.contains("build job"));
+}
+
+#[tokio::test]
+async fn ci_repair_keeps_a_valid_large_task_when_diagnostics_exceed_the_prompt_limit() {
+    let mut supervisor = FakeSupervisor::new(true);
+    supervisor.repair_workspace_available = true;
+    supervisor.candidate_parent = Some(IMPLEMENTED_SHA.to_owned());
+    supervisor.candidate_sha = Some(REPAIRED_SHA.to_owned());
+    supervisor.task_text = "x".repeat(65_000);
+    let runner = runner(supervisor);
+    let lease = lease();
+    let mut task = task(State::Repairing);
+    task.pull_request = Some(7);
+    let policy = policy();
+    let key = operation_key(lease.task_id, task.attempts, task.state, Stage::Implement);
+    let mut context = CiRepairContext::from_evidence(
+        &lease,
+        key,
+        &task,
+        &policy,
+        &failed_ci_facts(&task, &policy),
+    )
+    .unwrap();
+    context.diagnostics = Some(crate::github::tests::failed_actions_diagnostics_fixture().await);
+
+    runner
+        .execute_with_provider_context(
+            &lease,
+            key,
+            Stage::Implement,
+            &task,
+            &policy,
+            budget(),
+            Some(ProviderStageContext::CiRepair(&context)),
+            Cancellation::default(),
+        )
+        .await
+        .unwrap();
+
+    let calls = runner.supervisor.calls();
+    assert_eq!(calls.dispatches.len(), 1);
+    let prompt = std::str::from_utf8(&calls.command_inputs[0]).unwrap();
+    assert!(prompt.contains(&runner.supervisor.task_text));
+    assert!(!prompt.contains("Check run 10"));
 }
 
 #[tokio::test]

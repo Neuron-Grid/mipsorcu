@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::{
     agent::{AgentRole, AgentStage, AutonomyConfig, Cancellation, Failure, Provider},
     domain::{self, ObservedFacts, State, TaskRecord, TrustedPolicy},
-    github::{GitHubAdapter, GitHubUserId},
+    github::{ActionsFailureSummary, GitHubAdapter, GitHubUserId},
     mock_github::{
         MockGitHubAdapter, MockGitHubError, MockGitHubJournalEntry, MockGitHubOutput,
         MockGitHubPolicy, MockGitHubRequest,
@@ -339,7 +339,10 @@ pub enum RepairProof {
 /// Current CI failure correlated with a specific repair invocation. The
 /// supervisor must also verify its local workspace before a start is allowed.
 #[derive(Clone, Eq, PartialEq)]
-pub struct CiRepairContext(RepairRequest);
+pub struct CiRepairContext {
+    request: RepairRequest,
+    diagnostics: Option<ActionsFailureSummary>,
+}
 
 /// A same-run Claude review bound to the next repair of the reviewed PR.
 pub struct ReviewRepairContext {
@@ -364,7 +367,10 @@ impl CiRepairContext {
         policy: &TrustedPolicy,
         facts: &ObservedFacts,
     ) -> Result<Self, StageFailure> {
-        let context = Self(RepairRequest::new(lease, key, task)?);
+        let context = Self {
+            request: RepairRequest::new(lease, key, task)?,
+            diagnostics: None,
+        };
         context.verify_latest(lease, key, task, policy, facts)?;
         Ok(context)
     }
@@ -377,7 +383,7 @@ impl CiRepairContext {
         policy: &TrustedPolicy,
         facts: &ObservedFacts,
     ) -> Result<(), StageFailure> {
-        self.0
+        self.request
             .verify_latest(lease, key, task, policy, facts, domain::CiStatus::Failed)
     }
 }
@@ -1276,6 +1282,16 @@ pub trait EvidenceSource {
     /// Configured adapter and stable assignee ID for a separate recovery observation.
     fn pull_request_recovery_adapter(&self) -> Option<(&GitHubAdapter, GitHubUserId)> {
         None
+    }
+
+    /// Fresh diagnostics for the failed CI on this PR revision. This is
+    /// repair input only. It does not replace the ordinary CI proof.
+    fn observe_ci_failure(
+        &self,
+        _task: &TaskRecord,
+        _policy: &TrustedPolicy,
+    ) -> impl Future<Output = Result<Option<ActionsFailureSummary>, ()>> + Send {
+        async { Ok(None) }
     }
 
     /// Must re-read trusted policy and GitHub state on every invocation.
@@ -2997,16 +3013,55 @@ impl<
         };
         let cancellation = Cancellation::default();
         let cancel_before_start = CancelStageOnDrop(Some(cancellation.clone()));
-        let future = self.runner.execute_with_provider_context(
-            lease,
-            operation_key,
-            stage,
-            task,
-            policy,
-            budget,
-            provider_context,
-            cancellation,
-        );
+        let deadline = tokio::time::Instant::now() + timeout;
+        let future = async {
+            let ci_context;
+            let context = if let Some(ProviderStageContext::CiRepair(context)) = provider_context
+                && let Some(diagnostics) = self
+                    .evidence
+                    .observe_ci_failure(task, policy)
+                    .await
+                    .map_err(|_| StageFailure::EvidenceUnavailable)?
+            {
+                if !diagnostics
+                    .matches_revision(context.request.pull_request, &context.request.head_sha)
+                {
+                    return Err(StageFailure::InvalidInput);
+                }
+                let latest = self
+                    .observe_evidence(task, policy)
+                    .await
+                    .map_err(|_| StageFailure::EvidenceUnavailable)?;
+                context.verify_latest(lease, operation_key, task, policy, &latest)?;
+                self.store
+                    .renew(lease, self.lease_ttl)
+                    .await
+                    .map_err(|_| StageFailure::LeaseUnavailable)?;
+                ci_context = CiRepairContext {
+                    request: context.request.clone(),
+                    diagnostics: Some(diagnostics),
+                };
+                Some(ProviderStageContext::CiRepair(&ci_context))
+            } else {
+                provider_context
+            };
+            self.runner
+                .execute_with_provider_context(
+                    lease,
+                    operation_key,
+                    stage,
+                    task,
+                    policy,
+                    ExecutionBudget {
+                        remaining_runtime: deadline
+                            .saturating_duration_since(tokio::time::Instant::now()),
+                        ..budget
+                    },
+                    context,
+                    cancellation,
+                )
+                .await
+        };
         tokio::pin!(future);
         let mut cancel_on_drop = cancel_before_start;
         let heartbeat = (self.lease_ttl / 3).max(Duration::from_millis(250));
@@ -3047,7 +3102,7 @@ impl<
             }
         };
         let result = tokio::select! {
-            result = tokio::time::timeout(timeout, &mut future) => {
+            result = tokio::time::timeout_at(deadline, &mut future) => {
                 result.unwrap_or(Err(StageFailure::Timeout))
             },
             failure = heartbeat_future => Err(failure),
@@ -10687,6 +10742,86 @@ mod tests {
             .await;
         assert_eq!(result.err(), Some(StageFailure::InvalidInput));
         assert_eq!(db.lock().unwrap().executions, 0);
+    }
+
+    #[tokio::test]
+    async fn ci_repair_stops_if_diagnostics_fail_or_ci_changes_while_reading_them() {
+        struct DiagnosticEvidence(MockEvidence, Option<ActionsFailureSummary>);
+
+        impl EvidenceSource for DiagnosticEvidence {
+            async fn observe(
+                &self,
+                task: &TaskRecord,
+                policy: &TrustedPolicy,
+            ) -> Result<ObservedFacts, ()> {
+                self.0.observe(task, policy).await
+            }
+
+            async fn observe_ci_failure(
+                &self,
+                _: &TaskRecord,
+                _: &TrustedPolicy,
+            ) -> Result<Option<ActionsFailureSummary>, ()> {
+                let diagnostics = self.1.clone().ok_or(())?;
+                self.0
+                    .1
+                    .lock()
+                    .map_err(|_| ())?
+                    .ci
+                    .as_mut()
+                    .ok_or(())?
+                    .status = domain::CiStatus::Pending;
+                Ok(Some(diagnostics))
+            }
+        }
+
+        let diagnostics = crate::github::tests::failed_actions_diagnostics_fixture().await;
+        for (diagnostics, expected) in [
+            (None, StageFailure::EvidenceUnavailable),
+            (Some(diagnostics), StageFailure::InvalidInput),
+        ] {
+            let (engine, db, id, observed) = fixture();
+            let engine = Engine {
+                evidence: DiagnosticEvidence(engine.evidence, diagnostics),
+                store: engine.store,
+                policies: engine.policies,
+                runner: engine.runner,
+                recovery: engine.recovery,
+                mock_github: engine.mock_github,
+                lease_ttl: engine.lease_ttl,
+            };
+            set_repairing_task(&db);
+            let task = db.lock().unwrap().task.clone();
+            let lease = Lease {
+                task_id: id,
+                owner: "worker".into(),
+                fencing_token: 1,
+            };
+            let key = operation_key(id, task.attempts, task.state, Stage::Implement);
+            let context = {
+                let mut facts = observed.lock().unwrap();
+                facts.ci.as_mut().unwrap().status = domain::CiStatus::Failed;
+                CiRepairContext::from_evidence(&lease, key, &task, &engine.policies.0, &facts)
+                    .unwrap()
+            };
+            let result = engine
+                .execute_guarded(
+                    Stage::Implement,
+                    key,
+                    &task,
+                    &engine.policies.0,
+                    ExecutionBudget {
+                        remaining_runtime: Duration::from_secs(10),
+                        remaining_model_tokens: 100,
+                    },
+                    None,
+                    Some(ProviderStageContext::CiRepair(&context)),
+                    &lease,
+                )
+                .await;
+            assert_eq!(result.err(), Some(expected));
+            assert_eq!(db.lock().unwrap().executions, 0);
+        }
     }
 
     #[tokio::test]

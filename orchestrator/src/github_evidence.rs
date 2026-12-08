@@ -6,8 +6,9 @@ use crate::{
     },
     engine::EvidenceSource,
     github::{
-        CiStatus as GitHubCiStatus, GitHubAdapter, GitHubError, GitHubUserId, IssueExpectation,
-        ObservedPullRequest, PullExpectation, PullStatus, VerifiedIssue, VerifiedIssueAssignees,
+        ActionsFailureSummary, CiStatus as GitHubCiStatus, GitHubAdapter, GitHubError,
+        GitHubUserId, IssueExpectation, ObservedPullRequest, PullExpectation, PullStatus,
+        TrustedLogDestination, VerifiedIssue, VerifiedIssueAssignees,
     },
     policy::PolicyBundle,
     workspace::{observe_worktree, observe_worktree_head},
@@ -26,6 +27,7 @@ pub struct GitHubEvidenceSource {
     workspace_root: PathBuf,
     repository: String,
     expected_assignee_id: Option<GitHubUserId>,
+    ci_log_destination: Option<TrustedLogDestination>,
 }
 
 impl GitHubEvidenceSource {
@@ -55,6 +57,7 @@ impl GitHubEvidenceSource {
             repository_root,
             workspace_root,
             expected_assignee_id: None,
+            ci_log_destination: None,
         })
     }
 
@@ -71,6 +74,13 @@ impl GitHubEvidenceSource {
         }
         self.expected_assignee_id = Some(github_user_id);
         Ok(self)
+    }
+
+    /// Opt in to downloading repair diagnostics from an operator-pinned log
+    /// endpoint. Do not build this destination from a redirect or task input.
+    pub fn with_ci_log_destination(mut self, destination: TrustedLogDestination) -> Self {
+        self.ci_log_destination = Some(destination);
+        self
     }
 
     async fn observe_local_head(&self, task: &TaskRecord) -> Result<Option<String>, ()> {
@@ -116,6 +126,39 @@ impl EvidenceSource for GitHubEvidenceSource {
     fn pull_request_recovery_adapter(&self) -> Option<(&GitHubAdapter, GitHubUserId)> {
         self.expected_assignee_id
             .map(|user_id| (&self.adapter, user_id))
+    }
+
+    async fn observe_ci_failure(
+        &self,
+        task: &TaskRecord,
+        policy: &TrustedPolicy,
+    ) -> Result<Option<ActionsFailureSummary>, ()> {
+        if !trusted_assignee_identity_is_configured(
+            self.expected_assignee_id,
+            policy,
+            &self.trusted_policy,
+        ) || task.state != State::Repairing
+            || task.base_sha != policy.base_sha
+            || task.assignee.as_deref() != Some(policy.allowed_assignee.as_str())
+        {
+            return Err(());
+        }
+        let evidence = self
+            .adapter
+            .read_failed_actions_evidence(
+                task.issue_number,
+                task.pull_request.ok_or(())?,
+                &task.base_sha,
+                task.head_sha.as_deref().ok_or(())?,
+                IssueExpectation::Open,
+            )
+            .await
+            .map_err(|_| ())?;
+        self.adapter
+            .diagnose_failed_actions(evidence, self.ci_log_destination.as_ref())
+            .await
+            .map(Some)
+            .map_err(|_| ())
     }
 
     async fn observe(
@@ -884,6 +927,7 @@ mod tests {
             workspace_root: std::fs::canonicalize(&workspace_root).unwrap(),
             repository: "org/repo".into(),
             expected_assignee_id: Some(GitHubUserId::new(42).unwrap()),
+            ci_log_destination: None,
         };
         let engine = Engine {
             store: PreflightStore {
@@ -1036,6 +1080,7 @@ mod tests {
             workspace_root: std::fs::canonicalize(&workspace_root).unwrap(),
             repository: "org/repo".into(),
             expected_assignee_id: Some(GitHubUserId::new(42).unwrap()),
+            ci_log_destination: None,
         };
         let task = TaskRecord {
             task_id: uuid::Uuid::new_v4().to_string(),
@@ -1067,6 +1112,7 @@ mod tests {
             workspace_root: source.workspace_root.clone(),
             repository: "org/repo".into(),
             expected_assignee_id: None,
+            ci_log_destination: None,
         };
         assert!(
             unconfigured_source
