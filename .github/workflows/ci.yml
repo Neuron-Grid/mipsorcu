@@ -132,8 +132,17 @@ jobs:
       - name: Run disposable audit RPC failure and resend
         if: ${{ !cancelled() && steps.product_binary.outcome == 'success' }}
         run: python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --pull-images --failure-injection-audit
-      - name: Report unavailable required failure scenarios
-        run: "echo 'FAIL: disposable failure-injection scenarios 07-10 are unavailable' >&2; exit 1"
+      - name: Run disposable read-only audit fallback
+        if: ${{ !cancelled() && steps.product_binary.outcome == 'success' }}
+        run: python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --pull-images --failure-injection-readonly-fallback
+      - name: Run disposable inactive signing key startup
+        if: ${{ !cancelled() && steps.product_binary.outcome == 'success' }}
+        run: python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --pull-images --failure-injection-inactive-key
+      - name: Run disposable ledger signature verification
+        if: ${{ !cancelled() && steps.product_binary.outcome == 'success' }}
+        run: python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --pull-images --failure-injection-ledger
+      - name: Report unavailable audit-ui guard
+        run: "echo 'FAIL: scenario 10 requires access to the pinned private audit-ui repository' >&2; exit 1"
 
   validation_tests:
     name: Validation tests

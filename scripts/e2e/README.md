@@ -73,15 +73,40 @@ python3 -B "scripts/e2e/disposable.py" --binary "target/debug/mipsorcu" --pull-i
 
 ## 使い捨て環境での障害注入
 
-同じ Linux バイナリで、認証・認可のシナリオ 01〜04 と Supabase 停止・復旧のシナリオ 05 を実行できます。
+同じ Linux バイナリで、障害注入シナリオ 01〜09 を実行できます。
 
 ```sh
 python3 -B "scripts/e2e/disposable.py" --binary "target/debug/mipsorcu" --pull-images --failure-injection-auth
 python3 -B "scripts/e2e/disposable.py" --binary "target/debug/mipsorcu" --pull-images --failure-injection-outage
+python3 -B "scripts/e2e/disposable.py" --binary "target/debug/mipsorcu" --pull-images --failure-injection-audit
+python3 -B "scripts/e2e/disposable.py" --binary "target/debug/mipsorcu" --pull-images --failure-injection-readonly-fallback
+python3 -B "scripts/e2e/disposable.py" --binary "target/debug/mipsorcu" --pull-images --failure-injection-inactive-key
+python3 -B "scripts/e2e/disposable.py" --binary "target/debug/mipsorcu" --pull-images --failure-injection-ledger
 ```
 
 runner は owner、別ユーザー、auditor の JWT を生成し、拒否応答に対応する監査イベントを `request_id` で照合します。シナリオごとに実行結果を表示し、1 件でも失敗すれば終了コード 1 を返します。
 
 シナリオ 05 は使い捨ての PostgREST コンテナを停止し、PostgreSQL と製品サーバーが動いたまま `/ready` が HTTP 503 を返すことを確認します。停止中の作成と復号は HTTP 502、PostgREST の再起動後は `/ready` が HTTP 200、作成が HTTP 201 になることを検証します。
 
-現行の製品コードでは 01・02・04・05 が通り、03 は PostgREST の `PGRST201` により HTTP 502 で失敗します。シナリオ 06〜10 は使い捨て runner で未実装です。必須の障害注入ジョブは全シナリオが成功するまで失敗します。
+シナリオ 06 はテスト用ゲートウェイから監査追記 RPC に HTTP 503 を返します。不正 JWT への 401 応答に対応する監査イベントが、ローカルで `pending`、RPC の復旧後に `sent` となり、PostgreSQL に 1 件だけ保存されることを確認します。
+
+シナリオ 07 は、ゲートウェイで作成 RPC と失敗監査 RPC を拒否し、ローカル退避ファイルを書き込み不可にします。要求 ID で両 RPC の拒否と `both_failed` 診断を照合し、シークレット・バージョン・監査・台帳に対象レコードが残らないことを確認します。障害解除後に新しいシークレットを作成できることも検証します。
+
+07 の復号検証は、正常時に復号できることを確かめてから、復号成功の監査・台帳 RPC を拒否します。現行の使い捨て環境では所有者の復号が `PGRST201` で HTTP 502 になるため、07 全体は失敗します。
+
+シナリオ 08 は、登録済みの鍵とは別の鍵バージョンを指定して起動を試みます。製品が専用のエラーコードを出して終了したことを確認し、元の有効な鍵で起動してシークレットを作成します。
+
+シナリオ 09 は製品 API で作成した署名付き台帳の先頭 1 件を `auditor verify` で検証します。テスト用ゲートウェイが読み取り応答の署名だけを置き換えたときに、CLI が `signature_invalid` と該当するシーケンス番号を返します。元の応答に戻し、検証が再び成功することまで確認します。
+
+現行の製品コードでは 01・02・04・05・06・08・09 が通り、03 は PostgREST の `PGRST201` により HTTP 502 で失敗します。10 は非公開の audit-ui リポジトリに対する CI の読み取り権限が未確認です。必須の障害注入ジョブは全シナリオが成功するまで失敗します。
+
+## audit-ui の guard
+
+シナリオ 10 は audit-ui の固定コミットから guard と `src/` だけを取り出し、一時コンテナで実行します。元の状態で成功すること、POST を示すテストファイルを追加すると所定の診断を出して失敗すること、削除後に再び成功することを確認します。実行中のネットワークは遮断されます。
+
+source repo のルートで実行します。audit-ui が隣の `../mipsorcu-audit-ui` にない環境では、`MIPSORCU_AUDIT_UI_REPO_DIR` に checkout のパスを指定してください。その checkout にコミット `110336572a7baf1f9558246b005bc71d209b548f` が必要です。
+
+```sh
+docker pull "docker.io/oven/bun@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb4720b407548f1d"
+MIPSORCU_FAILURE_INJECTION_ALLOWED=1 bash "scripts/failure-injection/10-audit-ui-write-guard.sh"
+```

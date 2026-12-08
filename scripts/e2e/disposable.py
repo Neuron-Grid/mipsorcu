@@ -426,6 +426,12 @@ def run(binary, pull, stage_command):
             paths = {
                 "_outage_server": (),
                 "_failure_injection_audit": ("disposable_audit.py",),
+                "_failure_injection_readonly_fallback": (
+                    "disposable_audit.py",
+                    "disposable_readonly_fallback.py",
+                ),
+                "_failure_injection_inactive_key": (),
+                "_failure_injection_ledger": ("disposable_ledger.py",),
                 "_suite": (
                     *(file.name for file in source.glob("0[0-7]-*.sh")),
                     "lib.sh",
@@ -640,6 +646,9 @@ COMMIT;
                 "_suite": "product E2E",
                 "_failure_injection_auth": "disposable auth failure injection",
                 "_failure_injection_audit": "disposable audit failure injection",
+                "_failure_injection_readonly_fallback": "disposable read-only audit fallback",
+                "_failure_injection_inactive_key": "disposable inactive signing key check",
+                "_failure_injection_ledger": "disposable ledger signature failure injection",
             }[stage_command]
             checked(
                 label,
@@ -653,11 +662,20 @@ COMMIT;
 
 class Gateway(BaseHTTPRequestHandler):
     def __init__(
-        self, *args, jwks, audit_append_unavailable, audit_append_rejected, **kwargs
+        self,
+        *args,
+        jwks,
+        audit_append_unavailable,
+        audit_append_rejected,
+        ledger_fault,
+        readonly_fallback_fault,
+        **kwargs,
     ):
         self.jwks = jwks
         self.audit_append_unavailable = audit_append_unavailable
         self.audit_append_rejected = audit_append_rejected
+        self.ledger_fault = ledger_fault
+        self.readonly_fallback_fault = readonly_fallback_fault
         super().__init__(*args, **kwargs)
 
     def log_message(self, *_args):
@@ -680,6 +698,23 @@ class Gateway(BaseHTTPRequestHandler):
         if not 0 <= length <= 1024 * 1024:
             self.send_error(413)
             return
+        request_body = self.rfile.read(length)
+        if (
+            self.readonly_fallback_fault is not None
+            and self.readonly_fallback_fault.rejects(
+                self.command, self.path, request_body
+            )
+        ):
+            self.send_error(503)
+            return
+        if (
+            self.command == "POST"
+            and self.path == "/rest/v1/rpc/rpc_append_audit_event"
+            and self.audit_append_unavailable.is_set()
+        ):
+            self.audit_append_rejected.set()
+            self.send_error(503)
+            return
         headers = {
             name: self.headers[name]
             for name in (
@@ -697,14 +732,27 @@ class Gateway(BaseHTTPRequestHandler):
                 upstream.request(
                     self.command,
                     self.path.removeprefix("/rest/v1"),
-                    body=self.rfile.read(length),
+                    body=request_body,
                     headers=headers,
                 )
             except ConnectionRefusedError:
                 self.send_error(502)
                 return
             response = upstream.getresponse()
-            body = response.read()
+            if self.ledger_fault is not None and self.ledger_fault.applies_to(
+                self.command, self.path, response.status, request_body
+            ):
+                body = response.read(65537)
+                if len(body) > 65536:
+                    self.send_error(502)
+                    return
+                try:
+                    body = self.ledger_fault.corrupt_signature(body)
+                except RuntimeError:
+                    self.send_error(502)
+                    return
+            else:
+                body = response.read()
             if response.status >= 300:
                 try:
                     code = json.loads(body).get("code")
@@ -726,16 +774,7 @@ class Gateway(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     do_HEAD = forward
-
-    def do_POST(self):
-        if (
-            self.path == "/rest/v1/rpc/rpc_append_audit_event"
-            and self.audit_append_unavailable.is_set()
-        ):
-            self.audit_append_rejected.set()
-            self.send_error(503)
-            return
-        self.forward()
+    do_POST = forward
 
 
 def require_isolated_runner():
@@ -767,6 +806,58 @@ def loopback_request(port, method, route, *, body=None, bearer=None):
             ) from error
 
 
+def assert_inactive_key_startup(app_env):
+    unregistered_version = 2147483647
+    result = subprocess.run(
+        ["mipsorcu", "server"],
+        env=app_env
+        | {
+            "MIPSORCU_LEDGER_SIGNATURE_KEY_VERSION": str(unregistered_version),
+            "RUST_LOG": "error",
+        },
+        capture_output=True,
+        timeout=15,
+        check=False,
+    )
+    if result.returncode != 1:
+        raise RuntimeError(
+            "server did not reject startup with an unregistered signing key"
+        )
+    try:
+        diagnostic = json.loads(result.stdout + result.stderr)
+    except ValueError as error:
+        raise RuntimeError(
+            "invalid signing key did not produce one startup diagnostic"
+        ) from error
+    if (
+        not isinstance(diagnostic, dict)
+        or diagnostic.keys() != {"timestamp", "level", "fields", "target"}
+        or diagnostic["level"] != "ERROR"
+        or diagnostic["target"] != "mipsorcu::server::runtime"
+    ):
+        raise RuntimeError("invalid signing key did not produce a startup error")
+    fields = diagnostic.get("fields")
+    if (
+        not isinstance(fields, dict)
+        or fields.keys() - {"message", "key_version", "error_code", "upstream_status"}
+        or fields.get("message") != "configured ledger signing public key is not active"
+        or fields.get("error_code") != "ledger_signing_public_key_not_active"
+        or fields.get("key_version") != unregistered_version
+        or fields.get("upstream_status") != 400
+    ):
+        raise RuntimeError("server startup failed outside the signing key precondition")
+
+
+def secret_create_test_payload():
+    return json.dumps(
+        {
+            "classification": "failure-injection",
+            "device_id": "failure-injection-sbc",
+            "plaintext_hex": secrets.token_hex(16),
+        },
+    )
+
+
 def outage_probe(phase):
     require_isolated_runner()
     config = json.load(sys.stdin)
@@ -781,13 +872,7 @@ def outage_probe(phase):
             and report.get("supabase") == supabase
         )
 
-    payload = json.dumps(
-        {
-            "classification": "failure-injection",
-            "device_id": "failure-injection-sbc",
-            "plaintext_hex": secrets.token_hex(16),
-        },
-    )
+    payload = secret_create_test_payload()
     if phase == "down":
         try:
             with socket.create_connection((LOOPBACK, REST_PORT), timeout=3):
@@ -880,6 +965,21 @@ def suite(stage):
         )
         audit_append_unavailable = threading.Event()
         audit_append_rejected = threading.Event()
+        readonly_fallback_fault = None
+        if stage == "_failure_injection_readonly_fallback":
+            from disposable_readonly_fallback import ReadonlyFallbackFault
+
+            readonly_fallback_fault = ReadonlyFallbackFault()
+            path = Path(scratch) / "readonly-fallback" / "audit.jsonl"
+            path.parent.mkdir(mode=0o700)
+            path.touch(mode=0o600, exist_ok=False)
+            app_env["MIPSORCU_AUDIT_FALLBACK_PATH"] = str(path)
+            app_env["RUST_LOG"] = "error"
+        ledger_fault = None
+        if stage == "_failure_injection_ledger":
+            from disposable_ledger import LedgerSignatureFault
+
+            ledger_fault = LedgerSignatureFault()
         with ThreadingHTTPServer(
             (LOOPBACK, API_PORT),
             partial(
@@ -887,15 +987,31 @@ def suite(stage):
                 jwks=json.dumps(config["jwks"]).encode(),
                 audit_append_unavailable=audit_append_unavailable,
                 audit_append_rejected=audit_append_rejected,
+                ledger_fault=ledger_fault,
+                readonly_fallback_fault=readonly_fallback_fault,
             ),
         ) as gateway:
             threading.Thread(target=gateway.serve_forever, daemon=True).start()
+            if stage == "_failure_injection_inactive_key":
+                assert_inactive_key_startup(app_env)
             server = subprocess.Popen(
                 ["mipsorcu", "server"],
                 env=app_env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stdout=subprocess.PIPE
+                if readonly_fallback_fault
+                else subprocess.DEVNULL,
+                stderr=subprocess.STDOUT
+                if readonly_fallback_fault
+                else subprocess.DEVNULL,
             )
+            audit_reader = None
+            if readonly_fallback_fault is not None:
+                audit_reader = threading.Thread(
+                    target=readonly_fallback_fault.collect_failure_audits,
+                    args=(server.stdout,),
+                    daemon=True,
+                )
+                audit_reader.start()
             try:
                 url = f"http://{LOOPBACK}:{APP_PORT}"
                 eventually(
@@ -952,6 +1068,38 @@ def suite(stage):
                         config["auditor"],
                         Path(app_env["MIPSORCU_AUDIT_FALLBACK_PATH"]),
                     )
+                elif readonly_fallback_fault is not None:
+                    readonly_fallback_fault.verify(
+                        partial(loopback_request, APP_PORT),
+                        partial(loopback_request, API_PORT),
+                        eventually,
+                        config["owner"],
+                        config["auditor"],
+                        path,
+                        secret_create_test_payload(),
+                    )
+                elif (
+                    stage == "_failure_injection_inactive_key"
+                    or ledger_fault is not None
+                ):
+                    status, _ = loopback_request(
+                        APP_PORT,
+                        "POST",
+                        "/v1/secrets",
+                        body=secret_create_test_payload(),
+                        bearer=config["owner"],
+                    )
+                    if status != 201:
+                        raise RuntimeError(
+                            "secret creation did not produce a signed ledger entry"
+                        )
+                    if ledger_fault is not None:
+                        ledger_fault.verify(app_env)
+                    else:
+                        print(
+                            "Passed inactive signing key scenario 08: startup refused, active key recovered",
+                            flush=True,
+                        )
                 else:
                     checked(
                         "run existing product E2E scenarios",
@@ -975,6 +1123,12 @@ def suite(stage):
                     server.kill()
                     server.wait(timeout=5)
                 gateway.shutdown()
+                if audit_reader is not None:
+                    audit_reader.join(timeout=5)
+                    if audit_reader.is_alive():
+                        raise RuntimeError(
+                            "disposable audit diagnostic reader did not stop"
+                        )
 
 
 def main():
@@ -983,6 +1137,9 @@ def main():
         ["_suite"],
         ["_failure_injection_auth"],
         ["_failure_injection_audit"],
+        ["_failure_injection_readonly_fallback"],
+        ["_failure_injection_inactive_key"],
+        ["_failure_injection_ledger"],
         ["_outage_server"],
     ):
         suite(sys.argv[1])
@@ -1022,6 +1179,27 @@ def main():
         action="store_const",
         const="_failure_injection_audit",
         help="run only the audit RPC failure and fallback resend scenario",
+    )
+    modes.add_argument(
+        "--failure-injection-readonly-fallback",
+        dest="stage_command",
+        action="store_const",
+        const="_failure_injection_readonly_fallback",
+        help="run only the read-only audit fallback and RPC failure scenario",
+    )
+    modes.add_argument(
+        "--failure-injection-inactive-key",
+        dest="stage_command",
+        action="store_const",
+        const="_failure_injection_inactive_key",
+        help="run only the unregistered signing key startup scenario",
+    )
+    modes.add_argument(
+        "--failure-injection-ledger",
+        dest="stage_command",
+        action="store_const",
+        const="_failure_injection_ledger",
+        help="run only the invalid ledger signature verification scenario",
     )
     parser.set_defaults(stage_command="_suite")
     parser.add_argument(

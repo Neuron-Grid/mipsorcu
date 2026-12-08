@@ -6,61 +6,72 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/common.sh"
 
 readonly DEFAULT_AUDIT_UI_REPO_DIR="${FAILURE_REPO_ROOT}/../mipsorcu-audit-ui"
 readonly AUDIT_UI_REPO_DIR="${MIPSORCU_AUDIT_UI_REPO_DIR:-${DEFAULT_AUDIT_UI_REPO_DIR}}"
-readonly TAINT_FILE="${AUDIT_UI_REPO_DIR}/src/__tainted_for_guard_test__.ts"
+readonly AUDIT_UI_COMMIT="110336572a7baf1f9558246b005bc71d209b548f"
+readonly BUN_IMAGE="docker.io/oven/bun@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb4720b407548f1d"
 
-cleanup_taint_file() {
-    rm -f "${TAINT_FILE}"
-}
-trap cleanup_taint_file EXIT
-
-require_command "bun"
 require_failure_injection_allowed
+require_command "git"
+require_command "docker"
 
-[[ -d "${AUDIT_UI_REPO_DIR}" ]] \
-    || fail "audit-ui repository not found: ${AUDIT_UI_REPO_DIR}"
-[[ -f "${AUDIT_UI_REPO_DIR}/package.json" ]] \
-    || fail "audit-ui package.json not found: ${AUDIT_UI_REPO_DIR}/package.json"
-[[ -d "${AUDIT_UI_REPO_DIR}/src" ]] \
-    || fail "audit-ui src directory not found: ${AUDIT_UI_REPO_DIR}/src"
-[[ ! -e "${TAINT_FILE}" ]] \
-    || fail "refusing to overwrite existing taint file: ${TAINT_FILE}"
+[[ -z "${DOCKER_HOST+x}${DOCKER_CONTEXT+x}${DOCKER_TLS_VERIFY+x}${DOCKER_CERT_PATH+x}" ]] \
+    || fail "ambient Docker connection overrides are forbidden"
+docker_endpoint="$(docker context inspect --format '{{.Endpoints.docker.Host}}')"
+[[ "${docker_endpoint}" == unix:///* && -S "${docker_endpoint#unix://}" ]] \
+    || fail "Docker must use a local Unix socket"
 
-log_info "Scenario 10: audit-ui write-capable code is detected by test:guards"
-log_info "audit-ui repo: ${AUDIT_UI_REPO_DIR}"
+readonly -a GIT_READ=(git --no-lazy-fetch --no-replace-objects -C "${AUDIT_UI_REPO_DIR}")
+export GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0
+readonly -a SNAPSHOT_PATHS=("scripts/assert-readonly-ui.ts" "src")
 
-printf '%s\n' \
-    'export const __mipsorcuGuardTaint = async (): Promise<void> => {' \
-    '    await fetch("/v1/secrets", { method: "POST" });' \
-    '};' \
-    >"${TAINT_FILE}"
+"${GIT_READ[@]}" ls-tree -r "${AUDIT_UI_COMMIT}" -- "${SNAPSHOT_PATHS[@]}" \
+    | awk '$2 != "blob" || ($1 != "100644" && $1 != "100755") { invalid = 1 }
+           END { exit invalid || NR < 2 }' \
+    || fail "pinned audit-ui source is missing or includes non-regular files"
 
-guard_log="$(mktemp "${TMPDIR:-/tmp}/mipsorcu-fi-audit-ui-guard.XXXXXX")"
-guard_exit=0
-(
-    cd "${AUDIT_UI_REPO_DIR}"
-    bun run test:guards
-) >"${guard_log}" 2>&1 || guard_exit=$?
+log_info "Scenario 10: audit-ui guard at ${AUDIT_UI_COMMIT}"
 
-if [[ "${guard_exit}" == "0" ]]; then
-    cat "${guard_log}" >&2
-    rm -f "${guard_log}"
-    fail "audit-ui guard passed despite injected POST request"
-fi
-
-log_ok "audit-ui guard failed closed with injected POST request"
-
-cleanup_taint_file
-
-(
-    cd "${AUDIT_UI_REPO_DIR}"
-    bun run test:guards
-) >"${guard_log}" 2>&1 || {
-    cat "${guard_log}" >&2
-    rm -f "${guard_log}"
-    fail "audit-ui guard did not pass after taint cleanup"
+guard_check="$(cat <<'SH'
+fail() {
+    printf '%s\n' "$1" >&2
+    exit 1
 }
 
-rm -f "${guard_log}"
-trap - EXIT
+mkdir /tmp/audit-ui
+cd /tmp/audit-ui
+tar -xf -
+
+check_baseline() {
+    if ! output="$(bun --no-env-file run scripts/assert-readonly-ui.ts 2>&1)" ||
+        [ "$output" != "readonly UI guard passed" ]; then
+        fail "audit-ui guard did not pass on the committed snapshot"
+    fi
+}
+
+check_baseline
+printf '%s\n' "Committed audit-ui snapshot passed the guard"
+
+taint_file="src/__tainted_for_guard_test__.ts"
+(set -C; printf '%s\n' 'export const guardTestFixture = { method: "POST" };' > "$taint_file") ||
+    fail "unable to create the disposable guard fixture"
+
+guard_exit=0
+output="$(bun --no-env-file run scripts/assert-readonly-ui.ts 2>&1)" || guard_exit=$?
+expected="$taint_file: write-capable HTTP method is forbidden (/method\s*:\s*['\"]POST['\"]/i)"
+[ "$guard_exit" -eq 1 ] && [ "$output" = "$expected" ] ||
+    fail "audit-ui guard did not report the expected POST fixture"
+printf '%s\n' "Audit-ui guard rejected the POST fixture with the expected diagnostic"
+
+rm -- "$taint_file"
+check_baseline
+printf '%s\n' "Audit-ui snapshot passed after fixture removal"
+SH
+)"
+
+"${GIT_READ[@]}" archive --format=tar "${AUDIT_UI_COMMIT}" -- "${SNAPSHOT_PATHS[@]}" \
+    | docker --host "${docker_endpoint}" run --rm --interactive --pull=never \
+        --network none --read-only --user 65534:65534 --cap-drop ALL \
+        --security-opt no-new-privileges --pids-limit 64 --memory 256m --cpus 1 \
+        --tmpfs "/tmp:rw,nosuid,nodev,noexec,size=32m,mode=1777" --env HOME=/tmp \
+        --entrypoint /usr/bin/timeout "${BUN_IMAGE}" 45 /bin/sh -euc "${guard_check}"
 
 log_ok "Scenario 10 passed"

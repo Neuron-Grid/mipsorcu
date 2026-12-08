@@ -8,7 +8,7 @@ trap 'rm -rf "${TEMP_DIR}"' EXIT
 readonly MOCK_BIN="${TEMP_DIR}/bin"
 mkdir -p "${MOCK_BIN}"
 
-for command_name in curl docker; do
+for command_name in curl docker git; do
     cat >"${MOCK_BIN}/${command_name}" <<'SH'
 #!/usr/bin/env bash
 printf '%s\n' "$0 $*" >>"${MOCK_CALLS}"
@@ -16,6 +16,20 @@ exit 99
 SH
     chmod +x "${MOCK_BIN}/${command_name}"
 done
+
+audit_ui_source="${TEMP_DIR}/audit-ui/src"
+mkdir -p "${audit_ui_source}"
+printf '%s\n' "user-owned fixture" >"${audit_ui_source}/__tainted_for_guard_test__.ts"
+status=0
+env -u MIPSORCU_FAILURE_INJECTION_ALLOWED \
+    PATH="${MOCK_BIN}:${PATH}" MOCK_CALLS="${TEMP_DIR}/audit-ui.calls" \
+    MIPSORCU_AUDIT_UI_REPO_DIR="${audit_ui_source%/src}" \
+    bash "${REPO_ROOT}/scripts/failure-injection/10-audit-ui-write-guard.sh" \
+    >"${TEMP_DIR}/audit-ui.out" 2>&1 || status=$?
+[[ "${status}" == "1" ]]
+[[ ! -e "${TEMP_DIR}/audit-ui.calls" ]]
+grep -Fxq "user-owned fixture" "${audit_ui_source}/__tainted_for_guard_test__.ts"
+grep -Fq "set MIPSORCU_FAILURE_INJECTION_ALLOWED=1" "${TEMP_DIR}/audit-ui.out"
 
 for missing_env in MIPSORCU_JWT TEST_SECRET_ID; do
     calls="${TEMP_DIR}/missing-${missing_env}.calls"

@@ -68,7 +68,7 @@ class SecurityWorkflowTest < Minitest::Test
   def test_failure_injection_still_fails_closed
     job = workflow.fetch('failure_injection')
     steps = job.fetch('steps')
-    build, auth, outage, audit, remaining = steps.last(5)
+    build, auth, outage, audit, fallback, inactive_key, ledger, remaining = steps.last(8)
     assert_equal false, steps.first.fetch('with').fetch('persist-credentials')
     assert_equal 'product_binary', build.fetch('id')
     assert_equal 'cargo build --locked --bin mipsorcu', build.fetch('run')
@@ -78,12 +78,18 @@ class SecurityWorkflowTest < Minitest::Test
                  outage.fetch('run')
     assert_equal 'python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --pull-images --failure-injection-audit',
                  audit.fetch('run')
-    [outage, audit].each do |entry|
+    assert_equal 'python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --pull-images --failure-injection-readonly-fallback',
+                 fallback.fetch('run')
+    assert_equal 'python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --pull-images --failure-injection-inactive-key',
+                 inactive_key.fetch('run')
+    assert_equal 'python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --pull-images --failure-injection-ledger',
+                 ledger.fetch('run')
+    [outage, audit, fallback, inactive_key, ledger].each do |entry|
       assert_equal "${{ !cancelled() && steps.product_binary.outcome == 'success' }}", entry.fetch('if')
     end
-    assert_match(/scenarios 07-10 .*exit 1/, remaining.fetch('run'))
+    assert_match(/scenario 10 requires access .*exit 1/, remaining.fetch('run'))
     [job, *steps].each { |entry| refute entry.key?('continue-on-error') }
-    [job, *steps[0...-3], remaining].each { |entry| refute entry.key?('if') }
+    [job, *steps[0...-6], remaining].each { |entry| refute entry.key?('if') }
   end
 
   def test_aggregate_requires_every_job_and_runs_after_failures
