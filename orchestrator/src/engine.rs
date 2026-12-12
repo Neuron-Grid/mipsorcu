@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::{
     agent::{AgentRole, AgentStage, AutonomyConfig, Cancellation, Failure, Provider},
     domain::{self, ObservedFacts, State, TaskRecord, TrustedPolicy},
-    github::{ActionsFailureSummary, GitHubAdapter, GitHubUserId},
+    github::{ActionsFailureSummary, GitHubAdapter, GitHubUserId, IssueExpectation},
     mock_github::{
         MockGitHubAdapter, MockGitHubError, MockGitHubJournalEntry, MockGitHubOutput,
         MockGitHubPolicy, MockGitHubRequest,
@@ -31,6 +31,10 @@ use crate::{
 };
 
 pub mod provider_runner;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "engine/merge_recovery_tests.rs"]
+mod merge_recovery_tests;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -664,6 +668,18 @@ pub trait EngineStore {
         _github: Option<(&GitHubAdapter, GitHubUserId)>,
         _observation_timeout: Duration,
     ) -> impl Future<Output = Result<PullRequestRecovery, StoreError>> + Send;
+    /// Checks an existing one-shot merge against an independent GitHub read.
+    /// Stores without merge reservations require no reconciliation.
+    fn reconcile_pending_pull_request_merge(
+        &self,
+        _lease: &Lease,
+        _github: Option<&GitHubAdapter>,
+        _policy: &TrustedPolicy,
+        _facts: &ObservedFacts,
+        _observation_timeout: Duration,
+    ) -> impl Future<Output = Result<PullRequestRecovery, StoreError>> + Send {
+        async { Ok(PullRequestRecovery::NotPending) }
+    }
     fn prepare_operation(
         &self,
         lease: &Lease,
@@ -1215,6 +1231,53 @@ impl EngineStore for PostgresEngineStore {
             .reconcile_issue_close(lease, policy, facts)
             .await
             .map(operation_status_to_lookup)
+    }
+
+    async fn reconcile_pending_pull_request_merge(
+        &self,
+        lease: &Lease,
+        github: Option<&GitHubAdapter>,
+        policy: &TrustedPolicy,
+        facts: &ObservedFacts,
+        observation_timeout: Duration,
+    ) -> Result<PullRequestRecovery, StoreError> {
+        let (github, intent) = {
+            let mut store = self.inner.lock().await;
+            if !store.has_pull_request_merge(lease).await? {
+                return Ok(PullRequestRecovery::NotPending);
+            }
+            if !facts.pr_merged {
+                return Ok(PullRequestRecovery::Unresolved);
+            }
+            let github = github.ok_or(StoreError::RecoveryRejected)?;
+            let intent = store
+                .read_pull_request_merge(lease, github.policy(), policy)
+                .await?
+                .ok_or(StoreError::OperationConflict)?;
+            (github, intent)
+        };
+
+        let issue = if facts.issue_open {
+            IssueExpectation::Open
+        } else {
+            IssueExpectation::Closed
+        };
+        let receipt = tokio::time::timeout(
+            observation_timeout,
+            github.verify_merge_intent(&intent, issue),
+        )
+        .await
+        .map_err(|_| StoreError::RecoveryRejected)?
+        .map_err(|_| StoreError::RecoveryRejected)?;
+        if facts.merge_commit_sha.as_deref() != Some(receipt.merge_sha()) {
+            return Err(StoreError::RecoveryRejected);
+        }
+        self.inner
+            .lock()
+            .await
+            .commit_pull_request_merge(lease, github.policy(), policy, &receipt)
+            .await?;
+        Ok(PullRequestRecovery::Reconciled(intent.pull_number))
     }
 
     async fn release(&self, lease: &Lease) -> Result<(), StoreError> {
@@ -1998,6 +2061,39 @@ impl<
                         )
                         .await;
                 }
+                if self.mock_github.is_none() && local_validation == Some(true) {
+                    let timeout = Duration::from_secs(5).min(self.lease_ttl / 2);
+                    let github = self
+                        .evidence
+                        .pull_request_recovery_adapter()
+                        .map(|(github, _)| github);
+                    match self
+                        .store
+                        .reconcile_pending_pull_request_merge(
+                            lease, github, &policy, &before, timeout,
+                        )
+                        .await
+                    {
+                        Ok(PullRequestRecovery::Unresolved) => {
+                            let key = operation_key(
+                                lease.task_id,
+                                task.attempts,
+                                State::Validating,
+                                Stage::Validate,
+                            );
+                            return self
+                                .stop_and_block(lease, key, &task, &policy, &before, None)
+                                .await;
+                        }
+                        Ok(
+                            PullRequestRecovery::NotPending | PullRequestRecovery::Reconciled(_),
+                        ) => {}
+                        Err(error) => {
+                            self.store.release(lease).await?;
+                            return Err(error.into());
+                        }
+                    }
+                }
                 if before.pr_merged {
                     if before.policy_base_ref != policy.base_ref
                         || before.policy_base_sha != policy.base_sha
@@ -2008,7 +2104,10 @@ impl<
                         validate_simulated_merge(&task, &policy, &before)?;
                     } else if local_validation != Some(true) {
                         return Err(EngineError::InvalidOperationResult);
-                    } else if issue_close_controller.is_some() || !before.issue_open {
+                    }
+                    if self.mock_github.is_none()
+                        && (issue_close_controller.is_some() || !before.issue_open)
+                    {
                         let prepared = self
                             .store
                             .prepare_issue_close(lease, &policy, &before)
@@ -2091,7 +2190,7 @@ impl<
                             }
                             before = latest;
                         }
-                    } else if before.issue_open {
+                    } else if self.mock_github.is_none() && before.issue_open {
                         self.store.release(lease).await?;
                         return Ok(StepResult::WaitingForHuman);
                     }
@@ -4166,7 +4265,7 @@ fn validate_remote_completed_evidence(
     Ok(())
 }
 
-fn validate_merge_preconditions_without_local_proof(
+pub(crate) fn validate_merge_preconditions_without_local_proof(
     task: &TaskRecord,
     policy: &TrustedPolicy,
     facts: &ObservedFacts,
@@ -8421,6 +8520,11 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     fn issue_close_crash_database_url() -> Result<String, ()> {
+        crash_database_url(ISSUE_CLOSE_CRASH_DATABASE)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn crash_database_url(database: &str) -> Result<String, ()> {
         require_issue_close_crash_network_isolation()?;
         let database_url =
             std::env::var("MIPSORCU_ORCHESTRATOR_TEST_DATABASE_URL").map_err(|_| ())?;
@@ -8428,12 +8532,17 @@ mod tests {
         if !matches!(config.get_hosts(), [tokio_postgres::config::Host::Tcp(host)] if host == "127.0.0.1")
             || !config.get_hostaddrs().is_empty()
             || config.get_ports() != [5432]
-            || config.get_dbname() != Some(ISSUE_CLOSE_CRASH_DATABASE)
+            || config.get_dbname() != Some(database)
             || config.get_user() != Some("orchestrator_test")
         {
             return Err(());
         }
         Ok(database_url)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn synthetic_handoff_runner() -> impl StageRunner {
+        fixture().0.runner
     }
 
     #[cfg(target_os = "linux")]
@@ -8475,7 +8584,7 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    struct IssueCloseCrashChild(std::process::Child);
+    pub(super) struct IssueCloseCrashChild(pub(super) std::process::Child);
 
     #[cfg(target_os = "linux")]
     impl Drop for IssueCloseCrashChild {

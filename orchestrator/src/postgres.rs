@@ -4,9 +4,11 @@ use crate::domain::{
     self, CiObservation, CiStatus, ObservedFacts, State, TaskRecord, TrustedPolicy,
 };
 use crate::engine::Stage;
-use crate::github::{GitHubAdapter, GitHubPolicy, GitHubUserId, VerifiedPullRequestIntent};
+use crate::github::{
+    GitHubAdapter, GitHubPolicy, GitHubUserId, VerifiedMergeIntent, VerifiedPullRequestIntent,
+};
 use crate::mock_github::MockGitHubJournalEntry;
-use crate::pr_effect::{PullRequestIntent, PullRequestLinkMode};
+use crate::pr_effect::{MergeIntent, PullRequestIntent, PullRequestLinkMode};
 use sha3::{Digest, Sha3_256};
 use tokio_postgres::{Client, Config, NoTls, Row, Transaction, config::Host};
 use uuid::Uuid;
@@ -14,6 +16,7 @@ use uuid::Uuid;
 const MAX_OPERATION_RESULT_BYTES: i32 = 8 * 1024 * 1024;
 const ISSUE_CLOSE_OPERATION: &str = "github_issue_close";
 const PULL_REQUEST_CREATE_OPERATION: &str = "github_pull_request_create";
+const PULL_REQUEST_MERGE_OPERATION: &str = "github_pull_request_merge";
 const SUPERVISOR_SCOPE_OPERATION: &str = "supervisor_lease_scope";
 const IMPLEMENT_OPERATION: &str = "implement";
 
@@ -1183,7 +1186,10 @@ impl TaskStore {
         if operation.is_empty()
             || matches!(
                 operation,
-                ISSUE_CLOSE_OPERATION | PULL_REQUEST_CREATE_OPERATION | SUPERVISOR_SCOPE_OPERATION
+                ISSUE_CLOSE_OPERATION
+                    | PULL_REQUEST_CREATE_OPERATION
+                    | PULL_REQUEST_MERGE_OPERATION
+                    | SUPERVISOR_SCOPE_OPERATION
             )
         {
             return Err(StoreError::InvalidInput);
@@ -1252,7 +1258,10 @@ impl TaskStore {
             || row.get::<_, i64>(1) != lease.fencing_token
             || matches!(
                 row.get::<_, String>(2).as_str(),
-                ISSUE_CLOSE_OPERATION | PULL_REQUEST_CREATE_OPERATION | SUPERVISOR_SCOPE_OPERATION
+                ISSUE_CLOSE_OPERATION
+                    | PULL_REQUEST_CREATE_OPERATION
+                    | PULL_REQUEST_MERGE_OPERATION
+                    | SUPERVISOR_SCOPE_OPERATION
             )
             || row.get::<_, bool>(3)
         {
@@ -1793,6 +1802,185 @@ impl TaskStore {
         Ok(receipt.number())
     }
 
+    /// Persists a one-shot marker before a trusted controller may attempt the
+    /// task PR merge. The marker is not write authorization. Any existing row,
+    /// pending or settled, cannot be used to dispatch a second merge request.
+    pub async fn prepare_pull_request_merge(
+        &mut self,
+        lease: &Lease,
+        github: &GitHubPolicy,
+        policy: &TrustedPolicy,
+        facts: &ObservedFacts,
+    ) -> Result<OperationStatus, StoreError> {
+        let tx = self.client.transaction().await?;
+        require_live_work_lease(&tx, lease).await?;
+        let intent = load_pull_request_merge_intent(&tx, lease, github, policy).await?;
+        let request_hash = pull_request_merge_request_hash(&intent, github, policy)?;
+        let key = MergeIntent::key(lease.task_id);
+        let inserted = tx
+            .execute(
+                "INSERT INTO orchestrator.task_operations
+                 (operation_key, task_id, fencing_token, operation, request_hash, result)
+                 VALUES ($1,$2,$3,$4,$5,NULL) ON CONFLICT (operation_key) DO NOTHING",
+                &[
+                    &key,
+                    &lease.task_id,
+                    &lease.fencing_token,
+                    &PULL_REQUEST_MERGE_OPERATION,
+                    &&request_hash[..],
+                ],
+            )
+            .await?
+            == 1;
+        if inserted {
+            let task = load_task_for_merge(&tx, lease).await?;
+            if !facts.issue_open
+                || facts.pr_merged
+                || facts.validated_head_sha.as_deref() != Some(intent.head_sha.as_str())
+                || facts.policy_base_ref != policy.base_ref
+                || facts.policy_base_sha != policy.base_sha
+                || facts.base_sha != intent.base_sha
+                || crate::engine::validate_merge_preconditions_without_local_proof(
+                    &task, policy, facts,
+                )
+                .is_err()
+            {
+                return Err(StoreError::InvalidRecord);
+            }
+            require_live_work_lease(&tx, lease).await?;
+            tx.commit().await?;
+            return Ok(OperationStatus::NewlyPrepared);
+        }
+
+        let operation = load_pull_request_merge_operation(&tx, lease)
+            .await?
+            .ok_or(StoreError::OperationConflict)?;
+        if operation.request_hash != request_hash {
+            return Err(StoreError::OperationConflict);
+        }
+        require_live_work_lease(&tx, lease).await?;
+        tx.commit().await?;
+        match operation.result {
+            None => Ok(OperationStatus::Ambiguous),
+            Some(result) => Ok(OperationStatus::Completed {
+                result,
+                fencing_token: operation.fencing_token,
+            }),
+        }
+    }
+
+    /// Reads an existing merge intent under the current task lease. The method
+    /// is also available to a merged handoff lease so recovery can bind remote
+    /// evidence to the original request without creating a new operation.
+    pub(crate) async fn read_pull_request_merge(
+        &mut self,
+        lease: &Lease,
+        github: &GitHubPolicy,
+        policy: &TrustedPolicy,
+    ) -> Result<Option<MergeIntent>, StoreError> {
+        let tx = self.client.transaction().await?;
+        require_live_lease(&tx, lease).await?;
+        let Some(operation) = load_pull_request_merge_operation(&tx, lease).await? else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+        let intent = load_pull_request_merge_intent(&tx, lease, github, policy).await?;
+        let expected_hash = pull_request_merge_request_hash(&intent, github, policy)?;
+        if operation.request_hash != expected_hash {
+            return Err(StoreError::OperationConflict);
+        }
+        require_live_lease(&tx, lease).await?;
+        tx.commit().await?;
+        Ok(Some(intent))
+    }
+
+    /// Cheaply checks whether a merge intent exists. The operation key is
+    /// task-scoped, so a row with an unexpected owner or purpose is an error.
+    pub(crate) async fn has_pull_request_merge(
+        &mut self,
+        lease: &Lease,
+    ) -> Result<bool, StoreError> {
+        let tx = self.client.transaction().await?;
+        require_live_lease(&tx, lease).await?;
+        let key = MergeIntent::key(lease.task_id);
+        let Some(row) = tx
+            .query_opt(
+                "SELECT task_id, operation FROM orchestrator.task_operations
+                 WHERE operation_key=$1 FOR UPDATE",
+                &[&key],
+            )
+            .await?
+        else {
+            tx.commit().await?;
+            return Ok(false);
+        };
+        if row.try_get::<_, Uuid>(0)? != lease.task_id
+            || row.try_get::<_, String>(1)? != PULL_REQUEST_MERGE_OPERATION
+        {
+            return Err(StoreError::OperationConflict);
+        }
+        require_live_lease(&tx, lease).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Settles a previously prepared merge intent from independently verified
+    /// remote evidence. Repeating the same receipt is idempotent; a different
+    /// merge SHA conflicts and an unresolved intent is never re-authorized.
+    pub(crate) async fn commit_pull_request_merge(
+        &mut self,
+        lease: &Lease,
+        github: &GitHubPolicy,
+        policy: &TrustedPolicy,
+        receipt: &VerifiedMergeIntent,
+    ) -> Result<(), StoreError> {
+        if !is_sha(receipt.merge_sha()) {
+            return Err(StoreError::InvalidRecord);
+        }
+        let tx = self.client.transaction().await?;
+        require_live_lease(&tx, lease).await?;
+        let current = load_pull_request_merge_intent(&tx, lease, github, policy).await?;
+        if &current != receipt.intent() {
+            return Err(StoreError::OperationConflict);
+        }
+        let key = MergeIntent::key(lease.task_id);
+        let operation = load_pull_request_merge_operation(&tx, lease)
+            .await?
+            .ok_or(StoreError::OperationConflict)?;
+        if operation.request_hash != pull_request_merge_request_hash(&current, github, policy)? {
+            return Err(StoreError::OperationConflict);
+        }
+        let result = serde_json::json!({"merge_commit_sha": receipt.merge_sha()});
+        if let Some(existing) = operation.result {
+            if existing != result {
+                return Err(StoreError::OperationConflict);
+            }
+            require_live_lease(&tx, lease).await?;
+            tx.commit().await?;
+            return Ok(());
+        }
+        let changed = tx
+            .execute(
+                "UPDATE orchestrator.task_operations SET result=$2
+                 WHERE operation_key=$1 AND task_id=$3 AND operation=$4
+                   AND request_hash=$5 AND result IS NULL",
+                &[
+                    &key,
+                    &result,
+                    &lease.task_id,
+                    &PULL_REQUEST_MERGE_OPERATION,
+                    &&operation.request_hash[..],
+                ],
+            )
+            .await?;
+        if changed != 1 {
+            return Err(StoreError::OperationConflict);
+        }
+        require_live_lease(&tx, lease).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Creates a durable one-shot marker for a post-merge Issue close. This
     /// row prevents replay; it is not authority to perform the GitHub write.
     pub async fn prepare_issue_close(
@@ -2144,6 +2332,191 @@ async fn load_issue_close_request(
         return Err(StoreError::InvalidRecord);
     }
     Ok((repository, hash, task.issue_number, pull_request))
+}
+
+struct StoredMergeOperation {
+    fencing_token: i64,
+    request_hash: [u8; 32],
+    result: Option<serde_json::Value>,
+}
+
+async fn load_task_for_merge(
+    tx: &Transaction<'_>,
+    lease: &Lease,
+) -> Result<TaskRecord, StoreError> {
+    let row = tx
+        .query_opt(
+            "SELECT id, issue_number, base_sha, head_sha, status::text, repair_count,
+                    issue_assignee, COALESCE((validation_result->>'passed')::boolean, false),
+                    pr_number, checkpoint,
+                    COALESCE(extract(epoch from clock_timestamp() - execution_started_at)::bigint, 0),
+                    model_usage, resume_state::text, implementer, reviewer, session_id,
+                    mock_github_journal, repair_count, mock_runtime_fingerprint, max_attempts, model_budget
+             FROM orchestrator.tasks WHERE id=$1 FOR UPDATE",
+            &[&lease.task_id],
+        )
+        .await?
+        .ok_or(StoreError::TaskMissing)?;
+    decode_task(&row)
+}
+
+async fn load_pull_request_merge_intent(
+    tx: &Transaction<'_>,
+    lease: &Lease,
+    github: &GitHubPolicy,
+    policy: &TrustedPolicy,
+) -> Result<MergeIntent, StoreError> {
+    let task = load_task_for_merge(tx, lease).await?;
+    let repository: String = tx
+        .query_one(
+            "SELECT repository FROM orchestrator.tasks WHERE id=$1",
+            &[&lease.task_id],
+        )
+        .await?
+        .try_get(0)?;
+    let pull_number = task.pull_request.ok_or(StoreError::InvalidRecord)?;
+    let stored_pull_number = i64::try_from(pull_number).map_err(|_| StoreError::InvalidRecord)?;
+    let head_sha = task.head_sha.clone().ok_or(StoreError::InvalidRecord)?;
+    let pull_create_key = PullRequestIntent::key(lease.task_id);
+    let create = tx
+        .query_opt(
+            "SELECT task_id, fencing_token, operation, request_hash,
+                    COALESCE(result=jsonb_build_object('pull_request',$2::bigint), false)
+             FROM orchestrator.task_operations WHERE operation_key=$1 FOR UPDATE",
+            &[&pull_create_key, &stored_pull_number],
+        )
+        .await?
+        .ok_or(StoreError::OperationConflict)?;
+    let create_task: Uuid = create.try_get(0)?;
+    let create_fence: i64 = create.try_get(1)?;
+    let create_operation: String = create.try_get(2)?;
+    let create_hash: Vec<u8> = create.try_get(3)?;
+    let receipt_matches: bool = create.try_get(4)?;
+    if create_task != lease.task_id
+        || create_fence <= 0
+        || create_fence > lease.fencing_token
+        || create_operation != PULL_REQUEST_CREATE_OPERATION
+        || create_hash.len() != 32
+        || !receipt_matches
+    {
+        return Err(StoreError::OperationConflict);
+    }
+    let creation_request_hash: [u8; 32] = create_hash
+        .as_slice()
+        .try_into()
+        .map_err(|_| StoreError::InvalidRecord)?;
+    let [base_repository, base_branch, head_repository, _, _] =
+        github.pull_request_creation_identity();
+    if task.state != State::Merging
+        || task.task_id != lease.task_id.to_string()
+        || task.issue_number == 0
+        || pull_number == 0
+        || task.attempts > policy.max_attempts
+        || !task.validation_passed
+        || task.mock_github_journal.is_some()
+        || task.mock_runtime_fingerprint.is_some()
+        || policy.base_ref != "develop"
+        || task.base_sha != policy.base_sha
+        || !is_sha(&task.base_sha)
+        || !is_sha(&head_sha)
+        || repository != base_repository
+        || repository != head_repository
+        || base_branch != "develop"
+    {
+        return Err(StoreError::InvalidRecord);
+    }
+    Ok(MergeIntent {
+        task_id: lease.task_id,
+        repository,
+        issue_number: task.issue_number,
+        pull_number,
+        base_sha: task.base_sha,
+        head_sha,
+        attempt: task.attempts,
+        creation_request_hash,
+    })
+}
+
+fn pull_request_merge_request_hash(
+    intent: &MergeIntent,
+    github: &GitHubPolicy,
+    policy: &TrustedPolicy,
+) -> Result<[u8; 32], StoreError> {
+    let identity = github.merge_policy_identity();
+    let bytes = serde_json::to_vec(&(
+        "github_pull_request_merge_v1",
+        intent,
+        identity,
+        &policy.base_ref,
+        &policy.base_sha,
+        &policy.allowed_assignee,
+        &policy.required_checks,
+        policy.max_attempts,
+    ))
+    .map_err(|_| StoreError::InvalidRecord)?;
+    Ok(Sha3_256::digest(bytes).into())
+}
+
+async fn load_pull_request_merge_operation(
+    tx: &Transaction<'_>,
+    lease: &Lease,
+) -> Result<Option<StoredMergeOperation>, StoreError> {
+    let key = MergeIntent::key(lease.task_id);
+    let Some(row) = tx
+        .query_opt(
+            "SELECT task_id, fencing_token, operation, request_hash, result IS NOT NULL,
+                    CASE WHEN octet_length(result::text) <= $2 THEN result END
+             FROM orchestrator.task_operations WHERE operation_key=$1 FOR UPDATE",
+            &[&key, &MAX_OPERATION_RESULT_BYTES],
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    let task_id: Uuid = row.try_get(0)?;
+    let fencing_token: i64 = row.try_get(1)?;
+    let operation: String = row.try_get(2)?;
+    let stored_hash: Vec<u8> = row.try_get(3)?;
+    let has_result: bool = row.try_get(4)?;
+    let result: Option<serde_json::Value> = row.try_get(5)?;
+    if task_id != lease.task_id
+        || fencing_token <= 0
+        || fencing_token > lease.fencing_token
+        || operation != PULL_REQUEST_MERGE_OPERATION
+        || stored_hash.len() != 32
+    {
+        return Err(StoreError::OperationConflict);
+    }
+    if has_result != result.is_some() {
+        return Err(StoreError::InvalidRecord);
+    }
+    validate_pull_request_merge_result(result.as_ref())?;
+    let request_hash: [u8; 32] = stored_hash
+        .as_slice()
+        .try_into()
+        .map_err(|_| StoreError::InvalidRecord)?;
+    Ok(Some(StoredMergeOperation {
+        fencing_token,
+        request_hash,
+        result,
+    }))
+}
+
+fn validate_pull_request_merge_result(
+    result: Option<&serde_json::Value>,
+) -> Result<(), StoreError> {
+    if let Some(result) = result {
+        let Some(sha) = result
+            .get("merge_commit_sha")
+            .and_then(serde_json::Value::as_str)
+        else {
+            return Err(StoreError::InvalidRecord);
+        };
+        if result.as_object().is_none_or(|object| object.len() != 1) || !is_sha(sha) {
+            return Err(StoreError::InvalidRecord);
+        }
+    }
+    Ok(())
 }
 
 fn validate_no_tls_target(config: &Config) -> Result<(), StoreError> {

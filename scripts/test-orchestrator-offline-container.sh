@@ -526,6 +526,7 @@ if [[ "$mode" == postgres-tests ]]; then
                 "$selected" --list --ignored | grep -Fx "github::tests::pull_request_intent_reconciliation_uses_persisted_receipt_and_rejects_mismatch: test" >/dev/null
                 "$selected" --list --ignored | grep -Fx "github::tests::explicit_issue_link_pr_intent_recovers_before_validation: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "engine::tests::postgres_issue_close_child_crash_recovers_without_replay: test" >/dev/null
+                "$selected" --list --ignored | grep -Fx "engine::merge_recovery_tests::child_crash_reconciles_without_replay: test" >/dev/null
                 "$selected" --list --ignored | grep -Fx "supervisor::published_revision::tests::published_revision_receipt_is_reused_for_exact_validated_head_without_launching_docker: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor_lock::tests::serializes_processes_and_releases_after_process_death: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor_lock::tests::persisted_intent_remains_single_slot_after_process_kill: test" >/dev/null
@@ -805,6 +806,7 @@ CREATE DATABASE orchestrator_test_github_pr_crash OWNER orchestrator_test;
 CREATE DATABASE orchestrator_test_github_pr_recovery OWNER orchestrator_test;
 CREATE DATABASE orchestrator_test_github_explicit_pr_recovery OWNER orchestrator_test;
 CREATE DATABASE orchestrator_test_engine_issue_close_crash OWNER orchestrator_test;
+CREATE DATABASE orchestrator_test_engine_merge_crash OWNER orchestrator_test;
 CREATE DATABASE orchestrator_test_published_revision OWNER orchestrator_test;
 CREATE DATABASE orchestrator_test_supervisor_dispatch OWNER orchestrator_test;
 CREATE DATABASE orchestrator_test_supervisor_preflight OWNER orchestrator_test;
@@ -851,6 +853,7 @@ SQL
         'mipsorcu_orchestrator:orchestrator_test_github_pr_recovery:github::tests::pull_request_intent_reconciliation_uses_persisted_receipt_and_rejects_mismatch' \
         'mipsorcu_orchestrator:orchestrator_test_github_explicit_pr_recovery:github::tests::explicit_issue_link_pr_intent_recovers_before_validation' \
         'mipsorcu_orchestrator:orchestrator_test_engine_issue_close_crash:engine::tests::postgres_issue_close_child_crash_recovers_without_replay' \
+        'mipsorcu_orchestrator:orchestrator_test_engine_merge_crash:engine::merge_recovery_tests::child_crash_reconciles_without_replay' \
         'mipsorcu_orchestrator:orchestrator_test_published_revision:supervisor::published_revision::tests::published_revision_receipt_is_reused_for_exact_validated_head_without_launching_docker' \
         'mipsorcu_orchestrator:orchestrator_test_supervisor_dispatch:supervisor::tests::expired_worker_cannot_dispatch_and_recovered_lease_reuses_workspace' \
         'mipsorcu_orchestrator:orchestrator_test_supervisor_preflight:supervisor::tests::isolated_mock_runtime_blocks_before_cgroup_on_rootless_preflight_rejection' \

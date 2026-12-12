@@ -1,4 +1,4 @@
-use std::{env, ffi::OsString, path::PathBuf, process::ExitCode, time::Duration};
+use std::{env, ffi::OsString, num::NonZeroU64, path::PathBuf, process::ExitCode, time::Duration};
 
 use mipsorcu_orchestrator::{
     github::{GitHubAdapter, GitHubError},
@@ -56,11 +56,20 @@ async fn run(args: Vec<String>) -> Result<(), String> {
             )?;
             observe_candidate(args).await
         }
+        [command, policy_path, ruleset_id, merge_app_id]
+            if command == "observe-merge-boundary" =>
+        {
+            let args = MergeBoundaryArgs::parse(policy_path, ruleset_id, merge_app_id)?;
+            observe_merge_boundary(args).await
+        }
         [command, args @ ..] if matches!(command.as_str(), "compile-candidate" | "check-candidate-rust") => {
             check_candidate(command, args).await
         }
         [command] if command == "observe-candidate" => Err(
             "usage: observe-candidate <policy-file> <issue-number> <operation-uuid> <expected-branch> <expected-head-sha>".into(),
+        ),
+        [command, ..] if command == "observe-merge-boundary" => Err(
+            "usage: observe-merge-boundary <policy-file> <ruleset-id> <merge-app-id>".into(),
         ),
         [command, ..] if matches!(command.as_str(), "enqueue" | "run" | "resume") => Err(format!(
             "{command} is unavailable: trusted policy and fresh GitHub verification are not wired to a production worker"
@@ -73,7 +82,7 @@ const CANDIDATE_CHECK_ARGS: &str = "<policy-file> <supervisor-state-dir> <docker
 
 fn print_help() {
     println!(
-        "mipsorcu-orchestrator\n\nUsage:\n  mipsorcu-orchestrator --help\n  mipsorcu-orchestrator demo\n  mipsorcu-orchestrator status <task-uuid>\n  mipsorcu-orchestrator observe-candidate <policy-file> <issue-number> <operation-uuid> <expected-branch> <expected-head-sha>\n  mipsorcu-orchestrator compile-candidate {CANDIDATE_CHECK_ARGS}\n  mipsorcu-orchestrator check-candidate-rust {CANDIDATE_CHECK_ARGS}\n\nCommands:\n  demo          Run the mock-only crash/replay/resume flow through simulated merge to COMPLETED.\n  status <id>   Show an explicitly unverified PostgreSQL task snapshot.\n  observe-candidate  Read-only candidate lookup using an operator-controlled policy file and ORCHESTRATOR_GITHUB_TOKEN. Protect the policy file and choose its path as the operator; the loader does not verify ownership or access permissions. This reports an observation only, not verified CI or approvals and not authorization for operation completion, retry, or merge.\n  compile-candidate  Run the fixed offline Cargo compile check for a registered candidate on Linux. Requires operator policy and ORCHESTRATOR_DATABASE_URL.\n  check-candidate-rust  Run the fixed offline format, Clippy, and root package tests for a registered candidate on Linux. Requires the same policy and database settings and a pinned image with Rust 1.95.0, rustfmt, and Clippy.\n  enqueue/run/resume are unavailable until trusted policy, fresh GitHub reads, workspace isolation, and a production worker are connected.\n\nCandidate checks report local evidence only. The demo uses in-memory state and does not call PostgreSQL, GitHub, Git, the filesystem, or a model. Its merge is simulated and does not change a repository. status reads ORCHESTRATOR_DATABASE_URL from the environment."
+        "mipsorcu-orchestrator\n\nUsage:\n  mipsorcu-orchestrator --help\n  mipsorcu-orchestrator demo\n  mipsorcu-orchestrator status <task-uuid>\n  mipsorcu-orchestrator observe-candidate <policy-file> <issue-number> <operation-uuid> <expected-branch> <expected-head-sha>\n  mipsorcu-orchestrator observe-merge-boundary <policy-file> <ruleset-id> <merge-app-id>\n  mipsorcu-orchestrator compile-candidate {CANDIDATE_CHECK_ARGS}\n  mipsorcu-orchestrator check-candidate-rust {CANDIDATE_CHECK_ARGS}\n\nCommands:\n  demo          Run the mock-only crash/replay/resume flow through simulated merge to COMPLETED.\n  status <id>   Show an explicitly unverified PostgreSQL task snapshot.\n  observe-candidate  Read-only candidate lookup using an operator-controlled policy file and ORCHESTRATOR_GITHUB_TOKEN. Protect the policy file and choose its path as the operator; the loader does not verify ownership or access permissions. This reports an observation only, not verified CI or approvals and not authorization for operation completion, retry, or merge.\n  observe-merge-boundary  Read ruleset configuration from GitHub using ORCHESTRATOR_GITHUB_TOKEN. Requires visibility to the ruleset bypass actors. Reports configuration only.\n  compile-candidate  Run the fixed offline Cargo compile check for a registered candidate on Linux. Requires operator policy and ORCHESTRATOR_DATABASE_URL.\n  check-candidate-rust  Run the fixed offline format, Clippy, and root package tests for a registered candidate on Linux. Requires the same policy and database settings and a pinned image with Rust 1.95.0, rustfmt, and Clippy.\n  enqueue/run/resume are unavailable until trusted policy, fresh GitHub reads, workspace isolation, and a production worker are connected.\n\nCandidate checks report local evidence only. The demo uses in-memory state and does not call PostgreSQL, GitHub, Git, the filesystem, or a model. Its merge is simulated and does not change a repository. status reads ORCHESTRATOR_DATABASE_URL from the environment."
     );
 }
 
@@ -221,17 +230,52 @@ impl<'a> CandidateArgs<'a> {
     }
 }
 
-async fn observe_candidate(args: CandidateArgs<'_>) -> Result<(), String> {
-    let token = env::var("ORCHESTRATOR_GITHUB_TOKEN")
-        .map_err(|_| "ORCHESTRATOR_GITHUB_TOKEN is required".to_owned())?;
-    if token.trim().is_empty() {
-        return Err("ORCHESTRATOR_GITHUB_TOKEN must not be empty".into());
+struct MergeBoundaryArgs<'a> {
+    policy_path: &'a str,
+    ruleset_id: NonZeroU64,
+    merge_app_id: NonZeroU64,
+}
+
+impl<'a> MergeBoundaryArgs<'a> {
+    fn parse(policy_path: &'a str, ruleset_id: &str, merge_app_id: &str) -> Result<Self, String> {
+        let ruleset_id = ruleset_id
+            .parse::<u64>()
+            .ok()
+            .and_then(NonZeroU64::new)
+            .ok_or_else(|| "ruleset id must be a positive integer".to_owned())?;
+        let merge_app_id = merge_app_id
+            .parse::<u64>()
+            .ok()
+            .and_then(NonZeroU64::new)
+            .ok_or_else(|| "merge app id must be a positive integer".to_owned())?;
+
+        Ok(Self {
+            policy_path,
+            ruleset_id,
+            merge_app_id,
+        })
     }
-    let policy_path = PathBuf::from(args.policy_path);
-    let policy = tokio::task::spawn_blocking(move || PolicyBundle::load(&policy_path))
+}
+
+async fn observe_merge_boundary(args: MergeBoundaryArgs<'_>) -> Result<(), String> {
+    let (token, policy) = load_github_observation_context(args.policy_path).await?;
+    let adapter = GitHubAdapter::new(policy.github_policy().clone(), &token)
+        .map_err(|_| "merge boundary observation failed".to_owned())?;
+    let observation = adapter.observe_merge_target_restriction(args.ruleset_id, args.merge_app_id);
+    tokio::time::timeout(Duration::from_secs(30), observation)
         .await
-        .map_err(|_| "policy loader task failed".to_owned())?
-        .map_err(|_| "could not load the operator policy file".to_owned())?;
+        .map_err(|_| "merge boundary observation timed out".to_owned())?
+        .map_err(|_| "merge boundary observation failed".to_owned())?;
+
+    println!(
+        "ruleset {} configuration matched for GitHub App ID {}. Credential ownership and server enforcement require separate verification",
+        args.ruleset_id, args.merge_app_id
+    );
+    Ok(())
+}
+
+async fn observe_candidate(args: CandidateArgs<'_>) -> Result<(), String> {
+    let (token, policy) = load_github_observation_context(args.policy_path).await?;
     let adapter =
         GitHubAdapter::new(policy.github_policy().clone(), &token).map_err(map_candidate_error)?;
     let request = adapter.observe_pull_request_candidate(
@@ -254,6 +298,22 @@ async fn observe_candidate(args: CandidateArgs<'_>) -> Result<(), String> {
         "observation only: CI and approvals were not verified; this does not authorize operation completion, retry, or merge"
     );
     Ok(())
+}
+
+async fn load_github_observation_context(
+    policy_path: &str,
+) -> Result<(String, PolicyBundle), String> {
+    let token = env::var("ORCHESTRATOR_GITHUB_TOKEN")
+        .map_err(|_| "ORCHESTRATOR_GITHUB_TOKEN is required".to_owned())?;
+    if token.trim().is_empty() {
+        return Err("ORCHESTRATOR_GITHUB_TOKEN must not be empty".into());
+    }
+    let policy_path = PathBuf::from(policy_path);
+    let policy = tokio::task::spawn_blocking(move || PolicyBundle::load(&policy_path))
+        .await
+        .map_err(|_| "policy loader task failed".to_owned())?
+        .map_err(|_| "could not load the operator policy file".to_owned())?;
+    Ok((token, policy))
 }
 
 fn map_candidate_error(error: GitHubError) -> String {
@@ -306,7 +366,7 @@ async fn status(task_id: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CandidateArgs, map_candidate_error, utf8_args};
+    use super::{CandidateArgs, MergeBoundaryArgs, map_candidate_error, utf8_args};
     use mipsorcu_orchestrator::github::GitHubError;
     use std::ffi::OsString;
     use uuid::Uuid;
@@ -374,6 +434,78 @@ mod tests {
         .expect("valid CLI values parse");
         assert_eq!(parsed.issue_number, 7);
         assert_eq!(parsed.operation_id, operation_id);
+    }
+
+    #[test]
+    fn merge_boundary_arguments_reject_zero_ruleset_id() {
+        assert_eq!(
+            MergeBoundaryArgs::parse("policy.toml", "0", "123")
+                .err()
+                .as_deref(),
+            Some("ruleset id must be a positive integer")
+        );
+    }
+
+    #[test]
+    fn merge_boundary_arguments_reject_zero_merge_app_id() {
+        assert_eq!(
+            MergeBoundaryArgs::parse("policy.toml", "12", "0")
+                .err()
+                .as_deref(),
+            Some("merge app id must be a positive integer")
+        );
+    }
+
+    #[test]
+    fn merge_boundary_arguments_parse_positive_ids() {
+        let parsed =
+            MergeBoundaryArgs::parse("policy.toml", "12", "123").expect("positive IDs parse");
+        assert_eq!(parsed.policy_path, "policy.toml");
+        assert_eq!(parsed.ruleset_id.get(), 12);
+        assert_eq!(parsed.merge_app_id.get(), 123);
+    }
+
+    #[tokio::test]
+    async fn merge_boundary_rejects_incomplete_invocation_before_setup() {
+        let usage = "usage: observe-merge-boundary <policy-file> <ruleset-id> <merge-app-id>";
+        for args in [
+            vec!["observe-merge-boundary".into()],
+            vec![
+                "observe-merge-boundary".into(),
+                "policy.toml".into(),
+                "12".into(),
+                "123".into(),
+                "extra".into(),
+            ],
+        ] {
+            assert_eq!(super::run(args).await.unwrap_err(), usage);
+        }
+    }
+
+    #[tokio::test]
+    async fn merge_boundary_parses_ids_before_environment_or_policy_setup() {
+        assert_eq!(
+            super::run(vec![
+                "observe-merge-boundary".into(),
+                "unread-policy.toml".into(),
+                "0".into(),
+                "123".into(),
+            ])
+            .await
+            .unwrap_err(),
+            "ruleset id must be a positive integer"
+        );
+        assert_eq!(
+            super::run(vec![
+                "observe-merge-boundary".into(),
+                "unread-policy.toml".into(),
+                "12".into(),
+                "0".into(),
+            ])
+            .await
+            .unwrap_err(),
+            "merge app id must be a positive integer"
+        );
     }
 
     #[test]

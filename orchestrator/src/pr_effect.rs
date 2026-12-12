@@ -1,6 +1,25 @@
 use sha3::{Digest, Sha3_256};
 use uuid::Uuid;
 
+/// Exact pull request revision correlated with a one-shot merge operation.
+#[derive(Clone, Eq, PartialEq, serde::Serialize)]
+pub(crate) struct MergeIntent {
+    pub(crate) task_id: Uuid,
+    pub(crate) repository: String,
+    pub(crate) issue_number: u64,
+    pub(crate) pull_number: u64,
+    pub(crate) base_sha: String,
+    pub(crate) head_sha: String,
+    pub(crate) attempt: u32,
+    pub(crate) creation_request_hash: [u8; 32],
+}
+
+impl MergeIntent {
+    pub(crate) fn key(task_id: Uuid) -> Uuid {
+        task_operation_key(b"mipsorcu:github-pull-request-merge:v1:", task_id)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PullRequestLinkMode {
     DefaultBranchKeyword,
@@ -23,15 +42,7 @@ pub(crate) struct PullRequestIntent {
 
 impl PullRequestIntent {
     pub(crate) fn key(task_id: Uuid) -> Uuid {
-        let mut digest = Sha3_256::new();
-        digest.update(b"mipsorcu:github-pull-request-create:v1:");
-        digest.update(task_id.as_bytes());
-        let hash = digest.finalize();
-        let mut bytes = [0_u8; 16];
-        bytes.copy_from_slice(&hash[..16]);
-        bytes[6] = (bytes[6] & 0x0f) | 0x80;
-        bytes[8] = (bytes[8] & 0x3f) | 0x80;
-        Uuid::from_bytes(bytes)
+        task_operation_key(b"mipsorcu:github-pull-request-create:v1:", task_id)
     }
 
     pub(crate) fn operation_key(&self) -> Uuid {
@@ -75,6 +86,18 @@ impl PullRequestIntent {
         ))?;
         Ok(Sha3_256::digest(request).into())
     }
+}
+
+fn task_operation_key(domain: &[u8], task_id: Uuid) -> Uuid {
+    let mut digest = Sha3_256::new();
+    digest.update(domain);
+    digest.update(task_id.as_bytes());
+    let hash = digest.finalize();
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&hash[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x80;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
 }
 
 pub(crate) fn default_develop_pr_body(issue_number: u64, operation_key: Uuid) -> String {
