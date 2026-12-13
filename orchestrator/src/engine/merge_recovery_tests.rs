@@ -6,7 +6,7 @@ use crate::{
         tests::merge_recovery_test_server,
     },
     postgres::NewTask,
-    pr_effect::MergeIntent,
+    pr_effect::{MergeIntent, PullRequestLinkMode},
 };
 use std::{
     io::{BufRead, BufReader, Write},
@@ -129,7 +129,8 @@ async fn child_crash_reconciles_without_replay() {
                 .unwrap(),
             OperationStatus::NewlyPrepared,
         );
-        let adapter = GitHubAdapter::new_for_test(github_policy.clone(), "test-token", &root).unwrap();
+        let adapter =
+            GitHubAdapter::new_for_test(github_policy.clone(), "test-token", &root).unwrap();
         let reader = GitHubAdapter::new_for_test(github_policy, "ruleset-reader", &root).unwrap();
         let permit = MergePullRequestPermit::merge_recovery_test_permit(
             TASK_ID,
@@ -237,6 +238,30 @@ async fn child_crash_reconciles_without_replay() {
             .unwrap(),
         1
     );
+    assert!(matches!(
+        store
+            .prepare_pull_request_merge(&original, &github_policy, &policy, &ready)
+            .await,
+        Err(StoreError::OperationConflict)
+    ));
+    assert!(
+        !store.has_pull_request_merge(&original).await.unwrap(),
+        "the legacy receipt must not reserve a fresh merge"
+    );
+    let creation_receipt = serde_json::json!({
+        "pull_request": 7,
+        "link_mode": PullRequestLinkMode::ExplicitIssueLink,
+    });
+    assert_eq!(
+        bootstrap
+            .execute(
+                "UPDATE orchestrator.task_operations SET result=$2 WHERE operation_key=$1",
+                &[&PullRequestIntent::key(TASK_ID), &creation_receipt],
+            )
+            .await
+            .unwrap(),
+        1
+    );
     let (root, server) = merge_recovery_test_server(TASK_ID);
     let mut child = tests::IssueCloseCrashChild(
         Command::new(std::env::current_exe().unwrap())
@@ -270,6 +295,15 @@ async fn child_crash_reconciles_without_replay() {
             .await
             .unwrap(),
         OperationStatus::Ambiguous,
+    );
+    let intent = store
+        .read_pull_request_merge(&original, &github_policy, &policy)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        intent.creation_link_mode,
+        Some(PullRequestLinkMode::ExplicitIssueLink)
     );
     child.0.kill().unwrap();
     assert_eq!(child.0.wait().unwrap().signal(), Some(9));

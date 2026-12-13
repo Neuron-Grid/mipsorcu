@@ -513,6 +513,10 @@ if [[ "$mode" == postgres-tests ]]; then
                 printf "%s\n" "$selected_listing" | grep -Fx "github::tests::unknown_rule_parameter_keys_make_the_affected_projection_unknown: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "github::tests::classic_protection_empty_or_unrecognized_200_is_unknown: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "claude_adapter::tests::sums_all_models_and_cache_counts_once_without_retaining_model_names: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "codex_account::tests::reads_only_account_and_quota_and_projects_safe_fields: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "claude_account::tests::accepts_documented_subscription_method_for_expected_directory: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "experiential_account::tests::reads_exact_credits_path_and_projects_safe_pro_and_model_evidence: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "provider_account::tests::codex_process_uses_the_operator_profile_and_closes_stdio: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "provider_protocol::tests::accounted_tokens_enforces_provider_contracts_and_storage_limit: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "engine::provider_runner::tests::route_rejected_after_prompt_does_not_dispatch: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "engine::tests::opt_in_runner_hands_parsed_plan_to_same_run_implement_without_persisting_it: test" >/dev/null
@@ -564,6 +568,7 @@ if [[ "$mode" == postgres-tests ]]; then
                 "$selected" github::tests::explicit_issue_link_intent_ --test-threads=1
                 "$selected" github::tests::conditional_merge --test-threads=1
                 "$selected" claude_adapter::tests --test-threads=1
+                "$selected" "account::tests::" --test-threads=1
                 "$selected" provider_protocol::tests --test-threads=1
                 "$selected" engine::provider_runner::tests --test-threads=1
                 "$selected" engine::tests::opt_in_runner_hands_parsed_plan_to_same_run_implement_without_persisting_it --exact

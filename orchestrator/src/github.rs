@@ -5723,7 +5723,8 @@ pub(crate) mod tests {
     }"#;
 
     const PERSONAL_REPOSITORY: &str = r#"{"full_name":"org/repo","owner":{"type":"User","id":18}}"#;
-    const ORGANIZATION_REPOSITORY: &str = r#"{"full_name":"org/repo","owner":{"type":"Organization","id":18}}"#;
+    const ORGANIZATION_REPOSITORY: &str =
+        r#"{"full_name":"org/repo","owner":{"type":"Organization","id":18}}"#;
 
     fn merge_rules_parameters() -> [serde_json::Value; 2] {
         [
@@ -6825,6 +6826,7 @@ pub(crate) mod tests {
             head_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
             attempt: 1,
             creation_request_hash: [7; 32],
+            creation_link_mode: None,
         }
     }
 
@@ -9892,10 +9894,13 @@ pub(crate) mod tests {
                 "/rules/0/parameters/update_allows_fetch_and_merge",
                 json!(true),
             ),
-            ("/rules", json!([
-                {"type":"update","parameters":{"update_allows_fetch_and_merge":false}},
-                {"type":"pull_request"}
-            ])),
+            (
+                "/rules",
+                json!([
+                    {"type":"update","parameters":{"update_allows_fetch_and_merge":false}},
+                    {"type":"pull_request"}
+                ]),
+            ),
         ] {
             let mut invalid = detail.clone();
             *invalid.pointer_mut(path).unwrap() = value;
@@ -10035,25 +10040,58 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn conditional_merge_rejects_failed_checks_before_put() {
+    async fn conditional_merge_rejects_head_change_after_rules_verification() {
         let permit = MergePullRequestPermit::synthetic();
         let open = open_merge_pull(permit.task_id, permit.operation_id);
+        let changed_head = Box::leak(
+            open.replace(
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "cccccccccccccccccccccccccccccccccccccccc",
+            )
+            .into_boxed_str(),
+        );
         let mut responses = merge_open_observation(open)
             .into_iter()
             .map(|body| ("200 OK", body, ""))
             .collect::<Vec<_>>();
-        responses[4] = ("200 OK", failed_checks(), "");
-        let expected = merge_open_observation_requests()
-            .into_iter()
-            .take(5)
-            .collect();
-        let responses = responses.into_iter().take(5).collect();
-        let (root, worker) = mock_sequence_checked_exact(responses, false, expected);
+        responses.push(("200 OK", r#"{"default_branch":"develop"}"#, ""));
+        responses.extend(merge_ready_observation(changed_head));
+        let (root, worker) =
+            mock_sequence_checked_exact(responses, false, merge_requests_before_put());
         let adapter = GitHubAdapter::build(close_adapter(), "test-token", &root).unwrap();
         let reader = GitHubAdapter::build(close_adapter(), "ruleset-reader", &root).unwrap();
         let result = adapter.merge_pull_request(permit, &reader).await;
         worker.join().unwrap();
-        assert_eq!(result, Err(GitHubError::ChecksNotSuccessful));
+        assert_eq!(result, Err(GitHubError::StaleRevision));
+    }
+
+    #[tokio::test]
+    async fn conditional_merge_rejects_nonpassing_required_checks_before_put() {
+        for check_response in [
+            failed_checks(),
+            r#"{"total_count":1,"check_runs":[{"id":10,"name":"ci","status":"in_progress","conclusion":null,"app":{"id":4}}]}"#,
+            r#"{"total_count":1,"check_runs":[{"id":10,"name":"ci","status":"completed","conclusion":"skipped","app":{"id":4}}]}"#,
+            r#"{"total_count":0,"check_runs":[]}"#,
+        ] {
+            let permit = MergePullRequestPermit::synthetic();
+            let open = open_merge_pull(permit.task_id, permit.operation_id);
+            let mut responses = merge_open_observation(open)
+                .into_iter()
+                .take(4)
+                .map(|body| ("200 OK", body, ""))
+                .collect::<Vec<_>>();
+            responses.push(("200 OK", check_response, ""));
+            let expected = merge_open_observation_requests()
+                .into_iter()
+                .take(responses.len())
+                .collect();
+            let (root, worker) = mock_sequence_checked_exact(responses, false, expected);
+            let adapter = GitHubAdapter::build(close_adapter(), "test-token", &root).unwrap();
+            let reader = GitHubAdapter::build(close_adapter(), "ruleset-reader", &root).unwrap();
+            let result = adapter.merge_pull_request(permit, &reader).await;
+            worker.join().unwrap();
+            assert_eq!(result, Err(GitHubError::ChecksNotSuccessful));
+        }
     }
 
     #[tokio::test]
@@ -10953,7 +10991,7 @@ pub(crate) mod tests {
         assert_eq!(settled.get::<_, String>(3), "blocked");
         assert_eq!(
             settled.get::<_, Option<serde_json::Value>>(2),
-            Some(serde_json::json!({"pull_request": 23}))
+            Some(serde_json::json!({"pull_request": 23, "link_mode": link_mode}))
         );
     }
 

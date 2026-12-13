@@ -12,6 +12,8 @@ pub(crate) struct MergeIntent {
     pub(crate) head_sha: String,
     pub(crate) attempt: u32,
     pub(crate) creation_request_hash: [u8; 32],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) creation_link_mode: Option<PullRequestLinkMode>,
 }
 
 impl MergeIntent {
@@ -20,7 +22,8 @@ impl MergeIntent {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum PullRequestLinkMode {
     DefaultBranchKeyword,
     ExplicitIssueLink,

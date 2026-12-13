@@ -521,9 +521,6 @@ impl<S: ProviderSupervisor> StageRunner for ProviderStageRunner<S> {
         }
         .map_err(StageFailure::Agent)?;
         drop(task_prompt);
-        self.supervisor
-            .check_authorized_route(provider)
-            .map_err(StageFailure::Agent)?;
         if matches!(
             provider_context,
             Some(ProviderStageContext::CiRepair(_) | ProviderStageContext::ReviewRepair(_))
@@ -537,6 +534,9 @@ impl<S: ProviderSupervisor> StageRunner for ProviderStageRunner<S> {
             .map_err(|_| StageFailure::Timeout)?
             .map_err(StageFailure::Agent)?;
         }
+        self.supervisor
+            .check_authorized_route(provider)
+            .map_err(StageFailure::Agent)?;
         let budget = ExecutionBudget {
             remaining_runtime: deadline.saturating_duration_since(Instant::now()),
             ..budget

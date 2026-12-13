@@ -29,6 +29,7 @@ struct Calls {
 struct FakeSupervisor {
     route_available: bool,
     fail_on_route_check: Option<usize>,
+    revoke_route_after_workspace: bool,
     candidate_operation: Option<Uuid>,
     candidate_parent: Option<String>,
     candidate_sha: Option<String>,
@@ -45,6 +46,7 @@ impl FakeSupervisor {
         Self {
             route_available,
             fail_on_route_check: None,
+            revoke_route_after_workspace: false,
             candidate_operation: None,
             candidate_parent: None,
             candidate_sha: None,
@@ -90,12 +92,12 @@ impl sealed::Sealed for FakeSupervisor {}
 
 impl ProviderSupervisor for FakeSupervisor {
     fn check_authorized_route(&self, provider: Provider) -> Result<(), Failure> {
-        let check_number = {
-            let mut calls = self.calls.lock().map_err(|_| Failure::Unavailable)?;
-            calls.routes.push(provider);
-            calls.routes.len()
-        };
-        if self.route_available && self.fail_on_route_check != Some(check_number) {
+        let mut calls = self.calls.lock().map_err(|_| Failure::Unavailable)?;
+        calls.routes.push(provider);
+        if self.route_available
+            && self.fail_on_route_check != Some(calls.routes.len())
+            && !(self.revoke_route_after_workspace && !calls.workspace_checks.is_empty())
+        {
             Ok(())
         } else {
             Err(Failure::Unavailable)
@@ -564,6 +566,45 @@ async fn route_rejected_after_prompt_does_not_dispatch() {
     let calls = runner.supervisor.calls();
     assert_eq!(calls.routes, vec![Provider::Codex, Provider::Codex]);
     assert_eq!(calls.prompts.len(), 1);
+    assert!(calls.dispatches.is_empty());
+}
+
+#[tokio::test]
+async fn route_revoked_during_repair_workspace_check_does_not_dispatch() {
+    let mut supervisor = FakeSupervisor::new(true);
+    supervisor.repair_workspace_available = true;
+    supervisor.revoke_route_after_workspace = true;
+    let runner = runner(supervisor);
+    let lease = lease();
+    let mut task = task(State::Repairing);
+    task.pull_request = Some(7);
+    let policy = policy();
+    let facts = failed_ci_facts(&task, &policy);
+    let key = operation_key(lease.task_id, task.attempts, task.state, Stage::Implement);
+    let context = CiRepairContext::from_evidence(&lease, key, &task, &policy, &facts)
+        .expect("fixture CI facts authorize a repair context");
+
+    let result = runner
+        .execute_with_provider_context(
+            &lease,
+            key,
+            Stage::Implement,
+            &task,
+            &policy,
+            budget(),
+            Some(ProviderStageContext::CiRepair(&context)),
+            Cancellation::default(),
+        )
+        .await;
+
+    assert_eq!(
+        result.err(),
+        Some(StageFailure::Agent(Failure::Unavailable))
+    );
+    let calls = runner.supervisor.calls();
+    assert_eq!(calls.routes, vec![Provider::Codex, Provider::Codex]);
+    assert_eq!(calls.prompts.len(), 1);
+    assert_eq!(calls.workspace_checks, vec![(key, LEASE_FENCE)]);
     assert!(calls.dispatches.is_empty());
 }
 

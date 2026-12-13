@@ -14,6 +14,7 @@ use tokio_postgres::{Client, Config, NoTls, Row, Transaction, config::Host};
 use uuid::Uuid;
 
 const MAX_OPERATION_RESULT_BYTES: i32 = 8 * 1024 * 1024;
+const MAX_PULL_REQUEST_CREATION_RESULT_BYTES: i32 = 128;
 const ISSUE_CLOSE_OPERATION: &str = "github_issue_close";
 const PULL_REQUEST_CREATE_OPERATION: &str = "github_pull_request_create";
 const PULL_REQUEST_MERGE_OPERATION: &str = "github_pull_request_merge";
@@ -1692,10 +1693,14 @@ impl TaskStore {
         let result = tx
             .query_opt(
                 "SELECT o.task_id, o.operation, o.result IS NULL, t.pr_number,
-                        COALESCE(o.result=jsonb_build_object('pull_request', t.pr_number), false)
+                        CASE WHEN octet_length(o.result::text) <= $3 THEN o.result END
                  FROM orchestrator.task_operations o
                  JOIN orchestrator.tasks t ON t.id=$2 WHERE o.operation_key=$1 FOR UPDATE OF o",
-                &[&key, &lease.task_id],
+                &[
+                    &key,
+                    &lease.task_id,
+                    &MAX_PULL_REQUEST_CREATION_RESULT_BYTES,
+                ],
             )
             .await?;
         let pending = if let Some(row) = result {
@@ -1704,9 +1709,12 @@ impl TaskStore {
             if row.try_get::<_, Uuid>(0)? != lease.task_id
                 || row.try_get::<_, String>(1)? != PULL_REQUEST_CREATE_OPERATION
                 || pending != pr_number.is_none()
-                || (!pending && !row.try_get::<_, bool>(4)?)
             {
                 return Err(StoreError::OperationConflict);
+            }
+            if let Some(pr_number) = pr_number {
+                let result: Option<serde_json::Value> = row.try_get(4)?;
+                settled_pull_request_link_mode(result.as_ref(), pr_number)?;
             }
             pending
         } else {
@@ -1778,12 +1786,16 @@ impl TaskStore {
                 return Err(StoreError::OperationConflict);
             }
         } else {
+            let result = serde_json::json!({
+                "pull_request": number,
+                "link_mode": current.link_mode,
+            });
             let updated_result = tx
                 .execute(
                     "UPDATE orchestrator.task_operations
-                     SET result=jsonb_build_object('pull_request', $2::bigint)
+                     SET result=$2
                      WHERE operation_key=$1 AND result IS NULL",
-                    &[&current.operation_key(), &number],
+                    &[&current.operation_key(), &result],
                 )
                 .await?;
             let updated_task = tx
@@ -1805,6 +1817,7 @@ impl TaskStore {
     /// Persists a one-shot marker before a trusted controller may attempt the
     /// task PR merge. The marker is not write authorization. Any existing row,
     /// pending or settled, cannot be used to dispatch a second merge request.
+    /// A fresh marker needs a PR creation receipt with the original link mode.
     pub async fn prepare_pull_request_merge(
         &mut self,
         lease: &Lease,
@@ -1817,8 +1830,8 @@ impl TaskStore {
         let intent = load_pull_request_merge_intent(&tx, lease, github, policy).await?;
         let request_hash = pull_request_merge_request_hash(&intent, github, policy)?;
         let key = MergeIntent::key(lease.task_id);
-        let inserted = tx
-            .execute(
+        let inserted = if intent.creation_link_mode.is_some() {
+            tx.execute(
                 "INSERT INTO orchestrator.task_operations
                  (operation_key, task_id, fencing_token, operation, request_hash, result)
                  VALUES ($1,$2,$3,$4,$5,NULL) ON CONFLICT (operation_key) DO NOTHING",
@@ -1831,7 +1844,10 @@ impl TaskStore {
                 ],
             )
             .await?
-            == 1;
+                == 1
+        } else {
+            false
+        };
         if inserted {
             let task = load_task_for_merge(&tx, lease).await?;
             if !facts.issue_open
@@ -2187,7 +2203,7 @@ impl TaskStore {
                 "SELECT task_id, fencing_token, operation, request_hash, result IS NOT NULL,
                         CASE WHEN result IS NULL OR octet_length(result::text) <= $2 THEN result END
                  FROM orchestrator.task_operations WHERE operation_key=$1 FOR UPDATE",
-                &[&pr_key, &MAX_OPERATION_RESULT_BYTES],
+                &[&pr_key, &MAX_PULL_REQUEST_CREATION_RESULT_BYTES],
             )
             .await?
             .ok_or(StoreError::OperationConflict)?;
@@ -2203,10 +2219,10 @@ impl TaskStore {
             || pr_operation != PULL_REQUEST_CREATE_OPERATION
             || pr_request_hash.len() != 32
             || !pr_has_result
-            || pr_result.as_ref() != Some(&serde_json::json!({"pull_request": task_pr_number}))
         {
             return Err(StoreError::OperationConflict);
         }
+        settled_pull_request_link_mode(pr_result.as_ref(), task_pr_number)?;
 
         require_live_lease(&tx, lease).await?;
         tx.commit().await?;
@@ -2381,9 +2397,9 @@ async fn load_pull_request_merge_intent(
     let create = tx
         .query_opt(
             "SELECT task_id, fencing_token, operation, request_hash,
-                    COALESCE(result=jsonb_build_object('pull_request',$2::bigint), false)
+                    CASE WHEN octet_length(result::text) <= $2 THEN result END
              FROM orchestrator.task_operations WHERE operation_key=$1 FOR UPDATE",
-            &[&pull_create_key, &stored_pull_number],
+            &[&pull_create_key, &MAX_PULL_REQUEST_CREATION_RESULT_BYTES],
         )
         .await?
         .ok_or(StoreError::OperationConflict)?;
@@ -2391,16 +2407,16 @@ async fn load_pull_request_merge_intent(
     let create_fence: i64 = create.try_get(1)?;
     let create_operation: String = create.try_get(2)?;
     let create_hash: Vec<u8> = create.try_get(3)?;
-    let receipt_matches: bool = create.try_get(4)?;
+    let result: Option<serde_json::Value> = create.try_get(4)?;
     if create_task != lease.task_id
         || create_fence <= 0
         || create_fence > lease.fencing_token
         || create_operation != PULL_REQUEST_CREATE_OPERATION
         || create_hash.len() != 32
-        || !receipt_matches
     {
         return Err(StoreError::OperationConflict);
     }
+    let creation_link_mode = settled_pull_request_link_mode(result.as_ref(), stored_pull_number)?;
     let creation_request_hash: [u8; 32] = create_hash
         .as_slice()
         .try_into()
@@ -2434,6 +2450,7 @@ async fn load_pull_request_merge_intent(
         head_sha,
         attempt: task.attempts,
         creation_request_hash,
+        creation_link_mode,
     })
 }
 
@@ -2443,8 +2460,13 @@ fn pull_request_merge_request_hash(
     policy: &TrustedPolicy,
 ) -> Result<[u8; 32], StoreError> {
     let identity = github.merge_policy_identity();
+    let version = if intent.creation_link_mode.is_some() {
+        "github_pull_request_merge_v2"
+    } else {
+        "github_pull_request_merge_v1"
+    };
     let bytes = serde_json::to_vec(&(
-        "github_pull_request_merge_v1",
+        version,
         intent,
         identity,
         &policy.base_ref,
@@ -2693,15 +2715,13 @@ async fn load_pull_request_creation(
         .query_opt(
             "SELECT o.task_id, o.operation, o.fencing_token, o.request_hash,
                     o.result IS NULL,
-                    EXISTS (SELECT 1 FROM orchestrator.tasks t WHERE t.id=o.task_id
-                            AND t.pr_number IS NOT NULL
-                            AND o.result=jsonb_build_object('pull_request',t.pr_number)),
+                    CASE WHEN octet_length(o.result::text) <= $2 THEN o.result END,
                     EXISTS (SELECT 1 FROM orchestrator.recovery_confirmations c
                             WHERE c.task_id=o.task_id AND c.expired_fencing_token=o.fencing_token
                               AND c.confirmed_at >= o.created_at
                               AND c.evidence='{\"supervisor_verified_worker_tree_stopped\":true}'::jsonb)
              FROM orchestrator.task_operations o WHERE o.operation_key=$1 FOR UPDATE",
-            &[&key],
+            &[&key, &MAX_PULL_REQUEST_CREATION_RESULT_BYTES],
         )
         .await?
     else {
@@ -2740,12 +2760,41 @@ async fn load_pull_request_creation(
             return Err(StoreError::OperationConflict);
         }
     }
-    if operation.try_get::<_, bool>(4)? != pr_number.is_none()
-        || (pr_number.is_some() && !operation.try_get::<_, bool>(5)?)
+    if operation.try_get::<_, bool>(4)? != pr_number.is_none() {
+        return Err(StoreError::OperationConflict);
+    }
+    if let Some(pr_number) = pr_number {
+        let result: Option<serde_json::Value> = operation.try_get(5)?;
+        let recorded_mode = settled_pull_request_link_mode(result.as_ref(), pr_number)?;
+        if recorded_mode.is_some_and(|mode| mode != intent.link_mode) {
+            return Err(StoreError::OperationConflict);
+        }
+    }
+    Ok(Some((intent, pr_number)))
+}
+
+fn settled_pull_request_link_mode(
+    result: Option<&serde_json::Value>,
+    expected_number: i64,
+) -> Result<Option<PullRequestLinkMode>, StoreError> {
+    let object = result
+        .and_then(serde_json::Value::as_object)
+        .ok_or(StoreError::OperationConflict)?;
+    if expected_number <= 0
+        || object
+            .get("pull_request")
+            .and_then(serde_json::Value::as_i64)
+            != Some(expected_number)
     {
         return Err(StoreError::OperationConflict);
     }
-    Ok(Some((intent, pr_number)))
+    match (object.len(), object.get("link_mode")) {
+        (1, None) => Ok(None),
+        (2, Some(mode)) => serde_json::from_value(mode.clone())
+            .map(Some)
+            .map_err(|_| StoreError::OperationConflict),
+        _ => Err(StoreError::OperationConflict),
+    }
 }
 
 async fn persist_recovered(
@@ -3057,6 +3106,93 @@ mod issue_close_reservation_tests {
         assert!(reservation.matches_subject(42, 7));
         assert!(!reservation.matches_subject(43, 7));
         assert!(!reservation.matches_subject(42, 8));
+    }
+}
+
+#[cfg(test)]
+mod pull_request_receipt_tests {
+    use super::*;
+    use crate::github::RequiredCheck;
+    use serde_json::json;
+
+    #[test]
+    fn only_exact_legacy_or_linked_pr_receipts_are_accepted() {
+        assert_eq!(
+            settled_pull_request_link_mode(Some(&json!({"pull_request": 7})), 7).unwrap(),
+            None
+        );
+        for mode in [
+            PullRequestLinkMode::DefaultBranchKeyword,
+            PullRequestLinkMode::ExplicitIssueLink,
+        ] {
+            let result = json!({"pull_request": 7, "link_mode": mode});
+            assert_eq!(
+                settled_pull_request_link_mode(Some(&result), 7).unwrap(),
+                Some(mode)
+            );
+        }
+        for result in [
+            json!({"pull_request": 8}),
+            json!({"pull_request": "7"}),
+            json!({"pull_request": 7, "link_mode": null}),
+            json!({"pull_request": 7, "link_mode": "other"}),
+            json!({"pull_request": 7, "link_mode": "explicit_issue_link", "extra": true}),
+        ] {
+            assert!(matches!(
+                settled_pull_request_link_mode(Some(&result), 7),
+                Err(StoreError::OperationConflict)
+            ));
+        }
+    }
+
+    #[test]
+    fn merge_request_hash_keeps_existing_reservations_and_binds_new_link_modes() {
+        let github = GitHubPolicy::new(
+            "org/repo",
+            "develop",
+            "org/repo",
+            "orchestrator",
+            "bot",
+            vec![RequiredCheck::new("ci", 4).unwrap()],
+            1,
+        )
+        .unwrap();
+        let policy = TrustedPolicy {
+            base_ref: "develop".into(),
+            base_sha: "a".repeat(40),
+            allowed_assignee: "worker".into(),
+            required_checks: vec!["ci".into()],
+            max_attempts: 3,
+            max_runtime: Duration::from_secs(300),
+            max_model_tokens: 100,
+        };
+        let mut intent = MergeIntent {
+            task_id: Uuid::from_u128(0x1234),
+            repository: "org/repo".into(),
+            issue_number: 5,
+            pull_number: 7,
+            base_sha: policy.base_sha.clone(),
+            head_sha: "b".repeat(40),
+            attempt: 1,
+            creation_request_hash: [7; 32],
+            creation_link_mode: None,
+        };
+        let legacy_hash = pull_request_merge_request_hash(&intent, &github, &policy).unwrap();
+        assert_eq!(
+            legacy_hash,
+            [
+                0x7f, 0xb2, 0xdb, 0xdf, 0x66, 0x6b, 0xd2, 0x94, 0xe3, 0xac, 0x34, 0x63, 0x62, 0x5e,
+                0x86, 0xab, 0xba, 0xcb, 0x8b, 0xa7, 0x9c, 0x2c, 0x21, 0xc0, 0x94, 0xe4, 0x0b, 0x4d,
+                0xcf, 0xf6, 0x33, 0x6c,
+            ]
+        );
+        intent.creation_link_mode = Some(PullRequestLinkMode::ExplicitIssueLink);
+        let explicit_hash = pull_request_merge_request_hash(&intent, &github, &policy).unwrap();
+        intent.creation_link_mode = Some(PullRequestLinkMode::DefaultBranchKeyword);
+        let keyword_hash = pull_request_merge_request_hash(&intent, &github, &policy).unwrap();
+        assert_ne!(explicit_hash, legacy_hash);
+        assert_ne!(keyword_hash, legacy_hash);
+        assert_ne!(explicit_hash, keyword_hash);
     }
 }
 

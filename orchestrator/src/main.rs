@@ -62,6 +62,15 @@ async fn run(args: Vec<String>) -> Result<(), String> {
             let args = MergeBoundaryArgs::parse(policy_path, ruleset_id, merge_app_id)?;
             observe_merge_boundary(args).await
         }
+        #[cfg(unix)]
+        [command, executable, profile]
+            if matches!(command.as_str(), "observe-codex-account" | "observe-claude-account") =>
+        {
+            observe_cli_account(command, executable.as_ref(), profile.as_ref()).await
+        }
+        [command, expected_model] if command == "observe-experiential-account" => {
+            observe_experiential_account(expected_model).await
+        }
         [command, args @ ..] if matches!(command.as_str(), "compile-candidate" | "check-candidate-rust") => {
             check_candidate(command, args).await
         }
@@ -70,6 +79,13 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         ),
         [command, ..] if command == "observe-merge-boundary" => Err(
             "usage: observe-merge-boundary <policy-file> <ruleset-id> <merge-app-id>".into(),
+        ),
+        #[cfg(unix)]
+        [command, ..] if matches!(command.as_str(), "observe-codex-account" | "observe-claude-account") => Err(
+            format!("usage: {command} <absolute-native-cli> <absolute-private-profile>"),
+        ),
+        [command, ..] if command == "observe-experiential-account" => Err(
+            "usage: observe-experiential-account <expected-model-slug>".into(),
         ),
         [command, ..] if matches!(command.as_str(), "enqueue" | "run" | "resume") => Err(format!(
             "{command} is unavailable: trusted policy and fresh GitHub verification are not wired to a production worker"
@@ -84,6 +100,60 @@ fn print_help() {
     println!(
         "mipsorcu-orchestrator\n\nUsage:\n  mipsorcu-orchestrator --help\n  mipsorcu-orchestrator demo\n  mipsorcu-orchestrator status <task-uuid>\n  mipsorcu-orchestrator observe-candidate <policy-file> <issue-number> <operation-uuid> <expected-branch> <expected-head-sha>\n  mipsorcu-orchestrator observe-merge-boundary <policy-file> <ruleset-id> <merge-app-id>\n  mipsorcu-orchestrator compile-candidate {CANDIDATE_CHECK_ARGS}\n  mipsorcu-orchestrator check-candidate-rust {CANDIDATE_CHECK_ARGS}\n\nCommands:\n  demo          Run the mock-only crash/replay/resume flow through simulated merge to COMPLETED.\n  status <id>   Show an explicitly unverified PostgreSQL task snapshot.\n  observe-candidate  Read-only candidate lookup using an operator-controlled policy file and ORCHESTRATOR_GITHUB_TOKEN. Protect the policy file and choose its path as the operator; the loader does not verify ownership or access permissions. This reports an observation only, not verified CI or approvals and not authorization for operation completion, retry, or merge.\n  observe-merge-boundary  Read ruleset configuration from GitHub using ORCHESTRATOR_GITHUB_TOKEN. Requires visibility to the ruleset bypass actors. Reports configuration only.\n  compile-candidate  Run the fixed offline Cargo compile check for a registered candidate on Linux. Requires operator policy and ORCHESTRATOR_DATABASE_URL.\n  check-candidate-rust  Run the fixed offline format, Clippy, and root package tests for a registered candidate on Linux. Requires the same policy and database settings and a pinned image with Rust 1.95.0, rustfmt, and Clippy.\n  enqueue/run/resume are unavailable until trusted policy, fresh GitHub reads, workspace isolation, and a production worker are connected.\n\nCandidate checks report local evidence only. The demo uses in-memory state and does not call PostgreSQL, GitHub, Git, the filesystem, or a model. Its merge is simulated and does not change a repository. status reads ORCHESTRATOR_DATABASE_URL from the environment."
     );
+    #[cfg(unix)]
+    println!(
+        "\nAccount observations (no inference)\n  mipsorcu-orchestrator observe-codex-account <absolute-native-cli> <absolute-private-profile>\n  mipsorcu-orchestrator observe-claude-account <absolute-native-cli> <absolute-private-profile>"
+    );
+    println!(
+        "  mipsorcu-orchestrator observe-experiential-account <expected-model-slug>\n  Experiential Labs uses ORCHESTRATOR_EXPERIENTIAL_TOKEN for one authenticated balance and allowance read. Account observations report current evidence only."
+    );
+}
+
+#[cfg(unix)]
+async fn observe_cli_account(
+    command: &str,
+    executable: &std::path::Path,
+    profile: &std::path::Path,
+) -> Result<(), String> {
+    use mipsorcu_orchestrator::provider_account;
+
+    match command {
+        "observe-codex-account" => {
+            let observation = provider_account::observe_codex_account(executable, profile)
+                .await
+                .map_err(|error| format!("Codex account observation failed ({error:?})"))?;
+            print_account_observation(&observation)
+        }
+        "observe-claude-account" => {
+            provider_account::observe_claude_account(executable, profile)
+                .await
+                .map_err(|error| format!("Claude account observation failed ({error:?})"))?;
+            print_account_observation(&serde_json::json!({
+                "auth_method": "claude.ai",
+                "remaining_quota": null,
+            }))
+        }
+        _ => Err("unsupported CLI account observation".into()),
+    }
+}
+
+async fn observe_experiential_account(expected_model: &str) -> Result<(), String> {
+    let token = env::var("ORCHESTRATOR_EXPERIENTIAL_TOKEN")
+        .map_err(|_| "ORCHESTRATOR_EXPERIENTIAL_TOKEN is required".to_owned())?;
+    let observation = mipsorcu_orchestrator::experiential_account::observe_experiential_account(
+        &token,
+        expected_model,
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    print_account_observation(&observation)
+}
+
+fn print_account_observation(observation: &impl serde::Serialize) -> Result<(), String> {
+    let json = serde_json::to_string(observation)
+        .map_err(|_| "account observation could not be formatted".to_owned())?;
+    println!("{json}");
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -370,6 +440,23 @@ mod tests {
     use mipsorcu_orchestrator::github::GitHubError;
     use std::ffi::OsString;
     use uuid::Uuid;
+
+    #[tokio::test]
+    async fn account_observations_require_explicit_arguments_before_setup() {
+        let result = super::run(vec!["observe-experiential-account".into()]).await;
+        assert_eq!(
+            result.unwrap_err(),
+            "usage: observe-experiential-account <expected-model-slug>"
+        );
+        #[cfg(unix)]
+        for command in ["observe-codex-account", "observe-claude-account"] {
+            let result = super::run(vec![command.into(), "/unopened/executable".into()]).await;
+            assert_eq!(
+                result.unwrap_err(),
+                format!("usage: {command} <absolute-native-cli> <absolute-private-profile>")
+            );
+        }
+    }
 
     #[tokio::test]
     async fn compile_candidate_rejects_incomplete_invocation_before_setup() {
