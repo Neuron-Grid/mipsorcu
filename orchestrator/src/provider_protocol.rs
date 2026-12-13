@@ -45,6 +45,22 @@ impl PreparedProviderCommand {
         self.request
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn codex_invocation_id(&self) -> Option<Uuid> {
+        match &self.command {
+            Command::Codex(command) => Some(command.invocation_id()),
+            Command::Claude(_) | Command::DeepSeek(_) => None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn claude_session_id(&self) -> Option<&str> {
+        match &self.command {
+            Command::Claude(command) => Some(command.session_id()),
+            Command::Codex(_) | Command::DeepSeek(_) => None,
+        }
+    }
+
     pub fn program(&self) -> &'static str {
         match &self.command {
             Command::Codex(command) => command.program(),

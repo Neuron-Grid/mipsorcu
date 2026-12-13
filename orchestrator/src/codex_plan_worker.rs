@@ -1,0 +1,317 @@
+//! Credential-free Linux launcher for one read-only Codex Plan invocation.
+//!
+//! This process is expected to run inside the orchestrator's isolated container.
+//! It accepts only an invocation UUID and returns a bounded binary frame; it
+//! never interprets provider output or logs task data.
+
+use std::{
+    fs::{self, OpenOptions},
+    io::{self, Read, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::Path,
+    process::{Command, Stdio},
+};
+
+use uuid::Uuid;
+
+use crate::{
+    agent::{AgentStage, Failure},
+    codex_adapter::{
+        CODEX_RUN_DIRECTORY, MAX_LINE_BYTES, MAX_STREAM_BYTES, PLAN_OUTPUT_SCHEMA, SCHEMA_PATH,
+        command_arguments, final_message_path,
+    },
+    offline_worker::{O_NOFOLLOW, O_NONBLOCK, capture_stdout, verify_offline_environment},
+    provider_protocol::ProviderOutput,
+};
+
+const FRAME_MAGIC: &[u8; 8] = b"MIPCOD01";
+const CODEX_BINARY: &str = "/usr/local/bin/codex";
+const WORKING_DIRECTORY: &str = "/source";
+const FIXED_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
+
+/// Run one Plan command and write its bounded result frame to stdout.
+///
+/// `invocation` must be a canonical UUID. Prompt bytes arrive through inherited
+/// stdin, which is deliberately not copied into arguments or environment.
+pub fn run(invocation: &str) -> Result<(), &'static str> {
+    let invocation_id = Uuid::parse_str(invocation).map_err(|_| "invalid invocation")?;
+    if invocation_id.is_nil() || invocation_id.to_string() != invocation {
+        return Err("invalid invocation");
+    }
+
+    let run_directory = verify_offline_environment(Path::new(CODEX_RUN_DIRECTORY))?;
+
+    let final_path = final_message_path(invocation_id);
+    write_schema(&run_directory)?;
+
+    let arguments = command_arguments(AgentStage::Plan, &final_path);
+    let child = Command::new(CODEX_BINARY)
+        .args(arguments)
+        .current_dir(WORKING_DIRECTORY)
+        .env_clear()
+        .env("HOME", CODEX_RUN_DIRECTORY)
+        .env("CODEX_HOME", CODEX_RUN_DIRECTORY)
+        .env("PATH", FIXED_PATH)
+        .env("TMPDIR", CODEX_RUN_DIRECTORY)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "provider launch failed")?;
+
+    let stdout = capture_stdout(child, MAX_STREAM_BYTES)?;
+    let final_message = read_final_message(Path::new(&final_path), CODEX_RUN_DIRECTORY)?;
+    let frame = encode_frame(&stdout, &final_message).map_err(|_| "provider output invalid")?;
+    io::stdout()
+        .lock()
+        .write_all(&frame)
+        .map_err(|_| "result write failed")
+}
+
+/// Decode the exact binary result frame emitted by [`run`].
+pub(crate) fn decode_output(bytes: &[u8]) -> Result<ProviderOutput<'_>, Failure> {
+    let header: [u8; 16] = bytes
+        .get(..16)
+        .and_then(|header| header.try_into().ok())
+        .ok_or(Failure::InvalidInput)?;
+    if &header[..8] != FRAME_MAGIC {
+        return Err(Failure::InvalidInput);
+    }
+    let stdout_len = u32::from_be_bytes([header[8], header[9], header[10], header[11]]) as usize;
+    let final_len = u32::from_be_bytes([header[12], header[13], header[14], header[15]]) as usize;
+    if stdout_len == 0
+        || final_len == 0
+        || stdout_len > MAX_STREAM_BYTES
+        || final_len > MAX_LINE_BYTES
+    {
+        return Err(Failure::InvalidInput);
+    }
+    let stdout_end = 16usize
+        .checked_add(stdout_len)
+        .ok_or(Failure::InvalidInput)?;
+    let frame_end = stdout_end
+        .checked_add(final_len)
+        .ok_or(Failure::InvalidInput)?;
+    if frame_end != bytes.len() {
+        return Err(Failure::InvalidInput);
+    }
+    Ok(ProviderOutput {
+        stdout: bytes.get(16..stdout_end).ok_or(Failure::InvalidInput)?,
+        final_message: Some(
+            bytes
+                .get(stdout_end..frame_end)
+                .ok_or(Failure::InvalidInput)?,
+        ),
+        exit_success: true,
+    })
+}
+
+fn encode_frame(stdout: &[u8], final_message: &[u8]) -> Result<Vec<u8>, ()> {
+    if stdout.is_empty()
+        || final_message.is_empty()
+        || stdout.len() > MAX_STREAM_BYTES
+        || final_message.len() > MAX_LINE_BYTES
+    {
+        return Err(());
+    }
+    let stdout_len = u32::try_from(stdout.len()).map_err(|_| ())?;
+    let final_len = u32::try_from(final_message.len()).map_err(|_| ())?;
+    let total = 16usize
+        .checked_add(stdout.len())
+        .and_then(|length| length.checked_add(final_message.len()))
+        .ok_or(())?;
+    let mut frame = Vec::with_capacity(total);
+    frame.extend_from_slice(FRAME_MAGIC);
+    frame.extend_from_slice(&stdout_len.to_be_bytes());
+    frame.extend_from_slice(&final_len.to_be_bytes());
+    frame.extend_from_slice(stdout);
+    frame.extend_from_slice(final_message);
+    Ok(frame)
+}
+
+fn write_schema(directory: &fs::Metadata) -> Result<(), &'static str> {
+    let mut options = OpenOptions::new();
+    options
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(O_NOFOLLOW);
+    let mut file = options
+        .open(SCHEMA_PATH)
+        .map_err(|_| "schema staging failed")?;
+    let schema_metadata = file.metadata().map_err(|_| "schema staging failed")?;
+    if schema_metadata.uid() != directory.uid()
+        || schema_metadata.nlink() != 1
+        || schema_metadata.permissions().mode() & 0o777 != 0o600
+    {
+        return Err("schema staging failed");
+    }
+    file.write_all(PLAN_OUTPUT_SCHEMA.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|_| "schema staging failed")
+}
+
+fn read_final_message(path: &Path, run_directory: &str) -> Result<Vec<u8>, &'static str> {
+    let directory_before =
+        fs::symlink_metadata(run_directory).map_err(|_| "private runtime unavailable")?;
+    if !directory_before.is_dir()
+        || directory_before.file_type().is_symlink()
+        || directory_before.permissions().mode() & 0o777 != 0o700
+    {
+        return Err("private runtime invalid");
+    }
+    let before = fs::symlink_metadata(path).map_err(|_| "provider output unavailable")?;
+    if !before.is_file()
+        || before.file_type().is_symlink()
+        || before.nlink() != 1
+        || before.uid() != run_directory_uid(run_directory)?
+        || before.len() == 0
+        || before.len() > u64::try_from(MAX_LINE_BYTES).unwrap_or(u64::MAX)
+    {
+        return Err("provider output invalid");
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    let mut file = options
+        .open(path)
+        .map_err(|_| "provider output unavailable")?;
+    let opened = file.metadata().map_err(|_| "provider output unavailable")?;
+    if !same_file(&before, &opened)
+        || !opened.is_file()
+        || opened.nlink() != 1
+        || opened.len() != before.len()
+    {
+        return Err("provider output changed");
+    }
+    let mut bytes = Vec::with_capacity(opened.len() as usize);
+    (&mut file)
+        .take(u64::try_from(MAX_LINE_BYTES).unwrap_or(u64::MAX) + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "provider output unavailable")?;
+    let after_open = file.metadata().map_err(|_| "provider output unavailable")?;
+    let after_path = fs::symlink_metadata(path).map_err(|_| "provider output changed")?;
+    let directory = fs::symlink_metadata(run_directory).map_err(|_| "private runtime changed")?;
+    if !same_file(&opened, &after_open)
+        || !same_file(&opened, &after_path)
+        || !same_file(&directory_before, &directory)
+        || !after_path.is_file()
+        || after_path.nlink() != 1
+        || bytes.len() != usize::try_from(opened.len()).unwrap_or(usize::MAX)
+        || bytes.len() > MAX_LINE_BYTES
+        || !directory.is_dir()
+        || directory.file_type().is_symlink()
+        || directory.permissions().mode() & 0o777 != 0o700
+        || directory.uid() != opened.uid()
+    {
+        return Err("provider output changed");
+    }
+    Ok(bytes)
+}
+
+fn run_directory_uid(path: &str) -> Result<u32, &'static str> {
+    let metadata = fs::symlink_metadata(path).map_err(|_| "private runtime unavailable")?;
+    if !metadata.is_dir()
+        || metadata.file_type().is_symlink()
+        || metadata.permissions().mode() & 0o777 != 0o700
+    {
+        return Err("private runtime invalid");
+    }
+    Ok(metadata.uid())
+}
+
+fn same_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    left.dev() == right.dev() && left.ino() == right.ino()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs::{self, OpenOptions},
+        os::unix::fs::PermissionsExt,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    fn temporary_directory() -> std::path::PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let path = std::env::temp_dir().join(format!("mip-codex-worker-{nonce}"));
+        fs::create_dir(&path).expect("create isolated test directory");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
+            .expect("restrict test directory");
+        path
+    }
+
+    #[test]
+    fn frame_round_trips_exact_slices() {
+        let frame =
+            encode_frame(b"event\n", b"{\"outcome\":\"completed\"}").expect("encode valid frame");
+        let output = decode_output(&frame).expect("decode valid frame");
+        assert_eq!(output.stdout, b"event\n");
+        assert_eq!(
+            output.final_message,
+            Some(&b"{\"outcome\":\"completed\"}"[..])
+        );
+        assert!(output.exit_success);
+    }
+
+    #[test]
+    fn decoder_rejects_invalid_or_unbounded_frames() {
+        let valid = encode_frame(b"x", b"y").expect("encode valid frame");
+        for bytes in [
+            &b""[..],
+            &b"NOPECOD01\0\0\0\x01\0\0\0\x01xy"[..],
+            &valid[..valid.len() - 1],
+        ] {
+            assert!(decode_output(bytes).is_err());
+        }
+        let mut trailing = valid.clone();
+        trailing.push(0);
+        assert!(decode_output(&trailing).is_err());
+
+        let mut oversized = Vec::from(FRAME_MAGIC.as_slice());
+        oversized.extend_from_slice(&u32::try_from(MAX_STREAM_BYTES + 1).unwrap().to_be_bytes());
+        oversized.extend_from_slice(&1u32.to_be_bytes());
+        assert!(decode_output(&oversized).is_err());
+
+        let mut empty = Vec::from(FRAME_MAGIC.as_slice());
+        empty.extend_from_slice(&0u32.to_be_bytes());
+        empty.extend_from_slice(&1u32.to_be_bytes());
+        empty.push(b'x');
+        assert!(decode_output(&empty).is_err());
+    }
+
+    #[test]
+    fn final_message_reader_rejects_symlink_and_hardlink() {
+        let directory = temporary_directory();
+        let target = directory.join("target");
+        fs::write(&target, b"{}").expect("write fixture");
+        let symlink = directory.join("symlink");
+        std::os::unix::fs::symlink(&target, &symlink).expect("create symlink");
+        assert!(read_final_message(&symlink, directory.to_str().unwrap()).is_err());
+
+        let hardlink = directory.join("hardlink");
+        fs::hard_link(&target, &hardlink).expect("create hardlink");
+        assert!(read_final_message(&hardlink, directory.to_str().unwrap()).is_err());
+
+        fs::remove_dir_all(directory).expect("remove isolated test directory");
+    }
+
+    #[test]
+    fn final_message_reader_accepts_private_regular_file() {
+        let directory = temporary_directory();
+        let file_path = directory.join("final.json");
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true).mode(0o600);
+        options
+            .open(&file_path)
+            .expect("create private final message")
+            .write_all(b"{}")
+            .expect("write final message");
+        let value = read_final_message(&file_path, directory.to_str().unwrap())
+            .expect("read private final message");
+        assert_eq!(value, b"{}");
+        fs::remove_dir_all(directory).expect("remove isolated test directory");
+    }
+}

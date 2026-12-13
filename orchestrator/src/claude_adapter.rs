@@ -12,7 +12,7 @@ use uuid::Uuid;
 use crate::agent::{AgentRequest, AgentRole, AgentStage, Failure, Outcome};
 
 const MAX_PROMPT_BYTES: usize = 64 * 1024;
-const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_FINDINGS: usize = 32;
 const MAX_FINDING_BYTES: usize = 2048;
 const MAX_FINDINGS_BYTES: usize = 32 * 1024;
@@ -35,23 +35,7 @@ impl ClaudeCommand {
     }
 
     pub fn args(&self) -> Vec<&str> {
-        vec![
-            "-p",
-            "--restricted",
-            "--safe-mode",
-            "--no-session-persistence",
-            "--session-id",
-            &self.session_id,
-            "--strict-mcp-config",
-            "--permission-mode",
-            "plan",
-            "--tools",
-            "Read,Grep,Glob",
-            "--output-format",
-            "json",
-            "--json-schema",
-            OUTPUT_SCHEMA,
-        ]
+        command_arguments(&self.session_id)
     }
 
     pub fn schema(&self) -> &'static str {
@@ -62,7 +46,7 @@ impl ClaudeCommand {
         self.stdin.as_bytes()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn session_id(&self) -> &str {
         &self.session_id
     }
@@ -71,6 +55,28 @@ impl ClaudeCommand {
     pub(crate) fn invocation_id(&self) -> Uuid {
         self.invocation_id
     }
+}
+
+pub(crate) fn command_arguments(session_id: &str) -> Vec<&str> {
+    vec![
+        "-p",
+        "--restricted",
+        "--safe-mode",
+        "--no-session-persistence",
+        "--session-id",
+        session_id,
+        "--strict-mcp-config",
+        "--permission-mode",
+        "plan",
+        "--permission-prompts",
+        "none",
+        "--tools",
+        "Read,Grep,Glob",
+        "--output-format",
+        "json",
+        "--json-schema",
+        OUTPUT_SCHEMA,
+    ]
 }
 
 impl fmt::Debug for ClaudeCommand {
@@ -493,6 +499,10 @@ mod tests {
         assert!(args.contains(&"--strict-mcp-config"));
         assert!(args.contains(&"--permission-mode"));
         assert!(args.contains(&"plan"));
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--permission-prompts", "none"])
+        );
         assert!(
             args.windows(2)
                 .any(|pair| pair == ["--tools", "Read,Grep,Glob"])

@@ -43,6 +43,21 @@ async fn run(args: Vec<String>) -> Result<(), String> {
             Ok(())
         }
         [arg] if arg == "demo" => mock::run_demo().await,
+        #[cfg(target_os = "linux")]
+        [mode, identifier]
+            if matches!(mode.as_str(), "offline-codex-plan-worker" | "offline-claude-review-worker") =>
+        {
+            let run = if mode == "offline-codex-plan-worker" {
+                mipsorcu_orchestrator::codex_plan_worker::run
+            } else {
+                mipsorcu_orchestrator::claude_review_worker::run
+            };
+            let identifier = identifier.clone();
+            tokio::task::spawn_blocking(move || run(&identifier))
+                .await
+                .map_err(|_| "offline provider worker stopped unexpectedly".to_owned())?
+                .map_err(str::to_owned)
+        }
         [command, task_id] if command == "status" => status(task_id).await,
         [command, policy_path, issue_number, operation_id, expected_branch, expected_head_sha]
             if command == "observe-candidate" =>

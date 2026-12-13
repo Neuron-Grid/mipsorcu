@@ -548,6 +548,12 @@ if [[ "$mode" == postgres-tests ]]; then
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor::tests::materializes_parent_and_candidate_snapshots_in_distinct_private_parents: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor::tests::compile_status_accepts_only_expected_cargo_exit_codes_after_clean_exit: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor::tests::compile_host_config_requires_private_ipc_no_devices_and_exact_tmpfs: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "supervisor::tests::docker_create_limits_bind_sources_and_workspace_writes_to_implement: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "supervisor::tests::docker_inspect_rejects_recursive_or_writable_plan_binds_before_start: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "supervisor::tests::offline_codex_plan_binds_the_invocation_to_both_outputs_and_private_config: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "supervisor::tests::offline_claude_review_binds_session_usage_and_private_config: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "supervisor::worker_stdio::tests::drains_both_streams_and_delivers_eof_without_blocking_stdout: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "supervisor::worker_stdio::tests::rejects_truncated_oversize_and_daemon_error_frames: test" >/dev/null
                 "$selected" --list --ignored | grep -Fx "supervisor::tests::expired_worker_cannot_dispatch_and_recovered_lease_reuses_workspace: test" >/dev/null
                 "$selected" --list --ignored | grep -Fx "supervisor::tests::isolated_mock_runtime_blocks_before_cgroup_on_rootless_preflight_rejection: test" >/dev/null
                 "$selected" --list --ignored | grep -Fx "supervisor::tests::expired_active_mock_operation_recovers_only_with_pinned_socket_and_stop_receipt: test" >/dev/null
@@ -584,6 +590,9 @@ if [[ "$mode" == postgres-tests ]]; then
                 "$selected" github::tests::unknown_rule_parameter_keys_make_the_affected_projection_unknown --exact
                 "$selected" supervisor_lock::tests --test-threads=1
                 "$selected" supervisor::tests --test-threads=1
+                "$selected" supervisor::worker_stdio::tests --test-threads=1
+                "$selected" codex_plan_worker::tests --test-threads=1
+                "$selected" claude_review_worker::tests --test-threads=1
                 "$selected" source_snapshot::tests::nonblocking_stdio --test-threads=1
                 "$selected" --exact workspace::tests::captures_subprocess_output_on_linux
             fi

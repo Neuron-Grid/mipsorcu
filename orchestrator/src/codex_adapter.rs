@@ -13,11 +13,12 @@ use crate::{
 };
 
 const MAX_PROMPT_BYTES: usize = 64 * 1024;
-const MAX_STREAM_BYTES: usize = 1024 * 1024;
-const MAX_LINE_BYTES: usize = 128 * 1024;
-const SCHEMA_PATH: &str = "/run/mipsorcu/codex-output-schema.json";
+pub(crate) const MAX_STREAM_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_LINE_BYTES: usize = 128 * 1024;
+pub(crate) const CODEX_RUN_DIRECTORY: &str = "/run/mipsorcu/codex";
+pub(crate) const SCHEMA_PATH: &str = "/run/mipsorcu/codex/output-schema.json";
 const OUTPUT_SCHEMA: &str = r#"{"type":"object","properties":{"task_id":{"type":"string"},"operation_id":{"type":"string"},"invocation_id":{"type":"string"},"outcome":{"type":"string","enum":["completed"]}},"required":["task_id","operation_id","invocation_id","outcome"],"additionalProperties":false}"#;
-const PLAN_OUTPUT_SCHEMA: &str = r#"{"type":"object","properties":{"task_id":{"type":"string"},"operation_id":{"type":"string"},"invocation_id":{"type":"string"},"outcome":{"type":"string","enum":["completed"]},"plan":{"type":"object","properties":{"requirements":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1,"maxLength":512}},"steps":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1,"maxLength":512}}},"required":["requirements","steps"],"additionalProperties":false}},"required":["task_id","operation_id","invocation_id","outcome","plan"],"additionalProperties":false}"#;
+pub(crate) const PLAN_OUTPUT_SCHEMA: &str = r#"{"type":"object","properties":{"task_id":{"type":"string"},"operation_id":{"type":"string"},"invocation_id":{"type":"string"},"outcome":{"type":"string","enum":["completed"]},"plan":{"type":"object","properties":{"requirements":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1,"maxLength":512}},"steps":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1,"maxLength":512}}},"required":["requirements","steps"],"additionalProperties":false}},"required":["task_id","operation_id","invocation_id","outcome","plan"],"additionalProperties":false}"#;
 const MAX_PLAN_TEXT_BYTES: usize = 32 * 1024;
 
 /// Data for a future trusted sandbox supervisor, not an execution capability.
@@ -35,19 +36,12 @@ impl CodexCommand {
     }
 
     pub fn args(&self) -> Vec<&str> {
-        vec![
-            "exec",
-            "--json",
-            "--ephemeral",
-            "--sandbox",
-            "workspace-write",
-            "--ignore-user-config",
-            "--output-schema",
-            SCHEMA_PATH,
-            "--output-last-message",
-            &self.output_path,
-            "-",
-        ]
+        command_arguments(self.request.stage, &self.output_path)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn invocation_id(&self) -> Uuid {
+        self.invocation_id
     }
 
     pub fn schema(&self) -> &'static str {
@@ -61,6 +55,27 @@ impl CodexCommand {
     pub fn stdin(&self) -> &[u8] {
         self.stdin.as_bytes()
     }
+}
+
+pub(crate) fn command_arguments(stage: AgentStage, output_path: &str) -> Vec<&str> {
+    let mut args = vec!["exec", "--json", "--ephemeral", "--ignore-user-config"];
+    if stage == AgentStage::Plan {
+        args.extend(["--sandbox", "read-only", "--skip-git-repo-check"]);
+    } else {
+        args.extend(["--sandbox", "workspace-write"]);
+    }
+    args.extend([
+        "--output-schema",
+        SCHEMA_PATH,
+        "--output-last-message",
+        output_path,
+        "-",
+    ]);
+    args
+}
+
+pub(crate) fn final_message_path(invocation_id: Uuid) -> String {
+    format!("{CODEX_RUN_DIRECTORY}/final-{invocation_id}.json")
 }
 
 impl fmt::Debug for CodexCommand {
@@ -119,7 +134,7 @@ pub fn command_spec(request: AgentRequest, prompt: &str) -> Result<CodexCommand,
         stdin,
         request,
         invocation_id,
-        output_path: format!("/run/mipsorcu/codex-final-{invocation_id}.json"),
+        output_path: final_message_path(invocation_id),
         plan_prompt_digest: (request.stage == AgentStage::Plan)
             .then(|| Sha3_256::digest(prompt.as_bytes()).into()),
     })

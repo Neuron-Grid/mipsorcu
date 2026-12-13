@@ -3,8 +3,12 @@ pub mod agent;
 pub mod artifact_receiver;
 pub mod claude_account;
 pub mod claude_adapter;
+#[cfg(target_os = "linux")]
+pub mod claude_review_worker;
 pub mod codex_account;
 pub mod codex_adapter;
+#[cfg(target_os = "linux")]
+pub mod codex_plan_worker;
 pub mod deepseek_adapter;
 #[cfg(unix)]
 pub mod docker_preflight;
@@ -15,6 +19,8 @@ pub mod github;
 pub mod github_evidence;
 pub mod mock;
 pub mod mock_github;
+#[cfg(target_os = "linux")]
+mod offline_worker;
 pub mod policy;
 pub mod postgres;
 mod pr_effect;

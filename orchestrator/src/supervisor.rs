@@ -1,6 +1,6 @@
-//! Rootless Docker execution for synthetic agents and fixed local Rust checks.
+//! Rootless Docker execution for synthetic agents, local checks and offline probes.
 //!
-//! This module intentionally has no provider command and no credential mount.
+//! The offline Codex probe runs without credentials or network access.
 //! Production provider execution remains unavailable until authentication and
 //! billing routes can be established independently of this sandbox.
 
@@ -10,7 +10,7 @@ use std::{
     fmt::{self, Display, Formatter},
     fs::{self, File, OpenOptions},
     future::Future,
-    io::{Read, Write},
+    io::Write,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::Arc,
@@ -24,8 +24,11 @@ use sha3::{Digest, Sha3_256};
 use uuid::Uuid;
 
 use crate::{
-    agent::{AgentStage, Cancellation},
+    agent::{AgentRequest, AgentRole, AgentStage, Cancellation},
     artifact_receiver::{reopen_artifacts, verify_staged_commit_match},
+    claude_review_worker::REVIEW_RUN_DIRECTORY,
+    codex_adapter::CODEX_RUN_DIRECTORY,
+    codex_plan_worker,
     docker_preflight::{
         DockerContainerState, DockerPreflightError, INTENT_OPERATION_LABEL,
         check_rootless_docker_socket, docker_intent_labels, inspect_bound_docker_container,
@@ -37,6 +40,7 @@ use crate::{
         unpublished_candidate_validation_key,
     },
     postgres::{Lease, LocalCandidateHint, LocalCandidateHintExpectation, TaskStore},
+    provider_protocol::{PreparedProviderCommand, ProviderOutput, ProviderProtocol},
     source_snapshot::{SourceSnapshot, create_snapshot, observe_direct_commit_parent},
     supervisor_lock::{
         SealedWorkerLease, SupervisorBinding, SupervisorContainerBinding, SupervisorIntent,
@@ -47,6 +51,7 @@ use crate::{
 #[cfg(target_os = "linux")]
 use crate::docker_preflight::DockerContainerStatus;
 mod published_revision;
+mod worker_stdio;
 pub use crate::supervisor_lock::CandidateCompileStatus;
 pub use published_revision::{PublishedRevisionConfig, PublishedRevisionValidator};
 
@@ -57,11 +62,45 @@ const MAX_API_BYTES: usize = 1024 * 1024;
 const MAX_RESULT_BYTES: usize = 4096;
 const GATE_FILE_PREFIX: &str = ".mipsorcu-gate-";
 const GATE_PATH: &str = "/run/mipsorcu/start-gate";
-const MOCK_BOOTSTRAP: &str = "while [ ! -s /run/mipsorcu/start-gate ]; do sleep 0.02; done; printf '{\"task_id\":\"%s\",\"operation_id\":\"%s\",\"attempt\":%s,\"stage\":\"%s\",\"outcome\":\"%s\"}\\n' \"$MIPSORCU_TASK_ID\" \"$MIPSORCU_OPERATION_ID\" \"$MIPSORCU_ATTEMPT\" \"$MIPSORCU_STAGE\" \"$MIPSORCU_OUTCOME\" > /workspace/.mipsorcu-result.json";
+const PRIVATE_BIND_PROPAGATION: &str = "rprivate";
+const MOCK_BOOTSTRAP: &str = r#"
+while [ ! -s /run/mipsorcu/start-gate ]; do sleep 0.02; done
+IFS= read -r input && [ "$input" = "mipsorcu-mock-v1" ] || exit 1
+if IFS= read -r extra || [ -n "$extra" ]; then exit 1; fi
+printf '{"task_id":"%s","operation_id":"%s","attempt":%s,"stage":"%s","outcome":"%s"}\n' \
+    "$MIPSORCU_TASK_ID" "$MIPSORCU_OPERATION_ID" "$MIPSORCU_ATTEMPT" "$MIPSORCU_STAGE" "$MIPSORCU_OUTCOME"
+"#;
 const COMPILE_BOOTSTRAP: &str = include_str!("supervisor/compile_candidate.sh");
 const RUST_CHECKS_BOOTSTRAP: &str = include_str!("supervisor/validate_candidate_rust.sh");
 const COMPILE_TMPFS: &str = "rw,exec,nosuid,nodev,size=2g,mode=0700";
 const RUST_CHECKS_TMPFS: &str = "rw,exec,nosuid,nodev,size=3g,mode=0700";
+const OFFLINE_PROBE_TMPFS: &str = "rw,noexec,nosuid,nodev,size=8m,mode=0700";
+const OFFLINE_PROBE_STREAM_LIMIT: usize = 2 * 1024 * 1024;
+const OFFLINE_PROBE_ENTRYPOINT: [&str; 4] = [
+    "/bin/sh",
+    "-ec",
+    r#"while [ ! -s /run/mipsorcu/start-gate ]; do sleep 0.02; done
+exec /usr/local/bin/mipsorcu-orchestrator "$@""#,
+    "offline-provider-probe",
+];
+const CODEX_PLAN_PROBE: OfflineProbeSpec = OfflineProbeSpec {
+    protocol: ProviderProtocol::Codex,
+    stage: AgentStage::Plan,
+    role: AgentRole::Implementer,
+    domain: b"mipsorcu:offline-codex-plan:v1:",
+    mode: "offline-codex-plan-worker",
+    runtime_directory: CODEX_RUN_DIRECTORY,
+    prompt: "Offline transport fixture. Return a synthetic plan.",
+};
+const CLAUDE_REVIEW_PROBE: OfflineProbeSpec = OfflineProbeSpec {
+    protocol: ProviderProtocol::Claude,
+    stage: AgentStage::Review,
+    role: AgentRole::Reviewer,
+    domain: b"mipsorcu:offline-claude-review:v1:",
+    mode: "offline-claude-review-worker",
+    runtime_directory: REVIEW_RUN_DIRECTORY,
+    prompt: "Offline transport fixture. Return a synthetic review.",
+};
 const COMPILE_ENV: [&str; 7] = [
     "PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
     "HOME=/tmp",
@@ -216,10 +255,27 @@ pub struct RootlessMockWorker {
     client: Client,
     authorization: WorkerAuthorization,
     candidate_profile: CandidateCheckProfile,
+    offline_probe: Option<Arc<OfflineProbe>>,
     #[cfg(test)]
     pre_dispatch_cancel_after_gate: Option<Cancellation>,
     #[cfg(test)]
     cancel_after_create_intent: Option<Cancellation>,
+}
+
+#[derive(Clone, Copy)]
+struct OfflineProbeSpec {
+    protocol: ProviderProtocol,
+    stage: AgentStage,
+    role: AgentRole,
+    domain: &'static [u8],
+    mode: &'static str,
+    runtime_directory: &'static str,
+    prompt: &'static str,
+}
+
+struct OfflineProbe {
+    spec: OfflineProbeSpec,
+    command: PreparedProviderCommand,
 }
 
 #[derive(Clone)]
@@ -312,6 +368,7 @@ struct RunState {
 enum WorkerOutput {
     Mock(MockAgentResult),
     Compile(CandidateCompileStatus),
+    OfflineProviderProbe,
 }
 
 /// Operator-controlled inputs for reacquiring one staged implementation.
@@ -688,6 +745,7 @@ async fn run_registered_candidate_check_inner(
         client,
         authorization: authorization.clone(),
         candidate_profile: profile,
+        offline_probe: None,
         #[cfg(test)]
         pre_dispatch_cancel_after_gate: None,
         #[cfg(test)]
@@ -913,6 +971,7 @@ impl RootlessMockWorker {
                 fingerprint,
             },
             candidate_profile: CandidateCheckProfile::Compile,
+            offline_probe: None,
             #[cfg(test)]
             pre_dispatch_cancel_after_gate: None,
             #[cfg(test)]
@@ -945,8 +1004,8 @@ impl RootlessMockWorker {
         .map_err(SupervisorError::from)
     }
 
-    /// Runs only the fixed synthetic worker. The returned value is parsed from
-    /// the container's bounded result file and checked against every identity field.
+    /// Runs only the fixed synthetic worker. Its bounded stdout is checked
+    /// against every request identity field after verified stop.
     pub async fn run_mock_agent(
         &self,
         task_id: Uuid,
@@ -970,7 +1029,76 @@ impl RootlessMockWorker {
         };
         match self.run_fixed_worker(intent, stage, cancellation).await? {
             WorkerOutput::Mock(result) => Ok(result),
-            WorkerOutput::Compile(_) => Err(SupervisorError::OutputInvalid),
+            WorkerOutput::Compile(_) | WorkerOutput::OfflineProviderProbe => {
+                Err(SupervisorError::OutputInvalid)
+            }
+        }
+    }
+
+    /// Exercise the Codex Plan command and result contract with a synthetic
+    /// prompt and an operator-pinned offline image. No task prompt, auth
+    /// profile, network route, provider result, or stage completion is exposed.
+    pub async fn probe_offline_codex_plan(
+        &self,
+        cancellation: Cancellation,
+    ) -> Result<(), SupervisorError> {
+        self.probe_offline_provider(CODEX_PLAN_PROBE, cancellation)
+            .await
+    }
+
+    /// Exercise the isolated Claude Review command and result contract with a
+    /// synthetic prompt and an operator-pinned offline image.
+    pub async fn probe_offline_claude_review(
+        &self,
+        cancellation: Cancellation,
+    ) -> Result<(), SupervisorError> {
+        self.probe_offline_provider(CLAUDE_REVIEW_PROBE, cancellation)
+            .await
+    }
+
+    async fn probe_offline_provider(
+        &self,
+        spec: OfflineProbeSpec,
+        cancellation: Cancellation,
+    ) -> Result<(), SupervisorError> {
+        let lease = self
+            .authorization
+            .registered_lease()
+            .ok_or(SupervisorError::LeaseUnavailable)?;
+        if self.config.operation_timeout > MAX_CANDIDATE_CHECK_RUNTIME {
+            return Err(SupervisorError::InvalidConfiguration);
+        }
+        let mut digest = Sha3_256::new();
+        digest.update(spec.domain);
+        digest.update(lease.task_id.as_bytes());
+        let mut id = [0; 16];
+        id.copy_from_slice(&digest.finalize()[..16]);
+        let request = AgentRequest {
+            task_id: lease.task_id,
+            operation_id: Uuid::from_bytes(id),
+            attempt: 0,
+            role: spec.role,
+            stage: spec.stage,
+        };
+        let intent = SupervisorIntent {
+            task_id: request.task_id,
+            operation_id: request.operation_id,
+            attempt: request.attempt,
+            fencing_token: u64::try_from(lease.fencing_token)
+                .map_err(|_| SupervisorError::LeaseUnavailable)?,
+        };
+        let command = spec
+            .protocol
+            .prepare(request, spec.prompt)
+            .map_err(|_| SupervisorError::InvalidConfiguration)?;
+        let mut worker = self.clone();
+        worker.offline_probe = Some(Arc::new(OfflineProbe { spec, command }));
+        match worker
+            .run_fixed_worker(intent, spec.stage, cancellation)
+            .await?
+        {
+            WorkerOutput::OfflineProviderProbe => Ok(()),
+            _ => Err(SupervisorError::OutputInvalid),
         }
     }
 
@@ -1199,12 +1327,24 @@ impl RootlessMockWorker {
             attempt,
             fencing_token,
         } = intent;
+        let mismatched_probe = self.offline_probe.as_ref().is_some_and(|probe| {
+            probe.command.request()
+                != (AgentRequest {
+                    task_id,
+                    operation_id,
+                    attempt,
+                    role: probe.spec.role,
+                    stage: probe.spec.stage,
+                })
+                || stage != probe.spec.stage
+        });
         if task_id.is_nil()
             || operation_id.is_nil()
             || self.config.source.task_id() != task_id
             || fencing_token == 0
             || !self.authorization.includes(intent)
             || attempt > 3
+            || mismatched_probe
         {
             return Err(SupervisorError::InvalidConfiguration);
         }
@@ -1506,6 +1646,18 @@ impl RootlessMockWorker {
 
         // The worker cannot run before the full container identity, cgroup inode,
         // and effective hard limits have reached stable storage.
+        let compile = stage == AgentStage::Validate;
+        let stream = if compile {
+            None
+        } else {
+            Some(
+                observe_or_interrupt(&cancellation, Instant::now(), DOCKER_TIMEOUT, async {
+                    self.verify_selected_socket().await?;
+                    worker_stdio::attach(&self.client, container_id).await
+                })
+                .await?,
+            )
+        };
         if cancellation.cancelled() {
             return Err(SupervisorError::Cancelled);
         }
@@ -1516,96 +1668,89 @@ impl RootlessMockWorker {
         }
         gate.release(&cancellation, lease).await?;
         let started = Instant::now();
-        let mut last_lease_check = started;
-        loop {
-            let state = match observe_or_interrupt(
-                &cancellation,
-                started,
-                self.config.operation_timeout,
-                async {
-                    if last_lease_check.elapsed() >= LEASE_CHECK_INTERVAL {
-                        self.authorization.verify_live().await?;
-                        last_lease_check = Instant::now();
-                    }
-                    self.inspect_state(container_id).await
-                },
-            )
-            .await
-            {
-                Err(
-                    reason @ (SupervisorError::Cancelled
-                    | SupervisorError::TimedOut
-                    | SupervisorError::LeaseUnavailable),
-                ) => {
-                    let proof = self.stopper().stop_and_prove(intent, &binding).await?;
-                    let lock = Arc::clone(&self.lock);
-                    return finish_after_stopped(
-                        gate,
-                        &mut run_state.container_was_removed,
-                        move || lock.resolve_intent(proof),
-                        Err(reason),
-                    )
-                    .await;
+        let timeout = self.config.operation_timeout;
+        let offline_probe = self.offline_probe.clone();
+        let (input, limit) = offline_probe.as_ref().map_or(
+            (b"mipsorcu-mock-v1\n".as_slice(), MAX_RESULT_BYTES),
+            |probe| (probe.command.stdin(), OFFLINE_PROBE_STREAM_LIMIT),
+        );
+        let observed = observe_or_interrupt(&cancellation, started, timeout, async {
+            let receive = async {
+                match stream {
+                    Some(stream) => worker_stdio::exchange(stream, input, limit).await.map(Some),
+                    None => Ok(None),
                 }
-                result => result?,
             };
-            if !state.running() {
-                let compile_result = if stage == AgentStage::Validate {
-                    Some(
-                        self.inspect_bound(
-                            container_id,
-                            &labels,
-                            intent,
-                            stage,
-                            run_state.workspace.path(),
-                        )
-                        .await
-                        .and_then(|inspect| compile_status(&inspect.state)),
-                    )
-                } else {
-                    None
-                };
-                let proof = self.stopper().stop_and_prove(intent, &binding).await?;
-                run_state.container_was_removed = true;
-                let resolve_lock = Arc::clone(&self.lock);
-                let workspace = run_state.workspace.clone();
-                let cancellation = cancellation.clone();
-                let timeout = self.config.operation_timeout;
-                // Own the stop proof until resolution, even if the caller drops
-                // this future while the bounded result is being read.
-                let result = finish_stopped_in_background(
-                    move || {
-                        let result = if cancellation.cancelled() {
-                            Err(SupervisorError::Cancelled)
-                        } else if started.elapsed() >= timeout {
-                            Err(SupervisorError::TimedOut)
-                        } else if let Some(result) = compile_result {
-                            result.map(WorkerOutput::Compile)
-                        } else {
-                            (|| {
-                                let (registry, _) = acquire_workspace_registry(workspace.path())?;
-                                registry.verify_task_workspace(&workspace)?;
-                                let bytes = read_bounded_result(workspace.path())?;
-                                registry.verify_task_workspace(&workspace)?;
-                                parse_result(&bytes, intent, stage).map(WorkerOutput::Mock)
-                            })()
-                        };
-                        if cancellation.cancelled() {
-                            Err(SupervisorError::Cancelled)
-                        } else if started.elapsed() >= timeout {
-                            Err(SupervisorError::TimedOut)
-                        } else {
-                            result
-                        }
-                    },
-                    move || resolve_lock.resolve_intent(proof),
+            let (_, stdout) = tokio::try_join!(self.observe_worker_exit(container_id), receive)?;
+            let inspect = self
+                .inspect_bound(
+                    container_id,
+                    &labels,
+                    intent,
+                    stage,
+                    run_state.workspace.path(),
                 )
                 .await?;
-                gate.allow_removal();
-                return result;
+            Ok((inspect.state, stdout))
+        })
+        .await;
+        let proof = self.stopper().stop_and_prove(intent, &binding).await?;
+        let lock = Arc::clone(&self.lock);
+        let (state, stdout) = match observed {
+            Ok(observation) => observation,
+            Err(reason) => {
+                return finish_after_stopped(
+                    gate,
+                    &mut run_state.container_was_removed,
+                    move || lock.resolve_intent(proof),
+                    Err(reason),
+                )
+                .await;
+            }
+        };
+        run_state.container_was_removed = true;
+        let workspace = run_state.workspace.clone();
+        let result = finish_stopped_in_background(
+            move || {
+                let result = match stdout {
+                    None => compile_status(&state).map(WorkerOutput::Compile),
+                    Some(stdout) => observed_exit_code(&state).and_then(|exit_code| {
+                        if exit_code != 0 {
+                            return Err(SupervisorError::OutputInvalid);
+                        }
+                        let (registry, _) = acquire_workspace_registry(workspace.path())?;
+                        registry.verify_task_workspace(&workspace)?;
+                        match offline_probe.as_deref() {
+                            Some(probe) => validate_offline_probe(probe, &stdout),
+                            None => parse_result(&stdout, intent, stage).map(WorkerOutput::Mock),
+                        }
+                    }),
+                };
+                if cancellation.cancelled() {
+                    Err(SupervisorError::Cancelled)
+                } else if started.elapsed() >= timeout {
+                    Err(SupervisorError::TimedOut)
+                } else {
+                    result
+                }
+            },
+            move || lock.resolve_intent(proof),
+        )
+        .await?;
+        gate.allow_removal();
+        result
+    }
+
+    async fn observe_worker_exit(&self, container_id: &str) -> Result<(), SupervisorError> {
+        let mut last_lease_check = Instant::now();
+        while self.inspect_state(container_id).await?.running() {
+            if last_lease_check.elapsed() >= LEASE_CHECK_INTERVAL {
+                self.authorization.verify_live().await?;
+                last_lease_check = Instant::now();
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        Ok(())
     }
 
     /// Stop verification is idempotent only for the same durable operation.
@@ -1706,32 +1851,40 @@ impl RootlessMockWorker {
         gate_path: &Path,
         workspace_path: &Path,
     ) -> Result<String, SupervisorError> {
-        let source = self
-            .config
-            .source
-            .path()
-            .to_str()
-            .ok_or(SupervisorError::InvalidConfiguration)?;
-        let workspace = workspace_path
-            .to_str()
-            .ok_or(SupervisorError::InvalidConfiguration)?;
-        let gate = gate_path
-            .to_str()
-            .ok_or(SupervisorError::InvalidConfiguration)?;
+        let mounts = worker_binds(self.config.source.path(), gate_path, workspace_path, stage)
+            .map(|(source, target, writable)| {
+                let source = source
+                    .to_str()
+                    .ok_or(SupervisorError::InvalidConfiguration)?;
+                Ok(json!({
+                    "Type": "bind",
+                    "Source": source,
+                    "Target": target,
+                    "ReadOnly": !writable,
+                    "BindOptions": {
+                        "Propagation": PRIVATE_BIND_PROPAGATION,
+                        "NonRecursive": true,
+                        "CreateMountpoint": false,
+                    },
+                }))
+            })
+            .collect::<Result<Vec<_>, SupervisorError>>()?;
         let compile = stage == AgentStage::Validate;
-        let mut binds = vec![format!("{source}:/source:ro")];
-        if !compile {
-            binds.push(format!("{workspace}:/workspace:rw"));
-        }
-        binds.push(format!("{gate}:{GATE_PATH}:ro"));
+        let (entrypoint, args) = self.worker_command(stage)?;
         let mut body = json!({
             "Image": self.config.image,
-            "Entrypoint": fixed_entrypoint(stage, self.candidate_profile),
-            "Cmd": [],
+            "Entrypoint": entrypoint,
+            "Cmd": args,
             "User": "0:0",
-            "Env": fixed_environment(intent, stage),
+            "Tty": false,
+            "OpenStdin": !compile,
+            "StdinOnce": !compile,
+            "AttachStdin": !compile,
+            "AttachStdout": !compile,
+            "AttachStderr": !compile,
+            "Env": self.worker_environment(intent, stage),
             "Labels": labels,
-            "WorkingDir": if compile { "/" } else { "/workspace" },
+            "WorkingDir": self.worker_directory(stage),
             "Healthcheck": { "Test": ["NONE"] },
             "HostConfig": {
                 "NetworkMode": "none",
@@ -1745,13 +1898,16 @@ impl RootlessMockWorker {
                 "PidsLimit": self.config.pids_limit,
                 "Init": true,
                 "RestartPolicy": { "Name": "no" },
-                "Binds": binds,
+                "LogConfig": { "Type": "none" },
+                "IpcMode": "private",
+                "Mounts": mounts,
             }
         });
-        if compile {
+        if let Some(probe) = &self.offline_probe {
+            body["HostConfig"]["Tmpfs"] =
+                json!({(probe.spec.runtime_directory): OFFLINE_PROBE_TMPFS});
+        } else if compile {
             body["HostConfig"]["Tmpfs"] = json!({"/tmp": self.candidate_profile.tmpfs()});
-            body["HostConfig"]["LogConfig"] = json!({"Type": "none"});
-            body["HostConfig"]["IpcMode"] = json!("private");
         }
         let response = self
             .request(
@@ -1765,6 +1921,50 @@ impl RootlessMockWorker {
             serde_json::from_slice(&response).map_err(|_| SupervisorError::DockerResponse)?;
         validate_container_id(&created.id)?;
         Ok(created.id)
+    }
+
+    fn worker_command(
+        &self,
+        stage: AgentStage,
+    ) -> Result<(Vec<&'static str>, Vec<String>), SupervisorError> {
+        if let Some(probe) = &self.offline_probe {
+            let identifier = match probe.spec.protocol {
+                ProviderProtocol::Codex => {
+                    probe.command.codex_invocation_id().map(|id| id.to_string())
+                }
+                ProviderProtocol::Claude => probe.command.claude_session_id().map(str::to_owned),
+                ProviderProtocol::DeepSeekHarness => None,
+            }
+            .filter(|_| stage == probe.spec.stage && probe.command.request().stage == stage)
+            .ok_or(SupervisorError::InvalidConfiguration)?;
+            Ok((
+                OFFLINE_PROBE_ENTRYPOINT.to_vec(),
+                vec![probe.spec.mode.to_owned(), identifier],
+            ))
+        } else {
+            Ok((
+                fixed_entrypoint(stage, self.candidate_profile).to_vec(),
+                Vec::new(),
+            ))
+        }
+    }
+
+    fn worker_environment(&self, intent: SupervisorIntent, stage: AgentStage) -> Vec<String> {
+        if self.offline_probe.is_some() {
+            vec!["PATH=/usr/local/bin:/usr/bin:/bin".to_owned()]
+        } else {
+            fixed_environment(intent, stage)
+        }
+    }
+
+    fn worker_directory(&self, stage: AgentStage) -> &'static str {
+        if self.offline_probe.is_some() {
+            "/source"
+        } else if stage == AgentStage::Validate {
+            "/"
+        } else {
+            "/workspace"
+        }
     }
 
     async fn reconcile_uncertain_create(
@@ -2193,6 +2393,12 @@ struct InspectConfig {
     entrypoint: Option<Vec<String>>,
     #[serde(rename = "Cmd")]
     cmd: Option<Vec<String>>,
+    #[serde(rename = "Tty")]
+    tty: bool,
+    #[serde(rename = "OpenStdin")]
+    open_stdin: bool,
+    #[serde(rename = "StdinOnce")]
+    stdin_once: bool,
     #[serde(rename = "Env")]
     env: Vec<String>,
     #[serde(rename = "User")]
@@ -2253,17 +2459,15 @@ struct InspectHostConfig {
     volumes_from: Option<Vec<String>>,
     #[serde(rename = "PortBindings")]
     port_bindings: Option<BTreeMap<String, Value>>,
+    #[serde(rename = "Binds")]
+    legacy_binds: Option<Vec<String>>,
+    #[serde(rename = "Mounts")]
+    configured_binds: Option<Vec<InspectBindConfig>>,
 }
 
 impl InspectHostConfig {
-    fn matches_candidate_isolation(&self, profile: CandidateCheckProfile) -> bool {
-        self.tmpfs.as_ref().is_some_and(|mounts| {
-            mounts.len() == 1
-                && mounts
-                    .get("/tmp")
-                    .is_some_and(|options| options == profile.tmpfs())
-        }) && self
-            .log_config
+    fn matches_private_isolation(&self) -> bool {
+        self.log_config
             .as_ref()
             .is_some_and(|config| config.driver == "none")
             && self.pid_mode.as_deref() == Some("")
@@ -2275,6 +2479,17 @@ impl InspectHostConfig {
             && self.device_requests.as_ref().is_none_or(Vec::is_empty)
             && self.volumes_from.as_ref().is_none_or(Vec::is_empty)
             && self.port_bindings.as_ref().is_none_or(BTreeMap::is_empty)
+            && self.legacy_binds.as_ref().is_none_or(Vec::is_empty)
+    }
+
+    fn matches_candidate_isolation(&self, profile: CandidateCheckProfile) -> bool {
+        self.matches_private_isolation() && self.has_only_tmpfs("/tmp", profile.tmpfs())
+    }
+
+    fn has_only_tmpfs(&self, path: &str, options: &str) -> bool {
+        self.tmpfs.as_ref().is_some_and(|mounts| {
+            mounts.len() == 1 && mounts.get(path).is_some_and(|mounted| mounted == options)
+        })
     }
 }
 
@@ -2302,6 +2517,29 @@ struct InspectMount {
     mode: String,
     #[serde(rename = "RW")]
     writable: bool,
+    #[serde(rename = "Propagation")]
+    propagation: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+struct InspectBindConfig {
+    #[serde(rename = "Type")]
+    mount_type: String,
+    source: String,
+    target: String,
+    #[serde(default)]
+    read_only: bool,
+    bind_options: InspectBindOptions,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+struct InspectBindOptions {
+    propagation: String,
+    non_recursive: bool,
+    #[serde(default)]
+    create_mountpoint: bool,
 }
 
 #[derive(Deserialize)]
@@ -2403,6 +2641,14 @@ fn fixed_environment(intent: SupervisorIntent, stage: AgentStage) -> Vec<String>
 }
 
 fn compile_status(state: &InspectState) -> Result<CandidateCompileStatus, SupervisorError> {
+    match observed_exit_code(state)? {
+        0 => Ok(CandidateCompileStatus::Passed),
+        101 => Ok(CandidateCompileStatus::CargoFailed),
+        _ => Err(SupervisorError::OutputInvalid),
+    }
+}
+
+fn observed_exit_code(state: &InspectState) -> Result<i32, SupervisorError> {
     if state.status != DockerContainerStatus::Exited
         || state.running
         || state.paused
@@ -2414,11 +2660,7 @@ fn compile_status(state: &InspectState) -> Result<CandidateCompileStatus, Superv
     {
         return Err(SupervisorError::ContainerMismatch);
     }
-    match state.exit_code {
-        0 => Ok(CandidateCompileStatus::Passed),
-        101 => Ok(CandidateCompileStatus::CargoFailed),
-        _ => Err(SupervisorError::OutputInvalid),
-    }
+    Ok(state.exit_code)
 }
 
 fn validate_config(config: &MockContainerConfig) -> Result<(), SupervisorError> {
@@ -2573,6 +2815,21 @@ fn verify_effective_limits(
     Ok(())
 }
 
+fn worker_binds<'a>(
+    source: &'a Path,
+    gate: &'a Path,
+    workspace: &'a Path,
+    stage: AgentStage,
+) -> impl Iterator<Item = (&'a Path, &'static str, bool)> + Clone {
+    [(source, "/source", false), (gate, GATE_PATH, false)]
+        .into_iter()
+        .chain((stage != AgentStage::Validate).then_some((
+            workspace,
+            "/workspace",
+            stage == AgentStage::Implement,
+        )))
+}
+
 fn validate_inspect(
     inspect: &InspectResponse,
     requested_id: &str,
@@ -2584,45 +2841,55 @@ fn validate_inspect(
 ) -> Result<(), SupervisorError> {
     let config = &worker.config;
     let compile = stage == AgentStage::Validate;
-    let expected_entrypoint = fixed_entrypoint(stage, worker.candidate_profile).map(str::to_owned);
-    let expected_source = config
-        .source
-        .path()
-        .canonicalize()
-        .map_err(|_| SupervisorError::UnsafeWorkspace)?;
+    let (expected_entrypoint, expected_args) = worker.worker_command(stage)?;
+    let entrypoint_matches = inspect
+        .config
+        .entrypoint
+        .as_ref()
+        .is_some_and(|entrypoint| {
+            entrypoint
+                .iter()
+                .map(String::as_str)
+                .eq(expected_entrypoint)
+        });
     let expected_gate = expected_gate_path(&config.state_directory, labels)?;
-    let expected_gate = expected_gate
-        .canonicalize()
-        .map_err(|_| SupervisorError::UnsafeWorkspace)?;
-    let expected_env = fixed_environment(intent, stage);
+    let expected_env = worker.worker_environment(intent, stage);
     let env_identity_matches = environment_matches(&inspect.config.env, &expected_env);
-    let mut expected_mounts = vec![
-        (expected_source, "/source", false),
-        (expected_gate, GATE_PATH, false),
-    ];
-    if !compile {
-        let workspace = workspace_path
+    let configured_binds = inspect
+        .host_config
+        .configured_binds
+        .as_deref()
+        .ok_or(SupervisorError::ContainerMismatch)?;
+    let expected_binds = worker_binds(config.source.path(), &expected_gate, workspace_path, stage);
+    let expected_count = expected_binds.clone().count();
+    if configured_binds.len() != expected_count || inspect.mounts.len() != expected_count {
+        return Err(SupervisorError::ContainerMismatch);
+    }
+    for (source, destination, writable) in expected_binds {
+        let source = source
             .canonicalize()
             .map_err(|_| SupervisorError::UnsafeWorkspace)?;
-        expected_mounts.push((workspace, "/workspace", true));
+        let configured = configured_binds.iter().filter(|mount| {
+            mount.mount_type == "bind"
+                && mount.target == destination
+                && mount.read_only != writable
+                && mount.bind_options.propagation == PRIVATE_BIND_PROPAGATION
+                && mount.bind_options.non_recursive
+                && !mount.bind_options.create_mountpoint
+                && Path::new(&mount.source).canonicalize().ok().as_ref() == Some(&source)
+        });
+        let observed = inspect.mounts.iter().filter(|mount| {
+            mount.mount_type == "bind"
+                && mount.destination == destination
+                && mount.writable == writable
+                && mount.propagation == PRIVATE_BIND_PROPAGATION
+                && mount.mode.is_empty()
+                && Path::new(&mount.source).canonicalize().ok().as_ref() == Some(&source)
+        });
+        if configured.count() != 1 || observed.count() != 1 {
+            return Err(SupervisorError::ContainerMismatch);
+        }
     }
-    let mounts_match = inspect.mounts.len() == expected_mounts.len()
-        && expected_mounts
-            .iter()
-            .all(|(source, destination, writable)| {
-                inspect
-                    .mounts
-                    .iter()
-                    .filter(|mount| {
-                        mount.mount_type == "bind"
-                            && Path::new(&mount.source).canonicalize().ok().as_ref() == Some(source)
-                            && mount.destination == *destination
-                            && mount.writable == *writable
-                            && mount.mode == if *writable { "rw" } else { "ro" }
-                    })
-                    .count()
-                    == 1
-            });
     let healthcheck_disabled = inspect
         .config
         .healthcheck
@@ -2630,17 +2897,33 @@ fn validate_inspect(
         .and_then(|healthcheck| healthcheck.get("Test"))
         .and_then(Value::as_array)
         .is_some_and(|test| test.len() == 1 && test[0] == "NONE");
+    let mounts_are_private = if compile {
+        inspect
+            .host_config
+            .matches_candidate_isolation(worker.candidate_profile)
+    } else if let Some(probe) = &worker.offline_probe {
+        inspect.host_config.matches_private_isolation()
+            && inspect
+                .host_config
+                .has_only_tmpfs(probe.spec.runtime_directory, OFFLINE_PROBE_TMPFS)
+    } else {
+        inspect.host_config.matches_private_isolation()
+            && inspect
+                .host_config
+                .tmpfs
+                .as_ref()
+                .is_none_or(BTreeMap::is_empty)
+    };
     if inspect.id != requested_id
         || inspect.config.image != config.image
         || &inspect.config.labels != labels
-        || inspect.config.entrypoint.as_deref() != Some(expected_entrypoint.as_slice())
-        || inspect
-            .config
-            .cmd
-            .as_deref()
-            .is_some_and(|cmd| !cmd.is_empty())
+        || !entrypoint_matches
+        || inspect.config.cmd.as_deref().unwrap_or_default() != expected_args
         || inspect.config.user != "0:0"
-        || inspect.config.working_dir != if compile { "/" } else { "/workspace" }
+        || inspect.config.tty
+        || inspect.config.open_stdin == compile
+        || inspect.config.stdin_once == compile
+        || inspect.config.working_dir != worker.worker_directory(stage)
         || !env_identity_matches
         || inspect
             .config
@@ -2648,11 +2931,7 @@ fn validate_inspect(
             .as_ref()
             .is_some_and(|volumes| !volumes.is_empty())
         || !healthcheck_disabled
-        || !mounts_match
-        || (compile
-            && !inspect
-                .host_config
-                .matches_candidate_isolation(worker.candidate_profile))
+        || !mounts_are_private
         || inspect.host_config.network_mode != "none"
         || !inspect.host_config.readonly_rootfs
         || inspect.host_config.privileged
@@ -2759,6 +3038,33 @@ fn stage_name(stage: AgentStage) -> &'static str {
     }
 }
 
+fn validate_offline_probe(
+    probe: &OfflineProbe,
+    bytes: &[u8],
+) -> Result<WorkerOutput, SupervisorError> {
+    let output = match probe.spec.protocol {
+        ProviderProtocol::Codex => {
+            codex_plan_worker::decode_output(bytes).map_err(|_| SupervisorError::OutputInvalid)?
+        }
+        ProviderProtocol::Claude => ProviderOutput {
+            stdout: bytes,
+            final_message: None,
+            exit_success: true,
+        },
+        ProviderProtocol::DeepSeekHarness => return Err(SupervisorError::InvalidConfiguration),
+    };
+    let result = probe
+        .spec
+        .protocol
+        .parse(&probe.command, output)
+        .map_err(|_| SupervisorError::OutputInvalid)?;
+    result
+        .usage
+        .accounted_tokens(result.provider)
+        .map_err(|_| SupervisorError::OutputInvalid)?;
+    Ok(WorkerOutput::OfflineProviderProbe)
+}
+
 fn parse_result(
     bytes: &[u8],
     intent: SupervisorIntent,
@@ -2780,43 +3086,6 @@ fn parse_result(
         return Err(SupervisorError::OutputInvalid);
     }
     Ok(result)
-}
-
-fn read_bounded_result(workspace: &Path) -> Result<Vec<u8>, SupervisorError> {
-    let path = workspace.join(".mipsorcu-result.json");
-    let before = fs::symlink_metadata(&path).map_err(|_| SupervisorError::OutputInvalid)?;
-    if !before.is_file()
-        || before.file_type().is_symlink()
-        || before.nlink() != 1
-        || before.len() == 0
-        || before.len() > MAX_RESULT_BYTES as u64
-    {
-        return Err(SupervisorError::OutputInvalid);
-    }
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc_no_follow())
-        .open(&path)
-        .map_err(|_| SupervisorError::OutputInvalid)?;
-    let opened = file
-        .metadata()
-        .map_err(|_| SupervisorError::OutputInvalid)?;
-    if opened.dev() != before.dev() || opened.ino() != before.ino() {
-        return Err(SupervisorError::OutputInvalid);
-    }
-    let mut bytes = Vec::with_capacity(before.len() as usize);
-    file.take((MAX_RESULT_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|_| SupervisorError::OutputInvalid)?;
-    if bytes.len() != before.len() as usize || bytes.len() > MAX_RESULT_BYTES {
-        return Err(SupervisorError::OutputInvalid);
-    }
-    Ok(bytes)
-}
-
-#[cfg(target_os = "linux")]
-fn libc_no_follow() -> i32 {
-    0x20000
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3402,6 +3671,7 @@ mod tests {
         let worker = RootlessMockWorker {
             authorization: WorkerAuthorization::Synthetic,
             candidate_profile: super::CandidateCheckProfile::Compile,
+            offline_probe: None,
             config: MockContainerConfig {
                 daemon_socket,
                 image: format!("example.invalid/mock@sha256:{}", "0".repeat(64)),
@@ -3421,6 +3691,337 @@ mod tests {
         };
 
         (test_root, worker, listener)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn docker_create_limits_bind_sources_and_workspace_writes_to_implement() {
+        let task_id = Uuid::new_v4();
+        let (_root, worker, listener) = workspace_test_worker(task_id);
+        let intent = SupervisorIntent {
+            task_id,
+            operation_id: Uuid::new_v4(),
+            attempt: 0,
+            fencing_token: 1,
+        };
+        let gate = super::create_gate(&worker.config.state_directory, intent.operation_id).unwrap();
+        let labels = crate::docker_preflight::docker_intent_labels(&intent).unwrap();
+        let id = "a".repeat(64);
+        let response = json!({"Id": id}).to_string();
+        let server = thread::spawn(move || {
+            (0..4)
+                .map(|_| {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let mut stream = loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => break stream,
+                            Err(error)
+                                if error.kind() == std::io::ErrorKind::WouldBlock
+                                    && Instant::now() < deadline =>
+                            {
+                                thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(error) => panic!("failed to accept Docker create request: {error}"),
+                        }
+                    };
+                    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                    let (method, path, body) = read_http_request_body(stream.try_clone().unwrap());
+                    assert_eq!((method.as_str(), path.as_str()), ("POST", "/containers/create"));
+                    write!(
+                        stream,
+                        "HTTP/1.1 201 Created\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                        response.len()
+                    )
+                    .unwrap();
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+                })
+                .collect::<Vec<_>>()
+        });
+
+        for stage in [
+            AgentStage::Plan,
+            AgentStage::Implement,
+            AgentStage::Review,
+            AgentStage::Validate,
+        ] {
+            let created = worker
+                .create_container(
+                    intent,
+                    stage,
+                    &labels,
+                    gate.path(),
+                    &worker.config.workspace,
+                )
+                .await
+                .unwrap();
+            assert_eq!(created, id);
+        }
+
+        let requests = server.join().unwrap();
+        for (request, workspace_read_only) in
+            requests
+                .iter()
+                .zip([Some(true), Some(false), Some(true), None])
+        {
+            let bind = |source: &Path, target, read_only| {
+                json!({
+                    "Type": "bind",
+                    "Source": source,
+                    "Target": target,
+                    "ReadOnly": read_only,
+                    "BindOptions": {
+                        "Propagation": "rprivate",
+                        "NonRecursive": true,
+                        "CreateMountpoint": false
+                    }
+                })
+            };
+            let mut expected = vec![
+                bind(worker.config.source.path(), "/source", true),
+                bind(gate.path(), "/run/mipsorcu/start-gate", true),
+            ];
+            if let Some(read_only) = workspace_read_only {
+                expected.push(bind(&worker.config.workspace, "/workspace", read_only));
+            }
+            assert!(request["HostConfig"].get("Binds").is_none());
+            assert_eq!(request["HostConfig"]["Mounts"], json!(expected));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn docker_inspect_rejects_recursive_or_writable_plan_binds_before_start() {
+        let task_id = Uuid::new_v4();
+        let (_root, worker, _listener) = workspace_test_worker(task_id);
+        let intent = SupervisorIntent {
+            task_id,
+            operation_id: Uuid::new_v4(),
+            attempt: 0,
+            fencing_token: 1,
+        };
+        let gate = super::create_gate(&worker.config.state_directory, intent.operation_id).unwrap();
+        let labels = crate::docker_preflight::docker_intent_labels(&intent).unwrap();
+        let id = "b".repeat(64);
+        let inspect = full_inspect(
+            &id,
+            &labels,
+            worker.config.source.path(),
+            &worker.config.workspace,
+            gate.path(),
+        );
+        let validate = |inspect| {
+            super::validate_inspect(
+                &serde_json::from_value(inspect).unwrap(),
+                &id,
+                &labels,
+                &worker,
+                intent,
+                AgentStage::Plan,
+                &worker.config.workspace,
+            )
+        };
+        assert_eq!(validate(inspect.clone()), Ok(()));
+        for (pointer, value) in [
+            (
+                "/HostConfig/Mounts/0/BindOptions/NonRecursive",
+                json!(false),
+            ),
+            ("/HostConfig/Mounts/1/ReadOnly", json!(false)),
+            ("/Mounts/1/RW", json!(true)),
+            ("/Mounts/2/Propagation", json!("rshared")),
+            ("/HostConfig/Binds", json!(["/ignored:/also-ignored:ro"])),
+        ] {
+            let mut changed = inspect.clone();
+            *changed.pointer_mut(pointer).unwrap() = value;
+            assert_eq!(
+                validate(changed),
+                Err(SupervisorError::ContainerMismatch),
+                "{pointer}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn offline_codex_plan_binds_the_invocation_to_both_outputs_and_private_config() {
+        let task_id = Uuid::new_v4();
+        let (_root, mut worker, _listener) = workspace_test_worker(task_id);
+        let intent = SupervisorIntent {
+            task_id,
+            operation_id: Uuid::new_v4(),
+            attempt: 0,
+            fencing_token: 1,
+        };
+        let request = crate::agent::AgentRequest {
+            task_id,
+            operation_id: intent.operation_id,
+            attempt: intent.attempt,
+            role: crate::agent::AgentRole::Implementer,
+            stage: AgentStage::Plan,
+        };
+        let spec = super::CODEX_PLAN_PROBE;
+        let command = spec.protocol.prepare(request, "fixture").unwrap();
+        let invocation = command.codex_invocation_id().unwrap();
+        let probe = Arc::new(super::OfflineProbe { spec, command });
+        worker.offline_probe = Some(Arc::clone(&probe));
+        let gate = super::create_gate(&worker.config.state_directory, intent.operation_id).unwrap();
+        let labels = crate::docker_preflight::docker_intent_labels(&intent).unwrap();
+        let id = "c".repeat(64);
+        let mut inspect = full_inspect(
+            &id,
+            &labels,
+            worker.config.source.path(),
+            &worker.config.workspace,
+            gate.path(),
+        );
+        inspect["Config"]["Entrypoint"] = json!(super::OFFLINE_PROBE_ENTRYPOINT);
+        inspect["Config"]["Env"] = json!(["PATH=/usr/local/bin:/usr/bin:/bin"]);
+        inspect["Config"]["WorkingDir"] = json!("/source");
+        inspect["Config"]["Cmd"] = json!(["offline-codex-plan-worker", invocation]);
+        inspect["HostConfig"]["Tmpfs"] =
+            json!({"/run/mipsorcu/codex": "rw,noexec,nosuid,nodev,size=8m,mode=0700"});
+        let validate = |inspect| {
+            super::validate_inspect(
+                &serde_json::from_value(inspect).unwrap(),
+                &id,
+                &labels,
+                &worker,
+                intent,
+                AgentStage::Plan,
+                &worker.config.workspace,
+            )
+        };
+        assert_eq!(validate(inspect.clone()), Ok(()));
+        let mut networked = inspect.clone();
+        networked["HostConfig"]["NetworkMode"] = json!("bridge");
+        assert_eq!(validate(networked), Err(SupervisorError::ContainerMismatch));
+        inspect["Config"]["Cmd"] = json!(["offline-codex-plan-worker", Uuid::new_v4()]);
+        assert_eq!(validate(inspect), Err(SupervisorError::ContainerMismatch));
+
+        let body = |invocation| {
+            json!({
+            "task_id": task_id, "operation_id": intent.operation_id, "invocation_id": invocation,
+            "outcome": "completed", "plan": {"requirements": ["fixture requirement"], "steps": ["fixture step"]}
+        }).to_string()
+        };
+        let stream = [
+            json!({"type":"thread.started", "thread_id": Uuid::new_v4()}),
+            json!({"type":"turn.started"}),
+            json!({"type":"item.completed", "item":{"type":"agent_message", "text":body(invocation)}}),
+            json!({"type":"turn.completed", "usage":{"input_tokens":2, "output_tokens":1}}),
+        ].map(|event| event.to_string()).join("\n");
+        let frame = |final_message: &str| {
+            let mut bytes = b"MIPCOD01".to_vec();
+            bytes.extend(u32::try_from(stream.len()).unwrap().to_be_bytes());
+            bytes.extend(u32::try_from(final_message.len()).unwrap().to_be_bytes());
+            bytes.extend(stream.as_bytes());
+            bytes.extend(final_message.as_bytes());
+            bytes
+        };
+        assert!(matches!(
+            super::validate_offline_probe(&probe, &frame(&body(invocation))),
+            Ok(super::WorkerOutput::OfflineProviderProbe)
+        ));
+        assert!(matches!(
+            super::validate_offline_probe(&probe, &frame(&body(Uuid::new_v4()))),
+            Err(SupervisorError::OutputInvalid)
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn offline_claude_review_binds_session_usage_and_private_config() {
+        let task_id = Uuid::new_v4();
+        let (_root, mut worker, _listener) = workspace_test_worker(task_id);
+        let intent = SupervisorIntent {
+            task_id,
+            operation_id: Uuid::new_v4(),
+            attempt: 0,
+            fencing_token: 1,
+        };
+        let request = crate::agent::AgentRequest {
+            task_id,
+            operation_id: intent.operation_id,
+            attempt: intent.attempt,
+            role: crate::agent::AgentRole::Reviewer,
+            stage: AgentStage::Review,
+        };
+        let spec = super::CLAUDE_REVIEW_PROBE;
+        let command = spec.protocol.prepare(request, "fixture").unwrap();
+        let probe = Arc::new(super::OfflineProbe { spec, command });
+        let session_id = probe.command.claude_session_id().unwrap();
+        let invocation = std::str::from_utf8(probe.command.stdin())
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("Invocation ID: "))
+            .unwrap();
+        worker.offline_probe = Some(Arc::clone(&probe));
+        let gate = super::create_gate(&worker.config.state_directory, intent.operation_id).unwrap();
+        let labels = crate::docker_preflight::docker_intent_labels(&intent).unwrap();
+        let id = "d".repeat(64);
+        let mut inspect = full_inspect(
+            &id,
+            &labels,
+            worker.config.source.path(),
+            &worker.config.workspace,
+            gate.path(),
+        );
+        inspect["Config"]["Entrypoint"] = json!(super::OFFLINE_PROBE_ENTRYPOINT);
+        inspect["Config"]["Env"] = json!(["PATH=/usr/local/bin:/usr/bin:/bin"]);
+        inspect["Config"]["WorkingDir"] = json!("/source");
+        inspect["Config"]["Cmd"] = json!(["offline-claude-review-worker", session_id]);
+        inspect["HostConfig"]["Tmpfs"] =
+            json!({"/run/mipsorcu/claude": "rw,noexec,nosuid,nodev,size=8m,mode=0700"});
+        let validate = |inspect, stage| {
+            super::validate_inspect(
+                &serde_json::from_value(inspect).unwrap(),
+                &id,
+                &labels,
+                &worker,
+                intent,
+                stage,
+                &worker.config.workspace,
+            )
+        };
+        assert_eq!(validate(inspect.clone(), AgentStage::Review), Ok(()));
+        assert_eq!(
+            validate(inspect.clone(), AgentStage::Implement),
+            Err(SupervisorError::InvalidConfiguration)
+        );
+        inspect["Config"]["Cmd"] = json!(["offline-codex-plan-worker", session_id]);
+        assert_eq!(
+            validate(inspect, AgentStage::Review),
+            Err(SupervisorError::ContainerMismatch)
+        );
+
+        let result = json!({
+            "type": "result", "subtype": "success", "is_error": false, "session_id": session_id,
+            "structured_output": {
+                "task_id": task_id, "operation_id": intent.operation_id, "invocation_id": invocation,
+                "outcome": "changes_requested", "findings": ["synthetic finding"]
+            },
+            "modelUsage": {"fixture-model": {
+                "inputTokens": 2, "outputTokens": 1, "cacheReadInputTokens": 0,
+                "cacheCreationInputTokens": 0
+            }}
+        });
+        let accepted = |value: &serde_json::Value| {
+            matches!(
+                super::validate_offline_probe(&probe, value.to_string().as_bytes()),
+                Ok(super::WorkerOutput::OfflineProviderProbe)
+            )
+        };
+        assert!(accepted(&result));
+        let mut approval = result.clone();
+        approval["structured_output"]["outcome"] = json!("approved");
+        approval["structured_output"]["findings"] = json!([]);
+        assert!(accepted(&approval));
+        let mut mismatched_session = result.clone();
+        mismatched_session["session_id"] = json!(Uuid::new_v4());
+        assert!(!accepted(&mismatched_session));
+        let mut no_usage = result;
+        no_usage.as_object_mut().unwrap().remove("modelUsage");
+        assert!(!accepted(&no_usage));
     }
 
     #[cfg(target_os = "linux")]
@@ -5161,6 +5762,7 @@ mod tests {
             let worker = RootlessMockWorker {
                 authorization: WorkerAuthorization::Synthetic,
                 candidate_profile: super::CandidateCheckProfile::Compile,
+                offline_probe: None,
                 config: MockContainerConfig {
                     daemon_socket,
                     image: format!("example.invalid/mock@sha256:{}", "0".repeat(64)),
@@ -5394,6 +5996,7 @@ mod tests {
             let worker = RootlessMockWorker {
                 authorization: WorkerAuthorization::Synthetic,
                 candidate_profile: super::CandidateCheckProfile::Compile,
+                offline_probe: None,
                 config: MockContainerConfig {
                     daemon_socket,
                     image: format!("example.invalid/mock@sha256:{}", "0".repeat(64)),
@@ -5586,6 +6189,7 @@ mod tests {
         let worker = RootlessMockWorker {
             authorization: WorkerAuthorization::Synthetic,
             candidate_profile: super::CandidateCheckProfile::Compile,
+            offline_probe: None,
             config: MockContainerConfig {
                 daemon_socket,
                 image: format!("example.invalid/mock@sha256:{}", "0".repeat(64)),
@@ -5772,7 +6376,15 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn read_http_request(mut stream: std::os::unix::net::UnixStream) -> (String, String) {
+    fn read_http_request(stream: std::os::unix::net::UnixStream) -> (String, String) {
+        let (method, path, _) = read_http_request_body(stream);
+        (method, path)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_http_request_body(
+        mut stream: std::os::unix::net::UnixStream,
+    ) -> (String, String, Vec<u8>) {
         let mut reader = BufReader::new(&mut stream);
         let mut first_line = String::new();
         reader
@@ -5798,7 +6410,7 @@ mod tests {
         let mut parts = first_line.split_whitespace();
         let method = parts.next().expect("request method").to_owned();
         let path = parts.next().expect("request path").to_owned();
-        (method, path)
+        (method, path, request_body)
     }
 
     #[cfg(target_os = "linux")]
@@ -5824,6 +6436,9 @@ mod tests {
                 "Labels": labels,
                 "Entrypoint": ["/bin/sh", "-c", super::MOCK_BOOTSTRAP],
                 "Cmd": [],
+                "Tty": false,
+                "OpenStdin": true,
+                "StdinOnce": true,
                 "Env": expected_mock_env(intent, AgentStage::Plan),
                 "User": "0:0",
                 "WorkingDir": "/workspace",
@@ -5841,6 +6456,17 @@ mod tests {
                 "CapDrop": ["ALL"],
                 "SecurityOpt": ["no-new-privileges:true"],
                 "Init": true,
+                "LogConfig": {"Type": "none"},
+                "PidMode": "",
+                "IpcMode": "private",
+                "UTSMode": "",
+                "AutoRemove": false,
+                "Binds": null,
+                "Mounts": [
+                    {"Type": "bind", "Source": source, "Target": "/source", "ReadOnly": true, "BindOptions": {"Propagation": "rprivate", "NonRecursive": true}},
+                    {"Type": "bind", "Source": workspace, "Target": "/workspace", "ReadOnly": true, "BindOptions": {"Propagation": "rprivate", "NonRecursive": true}},
+                    {"Type": "bind", "Source": gate, "Target": super::GATE_PATH, "ReadOnly": true, "BindOptions": {"Propagation": "rprivate", "NonRecursive": true}}
+                ],
                 "RestartPolicy": {"Name": "no"}
             },
             "State": {
@@ -5857,9 +6483,9 @@ mod tests {
                 "FinishedAt": "0001-01-01T00:00:00Z"
             },
             "Mounts": [
-                {"Type": "bind", "Source": source, "Destination": "/source", "Mode": "ro", "RW": false},
-                {"Type": "bind", "Source": workspace, "Destination": "/workspace", "Mode": "rw", "RW": true},
-                {"Type": "bind", "Source": gate, "Destination": super::GATE_PATH, "Mode": "ro", "RW": false}
+                {"Type": "bind", "Source": source, "Destination": "/source", "Mode": "", "RW": false, "Propagation": "rprivate"},
+                {"Type": "bind", "Source": workspace, "Destination": "/workspace", "Mode": "", "RW": false, "Propagation": "rprivate"},
+                {"Type": "bind", "Source": gate, "Destination": super::GATE_PATH, "Mode": "", "RW": false, "Propagation": "rprivate"}
             ]
         })
     }

@@ -96,7 +96,7 @@ impl ProviderSupervisor for FakeSupervisor {
         calls.routes.push(provider);
         if self.route_available
             && self.fail_on_route_check != Some(calls.routes.len())
-            && !(self.revoke_route_after_workspace && !calls.workspace_checks.is_empty())
+            && (!self.revoke_route_after_workspace || calls.workspace_checks.is_empty())
         {
             Ok(())
         } else {
