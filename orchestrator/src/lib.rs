@@ -10,6 +10,8 @@ pub mod codex_adapter;
 #[cfg(target_os = "linux")]
 pub mod codex_plan_worker;
 pub mod deepseek_adapter;
+#[cfg(target_os = "linux")]
+pub mod deepseek_plan_worker;
 #[cfg(unix)]
 pub mod docker_preflight;
 pub mod domain;

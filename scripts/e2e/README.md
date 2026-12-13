@@ -69,7 +69,7 @@ python3 -B "scripts/e2e/disposable.py" --binary "target/debug/mipsorcu" --pull-i
 
 使い捨て DB には Supabase Auth のマイグレーションを適用し、PostgREST が渡す JWT の claims を `auth.uid()` で参照できるようにします。認証にはテスト内で生成した JWT と JWKS を使います。最初の ledger 公開鍵は製品バイナリで導出し、使い捨て DB の owner role から `rpc_register_ledger_signing_public_key` を呼び出して登録します。検証範囲は、この初期設定後の製品 API と CLI です。
 
-現行の製品コードでは、シークレット作成後、alias 作成で停止します。PostgREST の `PGRST201` が原因で、E2E ジョブは失敗します。
+シークレット作成後の読み取りで PostgREST が `PGRST201` を返し、E2E ジョブが失敗します。`secret_versions` と `secrets` は二つの外部キーで結ばれていますが、読み取りクエリの `secrets!inner(...)` は使う外部キーを指定していません。同じ外部キーと合成データを用意した使い捨て DB で、このクエリが HTTP 300 を返すことを確認しました。`secret_versions_secret_id_fkey` を明示すると HTTP 200 になり、対象のバージョンと所有者の値を取得できました。
 
 ## 使い捨て環境での障害注入
 

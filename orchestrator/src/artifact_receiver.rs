@@ -1363,6 +1363,25 @@ fn create_directories(root: &Path, directory: &Path) -> Result<(), ArtifactError
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn verify_single_workspace_file(
+    root: &Path,
+    name: &str,
+    expected: &[u8],
+) -> Result<(), ArtifactError> {
+    let (files, directories) = read_tree(root)?;
+    if directories.is_empty()
+        && files.len() == 1
+        && files
+            .get(name)
+            .is_some_and(|file| !file.executable && file.bytes == expected)
+    {
+        Ok(())
+    } else {
+        Err(ArtifactError::InvalidTree)
+    }
+}
+
 fn read_tree(root: &Path) -> Result<(BTreeMap<String, TreeFile>, Vec<PathBuf>), ArtifactError> {
     let root = canonical_directory(root)?;
     let mut files = BTreeMap::new();

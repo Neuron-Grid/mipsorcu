@@ -45,15 +45,22 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         [arg] if arg == "demo" => mock::run_demo().await,
         #[cfg(target_os = "linux")]
         [mode, identifier]
-            if matches!(mode.as_str(), "offline-codex-plan-worker" | "offline-claude-review-worker") =>
+            if matches!(mode.as_str(), "offline-codex-plan-worker" | "offline-codex-implement-worker" | "offline-claude-review-worker") =>
         {
-            let run = if mode == "offline-codex-plan-worker" {
-                mipsorcu_orchestrator::codex_plan_worker::run
-            } else {
-                mipsorcu_orchestrator::claude_review_worker::run
+            let run = match mode.as_str() {
+                "offline-codex-plan-worker" => mipsorcu_orchestrator::codex_plan_worker::run,
+                "offline-codex-implement-worker" => mipsorcu_orchestrator::codex_plan_worker::run_implement,
+                _ => mipsorcu_orchestrator::claude_review_worker::run,
             };
             let identifier = identifier.clone();
             tokio::task::spawn_blocking(move || run(&identifier))
+                .await
+                .map_err(|_| "offline provider worker stopped unexpectedly".to_owned())?
+                .map_err(str::to_owned)
+        }
+        #[cfg(target_os = "linux")]
+        [mode] if mode == "offline-deepseek-plan-worker" => {
+            tokio::task::spawn_blocking(mipsorcu_orchestrator::deepseek_plan_worker::run)
                 .await
                 .map_err(|_| "offline provider worker stopped unexpectedly".to_owned())?
                 .map_err(str::to_owned)

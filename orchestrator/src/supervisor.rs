@@ -25,10 +25,13 @@ use uuid::Uuid;
 
 use crate::{
     agent::{AgentRequest, AgentRole, AgentStage, Cancellation},
-    artifact_receiver::{reopen_artifacts, verify_staged_commit_match},
+    artifact_receiver::{
+        reopen_artifacts, verify_single_workspace_file, verify_staged_commit_match,
+    },
     claude_review_worker::REVIEW_RUN_DIRECTORY,
     codex_adapter::CODEX_RUN_DIRECTORY,
     codex_plan_worker,
+    deepseek_plan_worker::DEEPSEEK_RUN_DIRECTORY,
     docker_preflight::{
         DockerContainerState, DockerPreflightError, INTENT_OPERATION_LABEL,
         check_rootless_docker_socket, docker_intent_labels, inspect_bound_docker_container,
@@ -45,6 +48,7 @@ use crate::{
     supervisor_lock::{
         SealedWorkerLease, SupervisorBinding, SupervisorContainerBinding, SupervisorIntent,
         SupervisorLock, SupervisorLockError, WorkspaceBinding, acquire, acquire_workspace_registry,
+        workspace_is_empty,
     },
 };
 
@@ -92,6 +96,17 @@ const CODEX_PLAN_PROBE: OfflineProbeSpec = OfflineProbeSpec {
     runtime_directory: CODEX_RUN_DIRECTORY,
     prompt: "Offline transport fixture. Return a synthetic plan.",
 };
+const CODEX_IMPLEMENT_PROBE: OfflineProbeSpec = OfflineProbeSpec {
+    protocol: ProviderProtocol::Codex,
+    stage: AgentStage::Implement,
+    role: AgentRole::Implementer,
+    domain: b"mipsorcu:offline-codex-implement:v1:",
+    mode: "offline-codex-implement-worker",
+    runtime_directory: CODEX_RUN_DIRECTORY,
+    prompt: "Offline transport fixture. Write mipsorcu-implement-probe.txt with the line mipsorcu offline implement fixture.",
+};
+const CODEX_IMPLEMENT_PROBE_FILE: &str = "mipsorcu-implement-probe.txt";
+const CODEX_IMPLEMENT_PROBE_CONTENT: &[u8] = b"mipsorcu offline implement fixture\n";
 const CLAUDE_REVIEW_PROBE: OfflineProbeSpec = OfflineProbeSpec {
     protocol: ProviderProtocol::Claude,
     stage: AgentStage::Review,
@@ -100,6 +115,15 @@ const CLAUDE_REVIEW_PROBE: OfflineProbeSpec = OfflineProbeSpec {
     mode: "offline-claude-review-worker",
     runtime_directory: REVIEW_RUN_DIRECTORY,
     prompt: "Offline transport fixture. Return a synthetic review.",
+};
+const DEEPSEEK_PLAN_PROBE: OfflineProbeSpec = OfflineProbeSpec {
+    protocol: ProviderProtocol::DeepSeekHarness,
+    stage: AgentStage::Plan,
+    role: AgentRole::Implementer,
+    domain: b"mipsorcu:offline-deepseek-plan:v1:",
+    mode: "offline-deepseek-plan-worker",
+    runtime_directory: DEEPSEEK_RUN_DIRECTORY,
+    prompt: "Offline transport fixture. Return a synthetic plan.",
 };
 const COMPILE_ENV: [&str; 7] = [
     "PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -995,9 +1019,17 @@ impl RootlessMockWorker {
 
     async fn verify_workspace(&self, binding: &WorkspaceBinding) -> Result<(), SupervisorError> {
         let binding = binding.clone();
+        let requires_empty_probe_workspace = self
+            .offline_probe
+            .as_ref()
+            .is_some_and(|probe| probe.spec.stage == AgentStage::Implement);
         tokio::task::spawn_blocking(move || {
             let (registry, _) = acquire_workspace_registry(binding.path())?;
-            registry.verify_task_workspace(&binding)
+            registry.verify_task_workspace(&binding)?;
+            if requires_empty_probe_workspace && !workspace_is_empty(binding.path())? {
+                return Err(SupervisorLockError::UnsafeDirectory);
+            }
+            Ok(())
         })
         .await
         .map_err(|_| SupervisorError::Lock)?
@@ -1046,6 +1078,40 @@ impl RootlessMockWorker {
             .await
     }
 
+    /// Exercise the Codex Implement launcher on a separate disposable workspace.
+    /// The operator must keep its private parent exclusive until verified stop.
+    /// Successful verification removes only the expected fixture file. Preserve
+    /// the workspace after a failed probe until cleanup can be confirmed safe.
+    pub async fn probe_offline_codex_implement(
+        &self,
+        probe_workspace: &Path,
+        cancellation: Cancellation,
+    ) -> Result<(), SupervisorError> {
+        self.offline_implement_worker(probe_workspace)
+            .await?
+            .probe_offline_provider(CODEX_IMPLEMENT_PROBE, cancellation)
+            .await
+    }
+
+    async fn offline_implement_worker(
+        &self,
+        probe_workspace: &Path,
+    ) -> Result<Self, SupervisorError> {
+        let regular_workspace = self.config.workspace.clone();
+        let mut worker = self.clone();
+        worker.config.workspace = probe_workspace.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            validate_config(&worker.config)?;
+            worker
+                .lock
+                .validate_state_directory(&worker.config.state_directory)?;
+            validate_separate_probe_workspace(&regular_workspace, &worker.config.workspace)?;
+            Ok(worker)
+        })
+        .await
+        .map_err(|_| SupervisorError::Io)?
+    }
+
     /// Exercise the isolated Claude Review command and result contract with a
     /// synthetic prompt and an operator-pinned offline image.
     pub async fn probe_offline_claude_review(
@@ -1053,6 +1119,16 @@ impl RootlessMockWorker {
         cancellation: Cancellation,
     ) -> Result<(), SupervisorError> {
         self.probe_offline_provider(CLAUDE_REVIEW_PROBE, cancellation)
+            .await
+    }
+
+    /// Exercise a pinned DeepSeek Harness headless protocol without an
+    /// account, network route, task text, or resulting task transition.
+    pub async fn probe_offline_deepseek_plan(
+        &self,
+        cancellation: Cancellation,
+    ) -> Result<(), SupervisorError> {
+        self.probe_offline_provider(DEEPSEEK_PLAN_PROBE, cancellation)
             .await
     }
 
@@ -1721,7 +1797,7 @@ impl RootlessMockWorker {
                         let (registry, _) = acquire_workspace_registry(workspace.path())?;
                         registry.verify_task_workspace(&workspace)?;
                         match offline_probe.as_deref() {
-                            Some(probe) => validate_offline_probe(probe, &stdout),
+                            Some(probe) => validate_offline_probe(probe, &stdout, workspace.path()),
                             None => parse_result(&stdout, intent, stage).map(WorkerOutput::Mock),
                         }
                     }),
@@ -1928,19 +2004,33 @@ impl RootlessMockWorker {
         stage: AgentStage,
     ) -> Result<(Vec<&'static str>, Vec<String>), SupervisorError> {
         if let Some(probe) = &self.offline_probe {
-            let identifier = match probe.spec.protocol {
-                ProviderProtocol::Codex => {
-                    probe.command.codex_invocation_id().map(|id| id.to_string())
-                }
-                ProviderProtocol::Claude => probe.command.claude_session_id().map(str::to_owned),
-                ProviderProtocol::DeepSeekHarness => None,
+            if stage != probe.spec.stage
+                || probe.command.request().stage != stage
+                || probe.command.provider() != probe.spec.protocol.provider()
+            {
+                return Err(SupervisorError::InvalidConfiguration);
             }
-            .filter(|_| stage == probe.spec.stage && probe.command.request().stage == stage)
-            .ok_or(SupervisorError::InvalidConfiguration)?;
-            Ok((
-                OFFLINE_PROBE_ENTRYPOINT.to_vec(),
-                vec![probe.spec.mode.to_owned(), identifier],
-            ))
+            let mut args = vec![probe.spec.mode.to_owned()];
+            let identifier = match probe.spec.protocol {
+                ProviderProtocol::Codex => Some(
+                    probe
+                        .command
+                        .codex_invocation_id()
+                        .ok_or(SupervisorError::InvalidConfiguration)?
+                        .to_string(),
+                ),
+                ProviderProtocol::Claude => Some(
+                    probe
+                        .command
+                        .claude_session_id()
+                        .ok_or(SupervisorError::InvalidConfiguration)?
+                        .to_owned(),
+                ),
+                // The invocation is bound inside the stdin/JSONL contract.
+                ProviderProtocol::DeepSeekHarness => None,
+            };
+            args.extend(identifier);
+            Ok((OFFLINE_PROBE_ENTRYPOINT.to_vec(), args))
         } else {
             Ok((
                 fixed_entrypoint(stage, self.candidate_profile).to_vec(),
@@ -1958,7 +2048,7 @@ impl RootlessMockWorker {
     }
 
     fn worker_directory(&self, stage: AgentStage) -> &'static str {
-        if self.offline_probe.is_some() {
+        if self.offline_probe.is_some() && stage != AgentStage::Implement {
             "/source"
         } else if stage == AgentStage::Validate {
             "/"
@@ -2723,6 +2813,35 @@ fn validate_config(config: &MockContainerConfig) -> Result<(), SupervisorError> 
     Ok(())
 }
 
+fn validate_separate_probe_workspace(regular: &Path, probe: &Path) -> Result<(), SupervisorError> {
+    let regular = regular
+        .canonicalize()
+        .map_err(|_| SupervisorError::UnsafeWorkspace)?;
+    let probe = probe
+        .canonicalize()
+        .map_err(|_| SupervisorError::UnsafeWorkspace)?;
+    let regular_parent = regular.parent().ok_or(SupervisorError::UnsafeWorkspace)?;
+    let probe_parent = probe.parent().ok_or(SupervisorError::UnsafeWorkspace)?;
+    let identity = |path: &Path| -> Result<_, SupervisorError> {
+        let metadata = fs::metadata(path).map_err(|_| SupervisorError::UnsafeWorkspace)?;
+        Ok((metadata.dev(), metadata.ino()))
+    };
+    let regular_identity = identity(&regular)?;
+    let probe_identity = identity(&probe)?;
+    let regular_parent_identity = identity(regular_parent)?;
+    let probe_parent_identity = identity(probe_parent)?;
+    if regular.starts_with(probe_parent)
+        || probe_parent.starts_with(&regular)
+        || probe_identity == regular_identity
+        || probe_identity == regular_parent_identity
+        || probe_parent_identity == regular_identity
+        || probe_parent_identity == regular_parent_identity
+    {
+        return Err(SupervisorError::UnsafeWorkspace);
+    }
+    Ok(())
+}
+
 fn verify_delegated_cgroup_controllers(root: &Path) -> Result<(), SupervisorError> {
     let metadata = fs::symlink_metadata(root).map_err(|_| SupervisorError::CgroupUnavailable)?;
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
@@ -3041,17 +3160,17 @@ fn stage_name(stage: AgentStage) -> &'static str {
 fn validate_offline_probe(
     probe: &OfflineProbe,
     bytes: &[u8],
+    workspace: &Path,
 ) -> Result<WorkerOutput, SupervisorError> {
     let output = match probe.spec.protocol {
         ProviderProtocol::Codex => {
             codex_plan_worker::decode_output(bytes).map_err(|_| SupervisorError::OutputInvalid)?
         }
-        ProviderProtocol::Claude => ProviderOutput {
+        ProviderProtocol::Claude | ProviderProtocol::DeepSeekHarness => ProviderOutput {
             stdout: bytes,
             final_message: None,
             exit_success: true,
         },
-        ProviderProtocol::DeepSeekHarness => return Err(SupervisorError::InvalidConfiguration),
     };
     let result = probe
         .spec
@@ -3062,6 +3181,16 @@ fn validate_offline_probe(
         .usage
         .accounted_tokens(result.provider)
         .map_err(|_| SupervisorError::OutputInvalid)?;
+    if probe.spec.stage == AgentStage::Implement {
+        verify_single_workspace_file(
+            workspace,
+            CODEX_IMPLEMENT_PROBE_FILE,
+            CODEX_IMPLEMENT_PROBE_CONTENT,
+        )
+        .map_err(|_| SupervisorError::OutputInvalid)?;
+        fs::remove_file(workspace.join(CODEX_IMPLEMENT_PROBE_FILE))
+            .map_err(|_| SupervisorError::Io)?;
+    }
     Ok(WorkerOutput::OfflineProviderProbe)
 }
 
@@ -3919,13 +4048,140 @@ mod tests {
             bytes
         };
         assert!(matches!(
-            super::validate_offline_probe(&probe, &frame(&body(invocation))),
+            super::validate_offline_probe(
+                &probe,
+                &frame(&body(invocation)),
+                &worker.config.workspace
+            ),
             Ok(super::WorkerOutput::OfflineProviderProbe)
         ));
         assert!(matches!(
-            super::validate_offline_probe(&probe, &frame(&body(Uuid::new_v4()))),
+            super::validate_offline_probe(
+                &probe,
+                &frame(&body(Uuid::new_v4())),
+                &worker.config.workspace
+            ),
             Err(SupervisorError::OutputInvalid)
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn offline_codex_implement_requires_a_clean_bound_workspace_and_exact_output() {
+        let task_id = Uuid::new_v4();
+        let (root, worker, _listener) = workspace_test_worker(task_id);
+        let shared_parent = root.0.join("shared-probe");
+        let dedicated_parent = root.0.join("probe-parent");
+        let dedicated_workspace = dedicated_parent.join("workspace");
+        for path in [&shared_parent, &dedicated_parent, &dedicated_workspace] {
+            fs::create_dir(path).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert!(matches!(
+            worker
+                .offline_implement_worker(&worker.config.workspace)
+                .await,
+            Err(SupervisorError::UnsafeWorkspace)
+        ));
+        assert!(matches!(
+            worker.offline_implement_worker(&shared_parent).await,
+            Err(SupervisorError::UnsafeWorkspace)
+        ));
+        let mut worker = worker
+            .offline_implement_worker(&dedicated_workspace)
+            .await
+            .unwrap();
+        let intent = SupervisorIntent {
+            task_id,
+            operation_id: Uuid::new_v4(),
+            attempt: 0,
+            fencing_token: 1,
+        };
+        let request = crate::agent::AgentRequest {
+            task_id,
+            operation_id: intent.operation_id,
+            attempt: intent.attempt,
+            role: crate::agent::AgentRole::Implementer,
+            stage: AgentStage::Implement,
+        };
+        let spec = super::CODEX_IMPLEMENT_PROBE;
+        let command = spec.protocol.prepare(request, "fixture").unwrap();
+        let invocation = command.codex_invocation_id().unwrap();
+        let probe = Arc::new(super::OfflineProbe { spec, command });
+        worker.offline_probe = Some(Arc::clone(&probe));
+        let workspace = worker.bind_workspace(task_id).await.unwrap();
+        assert_eq!(worker.verify_workspace(&workspace).await, Ok(()));
+        let gate = super::create_gate(&worker.config.state_directory, intent.operation_id).unwrap();
+        let labels = crate::docker_preflight::docker_intent_labels(&intent).unwrap();
+        let id = "a".repeat(64);
+        let mut inspect = full_inspect(
+            &id,
+            &labels,
+            worker.config.source.path(),
+            workspace.path(),
+            gate.path(),
+        );
+        inspect["Config"]["Entrypoint"] = json!(super::OFFLINE_PROBE_ENTRYPOINT);
+        inspect["Config"]["Env"] = json!(["PATH=/usr/local/bin:/usr/bin:/bin"]);
+        inspect["Config"]["WorkingDir"] = json!("/workspace");
+        inspect["Config"]["Cmd"] = json!(["offline-codex-implement-worker", invocation]);
+        inspect["HostConfig"]["Tmpfs"] =
+            json!({"/run/mipsorcu/codex": "rw,noexec,nosuid,nodev,size=8m,mode=0700"});
+        let validate = |inspect| {
+            super::validate_inspect(
+                &serde_json::from_value(inspect).unwrap(),
+                &id,
+                &labels,
+                &worker,
+                intent,
+                AgentStage::Implement,
+                workspace.path(),
+            )
+        };
+        assert_eq!(
+            validate(inspect.clone()),
+            Err(SupervisorError::ContainerMismatch)
+        );
+        inspect["Mounts"][1]["RW"] = json!(true);
+        inspect["HostConfig"]["Mounts"][1]["ReadOnly"] = json!(false);
+        assert_eq!(validate(inspect.clone()), Ok(()));
+        inspect["Mounts"][0]["RW"] = json!(true);
+        assert_eq!(validate(inspect), Err(SupervisorError::ContainerMismatch));
+
+        let final_message = json!({
+            "task_id": task_id, "operation_id": intent.operation_id, "invocation_id": invocation,
+            "outcome": "completed"
+        })
+        .to_string();
+        let stream = [
+            json!({"type":"thread.started", "thread_id": Uuid::new_v4()}),
+            json!({"type":"turn.started"}),
+            json!({"type":"item.completed", "item":{"type":"agent_message", "text":final_message}}),
+            json!({"type":"turn.completed", "usage":{"input_tokens":2, "output_tokens":1}}),
+        ]
+        .map(|event| event.to_string())
+        .join("\n");
+        let mut frame = b"MIPCOD01".to_vec();
+        frame.extend(u32::try_from(stream.len()).unwrap().to_be_bytes());
+        frame.extend(u32::try_from(final_message.len()).unwrap().to_be_bytes());
+        frame.extend(stream.as_bytes());
+        frame.extend(final_message.as_bytes());
+        let accepted = || {
+            matches!(
+                super::validate_offline_probe(&probe, &frame, workspace.path()),
+                Ok(super::WorkerOutput::OfflineProviderProbe)
+            )
+        };
+        let path = workspace.path().join("mipsorcu-implement-probe.txt");
+        assert!(!accepted());
+        fs::write(&path, b"mipsorcu offline implement fixture\n").unwrap();
+        assert!(worker.verify_workspace(&workspace).await.is_err());
+        assert!(accepted());
+        assert_eq!(worker.verify_workspace(&workspace).await, Ok(()));
+        fs::write(&path, b"mipsorcu offline implement fixture\n").unwrap();
+        fs::write(workspace.path().join("unexpected.txt"), b"extra").unwrap();
+        assert!(!accepted());
+        assert!(path.is_file());
     }
 
     #[cfg(target_os = "linux")]
@@ -4007,7 +4263,11 @@ mod tests {
         });
         let accepted = |value: &serde_json::Value| {
             matches!(
-                super::validate_offline_probe(&probe, value.to_string().as_bytes()),
+                super::validate_offline_probe(
+                    &probe,
+                    value.to_string().as_bytes(),
+                    &worker.config.workspace
+                ),
                 Ok(super::WorkerOutput::OfflineProviderProbe)
             )
         };
@@ -4022,6 +4282,100 @@ mod tests {
         let mut no_usage = result;
         no_usage.as_object_mut().unwrap().remove("modelUsage");
         assert!(!accepted(&no_usage));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn offline_deepseek_plan_requires_the_prepared_invocation_and_terminal_usage() {
+        let task_id = Uuid::new_v4();
+        let (_root, mut worker, _listener) = workspace_test_worker(task_id);
+        let intent = SupervisorIntent {
+            task_id,
+            operation_id: Uuid::new_v4(),
+            attempt: 0,
+            fencing_token: 1,
+        };
+        let request = crate::agent::AgentRequest {
+            task_id,
+            operation_id: intent.operation_id,
+            attempt: intent.attempt,
+            role: crate::agent::AgentRole::Implementer,
+            stage: AgentStage::Plan,
+        };
+        let spec = super::DEEPSEEK_PLAN_PROBE;
+        let command = spec.protocol.prepare(request, "fixture").unwrap();
+        let input: serde_json::Value = serde_json::from_slice(command.stdin()).unwrap();
+        let probe = Arc::new(super::OfflineProbe { spec, command });
+        worker.offline_probe = Some(Arc::clone(&probe));
+        let gate = super::create_gate(&worker.config.state_directory, intent.operation_id).unwrap();
+        let labels = crate::docker_preflight::docker_intent_labels(&intent).unwrap();
+        let id = "e".repeat(64);
+        let mut inspect = full_inspect(
+            &id,
+            &labels,
+            worker.config.source.path(),
+            &worker.config.workspace,
+            gate.path(),
+        );
+        inspect["Config"]["Entrypoint"] = json!(super::OFFLINE_PROBE_ENTRYPOINT);
+        inspect["Config"]["Env"] = json!(["PATH=/usr/local/bin:/usr/bin:/bin"]);
+        inspect["Config"]["WorkingDir"] = json!("/source");
+        inspect["Config"]["Cmd"] = json!(["offline-deepseek-plan-worker"]);
+        inspect["HostConfig"]["Tmpfs"] =
+            json!({"/run/mipsorcu/deepseek": "rw,noexec,nosuid,nodev,size=8m,mode=0700"});
+        let validate = |inspect| {
+            super::validate_inspect(
+                &serde_json::from_value(inspect).unwrap(),
+                &id,
+                &labels,
+                &worker,
+                intent,
+                AgentStage::Plan,
+                &worker.config.workspace,
+            )
+        };
+        assert_eq!(validate(inspect.clone()), Ok(()));
+        inspect["Config"]["Cmd"] = json!(["offline-deepseek-plan-worker", "unapproved-profile"]);
+        assert_eq!(validate(inspect), Err(SupervisorError::ContainerMismatch));
+
+        let structured = |invocation_id| {
+            json!({
+                "stage": "plan", "task_id": task_id, "operation_id": intent.operation_id,
+                "invocation_id": invocation_id, "attempt": 0, "outcome": "planned",
+                "requirements": ["fixture requirement"], "steps": ["fixture step"],
+            })
+            .to_string()
+        };
+        let session_id = "session-00000000-0000-0000-0000-000000000003";
+        let mut events = [
+            json!({"type": "session", "sessionId": session_id, "cwd": "/source"}),
+            json!({"type": "status", "phase": "turn_start", "turn": 1}),
+            json!({"type": "status", "phase": "step_start", "turn": 1, "step": 1}),
+            json!({"type": "status", "phase": "step_end", "turn": 1, "step": 1,
+                "usage": {"inputTokens": 1, "outputTokens": 2, "totalTokens": 3}}),
+            json!({"type": "status", "phase": "turn_end", "turn": 1,
+                "reason": {"kind": "completed"}}),
+            json!({"type": "final", "sessionId": session_id, "reason": {"kind": "completed"},
+                "text": structured(input["invocation"]["invocation_id"].clone())}),
+        ];
+        let accepted = |events: &[serde_json::Value]| {
+            let mut stream = Vec::new();
+            for event in events {
+                serde_json::to_writer(&mut stream, event).unwrap();
+                stream.push(b'\n');
+            }
+            matches!(
+                super::validate_offline_probe(&probe, &stream, &worker.config.workspace),
+                Ok(super::WorkerOutput::OfflineProviderProbe)
+            )
+        };
+        assert!(accepted(&events));
+        assert!(!accepted(&events[..5]));
+        let mut unknown_usage = events.clone();
+        unknown_usage[3]["usage"] = json!({"inputTokens": 0, "outputTokens": 0, "totalTokens": 0});
+        assert!(!accepted(&unknown_usage));
+        events[5]["text"] = json!(structured(json!(Uuid::new_v4())));
+        assert!(!accepted(&events));
     }
 
     #[cfg(target_os = "linux")]

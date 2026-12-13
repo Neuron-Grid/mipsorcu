@@ -15,7 +15,8 @@ use uuid::Uuid;
 use crate::agent::{AgentRequest, AgentRole, AgentStage, Failure};
 
 const MAX_PROMPT_BYTES: usize = 64 * 1024;
-const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+pub(crate) const HEADLESS_ARGUMENTS: [&str; 3] = ["--profile", "headless", "--json"];
 const MAX_EVENT_BYTES: usize = 32 * 1024;
 const MAX_SESSION_ID_BYTES: usize = 64;
 const MAX_HARNESS_ERROR_MESSAGE_BYTES: usize = 8 * 1024;
@@ -47,7 +48,7 @@ impl DeepSeekCommand {
     /// A JSON task envelope is sent on stdin, so task data is not exposed in process arguments.
     /// No `--session-id` is supplied: headless uses a fresh session by default.
     pub fn args(&self) -> [&'static str; 3] {
-        ["--profile", "headless", "--json"]
+        HEADLESS_ARGUMENTS
     }
 
     pub fn stdin(&self) -> &[u8] {

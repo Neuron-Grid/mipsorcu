@@ -14,7 +14,7 @@ TRAILER_LIMIT = 1024 * 1024
 READ_SIZE = 64 * 1024
 ARTIFACTS = {
     "demo": ("mipsorcu-orchestrator",),
-    "postgres-tests": ("mipsorcu_orchestrator", "postgres_integration", "engine_postgres"),
+    "postgres-tests": ("mipsorcu-orchestrator", "mipsorcu_orchestrator", "postgres_integration", "engine_postgres"),
 }
 NUMERIC_FIELDS = ((100, 108), (108, 116), (116, 124), (124, 136), (136, 148), (329, 337), (337, 345))
 

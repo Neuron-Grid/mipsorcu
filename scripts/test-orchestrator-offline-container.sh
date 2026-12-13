@@ -180,6 +180,29 @@ cp "$orchestrator/Cargo.toml" "$orchestrator/Cargo.lock" "$task_dir/source/"
 cp -R "$orchestrator/src" "$task_dir/source/src"
 if [[ "$mode" == postgres-tests ]]; then
     cp -R "$orchestrator/tests" "$orchestrator/migrations" "$task_dir/source/"
+    mkdir -m 0700 "$task_dir/fixture-source"
+    python3 - "$repo_root/scripts/tests/orchestrator-provider-fixtures.sh" "$task_dir/provider-fixtures.sh" <<'PY'
+import os
+import stat
+import sys
+
+source, target = sys.argv[1:]
+limit = 64 * 1024
+try:
+    descriptor = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as fixture:
+        metadata = os.fstat(fixture.fileno())
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_mode & 0o022:
+            raise ValueError()
+        script = fixture.read(limit + 1)
+    if not script or len(script) > limit:
+        raise ValueError()
+    with open(target, "xb") as staged:
+        staged.write(script)
+        os.fchmod(staged.fileno(), 0o500)
+except (OSError, ValueError):
+    raise SystemExit("Provider fixture source must be a small, non-writable-by-others regular file") from None
+PY
 fi
 source_manifest "$orchestrator" > "$task_dir/source.after-copy"
 source_manifest "$task_dir/source" > "$task_dir/staged.after-copy"
@@ -363,7 +386,7 @@ print(f"Prepared {copied} target-selected crates.io archives; all SHA-256 checks
 PY
 
 assert_container() {
-    local name="$1" kind="$2" memory pids mounts tmpfs isolation
+    local name="$1" kind="$2" memory pids mounts tmpfs isolation bind_options=null
     if [[ "$kind" == build ]]; then memory="$builder_memory_bytes"; pids=128
     else memory=268435456; pids=32
     fi
@@ -372,22 +395,40 @@ assert_container() {
         printf 'Container isolation or resource limits differ from policy: %s\n' "$name" >&2; return 1;
     }
     assert_container_environment "$name" "$kind" "$image"
-    if [[ "$kind" == build && "$(docker inspect --format '{{.HostConfig.Init}}' "$name")" != true ]]; then
-        printf '%s\n' 'Build container init is not enabled' >&2
+    if [[ ( "$kind" == build || "$kind" == provider-fixtures ) && "$(docker inspect --format '{{.HostConfig.Init}}' "$name")" != true ]]; then
+        printf '%s\n' 'Container init is not enabled' >&2
         return 1
     fi
+    if [[ "$kind" == provider-fixtures && "$(docker inspect --format '{{.HostConfig.IpcMode}}|{{.HostConfig.PidMode}}' "$name")" != 'private|' ]]; then
+        printf '%s\n' 'Provider fixture process namespace differs from policy' >&2
+        return 1
+    fi
+    if [[ "$kind" == provider-fixtures ]]; then
+        bind_options="$(docker inspect --format '{{json .HostConfig.Mounts}}' "$name")"
+    fi
     mounts="$(docker inspect --format '{{json .Mounts}}' "$name")"
-    python3 - "$mounts" "$kind" "$task_dir" <<'PY'
+    python3 - "$mounts" "$kind" "$task_dir" "$bind_options" <<'PY'
 import json
 import sys
-mounts, kind, stage = sys.argv[1:]
-actual = {(item["Destination"], item["Source"], item["RW"]) for item in json.loads(mounts)}
-expected = (
-    {("/input/source", f"{stage}/source", False), ("/input/registry", f"{stage}/registry", False)}
-    if kind == "build" else
-    {("/work/mipsorcu-orchestrator", f"{stage}/output/mipsorcu-orchestrator", False)}
-)
-if actual != expected or len(json.loads(mounts)) != len(expected):
+mounts, kind, stage, bind_options = sys.argv[1:]
+mounts = json.loads(mounts)
+actual = {(item["Destination"], item["Source"], item["RW"]) for item in mounts}
+if kind == "build":
+    expected = {("/input/source", f"{stage}/source", False), ("/input/registry", f"{stage}/registry", False)}
+else:
+    expected = {("/work/mipsorcu-orchestrator", f"{stage}/output/mipsorcu-orchestrator", False)}
+if kind == "provider-fixtures":
+    expected.add(("/source", f"{stage}/fixture-source", False))
+    for destination in ("/work/provider-fixtures.sh", "/usr/local/bin/codex", "/usr/local/bin/claude", "/usr/local/bin/dsh"):
+        expected.add((destination, f"{stage}/provider-fixtures.sh", False))
+    if any(item["Type"] != "bind" or item["Propagation"] != "rprivate" for item in mounts):
+        raise SystemExit("Provider fixture bind mounts must be private")
+    declared = json.loads(bind_options)
+    if (len(declared) != len(expected)
+            or {(item["Target"], item["Source"], not item["ReadOnly"]) for item in declared} != expected
+            or any(item["Type"] != "bind" or item["BindOptions"]["NonRecursive"] is not True for item in declared)):
+        raise SystemExit("Provider fixture bind mounts must exclude submounts")
+if actual != expected or len(mounts) != len(expected):
     raise SystemExit("Container mounts differ from the exact allowed set")
 PY
     tmpfs="$(docker inspect --format '{{json .HostConfig.Tmpfs}}' "$name")"
@@ -400,6 +441,9 @@ common = {"rw", "nosuid", "nodev", f"uid={uid}", f"gid={gid}", "mode=0700"}
 expected = {"/tmp": common | ({"exec", "size=2g"} if kind == "build" else {"noexec", "size=16m"})}
 if kind == "build":
     expected["/output"] = common | {"noexec", "size=512m"}
+elif kind == "provider-fixtures":
+    expected["/run/mipsorcu"] = common | {"noexec", "size=32m"}
+    expected["/workspace"] = common | {"noexec", "size=8m"}
 if set(mounts) != set(expected) or any(
         len(mounts[path].split(",")) != len(options) or set(mounts[path].split(",")) != options
         for path, options in expected.items()):
@@ -473,7 +517,7 @@ def check(expected_credential):
             expected_credential,
         ):
             expected_env["MIPSORCU_ORCHESTRATOR_TEST_DATABASE_URL"] = expected_credential
-        elif kind != "runtime" or expected_credential:
+        elif kind not in ("runtime", "provider-fixtures") or expected_credential:
             raise ValueError()
     if environment(actual_env) != expected_env:
         raise ValueError()
@@ -487,7 +531,7 @@ except (AttributeError, OSError, TypeError, ValueError, subprocess.SubprocessErr
 
 if [[ "$mode" == postgres-tests ]]; then
     build_command='exec 3>&1 1>&2; touch /output/.uid-probe; rm /output/.uid-probe; mkdir -p /tmp/cargo; cp -R /input/registry /tmp/cargo/registry
-        cargo build --offline --locked --release --bin mipsorcu-artifact-stream
+        cargo build --offline --locked --release --bin mipsorcu-artifact-stream --bin mipsorcu-orchestrator
         cargo test --offline --locked --release --bin mipsorcu-orchestrator
         cargo test --offline --locked --release --no-run --lib --test postgres_integration --test engine_postgres
         for spec in "mipsorcu_orchestrator:mock::tests::postgres_mock_loop_survives_child_process_crash_and_scripted_ci_repair" "postgres_integration:postgres_claim_idempotency_expiry_fencing_and_recovery" "engine_postgres:real_engine_rejects_stale_base_and_does_not_reexecute_ambiguous_stage_after_restart"; do
@@ -551,7 +595,9 @@ if [[ "$mode" == postgres-tests ]]; then
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor::tests::docker_create_limits_bind_sources_and_workspace_writes_to_implement: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor::tests::docker_inspect_rejects_recursive_or_writable_plan_binds_before_start: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor::tests::offline_codex_plan_binds_the_invocation_to_both_outputs_and_private_config: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "supervisor::tests::offline_codex_implement_requires_a_clean_bound_workspace_and_exact_output: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor::tests::offline_claude_review_binds_session_usage_and_private_config: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "supervisor::tests::offline_deepseek_plan_requires_the_prepared_invocation_and_terminal_usage: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor::worker_stdio::tests::drains_both_streams_and_delivers_eof_without_blocking_stdout: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor::worker_stdio::tests::rejects_truncated_oversize_and_daemon_error_frames: test" >/dev/null
                 "$selected" --list --ignored | grep -Fx "supervisor::tests::expired_worker_cannot_dispatch_and_recovered_lease_reuses_workspace: test" >/dev/null
@@ -607,7 +653,8 @@ if [[ "$mode" == postgres-tests ]]; then
             fi
             install -m 0500 "$selected" "/output/$prefix"
         done
-        tar --format=ustar -C /output -cf - mipsorcu_orchestrator postgres_integration engine_postgres >&3'
+        install -m 0500 /tmp/target/release/mipsorcu-orchestrator /output/mipsorcu-orchestrator
+        tar --format=ustar -C /output -cf - mipsorcu-orchestrator mipsorcu_orchestrator postgres_integration engine_postgres >&3'
 else
     build_command='exec 3>&1 1>&2; touch /output/.uid-probe; rm /output/.uid-probe; mkdir -p /tmp/cargo; cp -R /input/registry /tmp/cargo/registry; cargo build --offline --locked --release --bin mipsorcu-orchestrator; install -m 0500 /tmp/target/release/mipsorcu-orchestrator /output/mipsorcu-orchestrator; tar --format=ustar -C /output -cf - mipsorcu-orchestrator >&3'
 fi
@@ -734,6 +781,48 @@ printf '%s\n' 'This does not establish that the host Docker daemon is rootless.'
 fi
 
 if [[ "$mode" == postgres-tests ]]; then
+    recover_named_container() {
+        local observed
+        observed="$(bounded_docker_control 5 inspect --format '{{.Id}}|{{index .Config.Labels "mipsorcu.offline-run"}}' "$1" 2>/dev/null || true)"
+        if [[ "$observed" =~ ^([0-9a-f]{64})\|${run_id}$ ]]; then
+            printf '%s\n' "${BASH_REMATCH[1]}"
+        fi
+    }
+
+    provider_runner="mipsorcu-offline-providers-$run_id"
+    if ! runner_id="$(bounded_docker_control 20 create --pull=never --name "$provider_runner" \
+        --label "mipsorcu.offline-run=$run_id" --init --network none --ipc private \
+        --read-only --user "$uid:$gid" --log-driver none --cap-drop ALL --security-opt no-new-privileges \
+        --pids-limit 32 --cpus 1 --memory 256m \
+        --tmpfs "/tmp:rw,noexec,nosuid,nodev,uid=$uid,gid=$gid,mode=0700,size=16m" \
+        --tmpfs "/run/mipsorcu:rw,noexec,nosuid,nodev,uid=$uid,gid=$gid,mode=0700,size=32m" \
+        --tmpfs "/workspace:rw,noexec,nosuid,nodev,uid=$uid,gid=$gid,mode=0700,size=8m" \
+        --mount "type=bind,src=$task_dir/fixture-source,dst=/source,readonly,bind-recursive=disabled" \
+        --mount "type=bind,src=$task_dir/output/mipsorcu-orchestrator,dst=/work/mipsorcu-orchestrator,readonly,bind-recursive=disabled" \
+        --mount "type=bind,src=$task_dir/provider-fixtures.sh,dst=/work/provider-fixtures.sh,readonly,bind-recursive=disabled" \
+        --mount "type=bind,src=$task_dir/provider-fixtures.sh,dst=/usr/local/bin/codex,readonly,bind-recursive=disabled" \
+        --mount "type=bind,src=$task_dir/provider-fixtures.sh,dst=/usr/local/bin/claude,readonly,bind-recursive=disabled" \
+        --mount "type=bind,src=$task_dir/provider-fixtures.sh,dst=/usr/local/bin/dsh,readonly,bind-recursive=disabled" \
+        -e HOME=/tmp "$image" /bin/bash /work/provider-fixtures.sh)" || [[ ! "$runner_id" =~ ^[0-9a-f]{64}$ ]]; then
+        runner_id="$(recover_named_container "$provider_runner")"
+        [[ -z "$runner_id" ]] || runner_created=1
+        printf '%s\n' 'Could not identify the isolated provider fixture container' >&2
+        exit 1
+    fi
+    runner_created=1
+    assert_container "$runner_id" provider-fixtures
+    if ! run_bounded "$runner_id" 45 "$task_dir/provider-fixtures.log"; then
+        cat "$task_dir/provider-fixtures.log" >&2
+        exit 1
+    fi
+    if [[ "$(grep -Fxc 'Isolated offline provider launcher fixtures passed' "$task_dir/provider-fixtures.log")" != 1 ]]; then
+        printf '%s\n' 'Provider launcher fixtures did not report success exactly once' >&2
+        exit 1
+    fi
+    printf '%s\n' 'Isolated offline provider launcher fixtures passed'
+    bounded_docker_control 20 rm "$runner_id" >/dev/null
+    runner_created=0
+
     wait_for_test_postgres() {
         local deadline=$((SECONDS + 60)) remaining
         while (( SECONDS < deadline )); do
@@ -747,13 +836,6 @@ if [[ "$mode" == postgres-tests ]]; then
             sleep 1
         done
         return 1
-    }
-    recover_named_container() {
-        local observed
-        observed="$(docker inspect --format '{{.Id}}|{{index .Config.Labels "mipsorcu.offline-run"}}' "$1" 2>/dev/null || true)"
-        if [[ "$observed" =~ ^([0-9a-f]{64})\|${run_id}$ ]]; then
-            printf '%s\n' "${BASH_REMATCH[1]}"
-        fi
     }
     for artifact in mipsorcu_orchestrator postgres_integration engine_postgres; do
         [[ -f "$task_dir/output/$artifact" && ! -L "$task_dir/output/$artifact" ]] || {

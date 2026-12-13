@@ -154,13 +154,15 @@ class OfflineContainerPolicyTest < Minitest::Test
     assert_guard_rejects(valid_host_config.merge('CapAdd' => cap_add))
   end
 
-  def test_environment_guard_accepts_builder_and_demo_environments
+  def test_environment_guard_accepts_builder_and_isolated_runner_environments
     image = rust_image_environment
     build = image.reject { |entry| entry.start_with?('CARGO_HOME=') } +
             %w[HOME=/tmp CARGO_HOME=/tmp/cargo CARGO_TARGET_DIR=/tmp/target CARGO_NET_OFFLINE=true]
     assert run_environment_guard('build', image, build).last.success?
     assert run_environment_guard('runtime', image, image + ['HOME=/tmp']).last.success?
     assert run_environment_guard('runtime', image, image + ['HOME=/tmp'], security_options: ['no-new-privileges:true']).last.success?
+    assert run_environment_guard('provider-fixtures', image, image + ['HOME=/tmp']).last.success?
+    refute run_environment_guard('provider-fixtures', image, image + %w[HOME=/tmp PRIVATE_FIXTURE_KEY=synthetic]).last.success?
   end
 
   def test_environment_guard_rejects_unexpected_values_and_capabilities

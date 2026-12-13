@@ -36,7 +36,7 @@ impl CodexCommand {
     }
 
     pub fn args(&self) -> Vec<&str> {
-        command_arguments(self.request.stage, &self.output_path)
+        command_arguments(self.request.stage, &self.output_path, false)
     }
 
     #[cfg(target_os = "linux")]
@@ -45,11 +45,7 @@ impl CodexCommand {
     }
 
     pub fn schema(&self) -> &'static str {
-        match self.request.stage {
-            AgentStage::Plan => PLAN_OUTPUT_SCHEMA,
-            AgentStage::Implement => OUTPUT_SCHEMA,
-            _ => OUTPUT_SCHEMA,
-        }
+        output_schema(self.request.stage)
     }
 
     pub fn stdin(&self) -> &[u8] {
@@ -57,12 +53,27 @@ impl CodexCommand {
     }
 }
 
-pub(crate) fn command_arguments(stage: AgentStage, output_path: &str) -> Vec<&str> {
+pub(crate) fn output_schema(stage: AgentStage) -> &'static str {
+    if stage == AgentStage::Plan {
+        PLAN_OUTPUT_SCHEMA
+    } else {
+        OUTPUT_SCHEMA
+    }
+}
+
+pub(crate) fn command_arguments(
+    stage: AgentStage,
+    output_path: &str,
+    metadata_free_workspace: bool,
+) -> Vec<&str> {
     let mut args = vec!["exec", "--json", "--ephemeral", "--ignore-user-config"];
     if stage == AgentStage::Plan {
-        args.extend(["--sandbox", "read-only", "--skip-git-repo-check"]);
+        args.extend(["--sandbox", "read-only"]);
     } else {
         args.extend(["--sandbox", "workspace-write"]);
+    }
+    if stage == AgentStage::Plan || metadata_free_workspace {
+        args.push("--skip-git-repo-check");
     }
     args.extend([
         "--output-schema",

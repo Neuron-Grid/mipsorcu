@@ -1,4 +1,4 @@
-//! Credential-free Linux launcher for one read-only Codex Plan invocation.
+//! Credential-free Linux launcher for isolated Codex Plan and Implement probes.
 //!
 //! This process is expected to run inside the orchestrator's isolated container.
 //! It accepts only an invocation UUID and returns a bounded binary frame; it
@@ -17,8 +17,8 @@ use uuid::Uuid;
 use crate::{
     agent::{AgentStage, Failure},
     codex_adapter::{
-        CODEX_RUN_DIRECTORY, MAX_LINE_BYTES, MAX_STREAM_BYTES, PLAN_OUTPUT_SCHEMA, SCHEMA_PATH,
-        command_arguments, final_message_path,
+        CODEX_RUN_DIRECTORY, MAX_LINE_BYTES, MAX_STREAM_BYTES, SCHEMA_PATH, command_arguments,
+        final_message_path, output_schema,
     },
     offline_worker::{O_NOFOLLOW, O_NONBLOCK, capture_stdout, verify_offline_environment},
     provider_protocol::ProviderOutput,
@@ -26,7 +26,8 @@ use crate::{
 
 const FRAME_MAGIC: &[u8; 8] = b"MIPCOD01";
 const CODEX_BINARY: &str = "/usr/local/bin/codex";
-const WORKING_DIRECTORY: &str = "/source";
+const PLAN_DIRECTORY: &str = "/source";
+pub(crate) const IMPLEMENT_DIRECTORY: &str = "/workspace";
 const FIXED_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
 /// Run one Plan command and write its bounded result frame to stdout.
@@ -34,20 +35,40 @@ const FIXED_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 /// `invocation` must be a canonical UUID. Prompt bytes arrive through inherited
 /// stdin, which is deliberately not copied into arguments or environment.
 pub fn run(invocation: &str) -> Result<(), &'static str> {
+    run_stage(invocation, AgentStage::Plan, PLAN_DIRECTORY)
+}
+
+/// Run the offline Implement probe in its dedicated, initially empty workspace.
+pub fn run_implement(invocation: &str) -> Result<(), &'static str> {
+    run_stage(invocation, AgentStage::Implement, IMPLEMENT_DIRECTORY)
+}
+
+fn run_stage(invocation: &str, stage: AgentStage, directory: &str) -> Result<(), &'static str> {
     let invocation_id = Uuid::parse_str(invocation).map_err(|_| "invalid invocation")?;
     if invocation_id.is_nil() || invocation_id.to_string() != invocation {
         return Err("invalid invocation");
     }
 
     let run_directory = verify_offline_environment(Path::new(CODEX_RUN_DIRECTORY))?;
+    if stage == AgentStage::Implement {
+        let metadata =
+            fs::symlink_metadata(directory).map_err(|_| "probe workspace unavailable")?;
+        if !metadata.is_dir() {
+            return Err("probe workspace unavailable");
+        }
+        let mut entries = fs::read_dir(directory).map_err(|_| "probe workspace unavailable")?;
+        if entries.next().is_some() {
+            return Err("probe workspace not empty");
+        }
+    }
 
     let final_path = final_message_path(invocation_id);
-    write_schema(&run_directory)?;
+    write_schema(&run_directory, output_schema(stage))?;
 
-    let arguments = command_arguments(AgentStage::Plan, &final_path);
+    let arguments = command_arguments(stage, &final_path, true);
     let child = Command::new(CODEX_BINARY)
         .args(arguments)
-        .current_dir(WORKING_DIRECTORY)
+        .current_dir(directory)
         .env_clear()
         .env("HOME", CODEX_RUN_DIRECTORY)
         .env("CODEX_HOME", CODEX_RUN_DIRECTORY)
@@ -129,7 +150,7 @@ fn encode_frame(stdout: &[u8], final_message: &[u8]) -> Result<Vec<u8>, ()> {
     Ok(frame)
 }
 
-fn write_schema(directory: &fs::Metadata) -> Result<(), &'static str> {
+fn write_schema(directory: &fs::Metadata, schema: &str) -> Result<(), &'static str> {
     let mut options = OpenOptions::new();
     options
         .write(true)
@@ -146,7 +167,7 @@ fn write_schema(directory: &fs::Metadata) -> Result<(), &'static str> {
     {
         return Err("schema staging failed");
     }
-    file.write_all(PLAN_OUTPUT_SCHEMA.as_bytes())
+    file.write_all(schema.as_bytes())
         .and_then(|()| file.sync_all())
         .map_err(|_| "schema staging failed")
 }

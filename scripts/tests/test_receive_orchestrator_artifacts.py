@@ -113,8 +113,8 @@ class ArtifactReceiverTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr.decode())
         self.assertEqual(contents, {"mipsorcu-orchestrator": b"binary"})
 
-    def test_postgres_mode_receives_the_exact_three_executables(self):
-        entries = [(name, tarfile.REGTYPE, name.encode()) for name in ARTIFACTS[1:]]
+    def test_postgres_mode_receives_the_launcher_and_test_executables(self):
+        entries = [(name, tarfile.REGTYPE, name.encode()) for name in ARTIFACTS]
         with tempfile.TemporaryDirectory(prefix="orchestrator-artifacts-") as temp:
             output_dir = pathlib.Path(temp) / "artifacts"
             output_dir.mkdir(mode=0o700)
@@ -126,10 +126,10 @@ class ArtifactReceiverTest(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(result.returncode, 0, result.stderr.decode())
-            self.assertEqual(sorted(path.name for path in output_dir.iterdir()), sorted(ARTIFACTS[1:]))
+            self.assertEqual(sorted(path.name for path in output_dir.iterdir()), sorted(ARTIFACTS))
             self.assertTrue(all(path.stat().st_mode & 0o777 == 0o500 for path in output_dir.iterdir()))
             self.assertEqual({path.name: path.read_bytes() for path in output_dir.iterdir()},
-                             {name: name.encode() for name in ARTIFACTS[1:]})
+                             {name: name.encode() for name in ARTIFACTS})
 
     def test_rejects_an_unlisted_or_traversal_name(self):
         for name in ("unexpected", "../mipsorcu-orchestrator"):
@@ -146,8 +146,9 @@ class ArtifactReceiverTest(unittest.TestCase):
     def test_rejects_duplicates_and_missing_artifacts(self):
         duplicate = archive([(ARTIFACTS[0], tarfile.REGTYPE, b"a"), (ARTIFACTS[0], tarfile.REGTYPE, b"b")])
         missing = archive([])
+        missing_launcher = archive([(name, tarfile.REGTYPE, b"test binary") for name in ARTIFACTS[1:]])
         self.assertNotEqual(self.run_receiver("demo", duplicate)[0].returncode, 0)
-        self.assertNotEqual(self.run_receiver("postgres-tests", archive([(ARTIFACTS[1], tarfile.REGTYPE, b"a")]))[0].returncode, 0)
+        self.assertNotEqual(self.run_receiver("postgres-tests", missing_launcher)[0].returncode, 0)
         self.assertNotEqual(self.run_receiver("demo", missing)[0].returncode, 0)
 
     def test_rejects_a_corrupt_checksum_and_truncated_payload(self):

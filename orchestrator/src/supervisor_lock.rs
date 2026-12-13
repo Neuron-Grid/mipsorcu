@@ -2569,7 +2569,7 @@ fn inspect_task_workspace(
 }
 
 #[cfg(target_os = "linux")]
-fn workspace_is_empty(path: &Path) -> Result<bool, SupervisorLockError> {
+pub(crate) fn workspace_is_empty(path: &Path) -> Result<bool, SupervisorLockError> {
     let mut entries = fs::read_dir(path).map_err(|_| SupervisorLockError::UnsafeDirectory)?;
     match entries.next() {
         None => Ok(true),
