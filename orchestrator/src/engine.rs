@@ -6372,13 +6372,14 @@ mod tests {
             Ok(FAKE_PLAN_TASK_PROMPT.to_owned())
         }
 
-        async fn execute(
+        async fn execute_bound(
             &self,
-            lease: &Lease,
-            command: &crate::provider_protocol::PreparedProviderCommand,
+            dispatch: provider_runner::ProviderDispatch<'_>,
             _: ExecutionBudget,
             cancellation: Cancellation,
         ) -> Result<provider_runner::StoppedProviderOutput, Failure> {
+            let lease = dispatch.lease();
+            let command = dispatch.command();
             let request = command.request();
             if cancellation.cancelled()
                 || command.provider() != Provider::Codex

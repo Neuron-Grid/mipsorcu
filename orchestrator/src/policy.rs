@@ -10,12 +10,13 @@ use sha3::{Digest, Sha3_256};
 use crate::{
     agent::AutonomyConfig,
     domain::TrustedPolicy,
-    github::{GitHubError, GitHubPolicy, RequiredCheck, TrustedLogDestination},
+    github::{GitHubError, GitHubPolicy, GitHubUserId, RequiredCheck, TrustedLogDestination},
 };
 
 const MAX_POLICY_BYTES: u64 = 64 * 1024;
 const CONFIGURATION_FINGERPRINT_DOMAIN: &[u8] = b"mipsorcu:operator-configuration-snapshot:v1";
 const CONFIGURATION_FINGERPRINT_DOMAIN_V2: &[u8] = b"mipsorcu:operator-configuration-snapshot:v2";
+const CONFIGURATION_FINGERPRINT_DOMAIN_V3: &[u8] = b"mipsorcu:operator-configuration-snapshot:v3";
 
 #[derive(Clone)]
 pub struct PolicyBundle {
@@ -24,6 +25,7 @@ pub struct PolicyBundle {
     validation_check: String,
     log_destination: Option<TrustedLogDestination>,
     close_issue_on_merge: bool,
+    allowed_assignee_id: Option<GitHubUserId>,
     configuration_fingerprint: [u8; 32],
 }
 
@@ -53,7 +55,21 @@ struct PolicyFile {
     log_destination: Option<LogDestinationFile>,
     #[serde(default)]
     close_issue_on_merge: bool,
+    #[serde(default, deserialize_with = "deserialize_allowed_assignee_id")]
+    allowed_assignee_id: Option<GitHubUserId>,
     limits: LimitsFile,
+}
+
+fn deserialize_allowed_assignee_id<'de, D>(
+    deserializer: D,
+) -> Result<Option<GitHubUserId>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = u64::deserialize(deserializer)?;
+    GitHubUserId::new(value)
+        .map(Some)
+        .map_err(|_| <D::Error as serde::de::Error>::custom("GitHub user ID must be positive"))
 }
 
 #[derive(Deserialize)]
@@ -113,6 +129,12 @@ impl PolicyBundle {
     /// This operator-file setting never comes from task or database state.
     pub fn close_issue_on_merge(&self) -> bool {
         self.close_issue_on_merge
+    }
+
+    /// Returns the operator-provided stable GitHub user ID for the allowed assignee.
+    /// The ID is never inferred from the mutable login name or task/database state.
+    pub fn allowed_assignee_id(&self) -> Option<GitHubUserId> {
+        self.allowed_assignee_id
     }
 
     /// Identifies the validated operator configuration values loaded into this bundle.
@@ -206,6 +228,7 @@ impl PolicyBundle {
             validation_check: file.validation_check,
             log_destination,
             close_issue_on_merge: file.close_issue_on_merge,
+            allowed_assignee_id: file.allowed_assignee_id,
             configuration_fingerprint,
         })
     }
@@ -229,6 +252,7 @@ fn fingerprint_policy_file(file: &PolicyFile) -> Result<[u8; 32], PolicyError> {
         validation_check,
         log_destination,
         close_issue_on_merge,
+        allowed_assignee_id,
         limits,
     } = file;
     let LimitsFile {
@@ -238,9 +262,11 @@ fn fingerprint_policy_file(file: &PolicyFile) -> Result<[u8; 32], PolicyError> {
     } = limits;
 
     let mut digest = Sha3_256::new();
-    // Keep existing configurations byte-for-byte on the v1 fingerprint. Enabling
-    // the new operator setting selects a new domain and hashes an explicit field tag.
-    digest.update(if *close_issue_on_merge {
+    // Keep configurations without a stable assignee ID byte-for-byte on their
+    // historical v1/v2 fingerprints. The new field selects a distinct v3 domain.
+    digest.update(if allowed_assignee_id.is_some() {
+        CONFIGURATION_FINGERPRINT_DOMAIN_V3
+    } else if *close_issue_on_merge {
         CONFIGURATION_FINGERPRINT_DOMAIN_V2
     } else {
         CONFIGURATION_FINGERPRINT_DOMAIN
@@ -323,6 +349,10 @@ fn fingerprint_policy_file(file: &PolicyFile) -> Result<[u8; 32], PolicyError> {
 
     if *close_issue_on_merge {
         hash_u64_field(&mut digest, b"close_issue_on_merge", 1)?;
+    }
+
+    if let Some(assignee_id) = allowed_assignee_id {
+        hash_u64_field(&mut digest, b"allowed_assignee_id", assignee_id.get())?;
     }
 
     Ok(digest.finalize().into())
@@ -420,6 +450,7 @@ mod tests {
         let _github_policy = bundle.github_policy();
         assert!(!bundle.close_issue_on_merge());
         assert!(bundle.log_destination().is_none());
+        assert!(bundle.allowed_assignee_id().is_none());
     }
 
     #[test]
@@ -450,6 +481,74 @@ mod tests {
             enabled.operator_configuration_fingerprint(),
             "enabled setting is stamped under a distinct v2 fingerprint domain"
         );
+        assert_eq!(
+            hex(&absent.operator_configuration_fingerprint()),
+            "41395c39c1cc33dc0e7e7115e88b5ed96bf2c08f5667988e1699858f6edb3fac",
+            "policies without close-on-merge retain the historical v1 digest"
+        );
+        assert_eq!(
+            hex(&enabled.operator_configuration_fingerprint()),
+            "e0dc950f587bb3918be1e1c374a62e5d9dbaa57c27672a5073a82f29769bb2f9",
+            "close-on-merge policies without an assignee ID retain the historical v2 digest"
+        );
+    }
+
+    #[test]
+    fn allowed_assignee_id_is_operator_pinned_and_fingerprinted() {
+        let with_id = VALID.replace(
+            "\"validation_check\": \"ci\",",
+            "\"validation_check\": \"ci\",\n        \"allowed_assignee_id\": 42,",
+        );
+        let bundle = PolicyBundle::parse(with_id.as_bytes()).expect("positive numeric ID parses");
+        assert_eq!(bundle.allowed_assignee_id().map(|id| id.get()), Some(42));
+        assert_eq!(
+            hex(&bundle.operator_configuration_fingerprint()),
+            "095b0fac2bbea1fbeef2f5c6454d4c4798a0622b6438a6aa6b6450ae3764aa06",
+            "an assignee ID uses the v3 domain and explicit ID tag"
+        );
+
+        let other_id =
+            with_id.replace("\"allowed_assignee_id\": 42", "\"allowed_assignee_id\": 43");
+        let other_bundle = PolicyBundle::parse(other_id.as_bytes()).unwrap();
+        assert_ne!(
+            bundle.operator_configuration_fingerprint(),
+            other_bundle.operator_configuration_fingerprint(),
+            "changing the stable ID changes the configuration fingerprint"
+        );
+
+        let with_close_and_id = with_id.replace(
+            "\"allowed_assignee_id\": 42,",
+            "\"allowed_assignee_id\": 42,\n        \"close_issue_on_merge\": true,",
+        );
+        let with_close_and_id = PolicyBundle::parse(with_close_and_id.as_bytes()).unwrap();
+        assert_ne!(
+            bundle.operator_configuration_fingerprint(),
+            with_close_and_id.operator_configuration_fingerprint(),
+            "the v3 fingerprint retains the close-on-merge contribution"
+        );
+    }
+
+    #[test]
+    fn allowed_assignee_id_rejects_null_wrong_types_and_zero() {
+        for value in ["null", "0", "-1", "1.5", "\"42\"", "true", "[]", "{}"] {
+            let invalid = VALID.replace(
+                "\"validation_check\": \"ci\",",
+                &format!(
+                    "\"validation_check\": \"ci\",\n        \"allowed_assignee_id\": {value},"
+                ),
+            );
+            assert!(
+                matches!(
+                    PolicyBundle::parse(invalid.as_bytes()),
+                    Err(PolicyError::InvalidFormat | PolicyError::InvalidValue)
+                ),
+                "value {value} must be rejected"
+            );
+        }
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
     #[test]

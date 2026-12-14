@@ -2823,7 +2823,10 @@ impl GitHubAdapter {
         let issue: IssueResponse = self
             .get_json(&format!("{root}/issues/{issue_number}"))
             .await?;
-        if issue.number != issue_number || issue.state != expected.as_api_state() {
+        if issue.number != issue_number
+            || issue.state != expected.as_api_state()
+            || issue.pull_request
+        {
             return Err(GitHubError::IssueStateMismatch);
         }
         Ok(issue)
@@ -3639,6 +3642,8 @@ pub enum GitHubError {
 struct IssueResponse {
     number: u64,
     state: String,
+    #[serde(default, deserialize_with = "field_is_present")]
+    pull_request: bool,
 }
 
 #[derive(Deserialize)]

@@ -44,6 +44,58 @@ pub struct StoppedProviderOutput {
     pub observed_candidate: Option<StagedCandidateCommit>,
 }
 
+/// The exact prepared invocation and source revision expected by the Engine.
+/// The supervisor must independently verify its live lease, route, and mounted
+/// source. This expectation alone grants no authority to execute.
+pub struct ProviderDispatch<'a> {
+    lease: &'a Lease,
+    command: &'a PreparedProviderCommand,
+    base_sha: &'a str,
+    source_sha: &'a str,
+}
+
+impl<'a> ProviderDispatch<'a> {
+    pub fn lease(&self) -> &Lease {
+        self.lease
+    }
+
+    pub fn command(&self) -> &PreparedProviderCommand {
+        self.command
+    }
+
+    pub fn base_sha(&self) -> &str {
+        self.base_sha
+    }
+
+    pub fn source_sha(&self) -> &str {
+        self.source_sha
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn matches_source_snapshot(
+        &self,
+        source: &crate::source_snapshot::SourceSnapshot,
+    ) -> bool {
+        source.task_id() == self.lease.task_id
+            && source.commit_sha().eq_ignore_ascii_case(self.source_sha)
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn for_test(
+        lease: &'a Lease,
+        command: &'a PreparedProviderCommand,
+        base_sha: &'a str,
+        source_sha: &'a str,
+    ) -> Self {
+        Self {
+            lease,
+            command,
+            base_sha,
+            source_sha,
+        }
+    }
+}
+
 pub trait ProviderSupervisor: sealed::Sealed + Sync {
     /// Check trusted, current route authorization before accessing task text.
     /// This is a local check of independently established authentication and
@@ -85,19 +137,32 @@ pub trait ProviderSupervisor: sealed::Sealed + Sync {
         async { Err(Failure::Unavailable) }
     }
 
-    /// Recheck the specific auth/billing route and live lease at dispatch.
+    /// Legacy entry point without a bound source revision. Engine dispatch
+    /// requires `execute_bound`.
+    fn execute(
+        &self,
+        _lease: &Lease,
+        _command: &PreparedProviderCommand,
+        _budget: ExecutionBudget,
+        _cancellation: Cancellation,
+    ) -> impl Future<Output = Result<StoppedProviderOutput, Failure>> + Send {
+        async { Err(Failure::Unavailable) }
+    }
+
+    /// Recheck the specific auth/billing route, source, and live lease at dispatch.
     /// Reject a launch if the route cannot enforce the remaining token ceiling.
     /// Own the isolated process tree independently of this future, enforce
     /// the time limit and cancellation, and return output only after stop.
     /// Preserve reported usage if an authorized route violates its ceiling,
     /// so the Engine can record the overrun and pause the task.
-    fn execute(
+    fn execute_bound(
         &self,
-        lease: &Lease,
-        command: &PreparedProviderCommand,
-        budget: ExecutionBudget,
-        cancellation: Cancellation,
-    ) -> impl Future<Output = Result<StoppedProviderOutput, Failure>> + Send;
+        _dispatch: ProviderDispatch<'_>,
+        _budget: ExecutionBudget,
+        _cancellation: Cancellation,
+    ) -> impl Future<Output = Result<StoppedProviderOutput, Failure>> + Send {
+        async { Err(Failure::Unavailable) }
+    }
 
     /// Independently validate the implementation candidate described by an
     /// untrusted database hint, without launching a provider or publishing
@@ -152,16 +217,6 @@ impl ProviderSupervisor for UnavailableSupervisor {
         _: AgentRequest,
         _: &TaskRecord,
     ) -> Result<String, Failure> {
-        Err(Failure::Unavailable)
-    }
-
-    async fn execute(
-        &self,
-        _: &Lease,
-        _: &PreparedProviderCommand,
-        _: ExecutionBudget,
-        _: Cancellation,
-    ) -> Result<StoppedProviderOutput, Failure> {
         Err(Failure::Unavailable)
     }
 
@@ -398,14 +453,24 @@ impl<S: ProviderSupervisor> StageRunner for ProviderStageRunner<S> {
             || lease.owner.trim().is_empty()
             || task.attempts > u32::from(self.settings.max_repair_attempts)
             || key != operation_key(lease.task_id, task.attempts, task.state, stage)
+            || policy.base_ref != "develop"
+            || !valid_git_sha(&policy.base_sha)
+            || !task.base_sha.eq_ignore_ascii_case(&policy.base_sha)
+            || (matches!(task.state, State::Planning | State::Implementing)
+                && task
+                    .head_sha
+                    .as_deref()
+                    .is_some_and(|head| !head.eq_ignore_ascii_case(&policy.base_sha)))
         {
             return Err(StageFailure::InvalidInput);
         }
-        let (protocol, agent_stage, role) = match (stage, task.state, provider_context) {
+        let (protocol, agent_stage, role, source_sha) = match (stage, task.state, provider_context)
+        {
             (Stage::Plan, State::Planning, None) => (
                 ProviderProtocol::Codex,
                 AgentStage::Plan,
                 AgentRole::Implementer,
+                policy.base_sha.as_str(),
             ),
             (Stage::Implement, State::Implementing, Some(ProviderStageContext::Plan(plan))) => {
                 if plan.request.operation_id
@@ -425,6 +490,7 @@ impl<S: ProviderSupervisor> StageRunner for ProviderStageRunner<S> {
                     ProviderProtocol::Codex,
                     AgentStage::Implement,
                     AgentRole::Implementer,
+                    policy.base_sha.as_str(),
                 )
             }
             (Stage::Implement, State::Repairing, Some(ProviderStageContext::CiRepair(context)))
@@ -434,6 +500,7 @@ impl<S: ProviderSupervisor> StageRunner for ProviderStageRunner<S> {
                     ProviderProtocol::Codex,
                     AgentStage::Implement,
                     AgentRole::Implementer,
+                    context.request.head_sha.as_str(),
                 )
             }
             (
@@ -444,14 +511,19 @@ impl<S: ProviderSupervisor> StageRunner for ProviderStageRunner<S> {
                 ProviderProtocol::Codex,
                 AgentStage::Implement,
                 AgentRole::Implementer,
+                context.request.head_sha.as_str(),
             ),
-            (Stage::Review, State::Reviewing, None)
-                if task.head_sha.as_deref().is_some_and(valid_git_sha) =>
-            {
+            (Stage::Review, State::Reviewing, None) => {
+                let head = task
+                    .head_sha
+                    .as_deref()
+                    .filter(|sha| valid_git_sha(sha))
+                    .ok_or(StageFailure::InvalidInput)?;
                 (
                     ProviderProtocol::Claude,
                     AgentStage::Review,
                     AgentRole::Reviewer,
+                    head,
                 )
             }
             (Stage::Validate, State::Validating, None)
@@ -542,10 +614,16 @@ impl<S: ProviderSupervisor> StageRunner for ProviderStageRunner<S> {
             ..budget
         };
         check_budget(budget, &cancellation)?;
+        let dispatch = ProviderDispatch {
+            lease,
+            command: &command,
+            base_sha: &policy.base_sha,
+            source_sha,
+        };
         let completed = match timeout_at(
             deadline,
             self.supervisor
-                .execute(lease, &command, budget, cancellation.clone()),
+                .execute_bound(dispatch, budget, cancellation.clone()),
         )
         .await
         {
@@ -602,11 +680,9 @@ impl<S: ProviderSupervisor> StageRunner for ProviderStageRunner<S> {
             }
             (Stage::Implement, Outcome::Completed, Some(candidate)) => {
                 let commit = candidate.tree_match();
-                let parent = task.head_sha.as_deref().unwrap_or(&task.base_sha);
                 if commit.task_id() != lease.task_id
                     || commit.operation_id() != key
-                    || !task.base_sha.eq_ignore_ascii_case(&policy.base_sha)
-                    || !commit.base_commit().eq_ignore_ascii_case(parent)
+                    || !commit.base_commit().eq_ignore_ascii_case(source_sha)
                     || !valid_git_sha(commit.candidate_commit())
                 {
                     return Err(StageFailure::InvalidOperationResult);

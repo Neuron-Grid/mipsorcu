@@ -21,6 +21,7 @@ struct Calls {
     routes: Vec<Provider>,
     prompts: Vec<AgentRequest>,
     dispatches: Vec<(AgentRequest, i64)>,
+    dispatch_revisions: Vec<(String, String)>,
     command_inputs: Vec<Vec<u8>>,
     workspace_checks: Vec<(Uuid, i64)>,
     authorized_review_findings: Vec<Vec<String>>,
@@ -72,10 +73,15 @@ impl FakeSupervisor {
             routes: calls.routes.clone(),
             prompts: calls.prompts.clone(),
             dispatches: calls.dispatches.clone(),
+            dispatch_revisions: calls.dispatch_revisions.clone(),
             command_inputs: calls.command_inputs.clone(),
             workspace_checks: calls.workspace_checks.clone(),
             authorized_review_findings: calls.authorized_review_findings.clone(),
         }
+    }
+
+    fn clear_calls(&self) {
+        *self.calls.lock().expect("fake supervisor lock") = Calls::default();
     }
 }
 
@@ -83,6 +89,7 @@ struct CallsSnapshot {
     routes: Vec<Provider>,
     prompts: Vec<AgentRequest>,
     dispatches: Vec<(AgentRequest, i64)>,
+    dispatch_revisions: Vec<(String, String)>,
     command_inputs: Vec<Vec<u8>>,
     workspace_checks: Vec<(Uuid, i64)>,
     authorized_review_findings: Vec<Vec<String>>,
@@ -156,17 +163,22 @@ impl ProviderSupervisor for FakeSupervisor {
         }
     }
 
-    async fn execute(
+    async fn execute_bound(
         &self,
-        lease: &Lease,
-        command: &PreparedProviderCommand,
+        dispatch: ProviderDispatch<'_>,
         _: ExecutionBudget,
         _: Cancellation,
     ) -> Result<StoppedProviderOutput, Failure> {
+        let lease = dispatch.lease();
+        let command = dispatch.command();
         let request = command.request();
         {
             let mut calls = self.calls.lock().map_err(|_| Failure::Unavailable)?;
             calls.dispatches.push((request, lease.fencing_token));
+            calls.dispatch_revisions.push((
+                dispatch.base_sha().to_owned(),
+                dispatch.source_sha().to_owned(),
+            ));
             calls.command_inputs.push(command.stdin().to_vec());
         }
 
@@ -689,6 +701,16 @@ async fn codex_plan_handoff_uses_correlated_results_and_same_lease_fence() {
     assert_eq!(calls.dispatches[1].0.operation_id, implement_key);
     assert_eq!(calls.dispatches[1].0.stage, AgentStage::Implement);
     assert_eq!(calls.dispatches[1].1, LEASE_FENCE);
+    assert_eq!(
+        calls.dispatch_revisions,
+        vec![
+            (TASK_SHA.to_owned(), TASK_SHA.to_owned()),
+            (
+                implement_policy.base_sha.clone(),
+                implement_task.base_sha.clone()
+            ),
+        ]
+    );
 
     runner.supervisor.candidate_operation = Some(plan_key);
     let mismatched_candidate = runner
@@ -707,6 +729,105 @@ async fn codex_plan_handoff_uses_correlated_results_and_same_lease_fence() {
         mismatched_candidate.err(),
         Some(StageFailure::InvalidOperationResult)
     );
+}
+
+#[tokio::test]
+async fn mismatched_execution_revision_is_rejected_before_prompt_or_dispatch() {
+    let runner = runner(FakeSupervisor::new(true));
+    let lease = lease();
+    let key = operation_key(lease.task_id, 1, State::Planning, Stage::Plan);
+
+    let mut stale_policy = policy();
+    stale_policy.base_sha = REPAIRED_SHA.to_owned();
+    assert_eq!(
+        runner
+            .execute_with_provider_context(
+                &lease,
+                key,
+                Stage::Plan,
+                &task(State::Planning),
+                &stale_policy,
+                budget(),
+                None,
+                Cancellation::default(),
+            )
+            .await
+            .err(),
+        Some(StageFailure::InvalidInput)
+    );
+    let calls = runner.supervisor.calls();
+    assert!(calls.routes.is_empty());
+    assert!(calls.prompts.is_empty());
+    assert!(calls.dispatches.is_empty());
+
+    let mut unexpected_plan_head = task(State::Planning);
+    unexpected_plan_head.head_sha = Some(IMPLEMENTED_SHA.to_owned());
+    assert_eq!(
+        runner
+            .execute_with_provider_context(
+                &lease,
+                key,
+                Stage::Plan,
+                &unexpected_plan_head,
+                &policy(),
+                budget(),
+                None,
+                Cancellation::default(),
+            )
+            .await
+            .err(),
+        Some(StageFailure::InvalidInput)
+    );
+    let calls = runner.supervisor.calls();
+    assert!(calls.routes.is_empty());
+    assert!(calls.prompts.is_empty());
+    assert!(calls.dispatches.is_empty());
+
+    let plan = runner
+        .execute_with_provider_context(
+            &lease,
+            key,
+            Stage::Plan,
+            &task(State::Planning),
+            &policy(),
+            budget(),
+            None,
+            Cancellation::default(),
+        )
+        .await
+        .expect("matching base revision produces a plan for the mismatch check");
+    let plan_result = plan.provider_result.as_ref().unwrap();
+    runner.supervisor.clear_calls();
+
+    let mut unexpected_implement_head = task(State::Implementing);
+    unexpected_implement_head.session_id = plan.output.session_id.clone();
+    unexpected_implement_head.head_sha = Some(IMPLEMENTED_SHA.to_owned());
+    let implement_key = operation_key(
+        lease.task_id,
+        unexpected_implement_head.attempts,
+        unexpected_implement_head.state,
+        Stage::Implement,
+    );
+    assert_eq!(
+        runner
+            .execute_with_provider_context(
+                &lease,
+                implement_key,
+                Stage::Implement,
+                &unexpected_implement_head,
+                &policy(),
+                budget(),
+                Some(ProviderStageContext::Plan(plan_result)),
+                Cancellation::default(),
+            )
+            .await
+            .err(),
+        Some(StageFailure::InvalidInput)
+    );
+    let calls = runner.supervisor.calls();
+    assert!(calls.routes.is_empty());
+    assert!(calls.prompts.is_empty());
+    assert!(calls.dispatches.is_empty());
 }
 
 #[tokio::test]
@@ -759,6 +880,10 @@ async fn verified_failed_ci_repair_uses_codex_without_plan_and_keeps_old_head_as
     assert_eq!(calls.prompts[0].role, AgentRole::Implementer);
     assert_eq!(calls.dispatches.len(), 1);
     assert_eq!(calls.dispatches[0], (calls.prompts[0], LEASE_FENCE));
+    assert_eq!(
+        calls.dispatch_revisions,
+        vec![(policy.base_sha.clone(), IMPLEMENTED_SHA.to_owned())]
+    );
     assert_eq!(
         calls.workspace_checks,
         vec![(key, LEASE_FENCE), (key, LEASE_FENCE)]

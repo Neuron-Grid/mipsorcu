@@ -2,6 +2,7 @@ use std::{env, ffi::OsString, num::NonZeroU64, path::PathBuf, process::ExitCode,
 
 use mipsorcu_orchestrator::{
     github::{GitHubAdapter, GitHubError},
+    github_evidence::prepare_task_registration,
     mock,
     policy::PolicyBundle,
     postgres::TaskStore,
@@ -66,6 +67,12 @@ async fn run(args: Vec<String>) -> Result<(), String> {
                 .map_err(str::to_owned)
         }
         [command, task_id] if command == "status" => status(task_id).await,
+        [command, policy_path, issue_number, task_id] if command == "enqueue" => {
+            enqueue(policy_path, issue_number, task_id).await
+        }
+        [command, ..] if command == "enqueue" => {
+            Err("usage: enqueue <policy-file> <issue-number> <task-uuid>".into())
+        }
         [command, policy_path, issue_number, operation_id, expected_branch, expected_head_sha]
             if command == "observe-candidate" =>
         {
@@ -109,7 +116,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         [command, ..] if command == "observe-experiential-account" => Err(
             "usage: observe-experiential-account <expected-model-slug>".into(),
         ),
-        [command, ..] if matches!(command.as_str(), "enqueue" | "run" | "resume") => Err(format!(
+        [command, ..] if matches!(command.as_str(), "run" | "resume") => Err(format!(
             "{command} is unavailable: trusted policy and fresh GitHub verification are not wired to a production worker"
         )),
         _ => Err("unsupported command; run `mipsorcu-orchestrator --help`".into()),
@@ -120,7 +127,7 @@ const CANDIDATE_CHECK_ARGS: &str = "<policy-file> <supervisor-state-dir> <docker
 
 fn print_help() {
     println!(
-        "mipsorcu-orchestrator\n\nUsage:\n  mipsorcu-orchestrator --help\n  mipsorcu-orchestrator demo\n  mipsorcu-orchestrator status <task-uuid>\n  mipsorcu-orchestrator observe-candidate <policy-file> <issue-number> <operation-uuid> <expected-branch> <expected-head-sha>\n  mipsorcu-orchestrator observe-merge-boundary <policy-file> <ruleset-id> <merge-app-id>\n  mipsorcu-orchestrator compile-candidate {CANDIDATE_CHECK_ARGS}\n  mipsorcu-orchestrator check-candidate-rust {CANDIDATE_CHECK_ARGS}\n\nCommands:\n  demo          Run the mock-only crash/replay/resume flow through simulated merge to COMPLETED.\n  status <id>   Show an explicitly unverified PostgreSQL task snapshot.\n  observe-candidate  Read-only candidate lookup using an operator-controlled policy file and ORCHESTRATOR_GITHUB_TOKEN. Protect the policy file and choose its path as the operator; the loader does not verify ownership or access permissions. This reports an observation only, not verified CI or approvals and not authorization for operation completion, retry, or merge.\n  observe-merge-boundary  Read ruleset configuration from GitHub using ORCHESTRATOR_GITHUB_TOKEN. Requires visibility to the ruleset bypass actors. Reports configuration only.\n  compile-candidate  Run the fixed offline Cargo compile check for a registered candidate on Linux. Requires operator policy and ORCHESTRATOR_DATABASE_URL.\n  check-candidate-rust  Run the fixed offline format, Clippy, and root package tests for a registered candidate on Linux. Requires the same policy and database settings and a pinned image with Rust 1.95.0, rustfmt, and Clippy.\n  enqueue/run/resume are unavailable until trusted policy, fresh GitHub reads, workspace isolation, and a production worker are connected.\n\nCandidate checks report local evidence only. The demo uses in-memory state and does not call PostgreSQL, GitHub, Git, the filesystem, or a model. Its merge is simulated and does not change a repository. status reads ORCHESTRATOR_DATABASE_URL from the environment."
+        "mipsorcu-orchestrator\n\nUsage:\n  mipsorcu-orchestrator --help\n  mipsorcu-orchestrator demo\n  mipsorcu-orchestrator status <task-uuid>\n  mipsorcu-orchestrator enqueue <policy-file> <issue-number> <task-uuid>\n  mipsorcu-orchestrator observe-candidate <policy-file> <issue-number> <operation-uuid> <expected-branch> <expected-head-sha>\n  mipsorcu-orchestrator observe-merge-boundary <policy-file> <ruleset-id> <merge-app-id>\n  mipsorcu-orchestrator compile-candidate {CANDIDATE_CHECK_ARGS}\n  mipsorcu-orchestrator check-candidate-rust {CANDIDATE_CHECK_ARGS}\n\nCommands:\n  demo          Run the mock-only crash/replay/resume flow through simulated merge to COMPLETED.\n  status <id>   Show an explicitly unverified PostgreSQL task snapshot.\n  enqueue       Register an open Issue after comparing develop to the operator policy. Use the same task UUID on retries. Requires ORCHESTRATOR_GITHUB_TOKEN and ORCHESTRATOR_DATABASE_URL.\n  observe-candidate  Read-only candidate lookup using an operator-controlled policy file and ORCHESTRATOR_GITHUB_TOKEN. Protect the policy file and choose its path as the operator; the loader does not verify ownership or access permissions. This reports an observation only, not verified CI or approvals and not authorization for operation completion, retry, or merge.\n  observe-merge-boundary  Read ruleset configuration from GitHub using ORCHESTRATOR_GITHUB_TOKEN. Requires visibility to the ruleset bypass actors. Reports configuration only.\n  compile-candidate  Run the fixed offline Cargo compile check for a registered candidate on Linux. Requires operator policy and ORCHESTRATOR_DATABASE_URL.\n  check-candidate-rust  Run the fixed offline format, Clippy, and root package tests for a registered candidate on Linux. Requires the same policy and database settings and a pinned image with Rust 1.95.0, rustfmt, and Clippy.\n  run/resume are unavailable until a production worker is connected.\n\nCandidate checks report local evidence only. The demo uses in-memory state and does not call PostgreSQL, GitHub, Git, the filesystem, or a model. Its merge is simulated and does not change a repository. status reads ORCHESTRATOR_DATABASE_URL from the environment."
     );
     #[cfg(unix)]
     println!(
@@ -408,6 +415,43 @@ async fn load_github_observation_context(
     Ok((token, policy))
 }
 
+async fn enqueue(policy_path: &str, issue_number: &str, task_id: &str) -> Result<(), String> {
+    let issue_number = issue_number
+        .parse::<u64>()
+        .ok()
+        .filter(|number| *number > 0 && i64::try_from(*number).is_ok())
+        .ok_or("issue number must be a positive integer that fits in PostgreSQL")?;
+    let task_id = Uuid::parse_str(task_id)
+        .ok()
+        .filter(|id| !id.is_nil() && id.to_string() == task_id)
+        .ok_or("task id must be a canonical non-nil UUID")?;
+    let database_url = env::var("ORCHESTRATOR_DATABASE_URL")
+        .map_err(|_| "ORCHESTRATOR_DATABASE_URL is required".to_owned())?;
+    if database_url.trim().is_empty() {
+        return Err("ORCHESTRATOR_DATABASE_URL must not be empty".into());
+    }
+    let (token, policy) = load_github_observation_context(policy_path).await?;
+    let github = GitHubAdapter::new(policy.github_policy().clone(), &token)
+        .map_err(|_| "could not configure GitHub issue verification".to_owned())?;
+    let task = prepare_task_registration(&github, &policy, issue_number, task_id)
+        .await
+        .map_err(|error| match error {
+            GitHubError::StaleRevision => {
+                "the trusted develop SHA does not match GitHub".to_owned()
+            }
+            GitHubError::IssueStateMismatch => "GitHub did not confirm the open issue".to_owned(),
+            _ => "could not verify the issue and develop SHA on GitHub".to_owned(),
+        })?;
+    let store = TaskStore::connect(&database_url)
+        .await
+        .map_err(|_| "could not connect to orchestrator database".to_owned())?;
+    let registered = store.create(&task).await.map_err(|_| {
+        "could not confirm task registration; reuse the same task id if retrying".to_owned()
+    })?;
+    println!("task_id: {registered}");
+    Ok(())
+}
+
 fn map_candidate_error(error: GitHubError) -> String {
     match error {
         GitHubError::PullCandidateNotFound => "no matching candidate was observed; this does not prove create failure or authorize operation completion, retry, or merge".into(),
@@ -462,6 +506,31 @@ mod tests {
     use mipsorcu_orchestrator::github::GitHubError;
     use std::ffi::OsString;
     use uuid::Uuid;
+
+    #[tokio::test]
+    async fn enqueue_rejects_bad_arguments_before_policy_and_credentials() {
+        for (issue, task, expected) in [
+            (
+                "9223372036854775808",
+                "00000000-0000-0000-0000-000000000001",
+                "issue number must be a positive integer that fits in PostgreSQL",
+            ),
+            (
+                "7",
+                "00000000-0000-0000-0000-000000000000",
+                "task id must be a canonical non-nil UUID",
+            ),
+        ] {
+            let result = super::run(vec![
+                "enqueue".into(),
+                "/unused/policy".into(),
+                issue.into(),
+                task.into(),
+            ])
+            .await;
+            assert_eq!(result.unwrap_err(), expected);
+        }
+    }
 
     #[tokio::test]
     async fn account_observations_require_explicit_arguments_before_setup() {

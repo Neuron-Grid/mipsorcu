@@ -11,6 +11,7 @@ use crate::{
         TrustedLogDestination, VerifiedIssue, VerifiedIssueAssignees,
     },
     policy::PolicyBundle,
+    postgres::NewTask,
     workspace::{observe_worktree, observe_worktree_head},
 };
 use std::{
@@ -18,6 +19,44 @@ use std::{
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
+
+/// Prepares a task registration from the operator's fixed policy and a freshly
+/// verified open Issue. The observation does not grant stage or write authority.
+pub async fn prepare_task_registration(
+    adapter: &GitHubAdapter,
+    bundle: &PolicyBundle,
+    issue_number: u64,
+    task_id: Uuid,
+) -> Result<NewTask, GitHubError> {
+    let stored_issue_number = i64::try_from(issue_number)
+        .ok()
+        .filter(|number| *number > 0)
+        .ok_or(GitHubError::InvalidTaskReference)?;
+    if task_id.is_nil() {
+        return Err(GitHubError::InvalidTaskReference);
+    }
+    if adapter.policy() != bundle.github_policy() {
+        return Err(GitHubError::InvalidPolicy);
+    }
+    let policy = bundle.task_policy();
+    let max_attempts =
+        i32::try_from(policy.max_attempts).map_err(|_| GitHubError::InvalidPolicy)?;
+    let model_budget =
+        i64::try_from(policy.max_model_tokens).map_err(|_| GitHubError::InvalidPolicy)?;
+    let issue = adapter
+        .verify_issue(issue_number, IssueExpectation::Open, Some(&policy.base_sha))
+        .await?;
+    Ok(NewTask {
+        task_id,
+        repository: bundle.github_policy().repository().to_owned(),
+        issue_number: stored_issue_number,
+        base_sha: issue.base_sha,
+        max_attempts,
+        execution_timeout: policy.max_runtime,
+        model_budget,
+        idempotency_key: task_id,
+    })
+}
 
 pub struct GitHubEvidenceSource {
     adapter: GitHubAdapter,
@@ -56,20 +95,25 @@ impl GitHubEvidenceSource {
             repository: bundle.github_policy().repository().to_owned(),
             repository_root,
             workspace_root,
-            expected_assignee_id: None,
+            expected_assignee_id: bundle.allowed_assignee_id(),
             ci_log_destination: None,
         })
     }
 
     /// Binds the policy's assignee label to an operator-configured stable GitHub
     /// user ID. The label and ID must come from the same trusted configuration;
-    /// task/database values are never used to create this mapping.
+    /// task/database values are never used to create this mapping. An ID already
+    /// bound by the policy or by an earlier call cannot be replaced.
     pub fn with_assignee_identity(
         mut self,
         configured_assignee: &str,
         github_user_id: GitHubUserId,
     ) -> Result<Self, GitHubError> {
-        if configured_assignee != self.trusted_policy.allowed_assignee {
+        if configured_assignee != self.trusted_policy.allowed_assignee
+            || self
+                .expected_assignee_id
+                .is_some_and(|expected| expected != github_user_id)
+        {
             return Err(GitHubError::InvalidConfiguration);
         }
         self.expected_assignee_id = Some(github_user_id);
@@ -539,7 +583,8 @@ fn trusted_assignee_identity_is_configured(
 mod tests {
     use super::{
         GitHubEvidenceSource, TrustedAssigneeBinding, expected_state_candidates, facts_from_issue,
-        facts_from_pull, local_head_matches_task, trusted_assignee_identity_is_configured,
+        facts_from_pull, local_head_matches_task, prepare_task_registration,
+        trusted_assignee_identity_is_configured,
     };
     use crate::{
         domain::{State, TaskRecord, TrustedPolicy},
@@ -548,7 +593,7 @@ mod tests {
             PullRequestRecovery, Stage, StageFailure, StageOutput, TrustedPolicySource,
         },
         github::{
-            CiStatus, GitHubAdapter, GitHubPolicy, GitHubUserId, IssueExpectation,
+            CiStatus, GitHubAdapter, GitHubError, GitHubPolicy, GitHubUserId, IssueExpectation,
             ObservedPullRequest, PullStatus, RequiredCheck, VerifiedIssue, VerifiedIssueAssignees,
         },
         postgres::{Lease, RecoveryVerifier, StoreError},
@@ -833,7 +878,7 @@ mod tests {
 
     fn fake_preflight_server(
         base_sha: &'static str,
-        assignee_id: u64,
+        issue: serde_json::Value,
         expected_requests: usize,
     ) -> (String, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -863,12 +908,14 @@ mod tests {
                 let mut chunk = [0_u8; 2048];
                 loop {
                     let count = stream.read(&mut chunk).unwrap();
+                    assert!(count > 0, "GitHub fixture request ended before the headers");
                     request.extend_from_slice(&chunk[..count]);
                     if request.windows(4).any(|window| window == b"\r\n\r\n") {
                         break;
                     }
                 }
                 let request = String::from_utf8(request).unwrap();
+                assert!(request.starts_with("GET "));
                 let path = request
                     .lines()
                     .next()
@@ -878,9 +925,7 @@ mod tests {
                     format!(r#"{{"sha":"{base_sha}"}}"#)
                 } else {
                     assert_eq!(path, "/repos/org/repo/issues/7");
-                    format!(
-                        r#"{{"number":7,"state":"open","assignees":[{{"id":{assignee_id},"login":"worker"}}]}}"#
-                    )
+                    issue.to_string()
                 };
                 write!(
                     stream,
@@ -894,16 +939,107 @@ mod tests {
         (format!("http://{address}"), server)
     }
 
+    fn preflight_issue(assignee_id: u64) -> serde_json::Value {
+        serde_json::json!({"number":7,"state":"open","assignees":[{"id":assignee_id,"login":"worker"}]})
+    }
+
+    fn policy_with_assignee_id() -> crate::policy::PolicyBundle {
+        let mut file: serde_json::Value = serde_json::from_str(ENGINE_POLICY).unwrap();
+        file["allowed_assignee_id"] = serde_json::json!(42);
+        crate::policy::PolicyBundle::parse(&serde_json::to_vec(&file).unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn task_registration_uses_verified_issue_and_trusted_policy_limits() {
+        let policy = crate::policy::PolicyBundle::parse(ENGINE_POLICY.as_bytes()).unwrap();
+        let (api_root, server) = fake_preflight_server(BASE_SHA, preflight_issue(35), 4);
+        let github = GitHubAdapter::new_for_test(
+            policy.github_policy().clone(),
+            "synthetic-token",
+            &api_root,
+        )
+        .unwrap();
+        let id = uuid::Uuid::from_u128(1);
+        let task = prepare_task_registration(&github, &policy, 7, id)
+            .await
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(task.task_id, id);
+        assert_eq!(task.idempotency_key, id);
+        assert_eq!(task.repository, "org/repo");
+        assert_eq!(task.issue_number, 7);
+        assert_eq!(task.base_sha, BASE_SHA);
+        assert_eq!(task.max_attempts, 3);
+        assert_eq!(task.execution_timeout, Duration::from_secs(600));
+        assert_eq!(task.model_budget, 10_000);
+    }
+
+    #[tokio::test]
+    async fn task_registration_rejects_stale_develop() {
+        let policy = crate::policy::PolicyBundle::parse(ENGINE_POLICY.as_bytes()).unwrap();
+        let (api_root, server) = fake_preflight_server(WRONG_BASE_SHA, preflight_issue(35), 2);
+        let github = GitHubAdapter::new_for_test(
+            policy.github_policy().clone(),
+            "synthetic-token",
+            &api_root,
+        )
+        .unwrap();
+        let result = prepare_task_registration(&github, &policy, 7, uuid::Uuid::from_u128(1)).await;
+        server.join().unwrap();
+        assert!(matches!(result, Err(GitHubError::StaleRevision)));
+    }
+
+    #[tokio::test]
+    async fn task_registration_rejects_a_pull_request_number() {
+        let policy = crate::policy::PolicyBundle::parse(ENGINE_POLICY.as_bytes()).unwrap();
+        let mut issue = preflight_issue(35);
+        issue["pull_request"] =
+            serde_json::json!({"url":"https://api.github.com/repos/org/repo/pulls/7"});
+        let (api_root, server) = fake_preflight_server(BASE_SHA, issue, 1);
+        let github = GitHubAdapter::new_for_test(
+            policy.github_policy().clone(),
+            "synthetic-token",
+            &api_root,
+        )
+        .unwrap();
+        let result = prepare_task_registration(&github, &policy, 7, uuid::Uuid::from_u128(1)).await;
+        server.join().unwrap();
+        assert!(matches!(result, Err(GitHubError::IssueStateMismatch)));
+    }
+
+    #[tokio::test]
+    async fn task_registration_rejects_an_adapter_for_another_repository() {
+        let bundle = crate::policy::PolicyBundle::parse(ENGINE_POLICY.as_bytes()).unwrap();
+        let other = crate::policy::PolicyBundle::parse(
+            ENGINE_POLICY
+                .replace("org/repo", "org/unrelated")
+                .as_bytes(),
+        )
+        .unwrap();
+        let (api_root, server) = fake_preflight_server(BASE_SHA, preflight_issue(35), 0);
+        let github = GitHubAdapter::new_for_test(
+            other.github_policy().clone(),
+            "synthetic-token",
+            &api_root,
+        )
+        .unwrap();
+        let result = prepare_task_registration(&github, &bundle, 7, uuid::Uuid::from_u128(1)).await;
+        server.join().unwrap();
+        assert!(matches!(result, Err(GitHubError::InvalidPolicy)));
+    }
+
     async fn assert_engine_rejects_bad_preflight(
         remote_base_sha: &'static str,
         assignee_id: u64,
         expected_requests: usize,
     ) {
-        let bundle = crate::policy::PolicyBundle::parse(ENGINE_POLICY.as_bytes()).unwrap();
+        let bundle = policy_with_assignee_id();
         let trusted_policy = bundle.task_policy().clone();
-        let (api_root, server) =
-            fake_preflight_server(remote_base_sha, assignee_id, expected_requests);
-        let github_policy = bundle.github_policy().clone();
+        let (api_root, server) = fake_preflight_server(
+            remote_base_sha,
+            preflight_issue(assignee_id),
+            expected_requests,
+        );
         let root = std::env::temp_dir().join(format!(
             "mipsorcu-engine-github-preflight-{}-{}",
             std::process::id(),
@@ -918,17 +1054,19 @@ mod tests {
         let claims = Arc::new(AtomicUsize::new(0));
         let operations = Arc::new(AtomicUsize::new(0));
         let executions = Arc::new(AtomicUsize::new(0));
-        let source = GitHubEvidenceSource {
-            adapter: GitHubAdapter::new_for_test(github_policy, "synthetic-token", &api_root)
-                .unwrap(),
-            trusted_policy: trusted_policy.clone(),
-            validation_check: bundle.validation_check().to_owned(),
-            repository_root: std::fs::canonicalize(&repository_root).unwrap(),
-            workspace_root: std::fs::canonicalize(&workspace_root).unwrap(),
-            repository: "org/repo".into(),
-            expected_assignee_id: Some(GitHubUserId::new(42).unwrap()),
-            ci_log_destination: None,
-        };
+        let mut source = GitHubEvidenceSource::new(
+            &bundle,
+            "synthetic-token",
+            &repository_root,
+            &workspace_root,
+        )
+        .unwrap();
+        source.adapter = GitHubAdapter::new_for_test(
+            bundle.github_policy().clone(),
+            "synthetic-token",
+            &api_root,
+        )
+        .unwrap();
         let engine = Engine {
             store: PreflightStore {
                 task,
@@ -961,6 +1099,53 @@ mod tests {
     async fn engine_preflight_rejects_untrusted_base_and_assignee_before_claim_or_stage() {
         assert_engine_rejects_bad_preflight(WRONG_BASE_SHA, 42, 2).await;
         assert_engine_rejects_bad_preflight(BASE_SHA, 99, 5).await;
+    }
+
+    #[test]
+    fn configured_assignee_id_is_used_for_recovery_and_cannot_be_replaced() {
+        let root =
+            std::env::temp_dir().join(format!("mipsorcu-assignee-policy-{}", uuid::Uuid::new_v4()));
+        let repository = root.join("repository");
+        let workspaces = root.join("workspaces");
+        std::fs::create_dir_all(&repository).unwrap();
+        std::fs::create_dir_all(&workspaces).unwrap();
+        let bound_policy = policy_with_assignee_id();
+        let legacy_policy = crate::policy::PolicyBundle::parse(ENGINE_POLICY.as_bytes()).unwrap();
+        let source = |policy| {
+            GitHubEvidenceSource::new(policy, "synthetic-token", &repository, &workspaces).unwrap()
+        };
+        let assigned = GitHubUserId::new(42).unwrap();
+        let unrelated = GitHubUserId::new(99).unwrap();
+        assert!(
+            source(&legacy_policy)
+                .pull_request_recovery_adapter()
+                .is_none()
+        );
+        assert_eq!(
+            source(&bound_policy)
+                .pull_request_recovery_adapter()
+                .map(|(_, id)| id),
+            Some(assigned)
+        );
+        assert!(matches!(
+            source(&bound_policy).with_assignee_identity("worker", unrelated),
+            Err(GitHubError::InvalidConfiguration)
+        ));
+        assert!(matches!(
+            source(&bound_policy).with_assignee_identity("other", assigned),
+            Err(GitHubError::InvalidConfiguration)
+        ));
+        assert!(
+            source(&bound_policy)
+                .with_assignee_identity("worker", assigned)
+                .is_ok()
+        );
+        assert!(
+            source(&legacy_policy)
+                .with_assignee_identity("worker", assigned)
+                .is_ok()
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn pull() -> ObservedPullRequest {

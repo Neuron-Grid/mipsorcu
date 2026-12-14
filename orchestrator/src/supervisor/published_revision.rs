@@ -312,9 +312,7 @@ impl PublishedRevisionValidator {
         }
         match output? {
             WorkerOutput::Compile(status) => Ok(status),
-            WorkerOutput::Mock(_) | WorkerOutput::OfflineProviderProbe => {
-                Err(SupervisorError::OutputInvalid)
-            }
+            _ => Err(SupervisorError::OutputInvalid),
         }
     }
 

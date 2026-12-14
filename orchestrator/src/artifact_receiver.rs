@@ -606,6 +606,158 @@ pub fn write_artifact_stream(
     output.write_all(&[0]).map_err(|_| ArtifactError::Io)
 }
 
+/// Copy the bounded, verified source snapshot into an existing private empty
+/// workspace. The caller must retain exclusive ownership of the workspace and
+/// must not dispatch it if this function fails; a failure may leave a partial
+/// tree behind. All files are newly created, so no snapshot hard links or
+/// symlinks are carried into the workspace.
+#[cfg(target_os = "linux")]
+pub(crate) fn seed_worktree_from_snapshot(
+    snapshot: &SourceSnapshot,
+    workspace: &Path,
+) -> Result<(), ArtifactError> {
+    snapshot.verify_identity()?;
+    let source = canonical_directory(snapshot.path())?;
+    let workspace = canonical_directory(workspace)?;
+    ensure_disjoint_paths(&[&source, &workspace])?;
+    let workspace_identity = directory_meta(&workspace)?;
+    let owner_uid = effective_uid()?;
+    verify_private_directory(&workspace, workspace_identity, owner_uid)?;
+    if fs::read_dir(&workspace)
+        .map_err(|_| ArtifactError::UnsafeParent)?
+        .next()
+        .is_some()
+    {
+        return Err(ArtifactError::PathExists);
+    }
+
+    let (source_files, source_directories) = read_tree(&source)?;
+    snapshot.verify_identity()?;
+    verify_private_directory(&workspace, workspace_identity, owner_uid)?;
+
+    for directory in &source_directories {
+        let destination = workspace.join(directory);
+        create_directories(&workspace, &destination)?;
+    }
+    for (relative, source_file) in &source_files {
+        let destination = workspace.join(relative);
+        if let Some(parent) = destination.parent() {
+            create_directories(&workspace, parent)?;
+        }
+        let mut file = create_new_private_file(&destination)?;
+        file.write_all(&source_file.bytes)
+            .map_err(|_| ArtifactError::Io)?;
+        file.sync_all().map_err(|_| ArtifactError::Io)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if source_file.executable { 0o755 } else { 0o644 };
+            file.set_permissions(fs::Permissions::from_mode(mode))
+                .map_err(|_| ArtifactError::Io)?;
+        }
+    }
+
+    snapshot.verify_identity()?;
+    verify_private_directory(&workspace, workspace_identity, owner_uid)?;
+    let source_unchanged = {
+        let (source_after, directories_after) = read_tree(&source)?;
+        same_tree_content(&source_files, &source_after) && source_directories == directories_after
+    };
+    if !source_unchanged {
+        return Err(ArtifactError::Changed);
+    }
+    let (workspace_files, workspace_directories) = read_tree(&workspace)?;
+    if !same_tree_content(&source_files, &workspace_files)
+        || source_directories != workspace_directories
+    {
+        return Err(ArtifactError::Changed);
+    }
+    snapshot.verify_identity()?;
+    verify_private_directory(&workspace, workspace_identity, owner_uid)
+}
+
+/// Capture a stopped, exclusive workspace through the existing bounded artifact
+/// stream and receive it into operation-specific staging. The caller must stop
+/// all workspace writers before calling this function.
+#[cfg(target_os = "linux")]
+pub(crate) fn stage_stopped_worktree(
+    snapshot: &SourceSnapshot,
+    operation_id: Uuid,
+    trusted_parent: &Path,
+    workspace: &Path,
+    validate: impl FnOnce(&ArtifactManifest) -> Result<(), ArtifactError>,
+) -> Result<StagedArtifacts, ArtifactError> {
+    if operation_id.is_nil() || snapshot.task_id().is_nil() {
+        return Err(ArtifactError::InvalidIdentity);
+    }
+    snapshot.verify_identity()?;
+    let source = canonical_directory(snapshot.path())?;
+    let trusted_parent = canonical_directory(trusted_parent)?;
+    let workspace = canonical_directory(workspace)?;
+    ensure_disjoint_paths(&[&source, &trusted_parent, &workspace])?;
+
+    let owner_uid = effective_uid()?;
+    let trusted_parent_identity = directory_meta(&trusted_parent)?;
+    let workspace_identity = directory_meta(&workspace)?;
+    verify_private_directory(&trusted_parent, trusted_parent_identity, owner_uid)?;
+    verify_private_directory(&workspace, workspace_identity, owner_uid)?;
+
+    let mut stream = Vec::new();
+    write_artifact_stream(
+        snapshot.task_id(),
+        operation_id,
+        snapshot.commit_sha(),
+        &workspace,
+        &mut stream,
+    )?;
+    snapshot.verify_identity()?;
+    verify_private_directory(&trusted_parent, trusted_parent_identity, owner_uid)?;
+    verify_private_directory(&workspace, workspace_identity, owner_uid)?;
+    let staged = receive_artifacts_checked(
+        snapshot,
+        snapshot.task_id(),
+        operation_id,
+        &trusted_parent,
+        &mut stream.as_slice(),
+        validate,
+    )?;
+    if snapshot.verify_identity().is_err()
+        || verify_private_directory(&trusted_parent, trusted_parent_identity, owner_uid).is_err()
+        || verify_private_directory(&workspace, workspace_identity, owner_uid).is_err()
+    {
+        staged.cleanup()?;
+        return Err(ArtifactError::Changed);
+    }
+    Ok(staged)
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_disjoint_paths(paths: &[&Path]) -> Result<(), ArtifactError> {
+    for (index, left) in paths.iter().enumerate() {
+        for right in paths.iter().skip(index + 1) {
+            if left.starts_with(right) || right.starts_with(left) {
+                return Err(ArtifactError::UnsafeParent);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn same_tree_content(
+    left: &BTreeMap<String, TreeFile>,
+    right: &BTreeMap<String, TreeFile>,
+) -> bool {
+    left.len() == right.len()
+        && left.iter().all(|(path, source)| {
+            right.get(path).is_some_and(|candidate| {
+                source.hash == candidate.hash
+                    && source.executable == candidate.executable
+                    && source.bytes.len() == candidate.bytes.len()
+            })
+        })
+}
+
 /// Receive a complete stream into an operation-specific private directory.
 /// All stream framing and limits are checked before the staging path is created.
 /// The caller-supplied identity must match both the frame and the trusted snapshot.
@@ -615,6 +767,24 @@ pub fn receive_artifacts(
     operation_id: Uuid,
     trusted_parent: &Path,
     input: &mut impl Read,
+) -> Result<StagedArtifacts, ArtifactError> {
+    receive_artifacts_checked(
+        snapshot,
+        expected_task_id,
+        operation_id,
+        trusted_parent,
+        input,
+        |_| Ok(()),
+    )
+}
+
+fn receive_artifacts_checked(
+    snapshot: &SourceSnapshot,
+    expected_task_id: Uuid,
+    operation_id: Uuid,
+    trusted_parent: &Path,
+    input: &mut impl Read,
+    validate: impl FnOnce(&ArtifactManifest) -> Result<(), ArtifactError>,
 ) -> Result<StagedArtifacts, ArtifactError> {
     if !cfg!(target_os = "linux") {
         return Err(ArtifactError::UnsupportedPlatform);
@@ -652,6 +822,7 @@ pub fn receive_artifacts(
     )?;
     snapshot.verify_identity()?;
     verify_private_directory(&parent, parent_id, owner_uid)?;
+    validate(&manifest)?;
 
     let root = parent.join(format!("{}-{}", expected_task_id, operation_id));
     create_private_directory(&root)?;
@@ -1557,7 +1728,7 @@ fn read_byte(input: &mut impl Read, total: &mut usize) -> Result<u8, ArtifactErr
     Ok(byte[0])
 }
 
-fn hash_hex(bytes: &[u8]) -> String {
+pub(crate) fn hash_hex(bytes: &[u8]) -> String {
     let hash = Sha3_256::digest(bytes);
     hash.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -1734,7 +1905,7 @@ fn validate_staged_file(metadata: &fs::Metadata, size: u64) -> Result<(), Artifa
 mod tests {
     use super::*;
     use std::{
-        os::unix::fs::{PermissionsExt, symlink},
+        os::unix::fs::{MetadataExt, PermissionsExt, symlink},
         process::Command,
     };
 
@@ -1800,6 +1971,107 @@ mod tests {
             self.snapshot.cleanup().unwrap();
             fs::remove_dir_all(self.parent).unwrap();
         }
+    }
+
+    #[test]
+    fn seed_worktree_copies_snapshot_files_and_directories_without_links() {
+        let parent = temp_dir("seed-worktree");
+        let input = parent.join("input");
+        fs::create_dir(&input).unwrap();
+        fs::set_permissions(&input, fs::Permissions::from_mode(0o700)).unwrap();
+        let nested = input.join("nested");
+        fs::create_dir(&nested).unwrap();
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o700)).unwrap();
+        let file_path = nested.join("run.sh");
+        fs::write(&file_path, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&file_path, fs::Permissions::from_mode(0o700)).unwrap();
+        let empty = input.join("empty");
+        fs::create_dir(&empty).unwrap();
+        fs::set_permissions(&empty, fs::Permissions::from_mode(0o700)).unwrap();
+        let snapshot =
+            crate::source_snapshot::synthetic_snapshot(input, Uuid::new_v4(), &"b".repeat(40))
+                .unwrap();
+        let workspace = parent.join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        fs::set_permissions(&workspace, fs::Permissions::from_mode(0o700)).unwrap();
+
+        seed_worktree_from_snapshot(&snapshot, &workspace).unwrap();
+
+        let copied_file = workspace.join("nested/run.sh");
+        assert_eq!(fs::read(&copied_file).unwrap(), b"#!/bin/sh\nexit 0\n");
+        assert!(workspace.join("empty").is_dir());
+        let metadata = fs::symlink_metadata(copied_file).unwrap();
+        assert!(metadata.is_file());
+        assert_eq!(metadata.nlink(), 1);
+        assert_ne!(metadata.permissions().mode() & 0o111, 0);
+        assert!(matches!(
+            seed_worktree_from_snapshot(&snapshot, &workspace),
+            Err(ArtifactError::PathExists)
+        ));
+
+        snapshot.cleanup().unwrap();
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn stage_stopped_worktree_uses_bounded_artifact_receiver() {
+        let fixture = Fixture::new();
+        let workspace = fixture.worktree();
+        change_worktree(&workspace);
+        let trusted_parent = fixture.staging_parent();
+        let operation_id = Uuid::new_v4();
+
+        let staged = stage_stopped_worktree(
+            &fixture.snapshot,
+            operation_id,
+            &trusted_parent,
+            &workspace,
+            |manifest| {
+                let added = manifest
+                    .entries
+                    .iter()
+                    .find(|entry| entry.path == "new.txt")
+                    .ok_or(ArtifactError::ManifestInvalid)?;
+                if added.change != ArtifactChange::Added || added.sha3_256.as_deref().is_none() {
+                    return Err(ArtifactError::ManifestInvalid);
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(staged.manifest().task_id, fixture.task_id.to_string());
+        assert_eq!(staged.manifest().operation_id, operation_id.to_string());
+        assert_eq!(staged.read_file("existing.txt").unwrap(), b"after\n");
+        assert_eq!(staged.read_file("new.txt").unwrap(), b"added\n");
+        assert_eq!(
+            staged.read_file("deleted.txt"),
+            Err(ArtifactError::FileMissing)
+        );
+
+        staged.cleanup().unwrap();
+        fixture.snapshot.cleanup().unwrap();
+        fs::remove_dir_all(fixture.parent).unwrap();
+    }
+
+    #[test]
+    fn stopped_worktree_manifest_rejection_leaves_no_staging_artifact() {
+        let fixture = Fixture::new();
+        let workspace = fixture.worktree();
+        let trusted_parent = fixture.staging_parent();
+        let result = stage_stopped_worktree(
+            &fixture.snapshot,
+            Uuid::new_v4(),
+            &trusted_parent,
+            &workspace,
+            |_| Err(ArtifactError::ManifestInvalid),
+        );
+
+        assert!(matches!(result, Err(ArtifactError::ManifestInvalid)));
+        assert_eq!(fs::read_dir(&trusted_parent).unwrap().count(), 0);
+
+        fixture.snapshot.cleanup().unwrap();
+        fs::remove_dir_all(fixture.parent).unwrap();
     }
 
     fn temp_dir(label: &str) -> PathBuf {

@@ -553,6 +553,10 @@ if [[ "$mode" == postgres-tests ]]; then
                 printf "%s\n" "$selected_listing" | grep -Fx "github::tests::candidate_observation_requires_list_and_detail_bodies_to_match: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "github::tests::explicit_issue_link_intent_requires_nondefault_branch_and_exact_link: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "github::tests::conditional_merge_verifies_pinned_head_and_merged_commit: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "github_evidence::tests::task_registration_rejects_a_pull_request_number: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "policy::tests::allowed_assignee_id_is_operator_pinned_and_fingerprinted: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "github_evidence::tests::configured_assignee_id_is_used_for_recovery_and_cannot_be_replaced: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "github_evidence::tests::engine_preflight_rejects_untrusted_base_and_assignee_before_claim_or_stage: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "github::tests::develop_rule_observation_compares_parameters_before_after_and_with_detail: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "github::tests::unknown_rule_parameter_keys_make_the_affected_projection_unknown: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "github::tests::classic_protection_empty_or_unrecognized_200_is_unknown: test" >/dev/null
@@ -563,6 +567,7 @@ if [[ "$mode" == postgres-tests ]]; then
                 printf "%s\n" "$selected_listing" | grep -Fx "provider_account::tests::codex_process_uses_the_operator_profile_and_closes_stdio: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "provider_protocol::tests::accounted_tokens_enforces_provider_contracts_and_storage_limit: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "engine::provider_runner::tests::route_rejected_after_prompt_does_not_dispatch: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "engine::provider_runner::tests::mismatched_execution_revision_is_rejected_before_prompt_or_dispatch: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "engine::tests::opt_in_runner_hands_parsed_plan_to_same_run_implement_without_persisting_it: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "engine::tests::ci_repair_does_not_prepare_if_ci_passes_during_workspace_verification: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "engine::tests::ci_repair_does_not_dispatch_if_ci_is_pending_at_execution_preflight: test" >/dev/null
@@ -596,6 +601,7 @@ if [[ "$mode" == postgres-tests ]]; then
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor::tests::docker_inspect_rejects_recursive_or_writable_plan_binds_before_start: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor::tests::offline_codex_plan_binds_the_invocation_to_both_outputs_and_private_config: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor::tests::offline_codex_implement_requires_a_clean_bound_workspace_and_exact_output: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "supervisor::tests::offline_codex_implementation_stages_only_the_expected_change: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor::tests::offline_claude_review_binds_session_usage_and_private_config: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor::tests::offline_deepseek_plan_requires_the_prepared_invocation_and_terminal_usage: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "supervisor::worker_stdio::tests::drains_both_streams_and_delivers_eof_without_blocking_stdout: test" >/dev/null
@@ -619,6 +625,10 @@ if [[ "$mode" == postgres-tests ]]; then
                 "$selected" github::tests::candidate_observation --test-threads=1
                 "$selected" github::tests::explicit_issue_link_intent_ --test-threads=1
                 "$selected" github::tests::conditional_merge --test-threads=1
+                "$selected" github_evidence::tests::task_registration --test-threads=1
+                "$selected" policy::tests --test-threads=1
+                "$selected" github_evidence::tests::configured_assignee_id_is_used_for_recovery_and_cannot_be_replaced --exact
+                "$selected" github_evidence::tests::engine_preflight_rejects_untrusted_base_and_assignee_before_claim_or_stage --exact
                 "$selected" claude_adapter::tests --test-threads=1
                 "$selected" "account::tests::" --test-threads=1
                 "$selected" provider_protocol::tests --test-threads=1
