@@ -3,11 +3,12 @@
 //! Provider commands may only be dispatched by a sealed supervisor. The
 //! currently available implementation never authorizes a provider route.
 
-use std::{future::Future, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 
 use super::{
     CiRepairContext, ExecutionBudget, ProviderStageContext, RepairProof, Stage, StageExecution,
-    StageFailure, StageOutput, StageRunner, operation_key, provider_name, valid_git_sha,
+    StageFailure, StageOutput, StageRunner, operation_key, provider_name, request_hash,
+    valid_git_sha,
 };
 use crate::{
     agent::{
@@ -49,18 +50,49 @@ pub struct StoppedProviderOutput {
 /// source. This expectation alone grants no authority to execute.
 pub struct ProviderDispatch<'a> {
     lease: &'a Lease,
-    command: &'a PreparedProviderCommand,
+    command: Arc<PreparedProviderCommand>,
     base_sha: &'a str,
     source_sha: &'a str,
+    request_hash: [u8; 32],
+    #[cfg(target_os = "linux")]
+    stage: Stage,
+    #[cfg(target_os = "linux")]
+    task: &'a TaskRecord,
 }
 
 impl<'a> ProviderDispatch<'a> {
+    fn new(
+        lease: &'a Lease,
+        command: Arc<PreparedProviderCommand>,
+        base_sha: &'a str,
+        source_sha: &'a str,
+        task: &'a TaskRecord,
+        stage: Stage,
+    ) -> Self {
+        Self {
+            lease,
+            command,
+            base_sha,
+            source_sha,
+            request_hash: request_hash(task, stage),
+            #[cfg(target_os = "linux")]
+            stage,
+            #[cfg(target_os = "linux")]
+            task,
+        }
+    }
+
     pub fn lease(&self) -> &Lease {
         self.lease
     }
 
     pub fn command(&self) -> &PreparedProviderCommand {
-        self.command
+        &self.command
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn retained_command(&self) -> Arc<PreparedProviderCommand> {
+        Arc::clone(&self.command)
     }
 
     pub fn base_sha(&self) -> &str {
@@ -69,6 +101,27 @@ impl<'a> ProviderDispatch<'a> {
 
     pub fn source_sha(&self) -> &str {
         self.source_sha
+    }
+
+    /// Matches the Engine operation reservation. This hash covers task metadata
+    /// only and does not attest to the prompt or the execution route.
+    pub fn request_hash(&self) -> &[u8; 32] {
+        &self.request_hash
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn pending_operation(&self) -> crate::postgres::PendingWorkerOperation {
+        let request = self.command.request();
+        crate::postgres::PendingWorkerOperation {
+            operation_id: request.operation_id,
+            stage: self.stage,
+            request_hash: self.request_hash,
+            task_state: self.task.state,
+            attempt: request.attempt,
+            issue_number: self.task.issue_number,
+            base_sha: self.task.base_sha.clone(),
+            head_sha: self.task.head_sha.clone(),
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -83,16 +136,20 @@ impl<'a> ProviderDispatch<'a> {
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn for_test(
         lease: &'a Lease,
-        command: &'a PreparedProviderCommand,
+        command: &Arc<PreparedProviderCommand>,
         base_sha: &'a str,
         source_sha: &'a str,
+        task: &'a TaskRecord,
+        stage: Stage,
     ) -> Self {
-        Self {
+        Self::new(
             lease,
-            command,
+            Arc::clone(command),
             base_sha,
             source_sha,
-        }
+            task,
+            stage,
+        )
     }
 }
 
@@ -592,6 +649,7 @@ impl<S: ProviderSupervisor> StageRunner for ProviderStageRunner<S> {
             None => protocol.prepare(request, &task_prompt),
         }
         .map_err(StageFailure::Agent)?;
+        let command = Arc::new(command);
         drop(task_prompt);
         if matches!(
             provider_context,
@@ -614,12 +672,14 @@ impl<S: ProviderSupervisor> StageRunner for ProviderStageRunner<S> {
             ..budget
         };
         check_budget(budget, &cancellation)?;
-        let dispatch = ProviderDispatch {
+        let dispatch = ProviderDispatch::new(
             lease,
-            command: &command,
-            base_sha: &policy.base_sha,
+            Arc::clone(&command),
+            &policy.base_sha,
             source_sha,
-        };
+            task,
+            stage,
+        );
         let completed = match timeout_at(
             deadline,
             self.supervisor

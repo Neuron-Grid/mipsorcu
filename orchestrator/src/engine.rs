@@ -924,12 +924,25 @@ impl PostgresEngineStore {
         &self,
         lease: &Lease,
         fingerprint: &[u8; 32],
+        operation: Option<&crate::postgres::PendingWorkerOperation>,
     ) -> Result<Duration, StoreError> {
-        self.inner
-            .lock()
-            .await
-            .verify_worker_supervisor_lease(lease, fingerprint)
-            .await
+        let store = self.inner.lock().await;
+        match operation {
+            Some(operation) => {
+                store
+                    .verify_worker_supervisor_lease_with_operation(
+                        lease,
+                        fingerprint,
+                        Some(operation),
+                    )
+                    .await
+            }
+            None => {
+                store
+                    .verify_worker_supervisor_lease(lease, fingerprint)
+                    .await
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]

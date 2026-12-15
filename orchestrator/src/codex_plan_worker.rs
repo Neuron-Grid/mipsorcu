@@ -35,15 +35,31 @@ const FIXED_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 /// `invocation` must be a canonical UUID. Prompt bytes arrive through inherited
 /// stdin, which is deliberately not copied into arguments or environment.
 pub fn run(invocation: &str) -> Result<(), &'static str> {
-    run_stage(invocation, AgentStage::Plan, PLAN_DIRECTORY)
+    run_stage(invocation, AgentStage::Plan, PLAN_DIRECTORY, false)
 }
 
 /// Run the offline Implement probe in its dedicated, initially empty workspace.
 pub fn run_implement(invocation: &str) -> Result<(), &'static str> {
-    run_stage(invocation, AgentStage::Implement, IMPLEMENT_DIRECTORY)
+    run_stage(invocation, AgentStage::Implement, IMPLEMENT_DIRECTORY, true)
 }
 
-fn run_stage(invocation: &str, stage: AgentStage, directory: &str) -> Result<(), &'static str> {
+/// Run an offline Implement artifact probe in a workspace seeded from source.
+/// Unlike [`run_implement`], the workspace may already contain source files.
+pub fn run_implement_artifact(invocation: &str) -> Result<(), &'static str> {
+    run_stage(
+        invocation,
+        AgentStage::Implement,
+        IMPLEMENT_DIRECTORY,
+        false,
+    )
+}
+
+fn run_stage(
+    invocation: &str,
+    stage: AgentStage,
+    directory: &str,
+    require_empty_implementation_workspace: bool,
+) -> Result<(), &'static str> {
     let invocation_id = Uuid::parse_str(invocation).map_err(|_| "invalid invocation")?;
     if invocation_id.is_nil() || invocation_id.to_string() != invocation {
         return Err("invalid invocation");
@@ -56,9 +72,11 @@ fn run_stage(invocation: &str, stage: AgentStage, directory: &str) -> Result<(),
         if !metadata.is_dir() {
             return Err("probe workspace unavailable");
         }
-        let mut entries = fs::read_dir(directory).map_err(|_| "probe workspace unavailable")?;
-        if entries.next().is_some() {
-            return Err("probe workspace not empty");
+        if require_empty_implementation_workspace {
+            let mut entries = fs::read_dir(directory).map_err(|_| "probe workspace unavailable")?;
+            if entries.next().is_some() {
+                return Err("probe workspace not empty");
+            }
         }
     }
 

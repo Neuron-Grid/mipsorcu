@@ -181,6 +181,8 @@ cp -R "$orchestrator/src" "$task_dir/source/src"
 if [[ "$mode" == postgres-tests ]]; then
     cp -R "$orchestrator/tests" "$orchestrator/migrations" "$task_dir/source/"
     mkdir -m 0700 "$task_dir/fixture-source"
+    printf 'mipsorcu provider source fixture\n' > "$task_dir/fixture-source/mipsorcu-source-fixture.txt"
+    chmod 0400 "$task_dir/fixture-source/mipsorcu-source-fixture.txt"
     python3 - "$repo_root/scripts/tests/orchestrator-provider-fixtures.sh" "$task_dir/provider-fixtures.sh" <<'PY'
 import os
 import stat

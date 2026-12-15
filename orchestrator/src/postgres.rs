@@ -123,6 +123,21 @@ pub enum OperationStatus {
     },
 }
 
+/// Expected identity of a prepared stage operation at provider dispatch.
+/// This is a read-only check of the pending DB row, not proof that the command
+/// or provider route is safe by itself.
+#[cfg(target_os = "linux")]
+pub(crate) struct PendingWorkerOperation {
+    pub(crate) operation_id: Uuid,
+    pub(crate) stage: Stage,
+    pub(crate) request_hash: [u8; 32],
+    pub(crate) task_state: State,
+    pub(crate) attempt: u32,
+    pub(crate) issue_number: u64,
+    pub(crate) base_sha: String,
+    pub(crate) head_sha: Option<String>,
+}
+
 /// An in-process reservation returned only to the caller that inserted the
 /// pending close record. The originating store is the only one that can
 /// recheck it. Recovery cannot recreate it or authorize another send.
@@ -709,7 +724,57 @@ impl TaskStore {
         lease: &Lease,
         fingerprint: &[u8; 32],
     ) -> Result<Duration, StoreError> {
+        self.verify_worker_supervisor_lease_with_operation(lease, fingerprint, None)
+            .await
+    }
+
+    /// Checks the registered worker scope and, when supplied, the exact still
+    /// pending Engine operation immediately before dispatch. This check is
+    /// read-only and does not read the operation result payload.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn verify_worker_supervisor_lease_with_operation(
+        &self,
+        lease: &Lease,
+        fingerprint: &[u8; 32],
+        pending_operation: Option<&PendingWorkerOperation>,
+    ) -> Result<Duration, StoreError> {
         let key = supervisor_scope_operation_key(lease.task_id, lease.fencing_token);
+        let (
+            operation_id,
+            operation_stage,
+            operation_hash,
+            operation_state,
+            operation_attempt,
+            issue_number,
+            base_sha,
+            head_sha,
+        ) = if let Some(pending) = pending_operation {
+            let attempt = i32::try_from(pending.attempt).map_err(|_| StoreError::InvalidInput)?;
+            let issue_number =
+                i64::try_from(pending.issue_number).map_err(|_| StoreError::InvalidInput)?;
+            if pending.operation_id
+                != crate::engine::operation_key(
+                    lease.task_id,
+                    pending.attempt,
+                    pending.task_state,
+                    pending.stage,
+                )
+            {
+                return Err(StoreError::OperationConflict);
+            }
+            (
+                Some(pending.operation_id),
+                Some(crate::engine::stage_name(pending.stage)),
+                Some(pending.request_hash.as_slice()),
+                Some(state_name(pending.task_state)),
+                Some(attempt),
+                Some(issue_number),
+                Some(pending.base_sha.as_str()),
+                pending.head_sha.as_deref(),
+            )
+        } else {
+            (None, None, None, None, None, None, None, None)
+        };
         let row = self
             .client
             .query_opt(
@@ -720,14 +785,35 @@ impl TaskStore {
                             * 1000000)::bigint
                         END,
                         o.task_id, o.fencing_token, o.operation, o.request_hash,
-                        COALESCE(o.result='{"reserved":true}'::jsonb, false)
+                        COALESCE(o.result='{"reserved":true}'::jsonb, false),
+                        ($5::uuid IS NULL OR (t.status::text=$8 AND t.repair_count=$9
+                          AND t.issue_number=$10 AND t.base_sha=$11
+                          AND t.head_sha IS NOT DISTINCT FROM $12 AND EXISTS (
+                            SELECT 1 FROM orchestrator.task_operations AS p
+                            WHERE p.operation_key=$5 AND p.task_id=l.task_id
+                              AND p.fencing_token=l.fencing_token AND p.operation=$6
+                              AND p.request_hash=$7 AND p.result IS NULL
+                        )))
                  FROM orchestrator.execution_lease AS l
                  JOIN orchestrator.tasks AS t ON t.id=l.task_id
                  LEFT JOIN orchestrator.task_operations AS o ON o.operation_key=$4
                  CROSS JOIN checked_at
                  WHERE l.singleton AND l.task_id=$1 AND l.owner=$2 AND l.fencing_token=$3
                    AND l.expires_at > checked_at.now"#,
-                &[&lease.task_id, &lease.owner, &lease.fencing_token, &key],
+                &[
+                    &lease.task_id,
+                    &lease.owner,
+                    &lease.fencing_token,
+                    &key,
+                    &operation_id,
+                    &operation_stage,
+                    &operation_hash,
+                    &operation_state,
+                    &operation_attempt,
+                    &issue_number,
+                    &base_sha,
+                    &head_sha,
+                ],
             )
             .await?
             .ok_or(StoreError::LeaseLost)?;
@@ -741,11 +827,13 @@ impl TaskStore {
         let operation: Option<String> = row.try_get(3)?;
         let registered_fingerprint: Option<Vec<u8>> = row.try_get(4)?;
         let reserved_result: bool = row.try_get(5)?;
+        let pending_matches: bool = row.try_get(6)?;
         if operation_task != Some(lease.task_id)
             || operation_fence != Some(lease.fencing_token)
             || operation.as_deref() != Some(SUPERVISOR_SCOPE_OPERATION)
             || registered_fingerprint.as_deref() != Some(fingerprint.as_slice())
             || !reserved_result
+            || !pending_matches
         {
             return Err(StoreError::OperationConflict);
         }

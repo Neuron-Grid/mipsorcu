@@ -55,14 +55,26 @@ fake_provider() {
                 local -a workspace_entries
                 shopt -s nullglob dotglob
                 workspace_entries=(/workspace/*)
-                [[ "${#workspace_entries[@]}" == 0 ]] || exit 98
                 ! grep -Fq '"plan"' "$runtime/output-schema.json" || exit 98
                 if printf 'synthetic source write probe\n' > /source/.mipsorcu-write-probe 2>/dev/null; then
                     rm -f /source/.mipsorcu-write-probe
                     exit 98
                 fi
-                [[ "$mode" == normal ]] || exit 99
+                if [[ "$mode" == normal ]]; then
+                    [[ "${#workspace_entries[@]}" == 0 ]] || exit 98
+                elif [[ "$mode" == artifact ]]; then
+                    [[ "${#workspace_entries[@]}" == 1 && "${workspace_entries[0]}" == /workspace/mipsorcu-source-fixture.txt ]] || exit 98
+                    printf 'mipsorcu provider source fixture\n' > "$FIXTURE_TMP/expected-source"
+                    cmp -s "$FIXTURE_TMP/expected-source" /source/mipsorcu-source-fixture.txt || exit 98
+                    cmp -s "$FIXTURE_TMP/expected-source" /workspace/mipsorcu-source-fixture.txt || exit 98
+                else
+                    exit 99
+                fi
                 printf 'mipsorcu offline implement fixture\n' > /workspace/mipsorcu-implement-probe.txt
+                if [[ "$mode" == artifact ]]; then
+                    cmp -s "$FIXTURE_TMP/expected-source" /source/mipsorcu-source-fixture.txt || exit 98
+                    cmp -s "$FIXTURE_TMP/expected-source" /workspace/mipsorcu-source-fixture.txt || exit 98
+                fi
                 final_message="{\"task_id\":\"$TASK_ID\",\"operation_id\":\"$OPERATION_ID\",\"invocation_id\":\"$INVOCATION_ID\",\"outcome\":\"completed\"}"
             else
                 if [[ "$mode" == nonzero ]]; then printf 'synthetic codex nonzero\n'; printf 'synthetic stderr\n' >&2; exit 23; fi
@@ -206,6 +218,22 @@ driver() {
     check_codex_frame "$output" "$FIXTURE_TMP/expected-stdout" "$FIXTURE_TMP/expected-final" "$error"
     printf 'mipsorcu offline implement fixture\n' > "$FIXTURE_TMP/expected-workspace-file"
     cmp -s "$FIXTURE_TMP/expected-workspace-file" /workspace/mipsorcu-implement-probe.txt || fail 'Codex Implement workspace artifact mismatch'
+
+    printf 'mipsorcu provider source fixture\n' > "$FIXTURE_TMP/expected-source"
+    cmp -s "$FIXTURE_TMP/expected-source" /source/mipsorcu-source-fixture.txt || fail 'Codex artifact source fixture missing or changed before launch'
+    reset_runtime codex
+    rm -f /workspace/mipsorcu-implement-probe.txt
+    cp /source/mipsorcu-source-fixture.txt /workspace/mipsorcu-source-fixture.txt
+    write_input "$input" implementer implement 'fixture prompt codex artifact'
+    invoke offline-codex-implement-artifact-worker "$INVOCATION_ID" "$input" "$output" "$error" \
+        FIXTURE_CANARY=synthetic OPENAI_API_KEY=synthetic CODEX_API_KEY=synthetic || fail 'Codex artifact launcher rejected the seeded workspace'
+    cmp -s "$input" "$FIXTURE_TMP/stdin-codex" || fail 'Codex artifact stdin changed across launcher boundary'
+    codex_jsonl "$(cat "$FIXTURE_TMP/expected-final")" > "$FIXTURE_TMP/expected-stdout"
+    check_codex_frame "$output" "$FIXTURE_TMP/expected-stdout" "$FIXTURE_TMP/expected-final" "$error"
+    printf 'mipsorcu offline implement fixture\n' > "$FIXTURE_TMP/expected-workspace-file"
+    cmp -s "$FIXTURE_TMP/expected-workspace-file" /workspace/mipsorcu-implement-probe.txt || fail 'Codex artifact workspace output mismatch'
+    cmp -s "$FIXTURE_TMP/expected-source" /workspace/mipsorcu-source-fixture.txt || fail 'Codex artifact changed the seeded source copy'
+    cmp -s "$FIXTURE_TMP/expected-source" /source/mipsorcu-source-fixture.txt || fail 'Codex artifact changed the read-only source'
 
     reset_runtime claude; write_input "$input" reviewer review 'fixture prompt claude normal'
     invoke offline-claude-review-worker "$SESSION_ID" "$input" "$output" "$error" \

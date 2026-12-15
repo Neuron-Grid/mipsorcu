@@ -22,6 +22,7 @@ struct Calls {
     prompts: Vec<AgentRequest>,
     dispatches: Vec<(AgentRequest, i64)>,
     dispatch_revisions: Vec<(String, String)>,
+    dispatch_request_hashes: Vec<[u8; 32]>,
     command_inputs: Vec<Vec<u8>>,
     workspace_checks: Vec<(Uuid, i64)>,
     authorized_review_findings: Vec<Vec<String>>,
@@ -74,6 +75,7 @@ impl FakeSupervisor {
             prompts: calls.prompts.clone(),
             dispatches: calls.dispatches.clone(),
             dispatch_revisions: calls.dispatch_revisions.clone(),
+            dispatch_request_hashes: calls.dispatch_request_hashes.clone(),
             command_inputs: calls.command_inputs.clone(),
             workspace_checks: calls.workspace_checks.clone(),
             authorized_review_findings: calls.authorized_review_findings.clone(),
@@ -90,6 +92,7 @@ struct CallsSnapshot {
     prompts: Vec<AgentRequest>,
     dispatches: Vec<(AgentRequest, i64)>,
     dispatch_revisions: Vec<(String, String)>,
+    dispatch_request_hashes: Vec<[u8; 32]>,
     command_inputs: Vec<Vec<u8>>,
     workspace_checks: Vec<(Uuid, i64)>,
     authorized_review_findings: Vec<Vec<String>>,
@@ -179,6 +182,7 @@ impl ProviderSupervisor for FakeSupervisor {
                 dispatch.base_sha().to_owned(),
                 dispatch.source_sha().to_owned(),
             ));
+            calls.dispatch_request_hashes.push(*dispatch.request_hash());
             calls.command_inputs.push(command.stdin().to_vec());
         }
 
@@ -711,6 +715,13 @@ async fn codex_plan_handoff_uses_correlated_results_and_same_lease_fence() {
             ),
         ]
     );
+    assert_eq!(
+        calls.dispatch_request_hashes,
+        vec![
+            super::request_hash(&plan_task, Stage::Plan),
+            super::request_hash(&implement_task, Stage::Implement),
+        ]
+    );
 
     runner.supervisor.candidate_operation = Some(plan_key);
     let mismatched_candidate = runner
@@ -883,6 +894,10 @@ async fn verified_failed_ci_repair_uses_codex_without_plan_and_keeps_old_head_as
     assert_eq!(
         calls.dispatch_revisions,
         vec![(policy.base_sha.clone(), IMPLEMENTED_SHA.to_owned())]
+    );
+    assert_eq!(
+        calls.dispatch_request_hashes,
+        vec![super::request_hash(&task, Stage::Implement)]
     );
     assert_eq!(
         calls.workspace_checks,

@@ -46,11 +46,12 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         [arg] if arg == "demo" => mock::run_demo().await,
         #[cfg(target_os = "linux")]
         [mode, identifier]
-            if matches!(mode.as_str(), "offline-codex-plan-worker" | "offline-codex-implement-worker" | "offline-claude-review-worker") =>
+            if matches!(mode.as_str(), "offline-codex-plan-worker" | "offline-codex-implement-worker" | "offline-codex-implement-artifact-worker" | "offline-claude-review-worker") =>
         {
             let run = match mode.as_str() {
                 "offline-codex-plan-worker" => mipsorcu_orchestrator::codex_plan_worker::run,
                 "offline-codex-implement-worker" => mipsorcu_orchestrator::codex_plan_worker::run_implement,
+                "offline-codex-implement-artifact-worker" => mipsorcu_orchestrator::codex_plan_worker::run_implement_artifact,
                 _ => mipsorcu_orchestrator::claude_review_worker::run,
             };
             let identifier = identifier.clone();
