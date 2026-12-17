@@ -11,7 +11,7 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::{
-    agent::{AgentRequest, AgentRole, AgentStage, Cancellation},
+    agent::{AgentRequest, Cancellation},
     domain::{ObservedFacts, State, TrustedPolicy},
     engine::{ExecutionBudget, PostgresEngineStore, Stage, operation_key, request_hash},
     postgres::{Lease, NewTask, TaskStore},
@@ -19,12 +19,13 @@ use crate::{
     supervisor::{SupervisorError, tests},
 };
 
-/// Completes a prepared Plan reservation while Docker create is awaiting its
+/// Completes a prepared reservation while Docker create is awaiting its
 /// response. The worker must reject the now-completed operation before start,
 /// preserve the closed gate, and remove the never-started container.
-pub(super) async fn completed_plan_does_not_start(
+pub(super) async fn completed_dispatch_does_not_start(
     url: &str,
     store: &mut TaskStore,
+    control: &tokio_postgres::Client,
     recovered: &Lease,
     policy: &TrustedPolicy,
     facts: &ObservedFacts,
@@ -38,6 +39,19 @@ pub(super) async fn completed_plan_does_not_start(
         .unwrap();
     store.release(recovered).await.unwrap();
 
+    for stage in [Stage::Plan, Stage::Review] {
+        assert_closed_gate_after_completion(url, store, control, policy, facts, stage).await;
+    }
+}
+
+async fn assert_closed_gate_after_completion(
+    url: &str,
+    store: &mut TaskStore,
+    control: &tokio_postgres::Client,
+    policy: &TrustedPolicy,
+    facts: &ObservedFacts,
+    stage: Stage,
+) {
     let task_id = Uuid::new_v4();
     let base_sha = policy.base_sha.to_ascii_lowercase();
     store
@@ -64,7 +78,22 @@ pub(super) async fn completed_plan_does_not_start(
         .await
         .unwrap();
 
-    let (_root, mut worker, listener) = tests::workspace_test_worker_at_commit(task_id, &base_sha);
+    // The disposable fixture supplies a distinct published head for Review.
+    const REVIEWED_HEAD: &str = "1111111111111111111111111111111111111111";
+    let (source_sha, state, spec) = match stage {
+        Stage::Plan => (base_sha.as_str(), State::Planning, super::CODEX_PLAN_PROBE),
+        Stage::Review => {
+            assert_ne!(base_sha, REVIEWED_HEAD);
+            assert_eq!(control.execute(
+                r#"UPDATE orchestrator.tasks SET status='reviewing', head_sha=$2, pr_number=1,
+                   validation_result='{"passed":true}'::jsonb WHERE id=$1 AND status='planning'"#,
+                &[&task_id, &REVIEWED_HEAD],
+            ).await.unwrap(), 1);
+            (REVIEWED_HEAD, State::Reviewing, super::CLAUDE_REVIEW_PROBE)
+        }
+        _ => unreachable!("fixture only exercises read-only stages"),
+    };
+    let (_root, mut worker, listener) = tests::workspace_test_worker_at_commit(task_id, source_sha);
     let worker_store = PostgresEngineStore::new(TaskStore::connect(url).await.unwrap());
     let fingerprint = worker_store
         .register_worker_supervisor_scope(&lease, &worker.lock)
@@ -82,29 +111,55 @@ pub(super) async fn completed_plan_does_not_start(
     worker.config.operation_timeout = Duration::from_secs(15);
 
     let task = store.get(task_id).await.unwrap();
-    assert_eq!(task.state, State::Planning);
+    assert_eq!(task.state, state);
     let request = AgentRequest {
         task_id,
-        operation_id: operation_key(task_id, task.attempts, task.state, Stage::Plan),
+        operation_id: operation_key(task_id, task.attempts, task.state, stage),
         attempt: task.attempts,
-        role: AgentRole::Implementer,
-        stage: AgentStage::Plan,
+        role: spec.role,
+        stage: spec.stage,
     };
     let command = std::sync::Arc::new(
-        ProviderProtocol::Codex
-            .prepare(request, "synthetic reserved plan")
+        spec.protocol
+            .prepare(request, "synthetic reserved dispatch")
             .unwrap(),
     );
-    let request_hash = request_hash(&task, Stage::Plan);
+    let request_hash = request_hash(&task, stage);
     assert!(matches!(
         store
-            .prepare_operation(&lease, request.operation_id, "plan", &request_hash)
+            .prepare_operation(
+                &lease,
+                request.operation_id,
+                crate::engine::stage_name(stage),
+                &request_hash
+            )
             .await
             .unwrap(),
         crate::postgres::OperationStatus::NewlyPrepared
     ));
-    let dispatch = super::ProviderDispatch::for_test(&lease, &command, &base_sha, &base_sha, &task);
-    let invocation_id = command.codex_invocation_id().unwrap().to_string();
+    let dispatch =
+        super::ProviderDispatch::for_test(&lease, &command, &base_sha, source_sha, &task, stage);
+    assert_eq!(worker.verify_provider_dispatch(&dispatch).await, Ok(()));
+    if stage == Stage::Review {
+        // Leave the reservation, fence, state, and attempt unchanged while
+        // introducing a stale head in the current task row.
+        for (head_sha, verdict) in [
+            (base_sha.as_str(), Err(SupervisorError::LeaseUnavailable)),
+            (REVIEWED_HEAD, Ok(())),
+        ] {
+            assert_eq!(control.execute(
+                "UPDATE orchestrator.tasks SET head_sha=$2 WHERE id=$1 AND status='reviewing'",
+                &[&task_id, &head_sha],
+            ).await.unwrap(), 1);
+            assert_eq!(worker.verify_provider_dispatch(&dispatch).await, verdict);
+        }
+    }
+    let cli_id = match spec.protocol {
+        ProviderProtocol::Codex => command.codex_invocation_id().unwrap().to_string(),
+        ProviderProtocol::Claude => command.claude_session_id().unwrap().to_owned(),
+        ProviderProtocol::DeepSeekHarness => unreachable!("fixture does not dispatch DeepSeek"),
+    };
+    let expected_command = [spec.mode.to_owned(), cli_id];
 
     let id = "c".repeat(64);
     let gate_path = worker
@@ -114,7 +169,6 @@ pub(super) async fn completed_plan_does_not_start(
     let gate_path_for_assert = gate_path.clone();
     let source = worker.config.source.path().to_path_buf();
     let workspace = worker.config.workspace.clone();
-    let state = worker.config.state_directory.clone();
     let (create_seen_tx, create_seen_rx) = oneshot::channel();
     let (allow_create_tx, allow_create_rx) = mpsc::sync_channel(1);
     let server = thread::spawn(move || {
@@ -123,16 +177,15 @@ pub(super) async fn completed_plan_does_not_start(
             id,
             source,
             workspace,
-            state,
-            request.operation_id,
-            invocation_id,
+            expected_command,
+            spec.runtime_directory,
             gate_path,
             create_seen_tx,
             allow_create_rx,
         )
     });
 
-    let run = worker.run_offline_codex_plan_dispatch(
+    let run = worker.run_offline_provider_dispatch(
         &dispatch,
         ExecutionBudget {
             remaining_runtime: Duration::from_secs(20),
@@ -187,6 +240,19 @@ pub(super) async fn completed_plan_does_not_start(
         !gate_path_for_assert.exists(),
         "confirmed cleanup must remove the closed gate"
     );
+    let mut task = store.get(task_id).await.unwrap();
+    let mut pause_facts = facts.clone();
+    if stage == Stage::Review {
+        pause_facts.head_sha = REVIEWED_HEAD.to_owned();
+        pause_facts.pr_head_sha = Some(REVIEWED_HEAD.to_owned());
+        pause_facts.pr_number = Some(1);
+    }
+    crate::domain::transition(&mut task, State::Paused, policy, &pause_facts).unwrap();
+    store
+        .save(&lease, state, &task, policy, &pause_facts)
+        .await
+        .unwrap();
+    store.release(&lease).await.unwrap();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -195,9 +261,8 @@ fn serve_revoked_dispatch(
     id: String,
     source: std::path::PathBuf,
     workspace: std::path::PathBuf,
-    state: std::path::PathBuf,
-    operation_id: Uuid,
-    invocation_id: String,
+    expected_command: [String; 2],
+    runtime_directory: &'static str,
     gate_path: std::path::PathBuf,
     create_seen: oneshot::Sender<()>,
     allow_create: Receiver<()>,
@@ -233,6 +298,22 @@ fn serve_revoked_dispatch(
             ("POST", "/containers/create") => {
                 let create: serde_json::Value =
                     serde_json::from_slice(&body).expect("parse Docker create body");
+                assert_eq!(create["Cmd"], json!(expected_command));
+                assert_eq!(create["WorkingDir"], "/source");
+                assert_eq!(create["HostConfig"]["NetworkMode"], "none");
+                assert_eq!(
+                    create["HostConfig"]["Tmpfs"],
+                    json!({(runtime_directory): "rw,noexec,nosuid,nodev,size=8m,mode=0700"})
+                );
+                let mounts = create["HostConfig"]["Mounts"].as_array().unwrap();
+                for (target, path) in [("/source", &source), ("/workspace", &workspace)] {
+                    let mount = mounts
+                        .iter()
+                        .find(|mount| mount["Target"] == target)
+                        .unwrap();
+                    assert_eq!(mount["Source"], path.to_str().unwrap());
+                    assert_eq!(mount["ReadOnly"], true);
+                }
                 let parsed_labels: std::collections::BTreeMap<String, String> =
                     serde_json::from_value(create["Labels"].clone())
                         .expect("read Docker intent labels");
@@ -259,14 +340,14 @@ fn serve_revoked_dispatch(
                         labels.as_ref().expect("create request supplied labels"),
                         &source,
                         &workspace,
-                        &state.join(format!(".mipsorcu-gate-{operation_id}")),
+                        &gate_path,
                     );
                     inspect["Config"]["Entrypoint"] = json!(super::OFFLINE_PROBE_ENTRYPOINT);
                     inspect["Config"]["Env"] = json!(["PATH=/usr/local/bin:/usr/bin:/bin"]);
                     inspect["Config"]["WorkingDir"] = json!("/source");
-                    inspect["Config"]["Cmd"] = json!(["offline-codex-plan-worker", invocation_id]);
+                    inspect["Config"]["Cmd"] = json!(expected_command);
                     inspect["HostConfig"]["Tmpfs"] = json!({
-                        "/run/mipsorcu/codex": "rw,noexec,nosuid,nodev,size=8m,mode=0700"
+                        (runtime_directory): "rw,noexec,nosuid,nodev,size=8m,mode=0700"
                     });
                     (
                         "200 OK",

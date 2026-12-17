@@ -566,6 +566,8 @@ if [[ "$mode" == postgres-tests ]]; then
                 printf "%s\n" "$selected_listing" | grep -Fx "codex_account::tests::reads_only_account_and_quota_and_projects_safe_fields: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "claude_account::tests::accepts_documented_subscription_method_for_expected_directory: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "experiential_account::tests::reads_exact_credits_path_and_projects_safe_pro_and_model_evidence: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "experiential_account::tests::route_observation_uses_three_reads_and_projects_only_the_exact_route: test" >/dev/null
+                printf "%s\n" "$selected_listing" | grep -Fx "experiential_plan_transport::tests::sends_exactly_one_pinned_streaming_request_with_storage_disabled: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "provider_account::tests::codex_process_uses_the_operator_profile_and_closes_stdio: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "provider_protocol::tests::accounted_tokens_enforces_provider_contracts_and_storage_limit: test" >/dev/null
                 printf "%s\n" "$selected_listing" | grep -Fx "engine::provider_runner::tests::route_rejected_after_prompt_does_not_dispatch: test" >/dev/null
@@ -634,6 +636,8 @@ if [[ "$mode" == postgres-tests ]]; then
                 "$selected" claude_adapter::tests --test-threads=1
                 "$selected" "account::tests::" --test-threads=1
                 "$selected" provider_protocol::tests --test-threads=1
+                "$selected" experiential_account::tests --test-threads=1
+                "$selected" experiential_plan_transport::tests --test-threads=1
                 "$selected" engine::provider_runner::tests --test-threads=1
                 "$selected" engine::tests::opt_in_runner_hands_parsed_plan_to_same_run_implement_without_persisting_it --exact
                 "$selected" engine::tests::ci_repair_does_not_prepare_if_ci_passes_during_workspace_verification --exact

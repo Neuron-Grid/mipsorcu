@@ -17,6 +17,8 @@ pub mod docker_preflight;
 pub mod domain;
 pub mod engine;
 pub mod experiential_account;
+#[cfg(target_os = "linux")]
+pub mod experiential_plan_transport;
 pub mod github;
 pub mod github_evidence;
 pub mod mock;

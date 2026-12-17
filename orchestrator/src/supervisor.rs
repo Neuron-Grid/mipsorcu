@@ -24,7 +24,7 @@ use sha3::{Digest, Sha3_256};
 use uuid::Uuid;
 
 use crate::{
-    agent::{AgentRequest, AgentRole, AgentStage, Cancellation, Provider},
+    agent::{AgentRequest, AgentRole, AgentStage, Cancellation},
     artifact_receiver::{
         ArtifactChange, ArtifactError, StagedArtifacts, hash_hex, reopen_artifacts,
         seed_worktree_from_snapshot, stage_stopped_worktree, verify_single_workspace_file,
@@ -5657,8 +5657,8 @@ mod tests {
             socket.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock
         );
-        super::provider_dispatch_tests::completed_plan_does_not_start(
-            &url, &mut store, &recovered, &policy, &facts,
+        super::provider_dispatch_tests::completed_dispatch_does_not_start(
+            &url, &mut store, &control, &recovered, &policy, &facts,
         )
         .await;
     }

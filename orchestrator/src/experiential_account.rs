@@ -1,9 +1,7 @@
 //! Read-only observation of an Experiential Labs account's plan and allowance.
 //!
-//! The transport calls only `GET https://api.experientiallabs.ai/api/v1/credits`.
-//! It does not prove billing status, model dispatch availability, or successful
-//! inference. Account data and credentials are projected into bounded safe
-//! values; response bodies and credentials are not retained by this module.
+//! The transport reads credits, the presented key's limits, and model deployments.
+//! The observations do not authorize inference or prove that it is free.
 //!
 //! [`ExperientialAccountObservation`] serializes as a compact JSON object with
 //! `tier`, `allowance_today`, `allowance_billing_cycle`, `requested_model`,
@@ -16,9 +14,11 @@ use std::time::Duration;
 
 use reqwest::{Client, StatusCode, Url, header};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const CREDITS_URL: &str = "https://api.experientiallabs.ai/api/v1/credits";
+const CURRENT_KEY_URL: &str = "https://api.experientiallabs.ai/api/v1/key";
+const MODEL_CATALOG_URL: &str = "https://api.experientiallabs.ai/api/models";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
@@ -93,6 +93,17 @@ pub struct ExperientialAccountObservation {
     total_usage: f64,
 }
 
+/// A read-only preflight for an operator-selected Experiential Labs route.
+#[derive(Serialize)]
+pub struct ExperientialRouteObservation {
+    account: ExperientialAccountObservation,
+    key_limit_usd: Option<f64>,
+    key_limit_remaining_usd: Option<f64>,
+    /// Request options for an active platform-managed streaming route.
+    /// Presence is not evidence of Pro entitlement or billing protection.
+    gateway_options: Option<Value>,
+}
+
 /// A stable, credential-free error category for account observation failures.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExperientialAccountError {
@@ -142,8 +153,139 @@ pub async fn observe_experiential_account(
     token: &str,
     expected_model: &str,
 ) -> Result<ExperientialAccountObservation, ExperientialAccountError> {
-    let url = Url::parse(CREDITS_URL).map_err(|_| ExperientialAccountError::Transport)?;
-    observe_at(token, expected_model, url, true).await
+    observe_at(token, expected_model, endpoint(CREDITS_URL)?, true).await
+}
+
+/// Read the plan, the current key's spend cap, and the exact model deployment.
+///
+/// Sends at most three authenticated GET requests to fixed Experiential Labs
+/// endpoints. Reports a route pin and retry settings when the deployment meets
+/// the streaming transport requirements. The Pro overage toggle is not
+/// exposed by these endpoints, so this is not a dispatch permission.
+pub async fn observe_experiential_route(
+    token: &str,
+    model: &str,
+    route_id: &str,
+) -> Result<ExperientialRouteObservation, ExperientialAccountError> {
+    validate_inputs(token, model)?;
+    // A canonical catalog slug occupies exactly one path segment.
+    if model == "."
+        || model == ".."
+        || model.contains('/')
+        || route_id.is_empty()
+        || route_id.len() > MAX_MODEL_BYTES
+        || !route_id.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+    {
+        return Err(ExperientialAccountError::InvalidInput);
+    }
+    let catalog = endpoint(&format!("{MODEL_CATALOG_URL}/{model}/providers"))?;
+    observe_route_at(
+        token,
+        model,
+        route_id,
+        [endpoint(CREDITS_URL)?, endpoint(CURRENT_KEY_URL)?, catalog],
+        true,
+    )
+    .await
+}
+
+async fn observe_route_at(
+    token: &str,
+    model: &str,
+    route_id: &str,
+    [credits, key, deployments]: [Url; 3],
+    https_only: bool,
+) -> Result<ExperientialRouteObservation, ExperientialAccountError> {
+    let (client, authorization) = account_client(token, https_only)?;
+    let account = project_response(
+        &read_account_json(&client, &authorization, credits).await?,
+        model,
+    )?;
+    let key_evidence = read_account_json(&client, &authorization, key).await?;
+    let key_evidence = key_evidence
+        .get("data")
+        .and_then(Value::as_object)
+        .ok_or(ExperientialAccountError::InvalidResponse)?;
+    let key_limit_usd = optional_spend_limit(key_evidence.get("limit"))?;
+    let key_limit_remaining_usd = optional_spend_limit(key_evidence.get("limit_remaining"))?;
+    let catalog = read_account_json(&client, &authorization, deployments).await?;
+    let gateway_options = gateway_for_deployment(&catalog, model, route_id)?;
+    Ok(ExperientialRouteObservation {
+        account,
+        key_limit_usd,
+        key_limit_remaining_usd,
+        gateway_options,
+    })
+}
+
+fn optional_spend_limit(value: Option<&Value>) -> Result<Option<f64>, ExperientialAccountError> {
+    if value == Some(&Value::Null) {
+        return Ok(None);
+    }
+    required_finite_number(value).map(Some)
+}
+
+fn gateway_for_deployment(
+    catalog: &Value,
+    model: &str,
+    route_id: &str,
+) -> Result<Option<Value>, ExperientialAccountError> {
+    let model_id = catalog
+        .get("model_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or(ExperientialAccountError::InvalidResponse)?;
+    if catalog.get("slug").and_then(Value::as_str) != Some(model) {
+        return Err(ExperientialAccountError::InvalidResponse);
+    }
+    let mut matches = catalog
+        .get("providers")
+        .and_then(Value::as_array)
+        .ok_or(ExperientialAccountError::InvalidResponse)?
+        .iter()
+        .filter(|row| row.get("route_id").and_then(Value::as_str) == Some(route_id));
+    let Some(row) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.next().is_some() || row.get("model_id").and_then(Value::as_str) != Some(model_id) {
+        return Err(ExperientialAccountError::InvalidResponse);
+    }
+    if !row
+        .get("id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.is_empty() && !id.starts_with("byok:"))
+        || row.get("billing_source").and_then(Value::as_str) != Some("host_managed")
+        || row.get("status").and_then(Value::as_str) != Some("active")
+        || row.get("routable").and_then(Value::as_bool) != Some(true)
+        || row
+            .pointer("/capabilities/supports_streaming")
+            .and_then(Value::as_bool)
+            != Some(true)
+        || ["base_url", "provider_connection_id", "owning_org_id"]
+            .into_iter()
+            .any(|field| row.get(field) != Some(&Value::Null))
+        || ["requires_payment", "requires_purchase", "hidden_fallback"]
+            .into_iter()
+            .any(|field| row.get(field).and_then(Value::as_bool) != Some(false))
+    {
+        return Ok(None);
+    }
+    Ok(Some(gateway_options(route_id)))
+}
+
+pub(crate) fn gateway_options(route_id: &str) -> Value {
+    json!({
+        "retry": {
+            "max_attempts_per_route": 1,
+            "max_total_attempts": 1,
+            "backoff": { "type": "none" }
+        },
+        "routing": { "route_id": route_id, "allow_fallbacks": false }
+    })
+}
+
+fn endpoint(url: &str) -> Result<Url, ExperientialAccountError> {
+    Url::parse(url).map_err(|_| ExperientialAccountError::Transport)
 }
 
 async fn observe_at(
@@ -153,6 +295,15 @@ async fn observe_at(
     https_only: bool,
 ) -> Result<ExperientialAccountObservation, ExperientialAccountError> {
     validate_inputs(token, expected_model)?;
+    let (client, authorization) = account_client(token, https_only)?;
+    let value = read_account_json(&client, &authorization, url).await?;
+    project_response(&value, expected_model)
+}
+
+fn account_client(
+    token: &str,
+    https_only: bool,
+) -> Result<(Client, header::HeaderValue), ExperientialAccountError> {
     let mut builder = Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
@@ -173,10 +324,18 @@ async fn observe_at(
     drop(bearer);
     let mut authorization = authorization;
     authorization.set_sensitive(true);
+    Ok((client, authorization))
+}
+
+async fn read_account_json(
+    client: &Client,
+    authorization: &header::HeaderValue,
+    url: Url,
+) -> Result<Value, ExperientialAccountError> {
     let response = client
         .get(url)
         .header(header::ACCEPT, "application/json")
-        .header(header::AUTHORIZATION, authorization)
+        .header(header::AUTHORIZATION, authorization.clone())
         .send()
         .await
         .map_err(|_| ExperientialAccountError::Transport)?;
@@ -208,10 +367,7 @@ async fn observe_at(
         }
         bytes.extend_from_slice(&chunk);
     }
-    let value: Value =
-        serde_json::from_slice(&bytes).map_err(|_| ExperientialAccountError::InvalidResponse)?;
-    drop(bytes);
-    project_response(&value, expected_model)
+    serde_json::from_slice(&bytes).map_err(|_| ExperientialAccountError::InvalidResponse)
 }
 
 fn validate_inputs(token: &str, expected_model: &str) -> Result<(), ExperientialAccountError> {
@@ -374,6 +530,14 @@ mod tests {
     };
 
     fn synthetic_response(status: &str, body: &str) -> (Url, thread::JoinHandle<String>) {
+        synthetic_response_at(status, body, "/api/v1/credits")
+    }
+
+    fn synthetic_response_at(
+        status: &str,
+        body: &str,
+        path: &str,
+    ) -> (Url, thread::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback server");
         let address = listener.local_addr().expect("read loopback address");
         let body = body.to_owned();
@@ -404,12 +568,162 @@ mod tests {
             request
         });
         (
-            Url::parse(&format!("http://{address}/api/v1/credits")).expect("parse test URL"),
+            Url::parse(&format!("http://{address}{path}")).expect("parse test URL"),
             server,
         )
     }
 
     const VALID_RESPONSE: &str = r#"{"data":{"total_credits":45,"total_usage":12.5,"plan":{"tier":"pro","allowance":{"today":{"used_credits":150,"limit_credits":700,"remaining_credits":550,"resets_at":"2026-11-22T00:00:00Z"},"billing_cycle":{"used_credits":1200,"limit_credits":2000,"remaining_credits":800,"resets_at":"2026-12-03T00:00:00Z"}},"included_models":[{"slug":"deepseek-v4.1-flash-1017","name":"DeepSeek V4.1 Flash","windows":[{"window":"5h","used_tokens":25,"limit_tokens":500,"remaining_tokens":475,"resets_at":"2026-12-13T10:00:00Z"},{"window":"day","used_tokens":100,"limit_tokens":1000,"remaining_tokens":900,"resets_at":"2026-12-14T00:00:00Z"}]}]}}}"#;
+
+    const MODEL: &str = "deepseek-v4.1-flash-1017";
+    const ROUTE: &str = "rt_fixture";
+
+    fn deployment_catalog() -> Value {
+        json!({
+            "slug": MODEL,
+            "model_id": "fixture-model-id",
+            "providers": [{
+                "id": "fixture-deployment-id",
+                "model_id": "fixture-model-id",
+                "route_id": ROUTE,
+                "status": "active",
+                "routable": true,
+                "billing_source": "host_managed",
+                "base_url": null,
+                "provider_connection_id": null,
+                "owning_org_id": null,
+                "requires_payment": false,
+                "requires_purchase": false,
+                "hidden_fallback": false,
+                "capabilities": { "supports_streaming": true }
+            }]
+        })
+    }
+
+    #[tokio::test]
+    async fn route_observation_uses_three_reads_and_projects_only_the_exact_route() {
+        let route_path = format!("/api/models/{MODEL}/providers");
+        let (credits, credits_server) = synthetic_response("200 OK", VALID_RESPONSE);
+        let (key, key_server) = synthetic_response_at(
+            "200 OK",
+            r#"{"data":{"label":"redact-this","limit":0,"limit_remaining":0}}"#,
+            "/api/v1/key",
+        );
+        let (deployments, deployments_server) =
+            synthetic_response_at("200 OK", &deployment_catalog().to_string(), &route_path);
+        let observation = observe_route_at(
+            "xpl_synthetic",
+            MODEL,
+            ROUTE,
+            [credits, key, deployments],
+            false,
+        )
+        .await
+        .unwrap();
+        for (server, path) in [
+            (credits_server, "/api/v1/credits"),
+            (key_server, "/api/v1/key"),
+            (deployments_server, route_path.as_str()),
+        ] {
+            let request = server.join().unwrap();
+            assert!(request.starts_with(&format!("GET {path} HTTP/1.1\r\n")));
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer xpl_synthetic\r\n")
+            );
+        }
+        assert_eq!(observation.account.tier, ExperientialPlanTier::Pro);
+        assert_eq!(observation.key_limit_usd, Some(0.0));
+        assert_eq!(observation.key_limit_remaining_usd, Some(0.0));
+        assert_eq!(
+            observation.gateway_options,
+            Some(json!({
+                "retry": {
+                    "max_attempts_per_route": 1,
+                    "max_total_attempts": 1,
+                    "backoff": { "type": "none" }
+                },
+                "routing": { "route_id": ROUTE, "allow_fallbacks": false }
+            }))
+        );
+        let serialized = serde_json::to_string(&observation).unwrap();
+        assert!(serialized.contains("\"gateway_options\":"));
+        for private_value in [
+            "redact-this",
+            "xpl_synthetic",
+            "fixture-model-id",
+            "fixture-deployment-id",
+        ] {
+            assert!(!serialized.contains(private_value));
+        }
+    }
+
+    #[test]
+    fn does_not_offer_gateway_options_for_other_private_paid_or_unroutable_deployments() {
+        let catalog = deployment_catalog();
+        assert_eq!(
+            gateway_for_deployment(&catalog, MODEL, "rt_other"),
+            Ok(None)
+        );
+        for (path, value) in [
+            ("/id", json!("byok:other-account")),
+            ("/billing_source", json!("customer_managed")),
+            ("/provider_connection_id", json!("other-account")),
+            ("/base_url", json!("https://example.invalid")),
+            ("/owning_org_id", json!("private-org")),
+            ("/status", json!("inactive")),
+            ("/routable", Value::Null),
+            ("/capabilities/supports_streaming", json!(false)),
+            ("/requires_payment", json!(true)),
+            ("/requires_payment", json!("false")),
+            ("/requires_purchase", json!(true)),
+            ("/hidden_fallback", json!(true)),
+            ("/hidden_fallback", Value::Null),
+        ] {
+            let mut mutated = catalog.clone();
+            let row = &mut mutated["providers"][0];
+            *row.pointer_mut(path).unwrap() = value;
+            assert_eq!(
+                gateway_for_deployment(&mutated, MODEL, ROUTE),
+                Ok(None),
+                "{path}"
+            );
+        }
+        for field in ["requires_payment", "requires_purchase", "hidden_fallback"] {
+            let mut missing = catalog.clone();
+            missing["providers"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            assert_eq!(
+                gateway_for_deployment(&missing, MODEL, ROUTE),
+                Ok(None),
+                "{field}"
+            );
+        }
+
+        assert_eq!(
+            gateway_for_deployment(&catalog, "different-model", ROUTE),
+            Err(ExperientialAccountError::InvalidResponse)
+        );
+        let mut ambiguous = catalog.clone();
+        ambiguous["providers"] = json!([catalog["providers"][0], catalog["providers"][0]]);
+        assert_eq!(
+            gateway_for_deployment(&ambiguous, MODEL, ROUTE),
+            Err(ExperientialAccountError::InvalidResponse)
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_noncanonical_route_inputs_before_connecting() {
+        for (model, route_id) in [("..", ROUTE), ("with/slash", ROUTE), (MODEL, "rt_\n")] {
+            assert!(matches!(
+                observe_experiential_route("xpl_synthetic", model, route_id).await,
+                Err(ExperientialAccountError::InvalidInput)
+            ));
+        }
+    }
 
     #[test]
     fn rejects_non_array_and_duplicate_quota_windows() {

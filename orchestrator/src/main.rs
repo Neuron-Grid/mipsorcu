@@ -67,6 +67,15 @@ async fn run(args: Vec<String>) -> Result<(), String> {
                 .map_err(|_| "offline provider worker stopped unexpectedly".to_owned())?
                 .map_err(str::to_owned)
         }
+        #[cfg(target_os = "linux")]
+        [mode, port] if mode == "offline-experiential-plan-transport" => {
+            let port = port
+                .parse::<std::num::NonZeroU16>()
+                .map_err(|_| "invalid loopback fixture port".to_owned())?;
+            mipsorcu_orchestrator::experiential_plan_transport::run_offline_plan_probe(port)
+                .await
+                .map_err(str::to_owned)
+        }
         [command, task_id] if command == "status" => status(task_id).await,
         [command, policy_path, issue_number, task_id] if command == "enqueue" => {
             enqueue(policy_path, issue_number, task_id).await
@@ -99,7 +108,10 @@ async fn run(args: Vec<String>) -> Result<(), String> {
             observe_cli_account(command, executable.as_ref(), profile.as_ref()).await
         }
         [command, expected_model] if command == "observe-experiential-account" => {
-            observe_experiential_account(expected_model).await
+            observe_experiential(expected_model, None).await
+        }
+        [command, expected_model, route_id] if command == "observe-experiential-route" => {
+            observe_experiential(expected_model, Some(route_id)).await
         }
         [command, args @ ..] if matches!(command.as_str(), "compile-candidate" | "check-candidate-rust") => {
             check_candidate(command, args).await
@@ -116,6 +128,9 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         ),
         [command, ..] if command == "observe-experiential-account" => Err(
             "usage: observe-experiential-account <expected-model-slug>".into(),
+        ),
+        [command, ..] if command == "observe-experiential-route" => Err(
+            "usage: observe-experiential-route <expected-model-slug> <route-id>".into(),
         ),
         [command, ..] if matches!(command.as_str(), "run" | "resume") => Err(format!(
             "{command} is unavailable: trusted policy and fresh GitHub verification are not wired to a production worker"
@@ -135,7 +150,7 @@ fn print_help() {
         "\nAccount observations (no inference)\n  mipsorcu-orchestrator observe-codex-account <absolute-native-cli> <absolute-private-profile>\n  mipsorcu-orchestrator observe-claude-account <absolute-native-cli> <absolute-private-profile>"
     );
     println!(
-        "  mipsorcu-orchestrator observe-experiential-account <expected-model-slug>\n  Experiential Labs uses ORCHESTRATOR_EXPERIENTIAL_TOKEN for one authenticated balance and allowance read. Account observations report current evidence only."
+        "  mipsorcu-orchestrator observe-experiential-account <expected-model-slug>\n  mipsorcu-orchestrator observe-experiential-route <expected-model-slug> <route-id>\n  Experiential Labs observations use ORCHESTRATOR_EXPERIENTIAL_TOKEN. The account command reads balance and allowance. The route command also reads the key's spend cap and the specified deployment."
     );
 }
 
@@ -167,16 +182,27 @@ async fn observe_cli_account(
     }
 }
 
-async fn observe_experiential_account(expected_model: &str) -> Result<(), String> {
+async fn observe_experiential(expected_model: &str, route_id: Option<&str>) -> Result<(), String> {
+    use mipsorcu_orchestrator::experiential_account;
+
     let token = env::var("ORCHESTRATOR_EXPERIENTIAL_TOKEN")
         .map_err(|_| "ORCHESTRATOR_EXPERIENTIAL_TOKEN is required".to_owned())?;
-    let observation = mipsorcu_orchestrator::experiential_account::observe_experiential_account(
-        &token,
-        expected_model,
-    )
-    .await
-    .map_err(|error| error.to_string())?;
-    print_account_observation(&observation)
+    match route_id {
+        Some(route_id) => {
+            let observation =
+                experiential_account::observe_experiential_route(&token, expected_model, route_id)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            print_account_observation(&observation)
+        }
+        None => {
+            let observation =
+                experiential_account::observe_experiential_account(&token, expected_model)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            print_account_observation(&observation)
+        }
+    }
 }
 
 fn print_account_observation(observation: &impl serde::Serialize) -> Result<(), String> {
@@ -539,6 +565,11 @@ mod tests {
         assert_eq!(
             result.unwrap_err(),
             "usage: observe-experiential-account <expected-model-slug>"
+        );
+        let result = super::run(vec!["observe-experiential-route".into(), "deepseek".into()]).await;
+        assert_eq!(
+            result.unwrap_err(),
+            "usage: observe-experiential-route <expected-model-slug> <route-id>"
         );
         #[cfg(unix)]
         for command in ["observe-codex-account", "observe-claude-account"] {

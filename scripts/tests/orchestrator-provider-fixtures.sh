@@ -117,6 +117,14 @@ fake_provider() {
             invocation=$(sed -n 's/.*"invocation_id":"\([^"]*\)".*/\1/p' "$FIXTURE_TMP/stdin-dsh")
             [[ "$task" == "$TASK_ID" && "$operation" == "$OPERATION_ID" && "$invocation" == "$INVOCATION_ID" ]] || exit 108
             grep -Fq 'fixture prompt deepseek normal' "$FIXTURE_TMP/stdin-dsh" || exit 109
+            local port task_prompt
+            port=$(cat "$FIXTURE_TMP/experiential-port")
+            task_prompt=$(sed -n 's/.*"prompt":"\([^"]*\)".*/\1/p' "$FIXTURE_TMP/stdin-dsh")
+            [[ "$task_prompt" == 'fixture prompt deepseek normal' ]] || exit 109
+            printf '{"model":"deepseek-plan-fixture","messages":[{"role":"system","content":"Synthetic planner"},{"role":"user","content":"%s"}],"stream":true,"max_tokens":1024}' "$task_prompt" \
+                | "$BINARY" offline-experiential-plan-transport "$port" > "$FIXTURE_TMP/experiential-response" || exit 109
+            grep -Fxq 'data: [DONE]' "$FIXTURE_TMP/experiential-response" || exit 109
+            [[ -s "$FIXTURE_TMP/experiential-verified" ]] || exit 109
             session="session-$INVOCATION_ID"
             printf '%s\n' \
                 "{\"type\":\"session\",\"sessionId\":\"$session\",\"cwd\":\"/source\"}" \
@@ -146,6 +154,80 @@ invoke() {
     fi
 }
 
+start_experiential_fixture() {
+    cat > "$FIXTURE_TMP/experiential-listener.pl" <<'PERL'
+use strict;
+use warnings;
+use IO::Socket::INET;
+
+my ($port_path, $verified_path) = @ARGV;
+my $listener = IO::Socket::INET->new(
+    LocalAddr => '127.0.0.1',
+    LocalPort => 0,
+    Listen => 1,
+    ReuseAddr => 1,
+) or die "fixture listener unavailable\n";
+open my $port_file, '>', $port_path or die "fixture port file unavailable\n";
+print {$port_file} $listener->sockport or die "fixture port write failed\n";
+close $port_file or die "fixture port close failed\n";
+
+local $SIG{ALRM} = sub { die "fixture request timed out\n" };
+alarm 12;
+my $client = $listener->accept or die "fixture accept failed\n";
+binmode $client;
+my $headers = '';
+while (index($headers, "\r\n\r\n") < 0) {
+    length($headers) < 8192 or die "fixture headers too large\n";
+    my $byte = '';
+    read($client, $byte, 1) == 1 or die "fixture headers incomplete\n";
+    $headers .= $byte;
+}
+my ($request_line, $header_block) = split /\r\n/, $headers, 2;
+$request_line eq 'POST /v1/chat/completions HTTP/1.1' or die "fixture request target mismatch\n";
+my %header;
+for my $line (split /\r\n/, $header_block) {
+    last if $line eq '';
+    my ($name, $value) = split /:\s*/, $line, 2;
+    defined $value or die "fixture malformed header\n";
+    $header{lc $name} = $value;
+}
+!exists $header{authorization} or die "fixture received authorization\n";
+($header{'x-explabs-storage'} // '') eq 'none' or die "fixture storage header mismatch\n";
+($header{'content-type'} // '') =~ m{\Aapplication/json(?:\s*;|\z)}i or die "fixture content type mismatch\n";
+($header{'transfer-encoding'} // '') eq '' or die "fixture unexpected transfer encoding\n";
+my $length = $header{'content-length'};
+defined $length && $length =~ /\A[0-9]{1,6}\z/ && $length <= 131072
+    or die "fixture content length invalid\n";
+my $body = '';
+while (length($body) < $length) {
+    my $read = read($client, my $chunk, $length - length($body));
+    defined $read && $read > 0 or die "fixture request body incomplete\n";
+    $body .= $chunk;
+}
+my $expected = '{"gateway":{"retry":{"backoff":{"type":"none"},"max_attempts_per_route":1,"max_total_attempts":1},"routing":{"allow_fallbacks":false,"route_id":"rt_offline_plan_fixture"}},"max_tokens":256,"messages":[{"content":"Synthetic planner","role":"system"},{"content":"fixture prompt deepseek normal","role":"user"}],"model":"deepseek-plan-fixture","stream":true,"stream_options":{"include_usage":true}}';
+$body eq $expected or die "fixture request body mismatch\n";
+open my $verified, '>', $verified_path or die "fixture verification marker unavailable\n";
+print {$verified} "verified\n";
+close $verified or die "fixture verification marker close failed\n";
+my $reply = "data: {\"choices\":[],\"usage\":{\"total_tokens\":5}}\n\ndata: [DONE]\n\n";
+print {$client} "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: "
+    . length($reply) . "\r\nConnection: close\r\n\r\n" . $reply
+    or die "fixture response write failed\n";
+close $client;
+alarm 0;
+PERL
+    perl "$FIXTURE_TMP/experiential-listener.pl" \
+        "$FIXTURE_TMP/experiential-port" "$FIXTURE_TMP/experiential-verified" \
+        > "$FIXTURE_TMP/experiential-listener.stdout" 2> "$FIXTURE_TMP/experiential-listener.stderr" &
+    EXPERIENTIAL_LISTENER_PID=$!
+    for _ in {1..100}; do
+        [[ -s "$FIXTURE_TMP/experiential-port" ]] && return 0
+        kill -0 "$EXPERIENTIAL_LISTENER_PID" 2>/dev/null || fail 'Experiential fixture listener stopped before binding'
+        sleep 0.02
+    done
+    fail 'Experiential fixture listener did not bind in time'
+}
+
 reset_runtime() { rm -rf "$ROOT/$1"; mkdir -m 700 "$ROOT/$1"; }
 
 check_codex_frame() {
@@ -167,9 +249,10 @@ check_codex_frame() {
 
 driver() {
     local output error input expected mode calls_before
+    EXPERIENTIAL_LISTENER_PID=
     [[ -x "$BINARY" && -d "$ROOT" && ! -e "$FIXTURE_TMP" ]] || fail 'fixture mount or tmpfs invalid'
     mkdir -m 700 "$FIXTURE_TMP"
-    trap 'rm -rf "$FIXTURE_TMP" "$ROOT/codex" "$ROOT/claude" "$ROOT/deepseek" "$ROOT/start-gate"' EXIT
+    trap 'if [[ -n "$EXPERIENTIAL_LISTENER_PID" ]]; then kill "$EXPERIENTIAL_LISTENER_PID" 2>/dev/null || true; wait "$EXPERIENTIAL_LISTENER_PID" 2>/dev/null || true; fi; rm -rf "$FIXTURE_TMP" "$ROOT/codex" "$ROOT/claude" "$ROOT/deepseek" "$ROOT/start-gate"' EXIT
     output="$FIXTURE_TMP/output"; error="$FIXTURE_TMP/error"; input="$FIXTURE_TMP/input"
 
     # Closed common gate rejects before any CLI launcher is called.
@@ -250,6 +333,7 @@ driver() {
     done
 
     reset_runtime deepseek
+    start_experiential_fixture
     printf '{"protocol":"mipsorcu.deepseek.v1","invocation":{"task_id":"%s","operation_id":"%s","invocation_id":"%s","stage":"plan","attempt":0},"task":{"prompt":"fixture prompt deepseek normal"},"instructions":"synthetic fixture instructions"}' "$TASK_ID" "$OPERATION_ID" "$INVOCATION_ID" > "$input"
     invoke offline-deepseek-plan-worker - "$input" "$output" "$error" \
         FIXTURE_CANARY=synthetic DEEPSEEK_API_KEY=synthetic || fail 'DeepSeek launcher rejected the valid fixture'
@@ -259,6 +343,9 @@ driver() {
     grep -Fq "\\\"invocation_id\\\":\\\"$INVOCATION_ID\\\"" "$output" || fail 'DeepSeek invocation binding missing'
     [[ "$(wc -l < "$output" | tr -d ' ')" == 6 ]] || fail 'DeepSeek JSONL line framing mismatch'
     [[ ! -s "$error" ]] || fail 'DeepSeek stderr escaped'
+    wait "$EXPERIENTIAL_LISTENER_PID" || fail 'Experiential fixture listener rejected the wire request'
+    [[ ! -s "$FIXTURE_TMP/experiential-listener.stderr" ]] || fail 'Experiential fixture listener reported an error'
+    grep -Fxq 'verified' "$FIXTURE_TMP/experiential-verified" || fail 'Experiential wire request was not verified'
 
     reset_runtime deepseek; : > "$FIXTURE_TMP/calls"; : > "$FIXTURE_TMP/reject-deepseek-version"
     if invoke offline-deepseek-plan-worker - "$input" "$output" "$error" FIXTURE_CANARY=synthetic DEEPSEEK_API_KEY=synthetic; then fail 'unsupported DeepSeek version accepted'; fi
