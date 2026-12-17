@@ -13,7 +13,7 @@ use std::{
 
 use reqwest::{Client, StatusCode, header};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::{
     deepseek_plan_worker::DEEPSEEK_RUN_DIRECTORY, experiential_account::gateway_options,
@@ -94,7 +94,7 @@ impl ChatContent {
 }
 
 struct PreparedPlanRequest {
-    body: Value,
+    body: Vec<u8>,
 }
 
 impl PreparedPlanRequest {
@@ -128,16 +128,20 @@ impl PreparedPlanRequest {
         {
             return Err("unsupported Plan request");
         }
-        Ok(Self {
-            body: json!({
-                "model": FIXTURE_MODEL,
-                "messages": request.messages,
-                "stream": true,
-                "stream_options": { "include_usage": true },
-                "max_tokens": request.max_tokens.min(FIXTURE_OUTPUT_TOKENS),
-                "gateway": gateway_options(FIXTURE_ROUTE),
-            }),
-        })
+        // Pinning the route adds fields. Bound the actual wire bytes as well as stdin.
+        let body = serde_json::to_vec(&json!({
+            "model": FIXTURE_MODEL,
+            "messages": request.messages,
+            "stream": true,
+            "stream_options": { "include_usage": true },
+            "max_tokens": request.max_tokens.min(FIXTURE_OUTPUT_TOKENS),
+            "gateway": gateway_options(FIXTURE_ROUTE),
+        }))
+        .map_err(|_| "unsupported Plan request")?;
+        if body.len() > MAX_REQUEST_BYTES {
+            return Err("Plan request is too large");
+        }
+        Ok(Self { body })
     }
 
     // Consuming the prepared request leaves no retry path for an ambiguous POST.
@@ -154,19 +158,23 @@ impl PreparedPlanRequest {
             .post(format!("http://127.0.0.1:{port}{COMPLETIONS_PATH}"))
             .header(header::ACCEPT, "text/event-stream")
             .header("X-Explabs-Storage", "none")
-            .json(&self.body)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(self.body)
             .send()
             .await
             .map_err(|_| "Plan request transport failed")?;
         if response.status() != StatusCode::OK {
             return Err("Plan request was refused");
         }
-        let stream_type = response
-            .headers()
-            .get(header::CONTENT_TYPE)
+        let mut types = response.headers().get_all(header::CONTENT_TYPE).iter();
+        let stream_type = types
+            .next()
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.split(';').next());
-        if !stream_type.is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"))
+        if types.next().is_some()
+            || response.headers().contains_key(header::CONTENT_ENCODING)
+            || !stream_type
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"))
         {
             return Err("Plan response is not a stream");
         }
@@ -187,27 +195,80 @@ impl PreparedPlanRequest {
             }
             output.extend_from_slice(&chunk);
         }
-        let terminal = std::str::from_utf8(&output).ok().and_then(|stream| {
-            stream
-                .lines()
-                .rev()
-                .map(str::trim)
-                .find(|line| !line.is_empty())
-        });
-        if terminal
-            .and_then(|line| line.strip_prefix("data:"))
-            .map(str::trim)
-            != Some("[DONE]")
-        {
+        if !complete_fixture_stream(&output) {
             return Err("Plan stream did not complete");
         }
         Ok(output)
     }
 }
 
+// The credential-free listener emits one usage-only event, never model text.
+// A terminal marker cannot make a preceding error or arbitrary payload safe to forward.
+fn complete_fixture_stream(output: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Event {
+        choices: [(); 0],
+        usage: Usage,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Usage {
+        total_tokens: u64,
+    }
+
+    let Ok(stream) = std::str::from_utf8(output) else {
+        return false;
+    };
+    let mut lines = stream.lines();
+    let Some(payload) = lines.next().and_then(|line| line.strip_prefix("data:")) else {
+        return false;
+    };
+    if payload.contains('\r')
+        || lines.next() != Some("")
+        || !matches!(lines.next(), Some("data: [DONE]" | "data:[DONE]"))
+        || lines.next() != Some("")
+        || lines.next().is_some()
+    {
+        return false;
+    }
+    matches!(
+        serde_json::from_str::<Event>(payload),
+        Ok(Event {
+            choices: [],
+            usage: Usage { total_tokens: 1.. }
+        })
+    )
+}
+
+/// Run a credential-free wire probe against a fixture in the same isolated
+/// network namespace as the worker. Only the probe's streaming reply is
+/// written to stdout after the bounded HTTP exchange succeeds.
+pub async fn run_offline_plan_probe(port: NonZeroU16) -> Result<(), &'static str> {
+    let request = tokio::task::spawn_blocking(|| {
+        verify_offline_environment(Path::new(DEEPSEEK_RUN_DIRECTORY))?;
+        let mut input = Vec::new();
+        io::stdin()
+            .lock()
+            .take(MAX_REQUEST_BYTES as u64 + 1)
+            .read_to_end(&mut input)
+            .map_err(|_| "Plan input could not be read")?;
+        PreparedPlanRequest::prepare(&input)
+    })
+    .await
+    .map_err(|_| "Plan input could not be read")??;
+    let output = request.send(port).await?;
+    io::stdout()
+        .lock()
+        .write_all(&output)
+        .map_err(|_| "Plan output could not be written")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
     use std::{
         io::{BufRead, BufReader},
         net::TcpListener,
@@ -228,6 +289,56 @@ mod tests {
 
     fn plan(input: Value) -> Result<PreparedPlanRequest, &'static str> {
         PreparedPlanRequest::prepare(input.to_string().as_bytes())
+    }
+
+    #[test]
+    fn limits_both_message_count_and_final_wire_bytes() {
+        let mut input = request();
+        let messages = input["messages"].as_array_mut().unwrap();
+        while messages.len() < MAX_MESSAGES {
+            messages.insert(0, json!({"role":"developer","content":"context"}));
+        }
+        assert!(plan(input.clone()).is_ok());
+        input["messages"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!({"role":"system","content":"extra"}));
+        assert!(plan(input).is_err());
+
+        let mut input = request();
+        input["messages"][1]["content"] = json!("");
+        let space = MAX_REQUEST_BYTES - input.to_string().len();
+        input["messages"][1]["content"] = json!("a".repeat(space));
+        assert_eq!(input.to_string().len(), MAX_REQUEST_BYTES);
+        assert!(matches!(plan(input), Err("Plan request is too large")));
+    }
+
+    #[test]
+    fn only_forwards_a_complete_usage_only_fixture_stream() {
+        let usage = r#"data: {"choices":[],"usage":{"total_tokens":5}}"#;
+        let done = "data: [DONE]\n\n";
+        let reply = format!("{usage}\n\n{done}");
+        assert!(complete_fixture_stream(
+            reply.replace('\n', "\r\n").as_bytes()
+        ));
+        for invalid in [
+            done.to_owned(),
+            format!("{usage}\n{done}"),
+            format!("{usage}\n\n{reply}"),
+            format!("{reply}{done}"),
+            format!("data: {{\"error\":true}}\n\n{reply}"),
+            format!("{reply}data: extra\n\n"),
+            reply.trim_end().to_owned(),
+            reply.replace(":5", ":0"),
+            reply.replace(":5", ":5,\"total_tokens\":6"),
+            reply.replace("[]", "[{\"delta\":{\"tool_calls\":[]}}]"),
+            reply.replace("[]", "[],\"error\":null"),
+            reply.replace("[]", "[],\"model\":\"other\""),
+            reply.replace("[]", "[],\"choices\":[]"),
+        ] {
+            assert!(!complete_fixture_stream(invalid.as_bytes()));
+        }
+        assert!(!complete_fixture_stream(&[0xff]));
     }
 
     #[test]
@@ -346,6 +457,26 @@ mod tests {
     #[tokio::test]
     async fn refusals_redirects_and_incomplete_streams_do_not_dispatch_again() {
         for (status, headers, body, expected) in [
+            ("401 Unauthorized", "", "", "Plan request was refused"),
+            ("403 Forbidden", "", "", "Plan request was refused"),
+            (
+                "429 Too Many Requests",
+                "Retry-After: 0\r\n",
+                "",
+                "Plan request was refused",
+            ),
+            (
+                "200 OK",
+                "Content-Type: text/plain\r\n",
+                "",
+                "Plan response is not a stream",
+            ),
+            (
+                "200 OK",
+                "",
+                "data: {\"error\":true}\n\ndata: [DONE]\n\n",
+                "Plan stream did not complete",
+            ),
             (
                 "503 Service Unavailable",
                 "Retry-After: 0\r\n",
@@ -378,27 +509,4 @@ mod tests {
             );
         }
     }
-}
-
-/// Run a credential-free wire probe against a fixture in the same isolated
-/// network namespace as the worker. Only the probe's streaming reply is
-/// written to stdout after the bounded HTTP exchange succeeds.
-pub async fn run_offline_plan_probe(port: NonZeroU16) -> Result<(), &'static str> {
-    let request = tokio::task::spawn_blocking(|| {
-        verify_offline_environment(Path::new(DEEPSEEK_RUN_DIRECTORY))?;
-        let mut input = Vec::new();
-        io::stdin()
-            .lock()
-            .take(MAX_REQUEST_BYTES as u64 + 1)
-            .read_to_end(&mut input)
-            .map_err(|_| "Plan input could not be read")?;
-        PreparedPlanRequest::prepare(&input)
-    })
-    .await
-    .map_err(|_| "Plan input could not be read")??;
-    let output = request.send(port).await?;
-    io::stdout()
-        .lock()
-        .write_all(&output)
-        .map_err(|_| "Plan output could not be written")
 }

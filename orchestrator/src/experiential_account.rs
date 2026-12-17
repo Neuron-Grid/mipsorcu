@@ -6,12 +6,13 @@
 //! [`ExperientialAccountObservation`] serializes as a compact JSON object with
 //! `tier`, `allowance_today`, `allowance_billing_cycle`, `requested_model`,
 //! `requested_model_evidence`, `total_credits`, and `total_usage` fields.
+//! Reset times, shared quotas and credit fallback stay local to the assessment.
 //! Evidence classifications serialize as `included`, `not_listed`, or
-//! `unknown`; plan tiers serialize in snake case. Upstream reset strings and
-//! other unrecognized fields are intentionally omitted from this projection.
+//! `unknown`. Plan tiers serialize in snake case.
 
 use std::time::Duration;
 
+use crate::utc::parse_utc_timestamp;
 use reqwest::{Client, StatusCode, Url, header};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -65,6 +66,27 @@ pub struct ModelTokenWindow {
     pub remaining_tokens: u64,
 }
 
+/// Whether the documented Free core offer may continue by consuming account credits.
+/// This describes the observed billing setting and does not authorize inference.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CreditFallbackEvidence {
+    MayConsumeCredits,
+    PausesAfterAllowance,
+    NotApplicable,
+    Unknown,
+}
+
+/// Result of comparing the reported model and organization token windows with a
+/// requested token budget. Even `AvailableButNotAuthorized` is observation only.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QuotaAssessment {
+    Unknown,
+    Insufficient,
+    PotentialCreditCharge,
+    AvailableButNotAuthorized,
+}
+
 /// Evidence about whether the exact requested model is in the plan's
 /// `included_models` list. `Unknown` means no plan data was available.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -89,12 +111,20 @@ pub struct ExperientialAccountObservation {
     allowance_billing_cycle: Option<CreditAllowanceWindow>,
     requested_model: String,
     requested_model_evidence: RequestedModelPlanEvidence,
+    // Retain every reported deadline for freshness checks and repeat reads
+    // without changing the public window types or the CLI projection.
+    #[serde(skip)]
+    reset_unix_seconds: Vec<i64>,
+    #[serde(skip)]
+    org_wide: Option<Vec<ModelTokenWindow>>,
+    #[serde(skip)]
+    credit_fallback: CreditFallbackEvidence,
     total_credits: f64,
     total_usage: f64,
 }
 
 /// A read-only preflight for an operator-selected Experiential Labs route.
-#[derive(Serialize)]
+#[derive(PartialEq, Serialize)]
 pub struct ExperientialRouteObservation {
     account: ExperientialAccountObservation,
     key_limit_usd: Option<f64>,
@@ -102,6 +132,37 @@ pub struct ExperientialRouteObservation {
     /// Request options for an active platform-managed streaming route.
     /// Presence is not evidence of Pro entitlement or billing protection.
     gateway_options: Option<Value>,
+}
+
+impl ExperientialRouteObservation {
+    /// Compare two independent reads of the requested route. A zero spend cap
+    /// is conservative evidence only. It does not attest to Pro overage policy.
+    pub fn recheck_quota(
+        &self,
+        current: &Self,
+        model: &str,
+        route_id: &str,
+        required_tokens: u64,
+        now_unix_seconds: i64,
+    ) -> QuotaAssessment {
+        if self != current
+            || model != self.account.requested_model
+            || route_id.is_empty()
+            || route_id.len() > MAX_MODEL_BYTES
+            || self.gateway_options.as_ref() != Some(&gateway_options(route_id))
+        {
+            return QuotaAssessment::Unknown;
+        }
+        match (self.key_limit_usd, self.key_limit_remaining_usd) {
+            (Some(0.0), Some(0.0)) => {
+                assess_model_quota(&self.account, required_tokens, now_unix_seconds)
+            }
+            (Some(limit), Some(remaining)) if remaining <= limit => {
+                QuotaAssessment::PotentialCreditCharge
+            }
+            _ => QuotaAssessment::Unknown,
+        }
+    }
 }
 
 /// A stable, credential-free error category for account observation failures.
@@ -154,6 +215,48 @@ pub async fn observe_experiential_account(
     expected_model: &str,
 ) -> Result<ExperientialAccountObservation, ExperientialAccountError> {
     observe_at(token, expected_model, endpoint(CREDITS_URL)?, true).await
+}
+
+/// Compare an observation with a bounded request budget and caller-supplied UTC time.
+/// This is evidence classification only and can never authorize inference dispatch.
+pub fn assess_model_quota(
+    observation: &ExperientialAccountObservation,
+    required_tokens: u64,
+    now_unix_seconds: i64,
+) -> QuotaAssessment {
+    if required_tokens == 0 || now_unix_seconds < 0 {
+        return QuotaAssessment::Unknown;
+    }
+    match observation.credit_fallback {
+        CreditFallbackEvidence::MayConsumeCredits => return QuotaAssessment::PotentialCreditCharge,
+        CreditFallbackEvidence::Unknown => return QuotaAssessment::Unknown,
+        CreditFallbackEvidence::PausesAfterAllowance | CreditFallbackEvidence::NotApplicable => {}
+    }
+    let Some(org_wide) = observation.org_wide.as_ref() else {
+        return QuotaAssessment::Unknown;
+    };
+    let RequestedModelPlanEvidence::Included { windows } = &observation.requested_model_evidence
+    else {
+        return QuotaAssessment::Unknown;
+    };
+    if observation.tier != ExperientialPlanTier::Pro || windows.is_empty() || org_wide.is_empty() {
+        return QuotaAssessment::Unknown;
+    }
+    if observation
+        .reset_unix_seconds
+        .iter()
+        .any(|reset| *reset <= now_unix_seconds)
+    {
+        return QuotaAssessment::Unknown;
+    }
+    if windows
+        .iter()
+        .chain(org_wide)
+        .any(|window| window.remaining_tokens < required_tokens)
+    {
+        return QuotaAssessment::Insufficient;
+    }
+    QuotaAssessment::AvailableButNotAuthorized
 }
 
 /// Read the plan, the current key's spend cap, and the exact model deployment.
@@ -403,6 +506,9 @@ fn project_response(
             allowance_billing_cycle: None,
             requested_model: expected_model.to_owned(),
             requested_model_evidence: RequestedModelPlanEvidence::Unknown,
+            reset_unix_seconds: Vec::new(),
+            org_wide: None,
+            credit_fallback: CreditFallbackEvidence::Unknown,
             total_credits,
             total_usage,
         });
@@ -417,6 +523,7 @@ fn project_response(
         Some(_) => ExperientialPlanTier::Unknown,
         None => return Err(ExperientialAccountError::InvalidResponse),
     };
+    let mut reset_unix_seconds = Vec::new();
     let (allowance_today, allowance_billing_cycle) = match plan.get("allowance") {
         None | Some(Value::Null) => (None, None),
         Some(value) => {
@@ -424,8 +531,8 @@ fn project_response(
                 .as_object()
                 .ok_or(ExperientialAccountError::InvalidResponse)?;
             (
-                allowance_window(allowance.get("today"))?,
-                allowance_window(allowance.get("billing_cycle"))?,
+                allowance_window(allowance.get("today"), &mut reset_unix_seconds)?,
+                allowance_window(allowance.get("billing_cycle"), &mut reset_unix_seconds)?,
             )
         }
     };
@@ -445,12 +552,39 @@ fn project_response(
                         .and_then(Value::as_array)
                         .ok_or(ExperientialAccountError::InvalidResponse)?;
                     RequestedModelPlanEvidence::Included {
-                        windows: token_windows(windows)?,
+                        windows: token_windows(windows, &mut reset_unix_seconds)?,
                     }
                 }
                 (None, None) => RequestedModelPlanEvidence::NotListed,
                 _ => return Err(ExperientialAccountError::InvalidResponse),
             }
+        }
+    };
+    let org_wide = match plan.get("org_wide") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(token_windows(
+            value
+                .as_array()
+                .ok_or(ExperientialAccountError::InvalidResponse)?,
+            &mut reset_unix_seconds,
+        )?),
+    };
+    let credit_fallback = match tier {
+        ExperientialPlanTier::Pro | ExperientialPlanTier::OtherPaid => {
+            CreditFallbackEvidence::NotApplicable
+        }
+        ExperientialPlanTier::Free => match plan
+            .get("free_core")
+            .filter(|value| !value.is_null())
+            .and_then(|value| value.get("continue_on_credits"))
+            .and_then(Value::as_bool)
+        {
+            Some(true) => CreditFallbackEvidence::MayConsumeCredits,
+            Some(false) => CreditFallbackEvidence::PausesAfterAllowance,
+            None => CreditFallbackEvidence::Unknown,
+        },
+        ExperientialPlanTier::Unknown | ExperientialPlanTier::Unavailable => {
+            CreditFallbackEvidence::Unknown
         }
     };
     Ok(ExperientialAccountObservation {
@@ -459,6 +593,9 @@ fn project_response(
         allowance_billing_cycle,
         requested_model: expected_model.to_owned(),
         requested_model_evidence,
+        reset_unix_seconds,
+        org_wide,
+        credit_fallback,
         total_credits,
         total_usage,
     })
@@ -473,6 +610,7 @@ fn required_finite_number(value: Option<&Value>) -> Result<f64, ExperientialAcco
 
 fn allowance_window(
     value: Option<&Value>,
+    resets: &mut Vec<i64>,
 ) -> Result<Option<CreditAllowanceWindow>, ExperientialAccountError> {
     let Some(value) = value else {
         return Ok(None);
@@ -483,14 +621,24 @@ fn allowance_window(
     let object = value
         .as_object()
         .ok_or(ExperientialAccountError::InvalidResponse)?;
+    let used_credits = required_finite_number(object.get("used_credits"))?;
+    let limit_credits = required_finite_number(object.get("limit_credits"))?;
+    let remaining_credits = required_finite_number(object.get("remaining_credits"))?;
+    if used_credits > limit_credits || remaining_credits > limit_credits {
+        return Err(ExperientialAccountError::InvalidResponse);
+    }
+    resets.push(required_utc_reset(object.get("resets_at"))?);
     Ok(Some(CreditAllowanceWindow {
-        used_credits: required_finite_number(object.get("used_credits"))?,
-        limit_credits: required_finite_number(object.get("limit_credits"))?,
-        remaining_credits: required_finite_number(object.get("remaining_credits"))?,
+        used_credits,
+        limit_credits,
+        remaining_credits,
     }))
 }
 
-fn token_windows(windows: &[Value]) -> Result<Vec<ModelTokenWindow>, ExperientialAccountError> {
+fn token_windows(
+    windows: &[Value],
+    resets: &mut Vec<i64>,
+) -> Result<Vec<ModelTokenWindow>, ExperientialAccountError> {
     let mut parsed: Vec<ModelTokenWindow> = Vec::new();
     for window in windows {
         let object = window
@@ -504,14 +652,31 @@ fn token_windows(windows: &[Value]) -> Result<Vec<ModelTokenWindow>, Experientia
         if parsed.iter().any(|window| window.period == period) {
             return Err(ExperientialAccountError::InvalidResponse);
         }
+        let used_tokens = required_u64(object.get("used_tokens"))?;
+        let limit_tokens = required_u64(object.get("limit_tokens"))?;
+        let remaining_tokens = required_u64(object.get("remaining_tokens"))?;
+        if used_tokens
+            .checked_add(remaining_tokens)
+            .is_none_or(|sum| sum > limit_tokens)
+        {
+            return Err(ExperientialAccountError::InvalidResponse);
+        }
+        resets.push(required_utc_reset(object.get("resets_at"))?);
         parsed.push(ModelTokenWindow {
             period: period.to_owned(),
-            used_tokens: required_u64(object.get("used_tokens"))?,
-            limit_tokens: required_u64(object.get("limit_tokens"))?,
-            remaining_tokens: required_u64(object.get("remaining_tokens"))?,
+            used_tokens,
+            limit_tokens,
+            remaining_tokens,
         });
     }
     Ok(parsed)
+}
+
+fn required_utc_reset(value: Option<&Value>) -> Result<i64, ExperientialAccountError> {
+    value
+        .and_then(Value::as_str)
+        .and_then(parse_utc_timestamp)
+        .ok_or(ExperientialAccountError::InvalidResponse)
 }
 
 fn required_u64(value: Option<&Value>) -> Result<u64, ExperientialAccountError> {
@@ -573,7 +738,7 @@ mod tests {
         )
     }
 
-    const VALID_RESPONSE: &str = r#"{"data":{"total_credits":45,"total_usage":12.5,"plan":{"tier":"pro","allowance":{"today":{"used_credits":150,"limit_credits":700,"remaining_credits":550,"resets_at":"2026-11-22T00:00:00Z"},"billing_cycle":{"used_credits":1200,"limit_credits":2000,"remaining_credits":800,"resets_at":"2026-12-03T00:00:00Z"}},"included_models":[{"slug":"deepseek-v4.1-flash-1017","name":"DeepSeek V4.1 Flash","windows":[{"window":"5h","used_tokens":25,"limit_tokens":500,"remaining_tokens":475,"resets_at":"2026-12-13T10:00:00Z"},{"window":"day","used_tokens":100,"limit_tokens":1000,"remaining_tokens":900,"resets_at":"2026-12-14T00:00:00Z"}]}]}}}"#;
+    const VALID_RESPONSE: &str = r#"{"data":{"total_credits":45,"total_usage":12.5,"plan":{"tier":"pro","allowance":{"today":{"used_credits":150,"limit_credits":700,"remaining_credits":550,"resets_at":"2026-11-22T00:00:00Z"},"billing_cycle":{"used_credits":1200,"limit_credits":2000,"remaining_credits":800,"resets_at":"2026-12-03T00:00:00Z"}},"included_models":[{"slug":"deepseek-v4.1-flash-1017","name":"DeepSeek V4.1 Flash","windows":[{"window":"5h","used_tokens":25,"limit_tokens":500,"remaining_tokens":475,"resets_at":"2026-12-13T10:00:00Z"},{"window":"day","used_tokens":100,"limit_tokens":1000,"remaining_tokens":900,"resets_at":"2026-12-14T00:00:00Z"}]}],"org_wide":[{"window":"day","used_tokens":120,"limit_tokens":2000,"remaining_tokens":1880,"resets_at":"2026-12-14T00:00:00Z"}]}}}"#;
 
     const MODEL: &str = "deepseek-v4.1-flash-1017";
     const ROUTE: &str = "rt_fixture";
@@ -743,6 +908,139 @@ mod tests {
         );
     }
 
+    #[test]
+    fn requires_valid_utc_reset_evidence_for_reported_windows() {
+        let mut response: Value = serde_json::from_str(VALID_RESPONSE).unwrap();
+        response["data"]["plan"]["allowance"]["today"]
+            .as_object_mut()
+            .unwrap()
+            .remove("resets_at");
+        assert_eq!(
+            project_response(&response, MODEL),
+            Err(ExperientialAccountError::InvalidResponse),
+        );
+
+        let mut response: Value = serde_json::from_str(VALID_RESPONSE).unwrap();
+        response["data"]["plan"]["included_models"][0]["windows"][0]["resets_at"] =
+            json!("2026-02-30T10:00:00+00:00");
+        assert_eq!(
+            project_response(&response, MODEL),
+            Err(ExperientialAccountError::InvalidResponse),
+        );
+    }
+
+    #[test]
+    fn rejects_quota_counters_above_their_reported_limits() {
+        let mut response: Value = serde_json::from_str(VALID_RESPONSE).unwrap();
+        response["data"]["plan"]["included_models"][0]["windows"][0]["remaining_tokens"] =
+            json!(501);
+        assert_eq!(
+            project_response(&response, MODEL),
+            Err(ExperientialAccountError::InvalidResponse),
+        );
+
+        let mut response: Value = serde_json::from_str(VALID_RESPONSE).unwrap();
+        response["data"]["plan"]["allowance"]["today"]["remaining_credits"] = json!(701);
+        assert_eq!(
+            project_response(&response, MODEL),
+            Err(ExperientialAccountError::InvalidResponse),
+        );
+    }
+
+    #[test]
+    fn free_plan_with_credit_continuation_is_classified_as_potentially_chargeable() {
+        let mut response: Value = serde_json::from_str(VALID_RESPONSE).unwrap();
+        response["data"]["plan"]["tier"] = json!("free");
+        response["data"]["plan"]["free_core"] = json!({"continue_on_credits": true});
+        let observation = project_response(&response, MODEL).unwrap();
+        assert_eq!(
+            observation.credit_fallback,
+            CreditFallbackEvidence::MayConsumeCredits
+        );
+        assert_eq!(
+            assess_model_quota(&observation, 100, 0),
+            QuotaAssessment::PotentialCreditCharge
+        );
+    }
+
+    #[test]
+    fn recheck_rejects_route_quota_and_spend_limit_changes() {
+        let observe = || ExperientialRouteObservation {
+            account: project_response(&serde_json::from_str(VALID_RESPONSE).unwrap(), MODEL)
+                .unwrap(),
+            key_limit_usd: Some(0.0),
+            key_limit_remaining_usd: Some(0.0),
+            gateway_options: Some(gateway_options(ROUTE)),
+        };
+        let before = observe();
+        let mut current = observe();
+        assert_eq!(
+            before.recheck_quota(&current, MODEL, ROUTE, 100, 0),
+            QuotaAssessment::AvailableButNotAuthorized
+        );
+        assert_eq!(
+            before.recheck_quota(&current, MODEL, "rt_other", 100, 0),
+            QuotaAssessment::Unknown
+        );
+        assert_eq!(
+            before.recheck_quota(&current, "other", ROUTE, 100, 0),
+            QuotaAssessment::Unknown
+        );
+        current.account.org_wide.as_mut().unwrap()[0].remaining_tokens = 0;
+        assert_eq!(
+            before.recheck_quota(&current, MODEL, ROUTE, 100, 0),
+            QuotaAssessment::Unknown
+        );
+        assert_eq!(
+            assess_model_quota(&current.account, 100, 0),
+            QuotaAssessment::Insufficient
+        );
+        current = observe();
+        current.key_limit_usd = Some(1.0);
+        assert_eq!(
+            before.recheck_quota(&current, MODEL, ROUTE, 100, 0),
+            QuotaAssessment::Unknown
+        );
+        assert_eq!(
+            current.recheck_quota(&current, MODEL, ROUTE, 100, 0),
+            QuotaAssessment::PotentialCreditCharge
+        );
+        current.gateway_options = None;
+        assert_eq!(
+            current.recheck_quota(&current, MODEL, ROUTE, 100, 0),
+            QuotaAssessment::Unknown
+        );
+    }
+
+    #[test]
+    fn quota_assessment_requires_current_model_and_org_wide_windows_and_never_authorizes() {
+        let observation =
+            project_response(&serde_json::from_str(VALID_RESPONSE).unwrap(), MODEL).unwrap();
+        assert_eq!(
+            assess_model_quota(&observation, 400, 0),
+            QuotaAssessment::AvailableButNotAuthorized
+        );
+        assert_eq!(
+            assess_model_quota(&observation, 1_000, 0),
+            QuotaAssessment::Insufficient
+        );
+        assert_eq!(
+            assess_model_quota(&observation, 400, 2_000_000_000),
+            QuotaAssessment::Unknown
+        );
+        let mut missing_org_wide = observation;
+        missing_org_wide.org_wide = Some(Vec::new());
+        assert_eq!(
+            assess_model_quota(&missing_org_wide, 400, 0),
+            QuotaAssessment::Unknown
+        );
+        missing_org_wide.org_wide = None;
+        assert_eq!(
+            assess_model_quota(&missing_org_wide, 400, 0),
+            QuotaAssessment::Unknown
+        );
+    }
+
     #[tokio::test]
     async fn reads_exact_credits_path_and_projects_safe_pro_and_model_evidence() {
         let (url, server) = synthetic_response("200 OK", VALID_RESPONSE);
@@ -770,11 +1068,24 @@ mod tests {
         assert!(serialized.contains("\"requested_model_evidence\":{\"status\":\"included\""));
         assert!(serialized.contains("\"allowance_billing_cycle\""));
         assert!(!serialized.contains("resets_at"));
+        assert!(!serialized.contains("reset_unix_seconds"));
+        assert!(!serialized.contains("org_wide"));
+        assert!(!serialized.contains("credit_fallback"));
+        assert_eq!(observation.org_wide.as_ref().map(Vec::len), Some(1));
+        assert_eq!(observation.reset_unix_seconds.len(), 5);
+        assert_eq!(
+            observation.reset_unix_seconds.first().copied(),
+            parse_utc_timestamp("2026-11-22T00:00:00Z")
+        );
         match observation.requested_model_evidence {
             RequestedModelPlanEvidence::Included { windows } => {
                 assert_eq!(windows.len(), 2);
                 assert_eq!(windows[0].period, "5h");
                 assert_eq!(windows[0].remaining_tokens, 475);
+                assert_eq!(
+                    observation.reset_unix_seconds.get(2).copied(),
+                    parse_utc_timestamp("2026-12-13T10:00:00Z")
+                );
                 assert_eq!(windows[1].period, "day");
                 assert_eq!(windows[1].remaining_tokens, 900);
             }

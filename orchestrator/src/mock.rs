@@ -1620,6 +1620,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn t05_ci_and_review_repairs_share_the_three_attempt_budget() {
+        let (result, task, _) = run_scenario(MockScenario {
+            ci_failure_attempts: 1,
+            review_changes_attempts: 4,
+            ..MockScenario::default()
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(result, StepResult::Advanced(State::Paused));
+        assert_eq!(task.state, State::Paused);
+        assert_eq!(task.attempts, 3);
+        assert_eq!(task.checkpoint, Some(State::Reviewing));
+
+        let entries: Vec<MockGitHubJournalEntry> =
+            serde_json::from_value(task.mock_github_journal.unwrap()).unwrap();
+        let failed_checks = entries
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    &entry.result,
+                    Ok(MockGitHubOutput::CheckUpdated { passed: false, .. })
+                )
+            })
+            .count();
+        let change_requests = entries
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    &entry.result,
+                    Ok(MockGitHubOutput::ReviewUpdated {
+                        approved: false,
+                        ..
+                    })
+                )
+            })
+            .count();
+
+        assert_eq!(failed_checks, 1);
+        assert_eq!(change_requests, 2);
+    }
+
+    #[tokio::test]
     async fn t14_cancelled_agent_blocks_without_discarding_checkpoint_data() {
         let (result, task, _) = run_scenario(MockScenario {
             cancel_stage: Some(Stage::Implement),

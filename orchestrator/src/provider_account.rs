@@ -2,7 +2,7 @@
 
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
     time::Duration,
@@ -137,9 +137,13 @@ async fn observation_command(
         let profile = fs::canonicalize(profile)?;
         let program_metadata = fs::metadata(&executable)?;
         let profile_metadata = fs::metadata(&profile)?;
+        let uid = crate::supervisor_lock::current_uid()?;
         if !program_metadata.is_file()
+            || (program_metadata.uid() != uid && program_metadata.uid() != 0)
             || program_metadata.permissions().mode() & 0o111 == 0
+            || program_metadata.permissions().mode() & 0o6022 != 0
             || !profile_metadata.is_dir()
+            || profile_metadata.uid() != uid
             || profile_metadata.permissions().mode() & 0o077 != 0
         {
             return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
@@ -275,6 +279,12 @@ printf '{"authMethod":"claude.ai","configDirectory":"%s"}\n' "$CLAUDE_CONFIG_DIR
             observe_claude_account(Path::new("fake-cli"), &profile.0).await,
             Err(ProviderAccountError::InvalidPaths),
         );
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o722)).unwrap();
+        assert_eq!(
+            observe_codex_account(&executable, &profile.0).await,
+            Err(ProviderAccountError::InvalidPaths),
+        );
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
         fs::set_permissions(&profile.0, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(
             observe_codex_account(&executable, &profile.0).await,

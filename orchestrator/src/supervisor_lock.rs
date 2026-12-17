@@ -2578,7 +2578,7 @@ pub(crate) fn workspace_is_empty(path: &Path) -> Result<bool, SupervisorLockErro
     }
 }
 
-fn current_uid() -> io::Result<u32> {
+pub(crate) fn current_uid() -> io::Result<u32> {
     let output = Command::new("/usr/bin/id")
         .arg("-u")
         .env_clear()

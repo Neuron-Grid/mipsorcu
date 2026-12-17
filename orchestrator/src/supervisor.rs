@@ -10,7 +10,7 @@ use std::{
     fmt::{self, Display, Formatter},
     fs::{self, File, OpenOptions},
     future::Future,
-    io::Write,
+    io::{Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::Arc,
@@ -24,7 +24,7 @@ use sha3::{Digest, Sha3_256};
 use uuid::Uuid;
 
 use crate::{
-    agent::{AgentRequest, AgentRole, AgentStage, Cancellation},
+    agent::{AgentRequest, AgentRole, AgentStage, Cancellation, Provider},
     artifact_receiver::{
         ArtifactChange, ArtifactError, StagedArtifacts, hash_hex, reopen_artifacts,
         seed_worktree_from_snapshot, stage_stopped_worktree, verify_single_workspace_file,
@@ -1075,32 +1075,28 @@ impl RootlessMockWorker {
             .require_current()
     }
 
-    /// Transport an Engine-prepared Codex Plan or Claude Review offline.
+    /// Transport an Engine-prepared Plan, Implement/repair, or Review offline.
     /// The worker image must contain the credential-free fixture CLI. The
-    /// verified response is discarded and cannot complete an Engine stage.
+    /// verified response and synthetic artifact are discarded and cannot
+    /// complete an Engine stage.
     pub async fn run_offline_provider_dispatch(
         &self,
         dispatch: &ProviderDispatch<'_>,
         budget: ExecutionBudget,
         cancellation: Cancellation,
     ) -> Result<(), SupervisorError> {
-        let request = dispatch.command().request();
         let operation = dispatch.pending_operation();
-        let (spec, expected_source) = match (operation.stage, operation.task_state) {
-            (Stage::Plan, State::Planning) => (CODEX_PLAN_PROBE, Some(operation.base_sha.as_str())),
-            (Stage::Review, State::Reviewing) => {
-                (CLAUDE_REVIEW_PROBE, operation.head_sha.as_deref())
-            }
-            _ => return Err(SupervisorError::InvalidConfiguration),
-        };
-        if dispatch.command().provider() != spec.protocol.provider()
-            || request.stage != spec.stage
-            || request.role != spec.role
-            || budget.remaining_model_tokens == 0
-        {
+        let request = dispatch.command().request();
+        let (spec, expected_source) = offline_dispatch_spec(
+            &operation,
+            request,
+            dispatch.lease().task_id,
+            dispatch.command().provider(),
+        )?;
+        if budget.remaining_model_tokens == 0 {
             return Err(SupervisorError::InvalidConfiguration);
         }
-        if !expected_source.is_some_and(|sha| sha.eq_ignore_ascii_case(dispatch.source_sha())) {
+        if !expected_source.eq_ignore_ascii_case(dispatch.source_sha()) {
             return Err(SupervisorError::UnsafeWorkspace);
         }
         if cancellation.cancelled() {
@@ -1132,13 +1128,18 @@ impl RootlessMockWorker {
                     model_token_limit: budget.remaining_model_tokens,
                 }),
             }));
-            match worker
+            let result = worker
                 .run_fixed_worker(intent, request.stage, cancellation.clone())
-                .await?
-            {
-                WorkerOutput::OfflineProviderProbe => Ok(()),
-                _ => Err(SupervisorError::OutputInvalid),
+                .await?;
+            if !matches!(result, WorkerOutput::OfflineProviderProbe) {
+                return Err(SupervisorError::OutputInvalid);
             }
+            // Stop and artifact collection can outlive the original reservation.
+            worker.verify_execution_lease().await?.require_current()?;
+            if cancellation.cancelled() {
+                return Err(SupervisorError::Cancelled);
+            }
+            Ok(())
         };
         match tokio::time::timeout(timeout, run).await {
             Ok(result) => result,
@@ -2008,16 +2009,27 @@ impl RootlessMockWorker {
                         match offline_probe.as_deref() {
                             Some(probe) if probe.spec.capture_implementation => {
                                 stop_scope.validate_state_directory(&state_directory)?;
-                                collect_offline_implementation(
+                                let staged = collect_offline_implementation(
                                     probe,
                                     &stdout,
                                     &source,
                                     intent.operation_id,
                                     &state_directory,
                                     workspace.path(),
-                                )
-                                .map(Box::new)
-                                .map(WorkerOutput::OfflineImplementationArtifacts)
+                                )?;
+                                if probe.dispatch.is_some() {
+                                    // Discard probe artifacts under the workspace binding,
+                                    // before releasing the durable stop intent.
+                                    let removed =
+                                        remove_offline_implementation_fixture(workspace.path());
+                                    staged.cleanup().map_err(|_| SupervisorError::Io)?;
+                                    removed?;
+                                    Ok(WorkerOutput::OfflineProviderProbe)
+                                } else {
+                                    Ok(WorkerOutput::OfflineImplementationArtifacts(Box::new(
+                                        staged,
+                                    )))
+                                }
                             }
                             Some(probe) => validate_offline_probe(probe, &stdout, workspace.path()),
                             None => parse_result(&stdout, intent, stage).map(WorkerOutput::Mock),
@@ -2404,6 +2416,82 @@ impl RootlessMockWorker {
             lease: self.authorization.registered_lease(),
         }
     }
+}
+
+fn offline_dispatch_spec(
+    operation: &PendingWorkerOperation,
+    request: AgentRequest,
+    expected_task_id: Uuid,
+    provider: Provider,
+) -> Result<(OfflineProbeSpec, &str), SupervisorError> {
+    if request.task_id != expected_task_id
+        || request.operation_id != operation.operation_id
+        || request.attempt != operation.attempt
+    {
+        return Err(SupervisorError::InvalidConfiguration);
+    }
+    let (spec, expected_source) = match (operation.stage, operation.task_state) {
+        (Stage::Plan, State::Planning) => (CODEX_PLAN_PROBE, operation.base_sha.as_str()),
+        (Stage::Implement, State::Implementing) => {
+            (CODEX_IMPLEMENT_ARTIFACT_PROBE, operation.base_sha.as_str())
+        }
+        (Stage::Implement, State::Repairing) => (
+            CODEX_IMPLEMENT_ARTIFACT_PROBE,
+            operation
+                .head_sha
+                .as_deref()
+                .ok_or(SupervisorError::InvalidConfiguration)?,
+        ),
+        (Stage::Review, State::Reviewing) => (
+            CLAUDE_REVIEW_PROBE,
+            operation
+                .head_sha
+                .as_deref()
+                .ok_or(SupervisorError::InvalidConfiguration)?,
+        ),
+        _ => return Err(SupervisorError::InvalidConfiguration),
+    };
+    if provider != spec.protocol.provider()
+        || request.stage != spec.stage
+        || request.role != spec.role
+    {
+        return Err(SupervisorError::InvalidConfiguration);
+    }
+    Ok((spec, expected_source))
+}
+
+fn remove_offline_implementation_fixture(workspace: &Path) -> Result<(), SupervisorError> {
+    let path = workspace.join(CODEX_IMPLEMENT_PROBE_FILE);
+    let metadata = fs::symlink_metadata(&path).map_err(|_| SupervisorError::Io)?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.nlink() != 1 {
+        return Err(SupervisorError::UnsafeWorkspace);
+    }
+    let mut file = File::open(&path).map_err(|_| SupervisorError::Io)?;
+    let opened = file.metadata().map_err(|_| SupervisorError::Io)?;
+    if !opened.is_file() || opened.dev() != metadata.dev() || opened.ino() != metadata.ino() {
+        return Err(SupervisorError::UnsafeWorkspace);
+    }
+    let mut contents = [0; CODEX_IMPLEMENT_PROBE_CONTENT.len()];
+    file.read_exact(&mut contents)
+        .map_err(|_| SupervisorError::OutputInvalid)?;
+    let mut extra = [0];
+    if contents.as_slice() != CODEX_IMPLEMENT_PROBE_CONTENT
+        || file.read(&mut extra).map_err(|_| SupervisorError::Io)? != 0
+    {
+        return Err(SupervisorError::OutputInvalid);
+    }
+    let current = fs::symlink_metadata(&path).map_err(|_| SupervisorError::Io)?;
+    if !current.is_file()
+        || current.file_type().is_symlink()
+        || current.dev() != metadata.dev()
+        || current.ino() != metadata.ino()
+    {
+        return Err(SupervisorError::UnsafeWorkspace);
+    }
+    fs::remove_file(path).map_err(|_| SupervisorError::Io)?;
+    File::open(workspace)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|_| SupervisorError::Io)
 }
 
 struct ContainerStopper<'a> {
@@ -3719,7 +3807,7 @@ mod tests {
     use uuid::Uuid;
 
     use crate::{
-        agent::{AgentSettings, AgentStage, Cancellation},
+        agent::{AgentRequest, AgentRole, AgentSettings, AgentStage, Cancellation, Provider},
         docker_preflight::{
             DockerContainerStatus, INTENT_ATTEMPT_LABEL, INTENT_FENCING_LABEL,
             INTENT_OPERATION_LABEL, INTENT_TASK_LABEL,
@@ -3728,7 +3816,8 @@ mod tests {
         engine::{EngineError, Stage, StageFailure, StepResult, operation_key},
         mock::{MockScenario, PostgresMockConfig, PostgresMockRuntime},
         postgres::{
-            LocalCandidateHint, NewTask, OperationStatus, RecoveryVerifier, StoreError, TaskStore,
+            LocalCandidateHint, NewTask, OperationStatus, PendingWorkerOperation, RecoveryVerifier,
+            StoreError, TaskStore,
         },
         source_snapshot::synthetic_snapshot,
         supervisor_lock::{
@@ -3738,11 +3827,12 @@ mod tests {
     };
 
     use super::{
+        CODEX_IMPLEMENT_ARTIFACT_PROBE, CODEX_IMPLEMENT_PROBE_CONTENT, CODEX_IMPLEMENT_PROBE_FILE,
         CandidateCompileStatus, CreateReconciliation, GATE_FILE_PREFIX, InspectHostConfig,
         InspectState, MockContainerConfig, RootlessMockWorker, SupervisorError,
         WorkerAuthorization, compile_status, cpu_quota_micros, create_gate, docker_cpu_quota,
-        environment_matches, expected_gate_path, expected_mock_env, recover_expired_mock_operation,
-        validate_cpu_limits,
+        environment_matches, expected_gate_path, expected_mock_env, offline_dispatch_spec,
+        recover_expired_mock_operation, remove_offline_implementation_fixture, validate_cpu_limits,
     };
 
     #[test]
@@ -3752,6 +3842,117 @@ mod tests {
         assert_eq!(
             cpu_quota_micros(u64::MAX, u64::MAX),
             Err(SupervisorError::InvalidConfiguration)
+        );
+    }
+
+    #[test]
+    fn offline_implementation_cleanup_removes_only_the_verified_fixture_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("mipsorcu-cleanup-{}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let _root = TempDirectory(root.clone());
+        fs::write(root.join("tracked-source.rs"), b"baseline\n").unwrap();
+        fs::write(
+            root.join(CODEX_IMPLEMENT_PROBE_FILE),
+            CODEX_IMPLEMENT_PROBE_CONTENT,
+        )
+        .unwrap();
+        fs::write(root.join("unexpected.txt"), b"preserve\n").unwrap();
+
+        remove_offline_implementation_fixture(&root).unwrap();
+
+        assert!(!root.join(CODEX_IMPLEMENT_PROBE_FILE).exists());
+        assert_eq!(
+            fs::read(root.join("tracked-source.rs")).unwrap(),
+            b"baseline\n"
+        );
+        assert_eq!(
+            fs::read(root.join("unexpected.txt")).unwrap(),
+            b"preserve\n"
+        );
+    }
+
+    #[test]
+    fn offline_codex_implement_dispatch_binds_state_attempt_and_base_revision() {
+        let operation_id = Uuid::new_v4();
+        let operation = PendingWorkerOperation {
+            operation_id,
+            stage: Stage::Implement,
+            request_hash: [7; 32],
+            task_state: State::Implementing,
+            attempt: 1,
+            issue_number: 7,
+            base_sha: "a".repeat(40),
+            head_sha: None,
+        };
+        let request = AgentRequest {
+            task_id: Uuid::new_v4(),
+            operation_id,
+            attempt: 1,
+            stage: AgentStage::Implement,
+            role: AgentRole::Implementer,
+        };
+
+        let (spec, source) =
+            offline_dispatch_spec(&operation, request, request.task_id, Provider::Codex).unwrap();
+        assert_eq!(spec.mode, CODEX_IMPLEMENT_ARTIFACT_PROBE.mode);
+        assert!(spec.capture_implementation);
+        assert_eq!(source, operation.base_sha);
+
+        let mut wrong_request = request;
+        wrong_request.attempt += 1;
+        assert_eq!(
+            offline_dispatch_spec(&operation, wrong_request, request.task_id, Provider::Codex,)
+                .err(),
+            Some(SupervisorError::InvalidConfiguration)
+        );
+        assert_eq!(
+            offline_dispatch_spec(&operation, request, request.task_id, Provider::Claude).err(),
+            Some(SupervisorError::InvalidConfiguration)
+        );
+    }
+
+    #[test]
+    fn offline_codex_repair_dispatch_requires_pinned_head_and_exact_implement_request() {
+        let operation_id = Uuid::new_v4();
+        let operation = PendingWorkerOperation {
+            operation_id,
+            stage: Stage::Implement,
+            request_hash: [8; 32],
+            task_state: State::Repairing,
+            attempt: 2,
+            issue_number: 9,
+            base_sha: "a".repeat(40),
+            head_sha: Some("b".repeat(40)),
+        };
+        let request = AgentRequest {
+            task_id: Uuid::new_v4(),
+            operation_id,
+            attempt: 2,
+            stage: AgentStage::Implement,
+            role: AgentRole::Implementer,
+        };
+
+        let (spec, source) =
+            offline_dispatch_spec(&operation, request, request.task_id, Provider::Codex).unwrap();
+        assert_eq!(spec.mode, CODEX_IMPLEMENT_ARTIFACT_PROBE.mode);
+        assert!(spec.capture_implementation);
+        assert_eq!(source, operation.head_sha.as_deref().unwrap());
+
+        let mut wrong_request = request;
+        wrong_request.role = AgentRole::Reviewer;
+        assert_eq!(
+            offline_dispatch_spec(&operation, wrong_request, request.task_id, Provider::Codex)
+                .err(),
+            Some(SupervisorError::InvalidConfiguration)
+        );
+        let mut missing_head = operation;
+        missing_head.head_sha = None;
+        assert_eq!(
+            offline_dispatch_spec(&missing_head, request, request.task_id, Provider::Codex).err(),
+            Some(SupervisorError::InvalidConfiguration)
         );
     }
 

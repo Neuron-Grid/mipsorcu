@@ -13,10 +13,10 @@ const CURRENT_SECRET_VERSION_READ_COLUMNS: &str = "\
 id,secret_id,version,ciphertext,encrypted_data_key,key_version,\
 algorithm,classification,nonce_or_iv,aad_context,created_by_user_id,\
 created_at,wrapped_dek,dek_wrap_algorithm,kek_version,\
-secrets!inner(current_version_id,owner_user_id,classification)";
+secrets!secret_versions_secret_id_fkey!inner(current_version_id,owner_user_id,classification)";
 const CURRENT_SECRET_VERSION_WRITE_STATE_COLUMNS: &str = "\
 id,secret_id,version,classification,created_by_user_id,created_at,\
-secrets!inner(current_version_id,owner_user_id,classification)";
+secrets!secret_versions_secret_id_fkey!inner(current_version_id,owner_user_id,classification)";
 const SECRET_VERSION_RETENTION_SNAPSHOT_COLUMNS: &str = "id,version,key_version";
 
 impl SupabaseClient {

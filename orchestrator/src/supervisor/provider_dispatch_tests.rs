@@ -39,8 +39,13 @@ pub(super) async fn completed_dispatch_does_not_start(
         .unwrap();
     store.release(recovered).await.unwrap();
 
-    for stage in [Stage::Plan, Stage::Review] {
-        assert_closed_gate_after_completion(url, store, control, policy, facts, stage).await;
+    for (stage, state) in [
+        (Stage::Plan, State::Planning),
+        (Stage::Implement, State::Implementing),
+        (Stage::Implement, State::Repairing),
+        (Stage::Review, State::Reviewing),
+    ] {
+        assert_closed_gate_after_completion(url, store, control, policy, facts, stage, state).await;
     }
 }
 
@@ -51,6 +56,7 @@ async fn assert_closed_gate_after_completion(
     policy: &TrustedPolicy,
     facts: &ObservedFacts,
     stage: Stage,
+    state: State,
 ) {
     let task_id = Uuid::new_v4();
     let base_sha = policy.base_sha.to_ascii_lowercase();
@@ -78,20 +84,36 @@ async fn assert_closed_gate_after_completion(
         .await
         .unwrap();
 
-    // The disposable fixture supplies a distinct published head for Review.
+    // The disposable fixture supplies a distinct published head for Review and repair.
     const REVIEWED_HEAD: &str = "1111111111111111111111111111111111111111";
-    let (source_sha, state, spec) = match stage {
-        Stage::Plan => (base_sha.as_str(), State::Planning, super::CODEX_PLAN_PROBE),
-        Stage::Review => {
+    let (source_sha, spec) = match (stage, state) {
+        (Stage::Plan, State::Planning) => (base_sha.as_str(), super::CODEX_PLAN_PROBE),
+        (Stage::Implement, State::Implementing) => {
+            assert_eq!(control.execute(
+                "UPDATE orchestrator.tasks SET status='implementing' WHERE id=$1 AND status='planning'",
+                &[&task_id],
+            ).await.unwrap(), 1);
+            (base_sha.as_str(), super::CODEX_IMPLEMENT_ARTIFACT_PROBE)
+        }
+        (Stage::Implement, State::Repairing) => {
+            assert_ne!(base_sha, REVIEWED_HEAD);
+            assert_eq!(control.execute(
+                r#"UPDATE orchestrator.tasks SET status='repairing', repair_count=1, head_sha=$2, pr_number=1,
+                   validation_result='{"passed":true}'::jsonb WHERE id=$1 AND status='planning'"#,
+                &[&task_id, &REVIEWED_HEAD],
+            ).await.unwrap(), 1);
+            (REVIEWED_HEAD, super::CODEX_IMPLEMENT_ARTIFACT_PROBE)
+        }
+        (Stage::Review, State::Reviewing) => {
             assert_ne!(base_sha, REVIEWED_HEAD);
             assert_eq!(control.execute(
                 r#"UPDATE orchestrator.tasks SET status='reviewing', head_sha=$2, pr_number=1,
                    validation_result='{"passed":true}'::jsonb WHERE id=$1 AND status='planning'"#,
                 &[&task_id, &REVIEWED_HEAD],
             ).await.unwrap(), 1);
-            (REVIEWED_HEAD, State::Reviewing, super::CLAUDE_REVIEW_PROBE)
+            (REVIEWED_HEAD, super::CLAUDE_REVIEW_PROBE)
         }
-        _ => unreachable!("fixture only exercises read-only stages"),
+        _ => unreachable!("fixture only exercises Plan, Implement, repair and Review"),
     };
     let (_root, mut worker, listener) = tests::workspace_test_worker_at_commit(task_id, source_sha);
     let worker_store = PostgresEngineStore::new(TaskStore::connect(url).await.unwrap());
@@ -140,19 +162,90 @@ async fn assert_closed_gate_after_completion(
     let dispatch =
         super::ProviderDispatch::for_test(&lease, &command, &base_sha, source_sha, &task, stage);
     assert_eq!(worker.verify_provider_dispatch(&dispatch).await, Ok(()));
-    if stage == Stage::Review {
+    let wrong_operation_request = AgentRequest {
+        operation_id: Uuid::new_v4(),
+        ..request
+    };
+    let wrong_operation_command = std::sync::Arc::new(
+        spec.protocol
+            .prepare(wrong_operation_request, "synthetic reserved dispatch")
+            .unwrap(),
+    );
+    let wrong_operation_dispatch = super::ProviderDispatch::for_test(
+        &lease,
+        &wrong_operation_command,
+        &base_sha,
+        source_sha,
+        &task,
+        stage,
+    );
+    assert_eq!(
+        worker
+            .verify_provider_dispatch(&wrong_operation_dispatch)
+            .await,
+        Err(SupervisorError::LeaseUnavailable),
+        "an unreserved operation must not pass dispatch preflight"
+    );
+    let wrong_task_request = AgentRequest {
+        task_id: Uuid::new_v4(),
+        ..request
+    };
+    let wrong_task_command = std::sync::Arc::new(
+        spec.protocol
+            .prepare(wrong_task_request, "synthetic reserved dispatch")
+            .unwrap(),
+    );
+    let wrong_task_dispatch = super::ProviderDispatch::for_test(
+        &lease,
+        &wrong_task_command,
+        &base_sha,
+        source_sha,
+        &task,
+        stage,
+    );
+    assert_eq!(
+        worker.verify_provider_dispatch(&wrong_task_dispatch).await,
+        Err(SupervisorError::InvalidConfiguration),
+        "a different task identity must be rejected before Docker"
+    );
+    if matches!(state, State::Repairing | State::Reviewing) {
+        let expected_status = if state == State::Repairing {
+            "repairing"
+        } else {
+            "reviewing"
+        };
         // Leave the reservation, fence, state, and attempt unchanged while
         // introducing a stale head in the current task row.
         for (head_sha, verdict) in [
             (base_sha.as_str(), Err(SupervisorError::LeaseUnavailable)),
             (REVIEWED_HEAD, Ok(())),
         ] {
-            assert_eq!(control.execute(
-                "UPDATE orchestrator.tasks SET head_sha=$2 WHERE id=$1 AND status='reviewing'",
-                &[&task_id, &head_sha],
-            ).await.unwrap(), 1);
+            assert_eq!(
+                control
+                    .execute(
+                        "UPDATE orchestrator.tasks SET head_sha=$2 WHERE id=$1 AND status::text=$3",
+                        &[&task_id, &head_sha, &expected_status],
+                    )
+                    .await
+                    .unwrap(),
+                1
+            );
             assert_eq!(worker.verify_provider_dispatch(&dispatch).await, verdict);
         }
+    } else if state == State::Implementing {
+        assert_eq!(control.execute(
+            "UPDATE orchestrator.tasks SET base_sha=$2 WHERE id=$1 AND status='implementing'",
+            &[&task_id, &REVIEWED_HEAD],
+        ).await.unwrap(), 1);
+        assert_eq!(
+            worker.verify_provider_dispatch(&dispatch).await,
+            Err(SupervisorError::LeaseUnavailable),
+            "a base revision change must revoke the pending dispatch"
+        );
+        assert_eq!(control.execute(
+            "UPDATE orchestrator.tasks SET base_sha=$2 WHERE id=$1 AND status='implementing'",
+            &[&task_id, &base_sha],
+        ).await.unwrap(), 1);
     }
     let cli_id = match spec.protocol {
         ProviderProtocol::Codex => command.codex_invocation_id().unwrap().to_string(),
@@ -178,6 +271,7 @@ async fn assert_closed_gate_after_completion(
             source,
             workspace,
             expected_command,
+            spec.capture_implementation,
             spec.runtime_directory,
             gate_path,
             create_seen_tx,
@@ -242,7 +336,7 @@ async fn assert_closed_gate_after_completion(
     );
     let mut task = store.get(task_id).await.unwrap();
     let mut pause_facts = facts.clone();
-    if stage == Stage::Review {
+    if matches!(state, State::Repairing | State::Reviewing) {
         pause_facts.head_sha = REVIEWED_HEAD.to_owned();
         pause_facts.pr_head_sha = Some(REVIEWED_HEAD.to_owned());
         pause_facts.pr_number = Some(1);
@@ -262,6 +356,7 @@ fn serve_revoked_dispatch(
     source: std::path::PathBuf,
     workspace: std::path::PathBuf,
     expected_command: [String; 2],
+    workspace_writable: bool,
     runtime_directory: &'static str,
     gate_path: std::path::PathBuf,
     create_seen: oneshot::Sender<()>,
@@ -274,6 +369,11 @@ fn serve_revoked_dispatch(
     let mut requests = Vec::new();
     let mut create_seen = Some(create_seen);
     let mut gate_was_closed = false;
+    let expected_directory = if workspace_writable {
+        "/workspace"
+    } else {
+        "/source"
+    };
     let mut labels = None;
     let mut deleted = false;
     loop {
@@ -299,20 +399,23 @@ fn serve_revoked_dispatch(
                 let create: serde_json::Value =
                     serde_json::from_slice(&body).expect("parse Docker create body");
                 assert_eq!(create["Cmd"], json!(expected_command));
-                assert_eq!(create["WorkingDir"], "/source");
+                assert_eq!(create["WorkingDir"], expected_directory);
                 assert_eq!(create["HostConfig"]["NetworkMode"], "none");
                 assert_eq!(
                     create["HostConfig"]["Tmpfs"],
                     json!({(runtime_directory): "rw,noexec,nosuid,nodev,size=8m,mode=0700"})
                 );
                 let mounts = create["HostConfig"]["Mounts"].as_array().unwrap();
-                for (target, path) in [("/source", &source), ("/workspace", &workspace)] {
+                for (target, path, writable) in [
+                    ("/source", &source, false),
+                    ("/workspace", &workspace, workspace_writable),
+                ] {
                     let mount = mounts
                         .iter()
                         .find(|mount| mount["Target"] == target)
                         .unwrap();
                     assert_eq!(mount["Source"], path.to_str().unwrap());
-                    assert_eq!(mount["ReadOnly"], true);
+                    assert_eq!(mount["ReadOnly"], !writable);
                 }
                 let parsed_labels: std::collections::BTreeMap<String, String> =
                     serde_json::from_value(create["Labels"].clone())
@@ -344,8 +447,10 @@ fn serve_revoked_dispatch(
                     );
                     inspect["Config"]["Entrypoint"] = json!(super::OFFLINE_PROBE_ENTRYPOINT);
                     inspect["Config"]["Env"] = json!(["PATH=/usr/local/bin:/usr/bin:/bin"]);
-                    inspect["Config"]["WorkingDir"] = json!("/source");
+                    inspect["Config"]["WorkingDir"] = json!(expected_directory);
                     inspect["Config"]["Cmd"] = json!(expected_command);
+                    inspect["HostConfig"]["Mounts"][1]["ReadOnly"] = json!(!workspace_writable);
+                    inspect["Mounts"][1]["RW"] = json!(workspace_writable);
                     inspect["HostConfig"]["Tmpfs"] = json!({
                         (runtime_directory): "rw,noexec,nosuid,nodev,size=8m,mode=0700"
                     });

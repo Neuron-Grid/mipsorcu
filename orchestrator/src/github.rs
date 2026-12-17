@@ -2482,7 +2482,10 @@ impl GitHubAdapter {
                     && review.user_id != pull.user.id
             })
             .count();
-        let approvals_satisfied = approval_count >= self.policy.minimum_approvals;
+        let approvals_satisfied = approval_count >= self.policy.minimum_approvals
+            && !initial_reviews
+                .values()
+                .any(|review| review.state == "CHANGES_REQUESTED");
 
         let latest_pull: PullResponse = self
             .get_json(&format!("{root}/pulls/{pull_number}"))
@@ -4631,10 +4634,32 @@ struct ReviewUser {
 fn latest_review_decisions(
     reviews: &[ReviewResponse],
 ) -> Result<BTreeMap<u64, ReviewDecision>, GitHubError> {
-    let mut latest = BTreeMap::new();
-    for review in reviews {
-        if review.user.id == 0 {
+    let mut latest = BTreeMap::<u64, ReviewDecision>::new();
+    let mut seen = BTreeSet::new();
+    // A later comment is not a resolution of an outstanding change request.
+    // Only compare canonical UTC timestamps at GitHub's whole-second precision.
+    let mut ordered = reviews.iter().collect::<Vec<_>>();
+    ordered.sort_unstable_by_key(|review| (&review.submitted_at, review.id));
+    for review in ordered {
+        if review.user.id == 0
+            || review.id == 0
+            || !seen.insert(review.id)
+            || !valid_sha(&review.commit_id)
+            || review.submitted_at.len() != 20
+            || crate::utc::parse_utc_timestamp(&review.submitted_at).is_none()
+            || !matches!(
+                review.state.as_str(),
+                "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED" | "DISMISSED"
+            )
+        {
             return Err(GitHubError::InvalidResponse);
+        }
+        if matches!(review.state.as_str(), "COMMENTED" | "DISMISSED")
+            && latest
+                .get(&review.user.id)
+                .is_some_and(|current| current.state == "CHANGES_REQUESTED")
+        {
+            continue;
         }
         let decision = ReviewDecision {
             user_id: review.user.id,
@@ -4643,15 +4668,7 @@ fn latest_review_decisions(
             commit_id: review.commit_id.clone(),
             submitted_at: review.submitted_at.clone(),
         };
-        if latest
-            .get(&review.user.id)
-            .is_none_or(|current: &ReviewDecision| {
-                (current.submitted_at.as_str(), current.id)
-                    < (decision.submitted_at.as_str(), decision.id)
-            })
-        {
-            latest.insert(review.user.id, decision);
-        }
+        latest.insert(review.user.id, decision);
     }
     Ok(latest)
 }
@@ -8056,8 +8073,43 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn rejects_conflicting_or_ambiguous_formal_reviews() {
+        let mut mixed: serde_json::Value = serde_json::from_str(reviews()).unwrap();
+        let mut other = mixed[0].clone();
+        other["user"]["id"] = serde_json::json!(21);
+        other["user"]["login"] = serde_json::json!("other");
+        other["state"] = serde_json::json!("CHANGES_REQUESTED");
+        mixed.as_array_mut().unwrap().push(other);
+        let observe = |body: &serde_json::Value| {
+            verify_open_reviews(Box::leak(body.to_string().into_boxed_str()))
+        };
+        // A single review ID cannot identify decisions by two different users.
+        assert_eq!(observe(&mixed).await, Err(GitHubError::InvalidResponse));
+        mixed[1]["id"] = serde_json::json!(2);
+        let observed = observe(&mixed).await.unwrap();
+        assert_eq!(observed.approval_count, 1);
+        assert_eq!(
+            observed.require_approvals(),
+            Err(GitHubError::ReviewsInsufficient)
+        );
+        mixed[1]["state"] = serde_json::json!("UNKNOWN");
+        assert_eq!(observe(&mixed).await, Err(GitHubError::InvalidResponse));
+        mixed[1]["state"] = serde_json::json!("CHANGES_REQUESTED");
+        let mut comment = mixed[1].clone();
+        comment["id"] = serde_json::json!(3);
+        comment["state"] = serde_json::json!("COMMENTED");
+        mixed.as_array_mut().unwrap().insert(0, comment);
+        assert!(!observe(&mixed).await.unwrap().approvals_satisfied);
+        mixed[0]["state"] = serde_json::json!("APPROVED");
+        assert!(observe(&mixed).await.unwrap().approvals_satisfied);
+        mixed[0]["submitted_at"] = serde_json::json!("malformed");
+        assert_eq!(observe(&mixed).await, Err(GitHubError::InvalidResponse));
+    }
+
+    #[tokio::test]
     async fn final_review_refresh_rejects_changed_decision_reviewer_or_head() {
         for final_reviews in [
+            r#"[{"id":1,"state":"DISMISSED","commit_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","submitted_at":"2026-11-16T00:00:00Z","user":{"login":"reviewer","id":20}}]"#,
             r#"[{"id":2,"state":"CHANGES_REQUESTED","commit_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","submitted_at":"2026-11-16T00:01:00Z","user":{"login":"reviewer","id":20}}]"#,
             r#"[{"id":2,"state":"APPROVED","commit_id":"cccccccccccccccccccccccccccccccccccccccc","submitted_at":"2026-11-16T00:01:00Z","user":{"login":"reviewer","id":20}}]"#,
             r#"[{"id":2,"state":"APPROVED","commit_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","submitted_at":"2026-11-16T00:01:00Z","user":{"login":"new-reviewer","id":21}}]"#,
@@ -10074,6 +10126,8 @@ pub(crate) mod tests {
     async fn conditional_merge_rejects_nonpassing_required_checks_before_put() {
         for check_response in [
             failed_checks(),
+            r#"{"total_count":1,"check_runs":[{"id":10,"name":"ci","status":"completed","conclusion":"neutral","app":{"id":4}}]}"#,
+            r#"{"total_count":1,"check_runs":[{"id":10,"name":"ci","status":"completed","conclusion":"cancelled","app":{"id":4}}]}"#,
             r#"{"total_count":1,"check_runs":[{"id":10,"name":"ci","status":"in_progress","conclusion":null,"app":{"id":4}}]}"#,
             r#"{"total_count":1,"check_runs":[{"id":10,"name":"ci","status":"completed","conclusion":"skipped","app":{"id":4}}]}"#,
             r#"{"total_count":0,"check_runs":[]}"#,
