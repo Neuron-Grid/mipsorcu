@@ -135,7 +135,7 @@ struct InMemoryPlanHandoff {
 }
 
 impl InMemoryPlanHandoff {
-    fn matches(&self, lease: &Lease, task: &TaskRecord) -> bool {
+    fn matches(&self, lease: &Lease, task: &TaskRecord, planner: Provider) -> bool {
         let Ok(task_id) = Uuid::parse_str(&task.task_id) else {
             return false;
         };
@@ -152,12 +152,9 @@ impl InMemoryPlanHandoff {
             && request.operation_id == self.plan_operation_key
             && request.stage == AgentStage::Plan
             && request.role == AgentRole::Implementer
-            && self.provider_result.provider == Provider::Codex
+            && self.provider_result.provider == planner
             && self.provider_result.outcome == crate::agent::Outcome::Completed
-            && self
-                .provider_result
-                .codex_plan()
-                .is_some_and(|plan| plan.source_request() == request)
+            && self.provider_result.plan_source_request() == Some(request)
     }
 }
 
@@ -179,6 +176,14 @@ fn codex_usage_is_consistent(model_tokens: u64, usage: ProviderUsage) -> bool {
         TotalTokenUsage::Reported(total) | TotalTokenUsage::DerivedFromModelUsage(total) => {
             model_tokens == total
         }
+    }
+}
+
+fn plan_usage_is_consistent(provider: Provider, model_tokens: u64, usage: ProviderUsage) -> bool {
+    match provider {
+        Provider::Codex => codex_usage_is_consistent(model_tokens, usage),
+        Provider::DeepSeekHarness => usage.accounted_tokens(provider).ok() == Some(model_tokens),
+        Provider::Claude => false,
     }
 }
 
@@ -1394,6 +1399,12 @@ pub trait StageRunner {
         false
     }
 
+    /// Selects the provider whose same-run Plan result must be handed to Implement.
+    fn plan_provider(&self) -> Option<Provider> {
+        self.requires_codex_plan_handoff()
+            .then_some(Provider::Codex)
+    }
+
     /// Sends bounded findings from a new review to the same run's repair stage.
     fn supports_review_repair_handoff(&self) -> bool {
         false
@@ -1649,7 +1660,7 @@ impl<
         if self.runner.agent_roles() != (settings.implementer, settings.reviewer) {
             return Err(EngineError::InvalidConfiguration);
         }
-        if self.mock_github.is_some() && self.runner.requires_codex_plan_handoff() {
+        if self.mock_github.is_some() && self.runner.plan_provider().is_some() {
             return Err(EngineError::InvalidConfiguration);
         }
         Ok(())
@@ -1945,11 +1956,11 @@ impl<
         self.validate_runner()?;
         // Snapshot opt-in once per run so a stateful runner cannot turn the
         // handoff requirement off between Plan and Implement.
-        let requires_codex_plan_handoff = self.runner.requires_codex_plan_handoff();
+        let plan_provider = self.runner.plan_provider();
         let requires_candidate_validation = self.runner.requires_unpublished_candidate_validation();
         let supports_review_repair_handoff = self.runner.supports_review_repair_handoff();
         if self.mock_github.is_some()
-            && (requires_codex_plan_handoff
+            && (plan_provider.is_some()
                 || requires_candidate_validation
                 || supports_review_repair_handoff)
         {
@@ -2409,12 +2420,13 @@ impl<
                     // A prepared-but-not-completed operation is never replayed
                     // without this run's Plan. The intent row stays unresolved
                     // and the task is blocked before any runner call.
-                    if requires_codex_plan_handoff
+                    if plan_provider.is_some()
                         && stage == Stage::Implement
                         && task.state != State::Repairing
-                        && !plan_handoff
-                            .as_ref()
-                            .is_some_and(|handoff| handoff.matches(lease, &task))
+                        && !plan_handoff.as_ref().is_some_and(|handoff| {
+                            plan_provider
+                                .is_some_and(|planner| handoff.matches(lease, &task, planner))
+                        })
                     {
                         return self
                             .stop_and_block(
@@ -2450,7 +2462,7 @@ impl<
                             .map(ProviderStageContext::ReviewRepair),
                         _ if stage == Stage::Implement
                             && task.state == State::Implementing
-                            && requires_codex_plan_handoff =>
+                            && plan_provider.is_some() =>
                         {
                             plan_handoff
                                 .as_ref()
@@ -2485,7 +2497,7 @@ impl<
                                 .await;
                         }
                     };
-                    let plan_result_expected = stage == Stage::Plan && requires_codex_plan_handoff;
+                    let plan_result_expected = stage == Stage::Plan && plan_provider.is_some();
                     let review_result_expected = stage == Stage::Review
                         && supports_review_repair_handoff
                         && !output.validation_passed;
@@ -2547,18 +2559,19 @@ impl<
                             };
                             let request = result.request;
                             let session_id = result.session_id.to_string();
-                            result.provider == Provider::Codex
+                            Some(result.provider) == plan_provider
                                 && result.outcome == crate::agent::Outcome::Completed
-                                && result.codex_plan().is_some()
+                                && result.plan_source_request() == Some(request)
                                 && request.task_id == task_id
                                 && request.operation_id == key
                                 && request.stage == AgentStage::Plan
                                 && request.role == AgentRole::Implementer
                                 && request.attempt == task.attempts
-                                && result
-                                    .codex_plan()
-                                    .is_some_and(|plan| plan.source_request() == request)
-                                && codex_usage_is_consistent(output.model_tokens, result.usage)
+                                && plan_usage_is_consistent(
+                                    result.provider,
+                                    output.model_tokens,
+                                    result.usage,
+                                )
                                 && output.session_id.as_deref() == Some(session_id.as_str())
                                 && lease.task_id == task_id
                                 && lease.fencing_token > 0
@@ -7339,26 +7352,27 @@ mod tests {
             fencing_token: lease.fencing_token,
             provider_result: parsed_fake_plan(task_id, plan_operation_key, 0),
         };
-        assert!(handoff.matches(&lease, &task));
+        assert!(handoff.matches(&lease, &task, Provider::Codex));
+        assert!(!handoff.matches(&lease, &task, Provider::DeepSeekHarness));
         let handoff_debug = format!("{:?}", handoff.provider_result);
         assert!(!handoff_debug.contains("untrusted synthetic requirement"));
         assert!(!handoff_debug.contains("untrusted synthetic step"));
 
         let mut other_attempt = task.clone();
         other_attempt.attempts = 1;
-        assert!(!handoff.matches(&lease, &other_attempt));
+        assert!(!handoff.matches(&lease, &other_attempt, Provider::Codex));
 
         let other_fence = Lease {
             fencing_token: lease.fencing_token + 1,
             ..lease.clone()
         };
-        assert!(!handoff.matches(&other_fence, &task));
+        assert!(!handoff.matches(&other_fence, &task, Provider::Codex));
 
         let other_task = Lease {
             task_id: Uuid::from_u128(901),
             ..lease.clone()
         };
-        assert!(!handoff.matches(&other_task, &task));
+        assert!(!handoff.matches(&other_task, &task, Provider::Codex));
 
         let wrong_plan_operation = InMemoryPlanHandoff {
             task_id,
@@ -7367,7 +7381,7 @@ mod tests {
             fencing_token: lease.fencing_token,
             provider_result: parsed_fake_plan(task_id, Uuid::from_u128(999), 0),
         };
-        assert!(!wrong_plan_operation.matches(&lease, &task));
+        assert!(!wrong_plan_operation.matches(&lease, &task, Provider::Codex));
     }
 
     struct UnsupportedRunner {

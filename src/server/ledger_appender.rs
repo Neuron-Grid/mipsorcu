@@ -111,6 +111,65 @@ impl LedgerAppender {
         })
     }
 
+    /// Append an audit event and its ledger entry in the same database transaction.
+    ///
+    /// The event and draft must describe the same operation. Sequence conflicts are
+    /// retried by fetching a fresh head and signing the unchanged draft again. A
+    /// transport failure is returned as ambiguous and is never retried here.
+    pub async fn append_with_audit_event(
+        &self,
+        event: &crate::audit::AuditEvent,
+        draft: &LedgerAppendDraft,
+    ) -> Result<(AppendLedgerEntryOutcome, crate::SignedLedgerEntry), LedgerAppendError> {
+        if draft.request_id != *event.request_id()
+            || draft.source_event_id.as_ref() != Some(event.audit_event_id())
+            || draft.source_event_at.as_str()
+                != event
+                    .source_event_at()
+                    .map_err(|_| LedgerAppendError::InvalidEntry {
+                        code: "audit_ledger_event_time_mismatch",
+                    })?
+                    .as_str()
+            || draft.result.as_str() != event.result().as_str()
+        {
+            return Err(LedgerAppendError::InvalidEntry {
+                code: "audit_ledger_event_mismatch",
+            });
+        }
+
+        let max_conflict_retries = self.config.max_conflict_retries();
+        for retry_index in 0..=max_conflict_retries {
+            let attempts = u32::from(retry_index) + 1;
+            let chain_head = self.fetch_chain_head(attempts).await?;
+            let signed_entry = draft
+                .sign_with_chain_head(chain_head, &self.signing_key)
+                .map_err(|_| LedgerAppendError::InvalidEntry {
+                    code: "ledger_entry_build_failed",
+                })?;
+
+            match self
+                .client
+                .call_append_audit_event_with_ledger(event, &signed_entry)
+                .await
+            {
+                Ok(outcome) => return Ok((outcome, signed_entry)),
+                Err(error) => {
+                    let failure = classify_append_ledger_error(&error);
+                    if is_retryable_conflict(failure) && retry_index < max_conflict_retries {
+                        continue;
+                    }
+                    return Err(classify_appender_error(failure, &error, attempts));
+                }
+            }
+        }
+
+        Err(LedgerAppendError::ExternalDependencyFailed {
+            code: "ledger_append_retry_exhausted",
+            upstream_status: None,
+            attempts: u32::from(max_conflict_retries) + 1,
+        })
+    }
+
     pub async fn sign_entries(
         &self,
         drafts: &[LedgerAppendDraft],

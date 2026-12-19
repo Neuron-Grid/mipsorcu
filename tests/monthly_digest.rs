@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::mpsc;
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mipsorcu::{
     LEDGER_ED25519_SECRET_KEY_LENGTH, LedgerSignatureKeyVersion, LedgerSigningKey,
@@ -62,10 +62,29 @@ fn spawn_scripted_server(
 ) -> Result<TestServerHandle, Box<dyn std::error::Error>> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?;
+    listener.set_nonblocking(true)?;
     let (sender, receiver) = mpsc::channel();
     let thread = thread::spawn(move || {
         for (status, body) in responses {
-            let (mut stream, _) = listener.accept()?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "missing monthly digest RPC",
+                            ));
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
+            stream.set_nonblocking(false)?;
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            stream.set_write_timeout(Some(Duration::from_secs(5)))?;
             let request = read_http_request(&mut stream)?;
             sender.send(request).map_err(|_| {
                 std::io::Error::new(
@@ -381,7 +400,7 @@ fn generate_append_time_duplicate_month_exit_2() -> Result<(), Box<dyn std::erro
     let requests: Vec<CapturedRequest> = receiver.try_iter().collect();
     let audit_request = requests
         .iter()
-        .find(|request| request.path.contains("rpc_append_audit_event"))
+        .find(|request| request.path.ends_with("/rpc_append_audit_event"))
         .expect("append-time duplicate should record failure audit");
     let body = audit_request
         .body
@@ -428,14 +447,13 @@ fn generate_success_records_success_audit_without_poison() -> Result<(), Box<dyn
     .to_string();
 
     // 1. 署名鍵 status（active・一致）→ 2. 重複チェック exists=false →
-    // 3. 範囲取得 → 4. chain head 取得 → 5. ledger 追記 → 6. 成功 audit
+    // 3. 範囲取得 → 4. chain head 取得 → 5. 成功監査と ledger の同時記録
     let (url, receiver, server) = spawn_scripted_server(vec![
         (200, active_key_status_body(&public_key_hex)),
         (200, r#"[{"exists":false}]"#.to_owned()),
         (200, range_body),
         (200, chain_state_body),
         (200, append_body),
-        (200, r#""ok""#.to_owned()),
     ])?;
 
     let run = run_digest(
@@ -453,18 +471,27 @@ fn generate_success_records_success_audit_without_poison() -> Result<(), Box<dyn
         String::from_utf8_lossy(&run.output.stderr)
     );
 
-    // 生成成功は monthly_digest_generate/success として rpc_append_audit_event に送られる。
     let requests: Vec<CapturedRequest> = receiver.try_iter().collect();
-    let audit_request = requests
-        .iter()
-        .find(|request| request.path.contains("rpc_append_audit_event"))
-        .expect("rpc_append_audit_event should be called on generate success");
+    assert_eq!(requests.len(), 5);
+    let audit_request = requests.last().expect("atomic success receipt");
+    assert!(
+        audit_request
+            .path
+            .ends_with("/rpc_append_audit_event_with_ledger")
+    );
     let body = audit_request
         .body
         .as_ref()
         .expect("audit request should carry a JSON body");
     assert_eq!(body["p_action"], "monthly_digest_generate");
     assert_eq!(body["p_result"], "success");
+    assert_eq!(body["p_entry_type"], "monthly_digest");
+    assert!(body["p_audit_event_id"].is_string());
+    assert_eq!(body["p_audit_event_id"], body["p_source_event_id"]);
+    assert_eq!(
+        body["p_source_event_at"],
+        body["p_metadata_json"]["source_event_at"]
+    );
     assert_eq!(body["p_metadata_json"]["target_year_month"], "2026-05");
 
     // 成功時は audit fallback の poison entry が書かれないこと。

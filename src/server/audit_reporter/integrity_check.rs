@@ -82,8 +82,13 @@ async fn record_with_ledger_branch(
         AuditRecordError::LedgerAppendFailed
     })?;
 
-    let outcome =
+    let (outcome, signed_entry) =
         record_audit_with_ledger(state, request_id, event, ledger_draft, "integrity_check").await?;
+    let _ = state.siem_forwarding.forward_audit_event(event).await;
+    let _ = state
+        .siem_forwarding
+        .forward_ledger_entry(&signed_entry)
+        .await;
     tracing::debug!(
         request_id = %request_id.as_canonical_string(),
         action = "integrity_check",

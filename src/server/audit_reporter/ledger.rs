@@ -11,47 +11,13 @@ pub(super) async fn record_audit_with_ledger(
     event: &AuditEvent,
     ledger_draft: LedgerAppendDraft,
     action: &'static str,
-) -> Result<AuditRecordOutcome, AuditRecordError> {
-    let signed_entries = state
+) -> Result<(AuditRecordOutcome, crate::SignedLedgerEntry), AuditRecordError> {
+    state
         .ledger_appender
-        .sign_entries(&[ledger_draft])
+        .append_with_audit_event(event, &ledger_draft)
         .await
+        .map(|(_, signed_entry)| (AuditRecordOutcome::PrimarySucceeded, signed_entry))
         .map_err(|error| {
-            tracing::error!(
-                request_id = %request_id.as_canonical_string(),
-                error = %error,
-                action,
-                result = event.result().as_str(),
-                audit_record_outcome = "ledger_sign_failed",
-                "audit and ledger recording failed"
-            );
-            AuditRecordError::LedgerAppendFailed
-        })?;
-    let Some(signed_entry) = signed_entries.first() else {
-        tracing::error!(
-            request_id = %request_id.as_canonical_string(),
-            action,
-            result = event.result().as_str(),
-            audit_record_outcome = "ledger_entry_missing",
-            "audit and ledger recording failed"
-        );
-        return Err(AuditRecordError::LedgerAppendFailed);
-    };
-
-    match state
-        .supabase_client
-        .call_append_audit_event_with_ledger(event, signed_entry)
-        .await
-    {
-        Ok(_) => {
-            let _ = state.siem_forwarding.forward_audit_event(event).await;
-            let _ = state
-                .siem_forwarding
-                .forward_ledger_entry(signed_entry)
-                .await;
-            Ok(AuditRecordOutcome::PrimarySucceeded)
-        }
-        Err(error) => {
             tracing::error!(
                 request_id = %request_id.as_canonical_string(),
                 error = %error,
@@ -60,9 +26,8 @@ pub(super) async fn record_audit_with_ledger(
                 audit_record_outcome = "ledger_append_failed",
                 "audit and ledger recording failed"
             );
-            Err(AuditRecordError::LedgerAppendFailed)
-        }
-    }
+            AuditRecordError::LedgerAppendFailed
+        })
 }
 
 fn ledger_result_from_audit(result: AuditResult) -> Result<LedgerResult, crate::LedgerError> {

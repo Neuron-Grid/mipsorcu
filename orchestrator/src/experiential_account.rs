@@ -116,9 +116,17 @@ pub struct ExperientialAccountObservation {
     #[serde(skip)]
     reset_unix_seconds: Vec<i64>,
     #[serde(skip)]
+    reset_evidence_complete: bool,
+    #[serde(skip)]
     org_wide: Option<Vec<ModelTokenWindow>>,
     #[serde(skip)]
     credit_fallback: CreditFallbackEvidence,
+    #[serde(skip)]
+    allowance_complete: bool,
+    #[serde(skip)]
+    retiring_benefits_complete: bool,
+    #[serde(skip)]
+    requested_model_retiring: bool,
     total_credits: f64,
     total_usage: f64,
 }
@@ -230,7 +238,9 @@ pub fn assess_model_quota(
     match observation.credit_fallback {
         CreditFallbackEvidence::MayConsumeCredits => return QuotaAssessment::PotentialCreditCharge,
         CreditFallbackEvidence::Unknown => return QuotaAssessment::Unknown,
-        CreditFallbackEvidence::PausesAfterAllowance | CreditFallbackEvidence::NotApplicable => {}
+        CreditFallbackEvidence::PausesAfterAllowance => {}
+        // No paid-plan API field establishes that overage cannot draw from credits.
+        CreditFallbackEvidence::NotApplicable => return QuotaAssessment::Unknown,
     }
     let Some(org_wide) = observation.org_wide.as_ref() else {
         return QuotaAssessment::Unknown;
@@ -239,13 +249,19 @@ pub fn assess_model_quota(
     else {
         return QuotaAssessment::Unknown;
     };
-    if observation.tier != ExperientialPlanTier::Pro || windows.is_empty() || org_wide.is_empty() {
+    if !matches!(
+        observation.tier,
+        ExperientialPlanTier::Free | ExperientialPlanTier::Pro
+    ) || windows.is_empty()
+        || org_wide.is_empty()
+    {
         return QuotaAssessment::Unknown;
     }
-    if observation
-        .reset_unix_seconds
-        .iter()
-        .any(|reset| *reset <= now_unix_seconds)
+    if !observation.reset_evidence_complete
+        || observation
+            .reset_unix_seconds
+            .iter()
+            .any(|reset| *reset <= now_unix_seconds)
     {
         return QuotaAssessment::Unknown;
     }
@@ -255,6 +271,12 @@ pub fn assess_model_quota(
         .any(|window| window.remaining_tokens < required_tokens)
     {
         return QuotaAssessment::Insufficient;
+    }
+    if !observation.allowance_complete
+        || !observation.retiring_benefits_complete
+        || observation.requested_model_retiring
+    {
+        return QuotaAssessment::Unknown;
     }
     QuotaAssessment::AvailableButNotAuthorized
 }
@@ -507,8 +529,12 @@ fn project_response(
             requested_model: expected_model.to_owned(),
             requested_model_evidence: RequestedModelPlanEvidence::Unknown,
             reset_unix_seconds: Vec::new(),
+            reset_evidence_complete: false,
             org_wide: None,
             credit_fallback: CreditFallbackEvidence::Unknown,
+            allowance_complete: false,
+            retiring_benefits_complete: false,
+            requested_model_retiring: false,
             total_credits,
             total_usage,
         });
@@ -524,6 +550,7 @@ fn project_response(
         None => return Err(ExperientialAccountError::InvalidResponse),
     };
     let mut reset_unix_seconds = Vec::new();
+    let mut reset_evidence_complete = true;
     let (allowance_today, allowance_billing_cycle) = match plan.get("allowance") {
         None | Some(Value::Null) => (None, None),
         Some(value) => {
@@ -531,13 +558,21 @@ fn project_response(
                 .as_object()
                 .ok_or(ExperientialAccountError::InvalidResponse)?;
             (
-                allowance_window(allowance.get("today"), &mut reset_unix_seconds)?,
-                allowance_window(allowance.get("billing_cycle"), &mut reset_unix_seconds)?,
+                allowance_window(
+                    allowance.get("today"),
+                    &mut reset_unix_seconds,
+                    &mut reset_evidence_complete,
+                )?,
+                allowance_window(
+                    allowance.get("billing_cycle"),
+                    &mut reset_unix_seconds,
+                    &mut reset_evidence_complete,
+                )?,
             )
         }
     };
-    let requested_model_evidence = match plan.get("included_models") {
-        None => RequestedModelPlanEvidence::Unknown,
+    let mut requested_model_evidence = match plan.get("included_models") {
+        None | Some(Value::Null) => RequestedModelPlanEvidence::Unknown,
         Some(models) => {
             let models = models
                 .as_array()
@@ -552,7 +587,11 @@ fn project_response(
                         .and_then(Value::as_array)
                         .ok_or(ExperientialAccountError::InvalidResponse)?;
                     RequestedModelPlanEvidence::Included {
-                        windows: token_windows(windows, &mut reset_unix_seconds)?,
+                        windows: token_windows(
+                            windows,
+                            &mut reset_unix_seconds,
+                            &mut reset_evidence_complete,
+                        )?,
                     }
                 }
                 (None, None) => RequestedModelPlanEvidence::NotListed,
@@ -560,32 +599,52 @@ fn project_response(
             }
         }
     };
-    let org_wide = match plan.get("org_wide") {
+    let mut org_wide = match plan.get("org_wide") {
         None | Some(Value::Null) => None,
         Some(value) => Some(token_windows(
             value
                 .as_array()
                 .ok_or(ExperientialAccountError::InvalidResponse)?,
             &mut reset_unix_seconds,
+            &mut reset_evidence_complete,
         )?),
     };
+    let free_core = free_core_evidence(
+        plan.get("free_core"),
+        tier,
+        expected_model,
+        &mut reset_unix_seconds,
+        &mut reset_evidence_complete,
+    )?;
+    if tier == ExperientialPlanTier::Free {
+        requested_model_evidence = free_core.model;
+        org_wide = free_core.windows;
+    }
+    let (retiring_benefits_complete, requested_model_retiring) = retiring_benefits(
+        plan.get("retiring_benefits"),
+        tier,
+        expected_model,
+        &mut reset_unix_seconds,
+    )?;
     let credit_fallback = match tier {
+        // Paid-plan allowances are finite credit budgets. The read API does not
+        // expose a no-overage guarantee for Pro/Max/Ultra, so never infer one.
         ExperientialPlanTier::Pro | ExperientialPlanTier::OtherPaid => {
-            CreditFallbackEvidence::NotApplicable
+            CreditFallbackEvidence::Unknown
         }
-        ExperientialPlanTier::Free => match plan
-            .get("free_core")
-            .filter(|value| !value.is_null())
-            .and_then(|value| value.get("continue_on_credits"))
-            .and_then(Value::as_bool)
-        {
-            Some(true) => CreditFallbackEvidence::MayConsumeCredits,
-            Some(false) => CreditFallbackEvidence::PausesAfterAllowance,
-            None => CreditFallbackEvidence::Unknown,
-        },
+        ExperientialPlanTier::Free => free_core.fallback,
         ExperientialPlanTier::Unknown | ExperientialPlanTier::Unavailable => {
             CreditFallbackEvidence::Unknown
         }
+    };
+    let allowance_complete = match tier {
+        ExperientialPlanTier::Free => {
+            plan.get("allowance") == Some(&Value::Null) && free_core.complete
+        }
+        ExperientialPlanTier::Pro | ExperientialPlanTier::OtherPaid => {
+            allowance_today.is_some() && allowance_billing_cycle.is_some()
+        }
+        ExperientialPlanTier::Unknown | ExperientialPlanTier::Unavailable => false,
     };
     Ok(ExperientialAccountObservation {
         tier,
@@ -594,11 +653,151 @@ fn project_response(
         requested_model: expected_model.to_owned(),
         requested_model_evidence,
         reset_unix_seconds,
+        reset_evidence_complete,
         org_wide,
         credit_fallback,
+        allowance_complete,
+        retiring_benefits_complete,
+        requested_model_retiring,
         total_credits,
         total_usage,
     })
+}
+
+struct FreeCoreEvidence {
+    fallback: CreditFallbackEvidence,
+    model: RequestedModelPlanEvidence,
+    windows: Option<Vec<ModelTokenWindow>>,
+    complete: bool,
+}
+
+fn free_core_evidence(
+    value: Option<&Value>,
+    tier: ExperientialPlanTier,
+    expected_model: &str,
+    resets: &mut Vec<i64>,
+    reset_complete: &mut bool,
+) -> Result<FreeCoreEvidence, ExperientialAccountError> {
+    let unknown = FreeCoreEvidence {
+        fallback: CreditFallbackEvidence::Unknown,
+        model: RequestedModelPlanEvidence::Unknown,
+        windows: None,
+        complete: false,
+    };
+    if tier != ExperientialPlanTier::Free {
+        return Ok(FreeCoreEvidence {
+            fallback: CreditFallbackEvidence::NotApplicable,
+            complete: value == Some(&Value::Null),
+            ..unknown
+        });
+    }
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(unknown);
+    };
+    let core = value
+        .as_object()
+        .ok_or(ExperientialAccountError::InvalidResponse)?;
+    let models = core
+        .get("models")
+        .and_then(Value::as_array)
+        .ok_or(ExperientialAccountError::InvalidResponse)?;
+    let mut requested_model_included = false;
+    for model in models {
+        let model = model
+            .as_object()
+            .ok_or(ExperientialAccountError::InvalidResponse)?;
+        let slug = model
+            .get("slug")
+            .and_then(Value::as_str)
+            .filter(|slug| !slug.is_empty())
+            .ok_or(ExperientialAccountError::InvalidResponse)?;
+        requested_model_included |= slug == expected_model;
+    }
+    let today = core.get("today");
+    let Some(today) = today.filter(|today| !today.is_null()) else {
+        return Ok(unknown);
+    };
+    let mut windows = token_windows(std::slice::from_ref(today), resets, reset_complete)?;
+    let today_window = windows
+        .pop()
+        .ok_or(ExperientialAccountError::InvalidResponse)?;
+    let continue_on_credits = core.get("continue_on_credits").and_then(Value::as_bool);
+    let credit_fallback = match continue_on_credits {
+        Some(true) => CreditFallbackEvidence::MayConsumeCredits,
+        Some(false) => CreditFallbackEvidence::PausesAfterAllowance,
+        None => CreditFallbackEvidence::Unknown,
+    };
+    let model_evidence = if requested_model_included {
+        RequestedModelPlanEvidence::Included {
+            windows: vec![today_window.clone()],
+        }
+    } else {
+        RequestedModelPlanEvidence::NotListed
+    };
+    Ok(FreeCoreEvidence {
+        fallback: credit_fallback,
+        model: model_evidence,
+        windows: Some(vec![today_window]),
+        complete: continue_on_credits.is_some(),
+    })
+}
+
+fn retiring_benefits(
+    value: Option<&Value>,
+    tier: ExperientialPlanTier,
+    expected_model: &str,
+    resets: &mut Vec<i64>,
+) -> Result<(bool, bool), ExperientialAccountError> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok((false, false));
+    };
+    let benefits = value
+        .as_array()
+        .ok_or(ExperientialAccountError::InvalidResponse)?;
+    let tier_name = match tier {
+        ExperientialPlanTier::Free => "free",
+        ExperientialPlanTier::Pro => "pro",
+        ExperientialPlanTier::OtherPaid => "max_or_ultra",
+        ExperientialPlanTier::Unknown | ExperientialPlanTier::Unavailable => {
+            return Ok((false, false));
+        }
+    };
+    let mut requested_model_retiring = false;
+    for benefit in benefits {
+        let object = benefit
+            .as_object()
+            .ok_or(ExperientialAccountError::InvalidResponse)?;
+        let slug = object
+            .get("slug")
+            .and_then(Value::as_str)
+            .filter(|slug| !slug.is_empty())
+            .ok_or(ExperientialAccountError::InvalidResponse)?;
+        if object
+            .get("name")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+        {
+            return Err(ExperientialAccountError::InvalidResponse);
+        }
+        let benefit_tier = object
+            .get("plan")
+            .and_then(Value::as_str)
+            .filter(|plan| matches!(*plan, "free" | "pro" | "max" | "ultra"))
+            .ok_or(ExperientialAccountError::InvalidResponse)?;
+        let percent_off = required_finite_number(object.get("percent_off"))?;
+        if percent_off > 100.0 {
+            return Err(ExperientialAccountError::InvalidResponse);
+        }
+        let ends_at = required_utc_reset(object.get("ends_at"))?;
+        let tier_matches = benefit_tier == tier_name
+            || (tier_name == "max_or_ultra" && matches!(benefit_tier, "max" | "ultra"));
+        let applies_to_requested_model = slug == expected_model && tier_matches;
+        if applies_to_requested_model {
+            resets.push(ends_at);
+            requested_model_retiring = true;
+        }
+    }
+    Ok((true, requested_model_retiring))
 }
 
 fn required_finite_number(value: Option<&Value>) -> Result<f64, ExperientialAccountError> {
@@ -611,6 +810,7 @@ fn required_finite_number(value: Option<&Value>) -> Result<f64, ExperientialAcco
 fn allowance_window(
     value: Option<&Value>,
     resets: &mut Vec<i64>,
+    reset_complete: &mut bool,
 ) -> Result<Option<CreditAllowanceWindow>, ExperientialAccountError> {
     let Some(value) = value else {
         return Ok(None);
@@ -627,7 +827,9 @@ fn allowance_window(
     if used_credits > limit_credits || remaining_credits > limit_credits {
         return Err(ExperientialAccountError::InvalidResponse);
     }
-    resets.push(required_utc_reset(object.get("resets_at"))?);
+    if let Some(reset) = optional_utc_reset(object.get("resets_at"), reset_complete)? {
+        resets.push(reset);
+    }
     Ok(Some(CreditAllowanceWindow {
         used_credits,
         limit_credits,
@@ -638,6 +840,7 @@ fn allowance_window(
 fn token_windows(
     windows: &[Value],
     resets: &mut Vec<i64>,
+    reset_complete: &mut bool,
 ) -> Result<Vec<ModelTokenWindow>, ExperientialAccountError> {
     let mut parsed: Vec<ModelTokenWindow> = Vec::new();
     for window in windows {
@@ -661,7 +864,9 @@ fn token_windows(
         {
             return Err(ExperientialAccountError::InvalidResponse);
         }
-        resets.push(required_utc_reset(object.get("resets_at"))?);
+        if let Some(reset) = optional_utc_reset(object.get("resets_at"), reset_complete)? {
+            resets.push(reset);
+        }
         parsed.push(ModelTokenWindow {
             period: period.to_owned(),
             used_tokens,
@@ -676,6 +881,22 @@ fn required_utc_reset(value: Option<&Value>) -> Result<i64, ExperientialAccountE
     value
         .and_then(Value::as_str)
         .and_then(parse_utc_timestamp)
+        .ok_or(ExperientialAccountError::InvalidResponse)
+}
+
+fn optional_utc_reset(
+    value: Option<&Value>,
+    complete: &mut bool,
+) -> Result<Option<i64>, ExperientialAccountError> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        *complete = false;
+        return Ok(None);
+    };
+    let timestamp = value
+        .as_str()
+        .ok_or(ExperientialAccountError::InvalidResponse)?;
+    parse_utc_timestamp(timestamp)
+        .map(Some)
         .ok_or(ExperientialAccountError::InvalidResponse)
 }
 
@@ -738,7 +959,7 @@ mod tests {
         )
     }
 
-    const VALID_RESPONSE: &str = r#"{"data":{"total_credits":45,"total_usage":12.5,"plan":{"tier":"pro","allowance":{"today":{"used_credits":150,"limit_credits":700,"remaining_credits":550,"resets_at":"2026-11-22T00:00:00Z"},"billing_cycle":{"used_credits":1200,"limit_credits":2000,"remaining_credits":800,"resets_at":"2026-12-03T00:00:00Z"}},"included_models":[{"slug":"deepseek-v4.1-flash-1017","name":"DeepSeek V4.1 Flash","windows":[{"window":"5h","used_tokens":25,"limit_tokens":500,"remaining_tokens":475,"resets_at":"2026-12-13T10:00:00Z"},{"window":"day","used_tokens":100,"limit_tokens":1000,"remaining_tokens":900,"resets_at":"2026-12-14T00:00:00Z"}]}],"org_wide":[{"window":"day","used_tokens":120,"limit_tokens":2000,"remaining_tokens":1880,"resets_at":"2026-12-14T00:00:00Z"}]}}}"#;
+    const VALID_RESPONSE: &str = r#"{"data":{"total_credits":45,"total_usage":12.5,"plan":{"tier":"pro","allowance":{"today":{"used_credits":150,"limit_credits":700,"remaining_credits":550,"resets_at":"2026-11-22T00:00:00Z"},"billing_cycle":{"used_credits":1200,"limit_credits":2000,"remaining_credits":800,"resets_at":"2026-12-03T00:00:00Z"}},"included_models":[{"slug":"deepseek-v4.1-flash-1017","name":"DeepSeek V4.1 Flash","windows":[{"window":"5h","used_tokens":25,"limit_tokens":500,"remaining_tokens":475,"resets_at":"2026-12-13T10:00:00Z"},{"window":"day","used_tokens":100,"limit_tokens":1000,"remaining_tokens":900,"resets_at":"2026-12-14T00:00:00Z"}]}],"org_wide":[{"window":"day","used_tokens":120,"limit_tokens":2000,"remaining_tokens":1880,"resets_at":"2026-12-14T00:00:00Z"}],"free_core":null,"retiring_benefits":[]}}}"#;
 
     const MODEL: &str = "deepseek-v4.1-flash-1017";
     const ROUTE: &str = "rt_fixture";
@@ -909,15 +1130,17 @@ mod tests {
     }
 
     #[test]
-    fn requires_valid_utc_reset_evidence_for_reported_windows() {
+    fn missing_reset_evidence_is_unknown_and_malformed_resets_are_rejected() {
         let mut response: Value = serde_json::from_str(VALID_RESPONSE).unwrap();
         response["data"]["plan"]["allowance"]["today"]
             .as_object_mut()
             .unwrap()
             .remove("resets_at");
+        let observation = project_response(&response, MODEL).unwrap();
+        assert!(!observation.reset_evidence_complete);
         assert_eq!(
-            project_response(&response, MODEL),
-            Err(ExperientialAccountError::InvalidResponse),
+            assess_model_quota(&observation, 100, 0),
+            QuotaAssessment::Unknown
         );
 
         let mut response: Value = serde_json::from_str(VALID_RESPONSE).unwrap();
@@ -951,8 +1174,23 @@ mod tests {
     fn free_plan_with_credit_continuation_is_classified_as_potentially_chargeable() {
         let mut response: Value = serde_json::from_str(VALID_RESPONSE).unwrap();
         response["data"]["plan"]["tier"] = json!("free");
-        response["data"]["plan"]["free_core"] = json!({"continue_on_credits": true});
+        response["data"]["plan"]["allowance"] = Value::Null;
+        response["data"]["plan"]["free_core"] = json!({
+            "models": [{"slug": MODEL, "name": "DeepSeek V4.1 Flash"}],
+            "today": {
+                "window": "day",
+                "used_tokens": 100,
+                "limit_tokens": 2000,
+                "remaining_tokens": 1900,
+                "resets_at": "2026-12-14T00:00:00Z"
+            },
+            "continue_on_credits": true
+        });
         let observation = project_response(&response, MODEL).unwrap();
+        assert!(matches!(
+            &observation.requested_model_evidence,
+            RequestedModelPlanEvidence::Included { .. }
+        ));
         assert_eq!(
             observation.credit_fallback,
             CreditFallbackEvidence::MayConsumeCredits
@@ -976,7 +1214,7 @@ mod tests {
         let mut current = observe();
         assert_eq!(
             before.recheck_quota(&current, MODEL, ROUTE, 100, 0),
-            QuotaAssessment::AvailableButNotAuthorized
+            QuotaAssessment::Unknown
         );
         assert_eq!(
             before.recheck_quota(&current, MODEL, "rt_other", 100, 0),
@@ -993,7 +1231,7 @@ mod tests {
         );
         assert_eq!(
             assess_model_quota(&current.account, 100, 0),
-            QuotaAssessment::Insufficient
+            QuotaAssessment::Unknown
         );
         current = observe();
         current.key_limit_usd = Some(1.0);
@@ -1018,11 +1256,11 @@ mod tests {
             project_response(&serde_json::from_str(VALID_RESPONSE).unwrap(), MODEL).unwrap();
         assert_eq!(
             assess_model_quota(&observation, 400, 0),
-            QuotaAssessment::AvailableButNotAuthorized
+            QuotaAssessment::Unknown
         );
         assert_eq!(
             assess_model_quota(&observation, 1_000, 0),
-            QuotaAssessment::Insufficient
+            QuotaAssessment::Unknown
         );
         assert_eq!(
             assess_model_quota(&observation, 400, 2_000_000_000),
@@ -1038,6 +1276,96 @@ mod tests {
         assert_eq!(
             assess_model_quota(&missing_org_wide, 400, 0),
             QuotaAssessment::Unknown
+        );
+    }
+
+    #[test]
+    fn paid_plan_never_treats_credit_fallback_as_not_applicable() {
+        let mut observation =
+            project_response(&serde_json::from_str(VALID_RESPONSE).unwrap(), MODEL).unwrap();
+        assert_eq!(observation.credit_fallback, CreditFallbackEvidence::Unknown);
+        assert_eq!(
+            assess_model_quota(&observation, 100, 0),
+            QuotaAssessment::Unknown
+        );
+
+        observation.credit_fallback = CreditFallbackEvidence::NotApplicable;
+        assert_eq!(
+            assess_model_quota(&observation, 100, 0),
+            QuotaAssessment::Unknown
+        );
+    }
+
+    #[test]
+    fn incomplete_paid_allowance_and_retirement_evidence_remains_unknown() {
+        let mut response: Value = serde_json::from_str(VALID_RESPONSE).unwrap();
+        response["data"]["plan"]["allowance"]["today"]["resets_at"] = Value::Null;
+        response["data"]["plan"]["retiring_benefits"] = Value::Null;
+        let observation = project_response(&response, MODEL).unwrap();
+        assert!(!observation.reset_evidence_complete);
+        assert!(!observation.retiring_benefits_complete);
+        assert_eq!(
+            assess_model_quota(&observation, 100, 0),
+            QuotaAssessment::Unknown
+        );
+
+        let mut response: Value = serde_json::from_str(VALID_RESPONSE).unwrap();
+        response["data"]["plan"]["allowance"] = Value::Null;
+        response["data"]["plan"]
+            .as_object_mut()
+            .unwrap()
+            .remove("retiring_benefits");
+        let observation = project_response(&response, MODEL).unwrap();
+        assert!(!observation.allowance_complete);
+        assert!(!observation.retiring_benefits_complete);
+        assert_eq!(
+            assess_model_quota(&observation, 100, 0),
+            QuotaAssessment::Unknown
+        );
+    }
+
+    #[test]
+    fn requested_model_with_a_retiring_benefit_is_unknown() {
+        let mut response: Value = serde_json::from_str(VALID_RESPONSE).unwrap();
+        response["data"]["plan"]["retiring_benefits"] = json!([{
+            "slug": MODEL,
+            "name": "DeepSeek V4.1 Flash",
+            "plan": "pro",
+            "percent_off": 100,
+            "ends_at": "2026-12-20T00:00:00Z"
+        }]);
+        let observation = project_response(&response, MODEL).unwrap();
+        assert!(observation.requested_model_retiring);
+        assert_eq!(
+            assess_model_quota(&observation, 100, 1_800_000_000),
+            QuotaAssessment::Unknown
+        );
+    }
+
+    #[test]
+    fn free_core_uses_the_shared_token_window_and_credit_switch() {
+        let mut response: Value = serde_json::from_str(VALID_RESPONSE).unwrap();
+        response["data"]["plan"]["tier"] = json!("free");
+        response["data"]["plan"]["allowance"] = Value::Null;
+        response["data"]["plan"]["free_core"] = json!({
+            "models": [{"slug": MODEL, "name": "DeepSeek V4.1 Flash"}],
+            "today": {
+                "window": "day",
+                "used_tokens": 100,
+                "limit_tokens": 2000,
+                "remaining_tokens": 1900,
+                "resets_at": "2026-12-14T00:00:00Z"
+            },
+            "continue_on_credits": false
+        });
+        let observation = project_response(&response, MODEL).unwrap();
+        assert_eq!(
+            assess_model_quota(&observation, 100, 0),
+            QuotaAssessment::AvailableButNotAuthorized
+        );
+        assert_eq!(
+            assess_model_quota(&observation, 2_000, 0),
+            QuotaAssessment::Insufficient
         );
     }
 

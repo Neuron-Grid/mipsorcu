@@ -333,6 +333,130 @@ select is(
     'nonce complete-history table is not introduced'
 );
 
+select throws_like(
+    $$
+        select *
+        from public.rpc_append_audit_event_with_ledger(
+            '22000000-0000-4000-8000-000000000203',
+            '00000000-0000-4000-8000-000000000203',
+            null, null, 'monthly_digest_generate', null, 'success', null,
+            '{"digest_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","end_sequence_no":8,"entry_count":1,"signature_key_version":1,"start_sequence_no":8,"target_year_month":"2026-04","source_event_at":"2026-04-08T12:00:09Z"}'::jsonb,
+            '20000000-0000-4000-8000-000000000203', 9, 'archive_exported',
+            '2026-04-08T12:00:09Z',
+            '22000000-0000-4000-8000-000000000203', null, null,
+            '{"archive_key":"monthly-digests/2026-04.json","digest_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","target_year_month":"2026-04"}'::jsonb,
+            1, decode(repeat('88', 32), 'hex'), decode(repeat('99', 32), 'hex'),
+            'sha3-256', decode(repeat('aa', 64), 'hex'), 'ed25519', 1
+        )
+    $$,
+    '%invalid_rpc_input%',
+    'atomic audit ledger RPC rejects a digest action paired with archive entry type'
+);
+
+select throws_like(
+    $$
+        select *
+        from public.rpc_append_audit_event_with_ledger(
+            '22000000-0000-4000-8000-000000000204',
+            '00000000-0000-4000-8000-000000000204',
+            null, null, 'archive_export', null, 'success', null,
+            '{"archive_key":"monthly-digests/2026-04.json","digest_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","target_year_month":"2026-04","source_event_at":"2026-04-08T12:00:10Z"}'::jsonb,
+            '20000000-0000-4000-8000-000000000204', 9, 'archive_exported',
+            '2026-04-08T12:00:10Z',
+            '22000000-0000-4000-8000-000000000205', null, null,
+            '{"archive_key":"monthly-digests/2026-04.json","digest_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","target_year_month":"2026-04"}'::jsonb,
+            1, decode(repeat('88', 32), 'hex'), decode(repeat('99', 32), 'hex'),
+            'sha3-256', decode(repeat('aa', 64), 'hex'), 'ed25519', 1
+        )
+    $$,
+    '%invalid_rpc_input%',
+    'atomic audit ledger RPC rejects a source event id that differs from the audit id'
+);
+
+select throws_like(
+    $$
+        select *
+        from public.rpc_append_audit_event_with_ledger(
+            '22000000-0000-4000-8000-000000000206',
+            '00000000-0000-4000-8000-000000000206',
+            null, null, 'archive_export', null, 'success', null,
+            '{"archive_key":"monthly-digests/2026-04.json","digest_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","target_year_month":"2026-04","source_event_at":"2026-04-08T12:00:11Z"}'::jsonb,
+            '20000000-0000-4000-8000-000000000206', 9, 'archive_exported',
+            '2026-04-08T12:00:10Z',
+            '22000000-0000-4000-8000-000000000206', null, null,
+            '{"archive_key":"monthly-digests/2026-04.json","digest_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","target_year_month":"2026-04"}'::jsonb,
+            1, decode(repeat('88', 32), 'hex'), decode(repeat('99', 32), 'hex'),
+            'sha3-256', decode(repeat('aa', 64), 'hex'), 'ed25519', 1
+        )
+    $$,
+    '%invalid_rpc_input%',
+    'atomic audit ledger RPC rejects a source event time that differs from audit metadata'
+);
+
+-- Exercise each new pair through the live RPC, including rollback of the
+-- audit insert when the ledger rejects a stale sequence.
+create function test_helpers.append_operational(
+    seq integer, action_name text, kind text, metadata jsonb, payload jsonb
+) returns void language plpgsql as $$
+declare
+    event_id uuid := gen_random_uuid();
+    event_time text := '2026-04-08T12:01:00Z';
+begin
+    perform public.rpc_append_audit_event_with_ledger(
+        event_id, gen_random_uuid(), null, null, action_name, null, 'success', null,
+        metadata || jsonb_build_object('source_event_at', event_time),
+        gen_random_uuid(), seq, kind, event_time, event_id, null, null, payload,
+        1, decode(repeat(to_hex(17 * (seq - 1)), 32), 'hex'),
+        decode(repeat(to_hex(17 * seq), 32), 'hex'),
+        'sha3-256', decode(repeat('aa', 64), 'hex'), 'ed25519', 1
+    );
+end;
+$$;
+
+select throws_like(
+    $$select test_helpers.append_operational(10, 'archive_export', 'archive_exported',
+        '{"target_year_month":"2026-04"}',
+        jsonb_build_object('target_year_month', '2026-04', 'archive_key', 'digests/2026-04/digest.json', 'digest_hash', repeat('a', 64)))$$,
+    '%sequence%', 'stale ledger head rejects the entire operation'
+);
+select is((select count(*) from public.audit_events where action = 'archive_export'), 0::bigint,
+    'rejected ledger operation left no archive success audit');
+
+select test_helpers.append_operational(9, 'scheduler_job_completed', 'scheduler_job_completed',
+    '{"job_name":"monthly_digest_generate","started_at":"2026-04-08T12:00:59Z","completed_at":"2026-04-08T12:01:00Z","duration_ms":1000,"result_summary":{}}',
+    '{"job_name":"monthly_digest_generate","duration_ms":1000,"trigger":"background"}');
+
+select test_helpers.append_operational(10, 'monthly_digest_generate', 'monthly_digest',
+    jsonb_build_object('target_year_month', '2026-04', 'digest_hash', repeat('a', 64),
+        'end_sequence_no', 8, 'start_sequence_no', 1, 'entry_count', 8, 'signature_key_version', 1),
+    jsonb_build_object('target_year_month', '2026-04', 'digest_hash', repeat('a', 64),
+        'end_sequence_no', 8, 'start_sequence_no', 1, 'entry_count', 8, 'sbc_signature', repeat('b', 128)));
+
+select test_helpers.append_operational(11, 'archive_export', 'archive_exported',
+    '{"target_year_month":"2026-04"}',
+    jsonb_build_object('target_year_month', '2026-04', 'archive_key', 'digests/2026-04/digest.json',
+        'digest_hash', repeat('a', 64)));
+
+select test_helpers.append_operational(12, 'digest_timestamping', 'digest_timestamped',
+    '{"target_year_month":"2026-04"}',
+    jsonb_build_object('target_year_month', '2026-04', 'timestamp_token_hash', repeat('b', 64),
+        'digest_hash', repeat('a', 64)));
+
+select is((select count(*) from public.ledger_entries l join public.audit_events a
+    on l.source_event_id = a.id and l.request_id = a.request_id
+    where l.sequence_no between 9 and 12 and a.result = 'success'), 4::bigint,
+    'each operational success is bound to its own audit event and request');
+
+select throws_ok(
+    $$select test_helpers.append_operational(13, 'digest_timestamping', 'digest_timestamped',
+        '{"target_year_month":"2026-04"}',
+        jsonb_build_object('target_year_month', '2026-04', 'timestamp_token_hash', repeat('c', 64),
+            'digest_hash', repeat('a', 64)))$$,
+    '22023', 'invalid_rpc_input', 'an existing token hash cannot be replaced'
+);
+select is((select count(*) from public.audit_events where action = 'digest_timestamping'),
+    1::bigint, 'token conflict did not leave a second success audit');
+
 select * from finish();
 
 rollback;

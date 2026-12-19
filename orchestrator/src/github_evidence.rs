@@ -600,7 +600,7 @@ mod tests {
     };
     use std::{
         io::{Read, Write},
-        net::TcpListener,
+        net::{TcpListener, TcpStream},
         sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
@@ -611,6 +611,25 @@ mod tests {
 
     const BASE_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const WRONG_BASE_SHA: &str = "cccccccccccccccccccccccccccccccccccccccc";
+
+    fn accept_fake_request(listener: &TcpListener) -> std::io::Result<TcpStream> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => return Ok(stream),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "fake GitHub server did not receive a request within two seconds",
+                        ));
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
 
     const ENGINE_POLICY: &str = r#"{
         "version": 1,
@@ -1186,6 +1205,7 @@ mod tests {
     #[tokio::test]
     async fn issue_observation_uses_fake_github_assignee_evidence() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
         let expected_paths = [
             "/repos/org/repo/issues/7",
@@ -1202,14 +1222,20 @@ mod tests {
                 r#"{"number":7,"state":"open","assignees":[{"id":42,"login":"worker"}]}"#;
             let base_body = r#"{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#;
             for (index, expected_path) in expected_paths.into_iter().enumerate() {
-                let (mut stream, _) = listener.accept().unwrap();
+                let mut stream = accept_fake_request(&listener)
+                    .expect("fake GitHub server did not receive the expected request");
                 stream
                     .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(2)))
                     .unwrap();
                 let mut request = Vec::new();
                 let mut chunk = [0_u8; 2048];
                 loop {
                     let count = stream.read(&mut chunk).unwrap();
+                    assert!(count > 0, "client closed before sending headers");
+                    assert!(request.len() + count <= 65536, "oversized test request");
                     request.extend_from_slice(&chunk[..count]);
                     if request.windows(4).any(|window| window == b"\r\n\r\n") {
                         break;

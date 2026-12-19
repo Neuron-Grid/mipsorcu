@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::mpsc;
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mipsorcu::{
     DigestHash, LEDGER_ED25519_SECRET_KEY_LENGTH, LedgerEntryDraft, LedgerEntryDraftParts,
@@ -84,10 +84,29 @@ fn spawn_scripted_server(
 ) -> Result<TestServerHandle, Box<dyn std::error::Error>> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?;
+    listener.set_nonblocking(true)?;
     let (sender, receiver) = mpsc::channel();
     let thread = thread::spawn(move || {
         for (status, body) in responses {
-            let (mut stream, _) = listener.accept()?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "missing archive RPC",
+                            ));
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
+            stream.set_nonblocking(false)?;
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            stream.set_write_timeout(Some(Duration::from_secs(5)))?;
             let request = read_http_request(&mut stream)?;
             sender.send(request).map_err(|_| {
                 std::io::Error::new(
@@ -295,7 +314,7 @@ fn chain_state_body(m: &ValidTestMaterials) -> String {
     .to_string()
 }
 
-/// `rpc_append_ledger_entry` 成功応答。
+/// `rpc_append_audit_event_with_ledger` 成功応答。
 fn append_body(m: &ValidTestMaterials) -> String {
     json!([{
         "ledger_entry_id": "a0000000-0000-4000-8000-000000000099",
@@ -319,11 +338,9 @@ fn send_success_responses(m: &ValidTestMaterials) -> Vec<(u16, String)> {
         (200, r#""ok""#.to_owned()),
         // 再構成のための再 fetch
         (200, digest_materials_body(m)),
-        // ledger append: chain head GET -> append POST
+        // chain head GET -> atomic archive audit and ledger POST
         (200, chain_state_body(m)),
         (200, append_body(m)),
-        // archive_export 成功 audit
-        (200, r#""ok""#.to_owned()),
     ]
 }
 
@@ -335,7 +352,7 @@ fn send_then_verify_match() -> Result<(), Box<dyn std::error::Error>> {
     let local_dir = temp_dir("shared-local");
     fs::create_dir_all(&local_dir)?;
 
-    // 1. send（8 RPC）
+    // 1. send（7 RPC）
     let (send_url, send_rx, send_server) = spawn_scripted_server(send_success_responses(&m))?;
     let send = run_archive(
         &send_url,
@@ -393,12 +410,13 @@ fn send_then_verify_match() -> Result<(), Box<dyn std::error::Error>> {
         "valid"
     );
 
+    assert_eq!(send_requests.len(), 7);
     let archive_audit = send_requests
         .iter()
         .find(|request| {
             request
                 .path
-                .ends_with("/rest/v1/rpc/rpc_append_audit_event")
+                .ends_with("/rest/v1/rpc/rpc_append_audit_event_with_ledger")
                 && request
                     .body
                     .as_ref()
@@ -410,6 +428,16 @@ fn send_then_verify_match() -> Result<(), Box<dyn std::error::Error>> {
         .as_ref()
         .expect("archive audit request should carry a JSON body");
     assert_eq!(archive_audit_body["p_result"], "success");
+    assert_eq!(archive_audit_body["p_entry_type"], "archive_exported");
+    assert!(archive_audit_body["p_audit_event_id"].is_string());
+    assert_eq!(
+        archive_audit_body["p_source_event_id"],
+        archive_audit_body["p_audit_event_id"]
+    );
+    assert_eq!(
+        archive_audit_body["p_source_event_at"],
+        archive_audit_body["p_metadata_json"]["source_event_at"]
+    );
 
     // 2. verify（1 RPC）— 同じ local dir を見て一致
     let (verify_url, _verify_rx, verify_server) =

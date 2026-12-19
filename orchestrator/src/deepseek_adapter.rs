@@ -212,6 +212,10 @@ impl DeepSeekPlan {
     pub(crate) fn source_request(&self) -> AgentRequest {
         self.source_request
     }
+
+    pub(crate) fn source_prompt_digest(&self) -> [u8; 32] {
+        self.source_prompt_digest
+    }
 }
 
 impl fmt::Debug for DeepSeekPlan {

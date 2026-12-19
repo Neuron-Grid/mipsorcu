@@ -3,11 +3,7 @@
 //! SBC 内で完結する処理:
 //! 1. `service.request_timestamp(&digest.digest_hash)` を呼び `TimestampingToken` を取得
 //!    - 失敗: `digest_timestamping` 失敗監査を記録し `Err(BackendFailed)` を返す
-//! 2. token から `TimestampingTokenHash` を計算
-//! 3. `digest_timestamped` ledger entry を追記
-//!    - ledger 追記失敗: ログのみ、成功監査を記録、`Err(LedgerAppendFailed)` を返す
-//!    - ledger 追記成功: 成功監査を記録
-//! 4. `Ok(TimestampingToken)` を返す（token raw bytes の永続化は呼び出し側責務）
+//! 2. CLI と scheduler は保存内容を照合し、成功監査と ledger を同じ RPC で記録する。
 //!
 //! 信頼境界ノート: `TimestampingService::request_timestamp` の引数型は
 //! `&DigestHash` のみ。`LedgerEntry` 全件・平文・鍵・JWT が型レベルで送信不可。
@@ -67,7 +63,7 @@ impl std::fmt::Display for RequestTimestampingError {
 
 impl std::error::Error for RequestTimestampingError {}
 
-/// 月次 digest に対する外部 timestamping を要求する。
+/// Rust API の呼び出し側が token を保管する。CLI と scheduler は保管先を先に確認する。
 ///
 /// 成功時は `digest_timestamped` ledger entry と `digest_timestamping` 成功監査を記録し、
 /// 取得した `TimestampingToken` を返却する（呼び出し側で永続化）。
@@ -76,6 +72,33 @@ pub async fn request_timestamping_for_digest<S: TimestampingService>(
     service: &S,
     audit_recorder: &Arc<AuditRecorder<SupabaseAuditAppender>>,
     ledger_appender: &Arc<LedgerAppender>,
+    digest: &SignedMonthlyDigest,
+    request_id: RequestId,
+    requested_at: SourceEventAt,
+) -> Result<TimestampingToken, RequestTimestampingError> {
+    let token = acquire_token(
+        service,
+        audit_recorder,
+        digest,
+        request_id.clone(),
+        requested_at.clone(),
+    )
+    .await?;
+    record_digest_timestamping_success(
+        audit_recorder,
+        ledger_appender,
+        digest,
+        &token,
+        &request_id,
+        &requested_at,
+    )
+    .await?;
+    Ok(token)
+}
+
+pub(crate) async fn acquire_token<S: TimestampingService>(
+    service: &S,
+    audit_recorder: &Arc<AuditRecorder<SupabaseAuditAppender>>,
     digest: &SignedMonthlyDigest,
     request_id: RequestId,
     requested_at: SourceEventAt,
@@ -108,54 +131,7 @@ pub async fn request_timestamping_for_digest<S: TimestampingService>(
         }
     };
 
-    // ── 2. token hash を計算 ──
-    let token_hash = TimestampingTokenHash::from_token(&token);
-    let token_hash_hex = token_hash.to_hex();
-
-    // ── 3. ledger entry を追記 ──
-    let ledger_result = append_digest_timestamped_ledger_entry(
-        ledger_appender,
-        digest,
-        &token_hash_hex,
-        &request_id,
-        &requested_at,
-    )
-    .await;
-
-    // ── 4. 成功監査を記録（ledger 追記結果に関わらず） ──
-    record_digest_timestamping_success_audit(
-        audit_recorder,
-        &request_id,
-        period,
-        &digest_hash_hex,
-        &token_hash_hex,
-        &requested_at,
-    )
-    .await;
-
-    match ledger_result {
-        Ok(()) => {
-            tracing::info!(
-                request_id = %request_id.as_canonical_string(),
-                period = period.as_str(),
-                digest_hash = %digest_hash_hex,
-                timestamp_token_hash = %token_hash_hex,
-                "digest timestamping succeeded"
-            );
-            Ok(token)
-        }
-        Err(code) => {
-            tracing::error!(
-                request_id = %request_id.as_canonical_string(),
-                period = period.as_str(),
-                digest_hash = %digest_hash_hex,
-                timestamp_token_hash = %token_hash_hex,
-                error_code = code,
-                "digest timestamping ledger append failed (token was acquired)"
-            );
-            Err(RequestTimestampingError::LedgerAppendFailed { code })
-        }
-    }
+    Ok(token)
 }
 
 pub async fn request_timestamping_for_digest_with_incident<T>(
@@ -181,23 +157,27 @@ where
     .await;
 
     if let Err(error) = &result {
-        let error_code = error.as_error_code();
-        if let Some(input) = digest_timestamping_incident_input(
-            "digest_timestamping_verify",
-            error_code,
-            &digest.period,
-        ) && let Err(record_error) = incident_recorder.record(input).await
-        {
-            tracing::error!(
-                period = digest.period.as_str(),
-                error_code,
-                error = %record_error,
-                "digest timestamping incident recording failed"
-            );
-        }
+        record_timestamping_incident(incident_recorder, digest, error.as_error_code()).await;
     }
-
     result
+}
+
+pub(crate) async fn record_timestamping_incident(
+    incident_recorder: &IncidentRecorder,
+    digest: &SignedMonthlyDigest,
+    error_code: &str,
+) {
+    if let Some(input) =
+        digest_timestamping_incident_input("digest_timestamping_verify", error_code, &digest.period)
+        && let Err(record_error) = incident_recorder.record(input).await
+    {
+        tracing::error!(
+            period = digest.period.as_str(),
+            error_code,
+            error = %record_error,
+            "digest timestamping incident recording failed"
+        );
+    }
 }
 
 /// `TimestampingServiceError` を `audit_events.metadata_json.error_code` 用の
@@ -221,13 +201,79 @@ fn backend_error_code(error: &TimestampingServiceError) -> String {
     }
 }
 
-async fn append_digest_timestamped_ledger_entry(
-    ledger_appender: &LedgerAppender,
+pub async fn record_digest_timestamping_success(
+    audit_recorder: &Arc<AuditRecorder<SupabaseAuditAppender>>,
+    ledger_appender: &Arc<LedgerAppender>,
     digest: &SignedMonthlyDigest,
-    token_hash_hex: &str,
+    token: &TimestampingToken,
     request_id: &RequestId,
     requested_at: &SourceEventAt,
-) -> Result<(), &'static str> {
+) -> Result<(), RequestTimestampingError> {
+    let token_hash_hex = TimestampingTokenHash::from_token(token).to_hex();
+    let period = &digest.period;
+    let digest_hash_hex = digest.digest_hash.to_hex();
+    let audit_event_id =
+        AuditEventId::generate().map_err(|_| RequestTimestampingError::LedgerAppendFailed {
+            code: "digest_timestamping_audit_id_failed",
+        })?;
+    let metadata = DigestTimestampingMetadata::new(period, requested_at.clone())
+        .with_digest_hash(&digest_hash_hex)
+        .with_timestamp_token_hash(&token_hash_hex)
+        .build()
+        .map_err(|_| RequestTimestampingError::LedgerAppendFailed {
+            code: "digest_timestamping_audit_metadata_failed",
+        })?;
+    let event = build_operational_audit_event(OperationalAuditEvent {
+        audit_event_id,
+        request_id: request_id.clone(),
+        actor_user_id: None,
+        action: AuditAction::DigestTimestamping,
+        result: AuditResult::Success,
+        key_version: None,
+        metadata,
+    })
+    .map_err(|_| RequestTimestampingError::LedgerAppendFailed {
+        code: "digest_timestamping_audit_event_failed",
+    })?;
+
+    let draft = build_digest_timestamped_ledger_draft(&event, digest, &token_hash_hex)?;
+    if let Err(error) = ledger_appender
+        .append_with_audit_event(&event, &draft)
+        .await
+    {
+        let code = error.as_error_code();
+        tracing::error!(
+            request_id = %request_id.as_canonical_string(),
+            error_code = code,
+            "digest timestamping audit and ledger append failed"
+        );
+        record_digest_timestamping_failure_audit(
+            audit_recorder,
+            request_id,
+            period,
+            &digest_hash_hex,
+            code,
+            requested_at,
+        )
+        .await;
+        return Err(RequestTimestampingError::LedgerAppendFailed { code });
+    }
+
+    tracing::info!(
+        request_id = %request_id.as_canonical_string(),
+        period = period.as_str(),
+        digest_hash = %digest_hash_hex,
+        timestamp_token_hash = %token_hash_hex,
+        "digest timestamping audit and ledger recorded"
+    );
+    Ok(())
+}
+
+fn build_digest_timestamped_ledger_draft(
+    event: &crate::audit::AuditEvent,
+    digest: &SignedMonthlyDigest,
+    token_hash_hex: &str,
+) -> Result<LedgerAppendDraft, RequestTimestampingError> {
     let entry_type = LedgerEntryType::DigestTimestamped;
     let payload = LedgerPayload::new(
         entry_type,
@@ -237,24 +283,25 @@ async fn append_digest_timestamped_ledger_entry(
             "timestamp_token_hash": token_hash_hex,
         }),
     )
-    .map_err(|error| {
-        tracing::error!(
-            request_id = %request_id.as_canonical_string(),
-            error = %error,
-            "digest timestamping ledger payload build failed"
-        );
-        "digest_timestamped_payload_build_failed"
+    .map_err(|_| RequestTimestampingError::LedgerAppendFailed {
+        code: "digest_timestamped_payload_build_failed",
     })?;
 
     let ledger_entry_id =
-        LedgerEntryId::generate().map_err(|_| "digest_timestamped_id_generate_failed")?;
+        LedgerEntryId::generate().map_err(|_| RequestTimestampingError::LedgerAppendFailed {
+            code: "digest_timestamped_id_generate_failed",
+        })?;
 
     let draft = LedgerAppendDraft::new(LedgerAppendDraftParts {
         ledger_entry_id,
         entry_type,
-        source_event_at: requested_at.clone(),
-        request_id: request_id.clone(),
-        source_event_id: None,
+        source_event_at: event.source_event_at().map_err(|_| {
+            RequestTimestampingError::LedgerAppendFailed {
+                code: "digest_timestamped_event_time_invalid",
+            }
+        })?,
+        request_id: event.request_id().clone(),
+        source_event_id: Some(event.audit_event_id().clone()),
         target_secret_id: None,
         target_secret_version_id: None,
         actor_user_id: None,
@@ -263,47 +310,10 @@ async fn append_digest_timestamped_ledger_entry(
         error_code: None,
         payload,
     })
-    .map_err(|error| {
-        tracing::error!(
-            request_id = %request_id.as_canonical_string(),
-            error = %error,
-            "digest timestamping ledger draft build failed"
-        );
-        "digest_timestamped_draft_build_failed"
+    .map_err(|_| RequestTimestampingError::LedgerAppendFailed {
+        code: "digest_timestamped_draft_build_failed",
     })?;
-
-    ledger_appender
-        .append(&draft)
-        .await
-        .map_err(|error| {
-            tracing::error!(
-                request_id = %request_id.as_canonical_string(),
-                error_code = error.as_error_code(),
-                "digest timestamping ledger append failed"
-            );
-            "digest_timestamped_append_failed"
-        })
-        .map(|_| ())
-}
-
-async fn record_digest_timestamping_success_audit(
-    audit_recorder: &Arc<AuditRecorder<SupabaseAuditAppender>>,
-    request_id: &RequestId,
-    period: &MonthlyDigestPeriod,
-    digest_hash_hex: &str,
-    token_hash_hex: &str,
-    requested_at: &SourceEventAt,
-) {
-    record_digest_timestamping_audit(
-        audit_recorder,
-        request_id,
-        period,
-        AuditResult::Success,
-        DigestTimestampingMetadata::new(period, requested_at.clone())
-            .with_digest_hash(digest_hash_hex)
-            .with_timestamp_token_hash(token_hash_hex),
-    )
-    .await;
+    Ok(draft)
 }
 
 /// digest timestamping 失敗を `audit_events` に同期記録するヘルパー（non-propagating）。

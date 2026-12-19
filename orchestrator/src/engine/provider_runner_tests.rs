@@ -186,19 +186,18 @@ impl ProviderSupervisor for FakeSupervisor {
             calls.command_inputs.push(command.stdin().to_vec());
         }
 
-        let identity = command_identity(command)?;
         let (stdout, final_message) = match command.provider() {
-            Provider::Codex => codex_output(request, &identity),
+            Provider::Codex => codex_output(request, &command_identity(command)?),
             Provider::Claude => (
                 claude_output(
                     command,
-                    &identity,
+                    &command_identity(command)?,
                     self.review_findings.as_deref(),
                     self.review_usage_available,
                 )?,
                 None,
             ),
-            Provider::DeepSeekHarness => return Err(Failure::Unavailable),
+            Provider::DeepSeekHarness => (deepseek_plan_output(command), None),
         };
 
         Ok(StoppedProviderOutput {
@@ -243,6 +242,38 @@ fn command_identity(command: &PreparedProviderCommand) -> Result<CommandIdentity
         operation_id: field("Operation ID")?,
         invocation_id: field("Invocation ID")?,
     })
+}
+
+fn deepseek_plan_output(command: &PreparedProviderCommand) -> Vec<u8> {
+    use serde_json::json;
+    let input: serde_json::Value = serde_json::from_slice(command.stdin()).unwrap();
+    let invocation = &input["invocation"];
+    let final_text = json!({
+        "stage":"plan",
+        "task_id":invocation["task_id"],
+        "operation_id":invocation["operation_id"],
+        "invocation_id":invocation["invocation_id"],
+        "attempt":invocation["attempt"],
+        "outcome":"planned",
+        "requirements":["private requirement"],
+        "steps":["private step"]
+    })
+    .to_string();
+    let events = [
+        json!({"type":"session", "sessionId":"session-00000000-0000-0000-0000-000000000003", "cwd":"/work"}),
+        json!({"type":"status", "phase":"turn_start", "turn":1}),
+        json!({"type":"status", "phase":"step_start", "turn":1, "step":1}),
+        json!({"type":"status", "phase":"step_end", "turn":1, "step":1, "usage":{"inputTokens":2,"outputTokens":3,"totalTokens":8}}),
+        json!({"type":"status", "phase":"turn_end", "turn":1, "reason":{"kind":"completed"}}),
+        json!({"type":"final", "sessionId":"session-00000000-0000-0000-0000-000000000003", "reason":{"kind":"completed"}, "text":final_text}),
+    ];
+    let stdout = events
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    stdout.into_bytes()
 }
 
 fn codex_output(request: AgentRequest, identity: &CommandIdentity) -> (Vec<u8>, Option<Vec<u8>>) {
@@ -622,6 +653,105 @@ async fn route_revoked_during_repair_workspace_check_does_not_dispatch() {
     assert_eq!(calls.prompts.len(), 1);
     assert_eq!(calls.workspace_checks, vec![(key, LEASE_FENCE)]);
     assert!(calls.dispatches.is_empty());
+}
+
+#[test]
+fn deepseek_plan_cannot_replace_implement_or_review_authorization() {
+    for missing in 1..=3 {
+        let runner = ProviderStageRunner::new(
+            AutonomyConfig {
+                planner: Provider::DeepSeekHarness,
+                ..AutonomyConfig::approved_mock_defaults()
+            },
+            FakeSupervisor {
+                fail_on_route_check: Some(missing),
+                ..FakeSupervisor::new(true)
+            },
+        );
+        assert_eq!(
+            runner.validate_configuration(),
+            Err(ConfigError::ProviderUnavailable)
+        );
+        let calls = runner.supervisor.calls();
+        assert_eq!(
+            calls.routes,
+            [Provider::DeepSeekHarness, Provider::Codex, Provider::Claude][..missing]
+        );
+        assert!(calls.prompts.is_empty());
+        assert!(calls.dispatches.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn deepseek_plan_handoff_uses_codex_only_for_the_bound_implementation() {
+    let runner = ProviderStageRunner::new(
+        AutonomyConfig {
+            planner: Provider::DeepSeekHarness,
+            ..AutonomyConfig::approved_mock_defaults()
+        },
+        FakeSupervisor::new(true),
+    );
+    let lease = lease();
+    let planning = task(State::Planning);
+    let key = operation_key(
+        lease.task_id,
+        planning.attempts,
+        planning.state,
+        Stage::Plan,
+    );
+    let planned = runner
+        .execute_with_provider_context(
+            &lease,
+            key,
+            Stage::Plan,
+            &planning,
+            &policy(),
+            budget(),
+            None,
+            Cancellation::default(),
+        )
+        .await
+        .expect("parsed DeepSeek Plan");
+    let plan = planned.provider_result.as_ref().expect("in-memory Plan");
+    assert_eq!(plan.provider, Provider::DeepSeekHarness);
+    assert_eq!(planned.output.model_tokens, 8);
+    let mut implementing = task(State::Implementing);
+    implementing.session_id = planned.output.session_id;
+    let key = operation_key(
+        lease.task_id,
+        implementing.attempts,
+        implementing.state,
+        Stage::Implement,
+    );
+    let implemented = runner
+        .execute_with_provider_context(
+            &lease,
+            key,
+            Stage::Implement,
+            &implementing,
+            &policy(),
+            budget(),
+            Some(ProviderStageContext::Plan(plan)),
+            Cancellation::default(),
+        )
+        .await
+        .expect("implementation bound to the plan");
+    assert_eq!(
+        implemented.output.head_sha.as_deref(),
+        Some(IMPLEMENTED_SHA)
+    );
+    let calls = runner.supervisor.calls();
+    assert_eq!(
+        calls.routes,
+        [
+            Provider::DeepSeekHarness,
+            Provider::DeepSeekHarness,
+            Provider::Codex,
+            Provider::Codex
+        ]
+    );
+    assert_eq!(calls.dispatches.len(), 2);
+    assert!(String::from_utf8_lossy(&calls.command_inputs[1]).contains("private requirement"));
 }
 
 #[tokio::test]

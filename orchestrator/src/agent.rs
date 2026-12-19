@@ -26,6 +26,7 @@ pub enum Provider {
 pub struct AutonomyConfig {
     pub max_concurrent_tasks: u8,
     pub max_concurrent_agents: u8,
+    pub planner: Provider,
     pub implementer: Provider,
     pub reviewer: Provider,
     pub max_repair_attempts: u8,
@@ -42,6 +43,7 @@ pub enum ConfigError {
     ConcurrentTasks,
     ConcurrentAgents,
     SameProviderLineage,
+    Planner,
     Implementer,
     Reviewer,
     RepairLimit,
@@ -57,6 +59,7 @@ impl AutonomyConfig {
         Self {
             max_concurrent_tasks: 1,
             max_concurrent_agents: 1,
+            planner: Provider::Codex,
             implementer: Provider::Codex,
             reviewer: Provider::Claude,
             max_repair_attempts: 3,
@@ -77,6 +80,9 @@ impl AutonomyConfig {
         }
         if self.implementer == self.reviewer {
             return Err(ConfigError::SameProviderLineage);
+        }
+        if !matches!(self.planner, Provider::Codex | Provider::DeepSeekHarness) {
+            return Err(ConfigError::Planner);
         }
         if self.implementer != Provider::Codex {
             return Err(ConfigError::Implementer);
@@ -364,6 +370,7 @@ mod tests {
         AutonomyConfig {
             max_concurrent_tasks: 1,
             max_concurrent_agents: 1,
+            planner: Provider::Codex,
             implementer: Provider::Codex,
             reviewer: Provider::Claude,
             max_repair_attempts: 3,
@@ -389,6 +396,12 @@ mod tests {
         let mut invalid = approved_config();
         invalid.implementer = Provider::DeepSeekHarness;
         assert_eq!(invalid.validate(), Err(ConfigError::Implementer));
+        let mut deepseek_planner = approved_config();
+        deepseek_planner.planner = Provider::DeepSeekHarness;
+        assert_eq!(deepseek_planner.validate(), Ok(()));
+        let mut invalid = approved_config();
+        invalid.planner = Provider::Claude;
+        assert_eq!(invalid.validate(), Err(ConfigError::Planner));
         let mut invalid = approved_config();
         invalid.max_repair_attempts = 4;
         assert_eq!(invalid.validate(), Err(ConfigError::RepairLimit));

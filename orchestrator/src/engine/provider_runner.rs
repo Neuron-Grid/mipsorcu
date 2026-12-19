@@ -328,17 +328,20 @@ impl<S: ProviderSupervisor> ProviderStageRunner<S> {
 impl<S: ProviderSupervisor> StageRunner for ProviderStageRunner<S> {
     fn validate_configuration(&self) -> Result<(), ConfigError> {
         self.settings.validate()?;
-        if self
-            .supervisor
-            .check_authorized_route(self.settings.implementer)
-            .is_err()
-            && self
-                .supervisor
-                .check_authorized_route(self.settings.reviewer)
-                .is_err()
-        {
-            return Err(ConfigError::ProviderUnavailable);
+        // All distinct roles must be authorized. No route may substitute for
+        // another; dispatch checks the selected route again after preparation.
+        let planner = self.settings.planner;
+        self.supervisor
+            .check_authorized_route(planner)
+            .map_err(|_| ConfigError::ProviderUnavailable)?;
+        if self.settings.implementer != planner {
+            self.supervisor
+                .check_authorized_route(self.settings.implementer)
+                .map_err(|_| ConfigError::ProviderUnavailable)?;
         }
+        self.supervisor
+            .check_authorized_route(self.settings.reviewer)
+            .map_err(|_| ConfigError::ProviderUnavailable)?;
         Ok(())
     }
 
@@ -351,7 +354,11 @@ impl<S: ProviderSupervisor> StageRunner for ProviderStageRunner<S> {
     }
 
     fn requires_codex_plan_handoff(&self) -> bool {
-        true
+        self.settings.planner == Provider::Codex
+    }
+
+    fn plan_provider(&self) -> Option<Provider> {
+        Some(self.settings.planner)
     }
 
     fn requires_unpublished_candidate_validation(&self) -> bool {
@@ -524,7 +531,11 @@ impl<S: ProviderSupervisor> StageRunner for ProviderStageRunner<S> {
         let (protocol, agent_stage, role, source_sha) = match (stage, task.state, provider_context)
         {
             (Stage::Plan, State::Planning, None) => (
-                ProviderProtocol::Codex,
+                match self.settings.planner {
+                    Provider::Codex => ProviderProtocol::Codex,
+                    Provider::DeepSeekHarness => ProviderProtocol::DeepSeekHarness,
+                    Provider::Claude => return Err(StageFailure::InvalidConfiguration),
+                },
                 AgentStage::Plan,
                 AgentRole::Implementer,
                 policy.base_sha.as_str(),
@@ -536,8 +547,8 @@ impl<S: ProviderSupervisor> StageRunner for ProviderStageRunner<S> {
                     || plan.request.attempt != task.attempts
                     || plan.request.stage != AgentStage::Plan
                     || plan.request.role != AgentRole::Implementer
-                    || plan.provider != Provider::Codex
-                    || plan.codex_plan().is_none()
+                    || plan.provider != self.settings.planner
+                    || plan.plan_source_request() != Some(plan.request)
                     || plan.outcome != Outcome::Completed
                     || task.session_id.as_deref() != Some(plan.session_id.to_string().as_str())
                 {

@@ -8,7 +8,7 @@ use serde::Deserialize;
 use sha3::{Digest, Sha3_256};
 
 use crate::{
-    agent::AutonomyConfig,
+    agent::{AutonomyConfig, Provider},
     domain::TrustedPolicy,
     github::{GitHubError, GitHubPolicy, GitHubUserId, RequiredCheck, TrustedLogDestination},
 };
@@ -17,6 +17,7 @@ const MAX_POLICY_BYTES: u64 = 64 * 1024;
 const CONFIGURATION_FINGERPRINT_DOMAIN: &[u8] = b"mipsorcu:operator-configuration-snapshot:v1";
 const CONFIGURATION_FINGERPRINT_DOMAIN_V2: &[u8] = b"mipsorcu:operator-configuration-snapshot:v2";
 const CONFIGURATION_FINGERPRINT_DOMAIN_V3: &[u8] = b"mipsorcu:operator-configuration-snapshot:v3";
+const CONFIGURATION_FINGERPRINT_DOMAIN_V4: &[u8] = b"mipsorcu:operator-configuration-snapshot:v4";
 
 #[derive(Clone)]
 pub struct PolicyBundle {
@@ -26,6 +27,7 @@ pub struct PolicyBundle {
     log_destination: Option<TrustedLogDestination>,
     close_issue_on_merge: bool,
     allowed_assignee_id: Option<GitHubUserId>,
+    planner_provider: Provider,
     configuration_fingerprint: [u8; 32],
 }
 
@@ -57,7 +59,22 @@ struct PolicyFile {
     close_issue_on_merge: bool,
     #[serde(default, deserialize_with = "deserialize_allowed_assignee_id")]
     allowed_assignee_id: Option<GitHubUserId>,
+    #[serde(default, deserialize_with = "deserialize_planner")]
+    planner: Option<Provider>,
     limits: LimitsFile,
+}
+
+fn deserialize_planner<'de, D>(deserializer: D) -> Result<Option<Provider>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // The policy uses the same names as the engine. Null is not omission.
+    match String::deserialize(deserializer)?.as_str() {
+        "codex" => Ok(Some(Provider::Codex)),
+        "deepseek_harness" => Ok(Some(Provider::DeepSeekHarness)),
+        "claude" => Ok(Some(Provider::Claude)),
+        _ => Err(serde::de::Error::custom("unknown planner")),
+    }
 }
 
 fn deserialize_allowed_assignee_id<'de, D>(
@@ -150,14 +167,34 @@ impl PolicyBundle {
         self.log_destination.as_ref()
     }
 
+    /// Returns the operator-selected Plan provider. Policy version 1 retains Codex.
+    pub fn planner_provider(&self) -> Provider {
+        self.planner_provider
+    }
+
+    /// Builds the fixed autonomy settings with this policy's planner selection.
+    pub fn autonomy_config(&self) -> AutonomyConfig {
+        AutonomyConfig {
+            planner: self.planner_provider,
+            ..AutonomyConfig::approved_mock_defaults()
+        }
+    }
+
     pub fn parse(bytes: &[u8]) -> Result<Self, PolicyError> {
         if bytes.len() as u64 > MAX_POLICY_BYTES {
             return Err(PolicyError::TooLarge);
         }
         let file: PolicyFile =
             serde_json::from_slice(bytes).map_err(|_| PolicyError::InvalidFormat)?;
-        if file.version != 1
-            || file.base_branch != "develop"
+        let planner_provider = match (file.version, file.planner) {
+            (1, None) => Provider::Codex,
+            (2, planner) => planner.unwrap_or(Provider::DeepSeekHarness),
+            _ => return Err(PolicyError::InvalidValue),
+        };
+        if !matches!(
+            planner_provider,
+            Provider::Codex | Provider::DeepSeekHarness
+        ) || file.base_branch != "develop"
             || !valid_sha(&file.base_sha)
             || file.allowed_assignee.trim().is_empty()
             || file.required_checks.is_empty()
@@ -229,6 +266,7 @@ impl PolicyBundle {
             log_destination,
             close_issue_on_merge: file.close_issue_on_merge,
             allowed_assignee_id: file.allowed_assignee_id,
+            planner_provider,
             configuration_fingerprint,
         })
     }
@@ -253,6 +291,7 @@ fn fingerprint_policy_file(file: &PolicyFile) -> Result<[u8; 32], PolicyError> {
         log_destination,
         close_issue_on_merge,
         allowed_assignee_id,
+        planner,
         limits,
     } = file;
     let LimitsFile {
@@ -262,9 +301,11 @@ fn fingerprint_policy_file(file: &PolicyFile) -> Result<[u8; 32], PolicyError> {
     } = limits;
 
     let mut digest = Sha3_256::new();
-    // Keep configurations without a stable assignee ID byte-for-byte on their
-    // historical v1/v2 fingerprints. The new field selects a distinct v3 domain.
-    digest.update(if allowed_assignee_id.is_some() {
+    // Keep version 1 configurations on their historical fingerprint domains.
+    // Version 2 binds the selected planner in a distinct fingerprint domain.
+    digest.update(if *version == 2 {
+        CONFIGURATION_FINGERPRINT_DOMAIN_V4
+    } else if allowed_assignee_id.is_some() {
         CONFIGURATION_FINGERPRINT_DOMAIN_V3
     } else if *close_issue_on_merge {
         CONFIGURATION_FINGERPRINT_DOMAIN_V2
@@ -355,6 +396,16 @@ fn fingerprint_policy_file(file: &PolicyFile) -> Result<[u8; 32], PolicyError> {
         hash_u64_field(&mut digest, b"allowed_assignee_id", assignee_id.get())?;
     }
 
+    if *version == 2 {
+        let planner = planner.unwrap_or(Provider::DeepSeekHarness);
+        let planner_name: &[u8] = match planner {
+            Provider::Codex => b"codex",
+            Provider::DeepSeekHarness => b"deepseek_harness",
+            Provider::Claude => return Err(PolicyError::InvalidValue),
+        };
+        hash_bytes_field(&mut digest, b"planner", planner_name)?;
+    }
+
     Ok(digest.finalize().into())
 }
 
@@ -420,6 +471,7 @@ fn valid_sha(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{PolicyBundle, PolicyError};
+    use crate::agent::Provider;
 
     const VALID: &str = r#"{
         "version": 1,
@@ -451,6 +503,63 @@ mod tests {
         assert!(!bundle.close_issue_on_merge());
         assert!(bundle.log_destination().is_none());
         assert!(bundle.allowed_assignee_id().is_none());
+        assert_eq!(bundle.planner_provider(), Provider::Codex);
+        assert_eq!(bundle.autonomy_config().planner, Provider::Codex);
+    }
+
+    #[test]
+    fn policy_v2_defaults_planner_to_deepseek_and_allows_explicit_codex() {
+        let version_two = VALID.replace("\"version\": 1", "\"version\": 2");
+        let defaulted = PolicyBundle::parse(version_two.as_bytes()).expect("v2 default parses");
+        assert_eq!(defaulted.planner_provider(), Provider::DeepSeekHarness);
+        assert_eq!(
+            defaulted.autonomy_config().planner,
+            Provider::DeepSeekHarness
+        );
+
+        let explicit_codex = version_two.replace(
+            "\"validation_check\": \"ci\",",
+            "\"validation_check\": \"ci\",\n        \"planner\": \"codex\",",
+        );
+        let codex = PolicyBundle::parse(explicit_codex.as_bytes()).expect("Codex is explicit");
+        let explicit_deepseek = explicit_codex.replace("\"codex\"", "\"deepseek_harness\"");
+        assert_eq!(
+            defaulted.operator_configuration_fingerprint(),
+            PolicyBundle::parse(explicit_deepseek.as_bytes())
+                .expect("explicit DeepSeek")
+                .operator_configuration_fingerprint()
+        );
+        let null_planner = explicit_codex.replace("\"codex\"", "null");
+        assert_eq!(
+            PolicyBundle::parse(null_planner.as_bytes()).err(),
+            Some(PolicyError::InvalidFormat)
+        );
+        assert_eq!(codex.planner_provider(), Provider::Codex);
+        assert_ne!(
+            defaulted.operator_configuration_fingerprint(),
+            codex.operator_configuration_fingerprint()
+        );
+    }
+
+    #[test]
+    fn policy_v1_keeps_codex_and_rejects_planner_overrides() {
+        let with_planner = VALID.replace(
+            "\"validation_check\": \"ci\",",
+            "\"validation_check\": \"ci\",\n        \"planner\": \"deepseek_harness\",",
+        );
+        assert_eq!(
+            PolicyBundle::parse(with_planner.as_bytes()).err(),
+            Some(PolicyError::InvalidValue)
+        );
+
+        let invalid_v2 = VALID.replace("\"version\": 1", "\"version\": 2").replace(
+            "\"validation_check\": \"ci\",",
+            "\"validation_check\": \"ci\",\n        \"planner\": \"claude\",",
+        );
+        assert_eq!(
+            PolicyBundle::parse(invalid_v2.as_bytes()).err(),
+            Some(PolicyError::InvalidValue)
+        );
     }
 
     #[test]

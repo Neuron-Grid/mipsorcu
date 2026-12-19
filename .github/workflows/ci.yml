@@ -11,8 +11,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: false
 
 jobs:
   rust:
@@ -59,7 +59,7 @@ jobs:
       - run: rustup toolchain install 1.95.0 --profile minimal --component rustfmt --component clippy && rustup default 1.95.0
       - run: cargo fmt --manifest-path orchestrator/Cargo.toml -- --check
       - run: cargo clippy --locked --manifest-path orchestrator/Cargo.toml --all-targets --all-features -- -D warnings
-      - run: cargo test --locked --manifest-path orchestrator/Cargo.toml
+      - run: python3 -B scripts/run-cargo-test-watchdog.py --locked --manifest-path orchestrator/Cargo.toml
 
   orchestrator_postgres:
     name: Disposable orchestrator PostgreSQL tests
@@ -84,8 +84,13 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install 1.95.0 --profile minimal && rustup default 1.95.0
-      - run: cargo install --locked cargo-deny --version 0.20.2
-      - run: cargo deny --locked check
+      - id: install_deny
+        run: cargo install --locked cargo-deny --version 0.20.2
+      - name: Check product dependencies
+        run: cargo deny --locked check
+      - name: Check orchestrator dependencies
+        if: ${{ !cancelled() && steps.install_deny.outcome == 'success' }}
+        run: cargo deny --locked --manifest-path orchestrator/Cargo.toml --config deny.toml check
 
   cargo_vet:
     name: cargo-vet
@@ -96,8 +101,13 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install 1.95.0 --profile minimal && rustup default 1.95.0
-      - run: cargo install --locked cargo-vet --version 0.10.2
-      - run: cargo vet --locked --no-minimize-exemptions
+      - id: install_vet
+        run: cargo install --locked cargo-vet --version 0.10.2
+      - name: Vet product dependencies
+        run: cargo vet --locked --no-minimize-exemptions
+      - name: Vet orchestrator dependencies
+        if: ${{ !cancelled() && steps.install_vet.outcome == 'success' }}
+        run: cargo vet --locked --no-minimize-exemptions --manifest-path orchestrator/Cargo.toml --store-path supply-chain
       - if: ${{ always() }}
         run: python3 scripts/check-cargo-vet-exemptions.py
 
@@ -141,6 +151,9 @@ jobs:
       - name: Run disposable ledger signature verification
         if: ${{ !cancelled() && steps.product_binary.outcome == 'success' }}
         run: python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --pull-images --failure-injection-ledger
+      - name: Run disposable auditor read-only boundary
+        if: ${{ !cancelled() && steps.product_binary.outcome == 'success' }}
+        run: python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --pull-images --failure-injection-auditor-boundary
       - name: Report unavailable audit-ui guard
         run: "echo 'FAIL: scenario 10 requires access to the pinned private audit-ui repository' >&2; exit 1"
 
@@ -153,6 +166,8 @@ jobs:
           persist-credentials: false
       - run: python3 scripts/tests/test-cargo-vet-exemptions.py
       - run: python3 scripts/tests/test_ci_policy.py
+      - run: python3 -B scripts/tests/test-cargo-test-watchdog.py
+      - run: python3 -B scripts/tests/auditor-boundary-contract-test.py
       - run: bash scripts/tests/failure-injection-contract-test.sh
       - run: bash scripts/tests/e2e-request-json-test.sh
       - run: ruby scripts/tests/security-workflow-test.rb

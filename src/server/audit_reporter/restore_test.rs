@@ -77,9 +77,14 @@ pub async fn record_restore_test_audit(
             AuditRecordError::LedgerAppendFailed
         })?;
 
-        let outcome =
+        let (outcome, signed_entry) =
             record_audit_with_ledger(state, request_id, &event, ledger_draft, "restore_test")
                 .await?;
+        let _ = state.siem_forwarding.forward_audit_event(&event).await;
+        let _ = state
+            .siem_forwarding
+            .forward_ledger_entry(&signed_entry)
+            .await;
         tracing::debug!(
             request_id = %request_id.as_canonical_string(),
             action = "restore_test",

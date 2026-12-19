@@ -31,12 +31,18 @@ use crate::server::use_cases::generate_monthly_digest::{
     GenerateMonthlyDigestInput, generate_monthly_digest, record_monthly_digest_failure_audit,
     record_monthly_digest_success_audit,
 };
-use crate::server::use_cases::request_timestamping_for_digest::request_timestamping_for_digest_with_incident;
+use crate::server::use_cases::request_timestamping_for_digest::{
+    acquire_token, record_digest_timestamping_failure_audit, record_digest_timestamping_success,
+    record_timestamping_incident,
+};
 use crate::server::use_cases::verify_monthly_digest::{
     VerifyMonthlyDigestError, verify_digest_hash_and_signature_materials,
 };
 use crate::siem::SIEM_MAX_BATCH_SIZE;
-use crate::timestamping::{InMemoryTimestampingService, TimestampingToken, TimestampingTokenHash};
+use crate::timestamping::{
+    AnyTimestampingProvider, InMemoryTimestampingService, TimestampVerification,
+    TimestampingService, TimestampingToken, TimestampingTokenHash,
+};
 use crate::types::SourceEventAt;
 
 use super::SchedulerConfig;
@@ -62,23 +68,33 @@ impl JobExecutionSummary {
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn run_job_body(
     state: &AppState,
     config: &SchedulerConfig,
     spec: ScheduledJobSpec,
+) -> Result<JobExecutionSummary, &'static str> {
+    run_job_body_for_slot(state, config, spec, OffsetDateTime::now_utc()).await
+}
+
+pub(crate) async fn run_job_body_for_slot(
+    state: &AppState,
+    config: &SchedulerConfig,
+    spec: ScheduledJobSpec,
+    scheduled_at: OffsetDateTime,
 ) -> Result<JobExecutionSummary, &'static str> {
     let started = Instant::now();
     match spec.name {
         ScheduledJobName::MonthlyHashChainVerify => run_hash_chain_verify_job(state, started).await,
         ScheduledJobName::MonthlySignatureVerify => run_signature_verify_job(state, started).await,
         ScheduledJobName::MonthlyDigestGenerate => {
-            run_monthly_digest_scheduler_job(state, started).await
+            run_monthly_digest_scheduler_job(state, scheduled_at, started).await
         }
         ScheduledJobName::MonthlyArchiveUpload => {
-            run_monthly_archive_scheduler_job(state, config, started).await
+            run_monthly_archive_scheduler_job(state, config, scheduled_at, started).await
         }
         ScheduledJobName::MonthlyTimestampingObtain => {
-            run_monthly_timestamping_scheduler_job(state, config, started).await
+            run_monthly_timestamping_scheduler_job(state, config, scheduled_at, started).await
         }
         ScheduledJobName::DailyEnvelopeLazyMigration => {
             run_daily_envelope_scheduler_job(state, config, started).await
@@ -128,9 +144,10 @@ async fn run_signature_verify_job(
 
 async fn run_monthly_digest_scheduler_job(
     state: &AppState,
+    scheduled_at: OffsetDateTime,
     started: Instant,
 ) -> Result<JobExecutionSummary, &'static str> {
-    let period = previous_month_period_from_now()?;
+    let period = previous_month_period_from_slot(scheduled_at)?;
     ensure_monthly_verification_preconditions(state).await?;
     let digest = run_monthly_digest_generate_job(state, period.clone()).await?;
     Ok(monthly_digest_summary(digest, period, started))
@@ -139,9 +156,10 @@ async fn run_monthly_digest_scheduler_job(
 async fn run_monthly_archive_scheduler_job(
     state: &AppState,
     config: &SchedulerConfig,
+    scheduled_at: OffsetDateTime,
     started: Instant,
 ) -> Result<JobExecutionSummary, &'static str> {
-    let period = previous_month_period_from_now()?;
+    let period = previous_month_period_from_slot(scheduled_at)?;
     let digest = fetch_required_verified_signed_digest(
         state,
         &period,
@@ -155,9 +173,10 @@ async fn run_monthly_archive_scheduler_job(
 async fn run_monthly_timestamping_scheduler_job(
     state: &AppState,
     config: &SchedulerConfig,
+    scheduled_at: OffsetDateTime,
     started: Instant,
 ) -> Result<JobExecutionSummary, &'static str> {
-    let period = previous_month_period_from_now()?;
+    let period = previous_month_period_from_slot(scheduled_at)?;
     let digest = fetch_required_verified_signed_digest(
         state,
         &period,
@@ -311,8 +330,10 @@ fn siem_buffer_flush_summary(
     )
 }
 
-fn previous_month_period_from_now() -> Result<MonthlyDigestPeriod, &'static str> {
-    previous_month_period(OffsetDateTime::now_utc()).map_err(|_| "scheduler_previous_month_failed")
+fn previous_month_period_from_slot(
+    scheduled_at: OffsetDateTime,
+) -> Result<MonthlyDigestPeriod, &'static str> {
+    previous_month_period(scheduled_at).map_err(|_| "scheduler_previous_month_failed")
 }
 
 async fn fetch_required_signed_digest(
@@ -387,7 +408,20 @@ pub(crate) async fn run_monthly_digest_generate_job(
     .await
     {
         Ok(digest) => {
-            record_monthly_digest_success_audit(&state.audit_recorder, &request_id, &digest).await;
+            if let Err(error) =
+                record_monthly_digest_success_audit(&state.ledger_appender, &request_id, &digest)
+                    .await
+            {
+                record_monthly_digest_failure_audit(
+                    &state.audit_recorder,
+                    &request_id,
+                    &period,
+                    &error,
+                    &source_event_at,
+                )
+                .await;
+                return Err("monthly_digest_success_audit_failed");
+            }
             digest
         }
         Err(error) => {
@@ -465,41 +499,108 @@ pub(crate) async fn run_monthly_timestamping_obtain_job(
     let period = signed_digest.period.clone();
     let request_id = RequestId::generate().map_err(|_| "scheduler_request_id_failed")?;
     let requested_at = SourceEventAt::now_utc().map_err(|_| "scheduler_source_event_at_failed")?;
-    let outcome = if let Some(service) = config.timestamping_provider.as_deref() {
-        request_timestamping_for_digest_with_incident(
-            service,
-            &state.audit_recorder,
-            &state.ledger_appender,
-            state.incident_recorder.as_ref(),
-            &signed_digest,
-            request_id,
-            requested_at,
-        )
-        .await
-    } else {
-        let service = InMemoryTimestampingService::new();
-        request_timestamping_for_digest_with_incident(
-            &service,
-            &state.audit_recorder,
-            &state.ledger_appender,
-            state.incident_recorder.as_ref(),
-            &signed_digest,
-            request_id,
-            requested_at,
-        )
-        .await
-    };
-    match outcome {
-        Ok(token) => {
-            persist_timestamping_token_to_archive(config, &period, &token).await?;
-            state.incident_detector.clear_timestamping_failure();
-            Ok(token)
+    let local;
+    let service = match config.timestamping_provider.as_deref() {
+        Some(service) => service,
+        None => {
+            local = AnyTimestampingProvider::LocalDummy(InMemoryTimestampingService::new());
+            &local
         }
-        Err(error) => {
-            record_timestamping_persistent_incident(state, error.as_error_code()).await;
-            Err("monthly_timestamping_obtain_failed")
+    };
+    let outcome = async {
+        let stored = stored_timestamping_token(config, &period).await?;
+        let already_stored = stored.is_some();
+        let token = match stored {
+            Some(bytes) => TimestampingToken::new(bytes)
+                .map_err(|_| "digest_timestamping_stored_token_invalid")?,
+            None => match acquire_token(
+                service,
+                &state.audit_recorder,
+                &signed_digest,
+                request_id.clone(),
+                requested_at.clone(),
+            )
+            .await
+            {
+                Ok(token) => token,
+                Err(error) => {
+                    record_timestamping_incident(
+                        &state.incident_recorder,
+                        &signed_digest,
+                        error.as_error_code(),
+                    )
+                    .await;
+                    record_timestamping_persistent_incident(state, error.as_error_code()).await;
+                    return Err("monthly_timestamping_obtain_failed");
+                }
+            },
+        };
+        if !matches!(
+            service
+                .verify_timestamp(&token, &signed_digest.digest_hash)
+                .await,
+            Ok(TimestampVerification::Valid(_))
+        ) {
+            return Err("digest_timestamping_stored_token_invalid");
+        }
+        if !already_stored {
+            persist_timestamping_token_to_archive(config, &period, &token).await?;
+            let saved = stored_timestamping_token(config, &period).await?;
+            if saved.as_deref() != Some(token.as_bytes()) {
+                return Err("digest_timestamping_token_persist_mismatch");
+            }
+        }
+        Ok(token)
+    }
+    .await;
+    let token = match outcome {
+        Ok(token) => token,
+        Err("monthly_timestamping_obtain_failed") => {
+            return Err("monthly_timestamping_obtain_failed");
+        }
+        Err(code) => {
+            record_digest_timestamping_failure_audit(
+                &state.audit_recorder,
+                &request_id,
+                &period,
+                &signed_digest.digest_hash.to_hex(),
+                code,
+                &requested_at,
+            )
+            .await;
+            record_timestamping_persistent_incident(state, code).await;
+            return Err(code);
+        }
+    };
+    record_digest_timestamping_success(
+        &state.audit_recorder,
+        &state.ledger_appender,
+        &signed_digest,
+        &token,
+        &request_id,
+        &requested_at,
+    )
+    .await
+    .map_err(|_| "monthly_timestamping_success_audit_failed")?;
+    state.incident_detector.clear_timestamping_failure();
+    Ok(token)
+}
+
+async fn stored_timestamping_token(
+    config: &SchedulerConfig,
+    period: &MonthlyDigestPeriod,
+) -> Result<Option<Vec<u8>>, &'static str> {
+    let key = ArchiveObjectKey::for_timestamping_token(period)
+        .map_err(|_| "timestamping_token_archive_key_failed")?;
+    match config.archive_backend.as_deref() {
+        Some(backend) => backend.get_opaque_object(&key).await,
+        None => {
+            LocalFileArchiveBackend::new(config.local_archive_dir.clone())
+                .get_opaque_object(&key)
+                .await
         }
     }
+    .map_err(|_| "timestamping_token_archive_persist_failed")
 }
 
 pub(crate) async fn persist_timestamping_token_to_archive(

@@ -1686,29 +1686,26 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn snapshots_existing_head_without_git_metadata_and_cleans_only_its_root() {
+    fn snapshots_synthetic_head_without_git_metadata_and_cleans_only_its_root() {
         use std::os::unix::fs::PermissionsExt;
-        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
-        let repo = fs::canonicalize(repo).unwrap();
-        let sha =
-            String::from_utf8(git(&repo, &["rev-parse", "HEAD"], None, 128).unwrap()).unwrap();
-        let parent =
-            std::env::temp_dir().join(format!("mipsorcu-snapshot-test-{}", Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("mipsorcu-snapshot-test-{}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let repo = root.join("repository");
+        let (_, child, _) = crate::git_test_support::create_synthetic_repository(&repo);
+        let parent = root.join("snapshots");
         fs::create_dir(&parent).unwrap();
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
-        let snapshot = create_snapshot(&repo, &parent, Uuid::new_v4(), sha.trim()).unwrap();
-        assert_eq!(snapshot.commit_sha(), sha.trim());
+        let snapshot = create_snapshot(&repo, &parent, Uuid::new_v4(), child).unwrap();
+        assert_eq!(snapshot.commit_sha(), child);
         assert!(!snapshot.path().join(".git").exists());
-        let object = format!("{}:orchestrator/src/lib.rs", sha.trim());
-        let committed = git(&repo, &["show", &object], None, 256 * 1024).unwrap();
-        assert_eq!(
-            fs::read(snapshot.path().join("orchestrator/src/lib.rs")).unwrap(),
-            committed
-        );
-        let root = snapshot.path().to_path_buf();
+        let nested_source = fs::read(snapshot.path().join("orchestrator/src/lib.rs")).unwrap();
+        assert_eq!(nested_source.as_slice(), b"synthetic source snapshot\n");
+        let snapshot_path = snapshot.path().to_path_buf();
         snapshot.cleanup().unwrap();
-        assert!(!root.exists());
-        fs::remove_dir_all(parent).unwrap();
+        assert!(!snapshot_path.exists());
+        assert!(repo.exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(not(target_os = "linux"))]

@@ -169,13 +169,22 @@ struct IntentRecord {
 /// process running as the same user, which can bypass ordinary file access
 /// controls.
 pub struct SupervisorLock {
-    _file: File,
+    file: File,
     #[cfg(target_os = "linux")]
     directory: File,
     #[cfg(target_os = "linux")]
     directory_path: PathBuf,
     #[cfg(target_os = "linux")]
     operation_state: Mutex<()>,
+}
+
+impl Drop for SupervisorLock {
+    fn drop(&mut self) {
+        // A concurrently spawned child can hold the same open file description
+        // until exec. Closing our descriptor alone would leave its lock active.
+        // On error, close still runs and a subsequent try_lock fails closed.
+        let _ = self.file.unlock();
+    }
 }
 
 /// Non-secret identifiers for one operation whose execution may be ambiguous
@@ -392,7 +401,7 @@ pub fn acquire(directory: &Path) -> Result<SupervisorLock, SupervisorLockError> 
                 (directory_file, directory.to_path_buf())
             };
             Ok(SupervisorLock {
-                _file: file,
+                file,
                 #[cfg(target_os = "linux")]
                 directory,
                 #[cfg(target_os = "linux")]
@@ -2798,6 +2807,27 @@ pub(crate) mod tests {
             }
             _ => panic!("invalid child test mode"),
         }
+    }
+
+    #[test]
+    fn releasing_supervisor_does_not_wait_for_an_inherited_file_description() {
+        let directory = TempDir::new();
+        let lock = acquire(directory.path()).expect("first acquire failed");
+        // Simulate an unrelated child between fork and exec without a timing race.
+        let inherited = lock.file.try_clone().expect("duplicate descriptor");
+        assert_eq!(
+            acquire(directory.path()).err(),
+            Some(SupervisorLockError::AlreadyHeld)
+        );
+        drop(lock);
+        let replacement = acquire(directory.path()).expect("release before the child execs");
+        drop(inherited);
+        assert_eq!(
+            acquire(directory.path()).err(),
+            Some(SupervisorLockError::AlreadyHeld)
+        );
+        drop(replacement);
+        let _last = acquire(directory.path()).expect("release second owner");
     }
 
     #[test]

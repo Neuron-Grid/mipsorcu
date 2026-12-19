@@ -219,7 +219,10 @@ fn spawn_mock_supabase(config: MockConfig) -> std::io::Result<MockServer> {
             let is_append_ledger = request
                 .path
                 .ends_with("/rest/v1/rpc/rpc_append_ledger_entry");
-            let response_body_for_append = if is_append_ledger {
+            let is_append_audit_ledger = request
+                .path
+                .ends_with("/rest/v1/rpc/rpc_append_audit_event_with_ledger");
+            let response_body_for_append = if is_append_ledger || is_append_audit_ledger {
                 Some(append_ledger_success_body(&request.body))
             } else {
                 None
@@ -458,7 +461,7 @@ impl ArchiveBackend for MismatchAfterPutBackend {
 async fn happy_path_records_ledger_and_success_audit() -> Result<(), Box<dyn std::error::Error>> {
     let server = spawn_mock_supabase(MockConfig {
         chain_head_status: 200,
-        expected_requests: 3,
+        expected_requests: 2,
     })?;
     let supabase_client = test_supabase_client(server.url.clone());
     let audit_recorder = test_audit_recorder(supabase_client.clone());
@@ -491,13 +494,16 @@ async fn happy_path_records_ledger_and_success_audit() -> Result<(), Box<dyn std
     assert!(
         paths
             .iter()
-            .any(|p| p.ends_with("/rest/v1/rpc/rpc_append_ledger_entry")),
-        "expected rpc_append_ledger_entry request, got {paths:?}",
+            .any(|p| p.ends_with("/rest/v1/rpc/rpc_append_audit_event_with_ledger")),
+        "expected rpc_append_audit_event_with_ledger request, got {paths:?}",
     );
     let audit_request = requests
         .iter()
-        .find(|r| r.path.ends_with("/rest/v1/rpc/rpc_append_audit_event"))
-        .expect("expected rpc_append_audit_event request");
+        .find(|r| {
+            r.path
+                .ends_with("/rest/v1/rpc/rpc_append_audit_event_with_ledger")
+        })
+        .expect("expected rpc_append_audit_event_with_ledger request");
     assert_eq!(audit_request.body["p_action"], "archive_export");
     assert_eq!(audit_request.body["p_result"], "success");
     assert_eq!(

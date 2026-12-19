@@ -6,10 +6,8 @@
 //! 3. 定義済み canonical form を生成（単一関数）
 //! 4. digest hash を計算
 //! 5. Ed25519 署名
-//! 6. `monthly_digest` ledger entry として `rpc_append_ledger_entry` 経由で記録
-//! 7. 成功・失敗どちらも `audit_events` に同期記録する（`monthly_digest_generate` は
-//!    success+failure 両方を受け付ける action）。成功記録の呼び出しは use case 呼び出し側
-//!    （CLI / scheduler）が `record_monthly_digest_success_audit` で行う。
+//! 6. `monthly_digest_generate` 成功監査と `monthly_digest` ledger entry を同一RPCで記録
+//! 7. 失敗時は呼び出し側が `monthly_digest_generate` failure audit を記録する。
 //!
 //! 信頼境界ノート: Master Key・Data Key・平文・JWT を使用しない。
 //! サービスロールキーは非秘密メタデータの読み書きにのみ使用する。
@@ -89,7 +87,7 @@ impl std::fmt::Display for GenerateMonthlyDigestError {
 
 impl std::error::Error for GenerateMonthlyDigestError {}
 
-/// 月次 digest を生成し `ledger_entries` に記録する。
+/// 月次 digest を生成する。成功監査と ledger の記録は呼び出し側で同じ RPC に渡す。
 ///
 /// 失敗時は `audit_events` に同期で記録する。
 ///
@@ -135,10 +133,6 @@ pub async fn generate_monthly_digest(
     // 3-5. canonical form 生成・hash 計算・Ed25519 署名を行い署名済み digest を組み立てる
     let signed_digest = build_signed_monthly_digest(ledger_appender, period, &range, &input)?;
 
-    // 6. ledger entry として追記。成功 audit の記録は呼び出し側
-    //    （record_monthly_digest_success_audit）が行う。
-    append_digest_ledger_entry(ledger_appender, &signed_digest, &input).await?;
-
     tracing::info!(
         request_id = %input.request_id.as_canonical_string(),
         period = period.as_str(),
@@ -146,7 +140,7 @@ pub async fn generate_monthly_digest(
         end_sequence_no = range.end_sequence_no.get(),
         entry_count = range.entry_count,
         digest_hash = %signed_digest.digest_hash.to_hex(),
-        "monthly digest generated and recorded"
+        "monthly digest generated and signed"
     );
 
     Ok(signed_digest)
@@ -247,12 +241,11 @@ async fn fetch_ledger_range(
     }
 }
 
-/// 月次 digest を `monthly_digest` entry として ledger に追記する。
-async fn append_digest_ledger_entry(
-    ledger_appender: &LedgerAppender,
+/// 月次 digest の成功イベントに対応する ledger entry を構築する。
+fn build_digest_ledger_draft(
     signed_digest: &SignedMonthlyDigest,
-    input: &GenerateMonthlyDigestInput,
-) -> Result<(), GenerateMonthlyDigestError> {
+    event: &crate::audit::AuditEvent,
+) -> Result<LedgerAppendDraft, GenerateMonthlyDigestError> {
     let entry_type = LedgerEntryType::MonthlyDigest;
 
     let payload = LedgerPayload::new(
@@ -268,8 +261,8 @@ async fn append_digest_ledger_entry(
     )
     .map_err(|error| {
         tracing::error!(
-            request_id = %input.request_id.as_canonical_string(),
-            period = input.period.as_str(),
+            request_id = %event.request_id().as_canonical_string(),
+            period = signed_digest.period.as_str(),
             error = %error,
             "monthly digest ledger payload build failed"
         );
@@ -286,9 +279,13 @@ async fn append_digest_ledger_entry(
     let draft = LedgerAppendDraft::new(LedgerAppendDraftParts {
         ledger_entry_id,
         entry_type,
-        source_event_at: input.generated_at.clone(),
-        request_id: input.request_id.clone(),
-        source_event_id: None,
+        source_event_at: event.source_event_at().map_err(|error| {
+            GenerateMonthlyDigestError::BuildFailed {
+                code: error.to_string(),
+            }
+        })?,
+        request_id: event.request_id().clone(),
+        source_event_id: Some(event.audit_event_id().clone()),
         target_secret_id: None,
         target_secret_version_id: None,
         actor_user_id: None,
@@ -301,28 +298,7 @@ async fn append_digest_ledger_entry(
         code: error.to_string(),
     })?;
 
-    ledger_appender.append(&draft).await.map_err(|error| {
-        if error.as_error_code() == "monthly_digest_already_exists" {
-            tracing::warn!(
-                request_id = %input.request_id.as_canonical_string(),
-                period = input.period.as_str(),
-                "monthly digest already exists for period during ledger append"
-            );
-            return GenerateMonthlyDigestError::DuplicateDigest;
-        }
-
-        tracing::error!(
-            request_id = %input.request_id.as_canonical_string(),
-            period = input.period.as_str(),
-            error_code = error.as_error_code(),
-            "monthly digest ledger append failed"
-        );
-        GenerateMonthlyDigestError::AppendFailed {
-            code: error.as_error_code(),
-        }
-    })?;
-
-    Ok(())
+    Ok(draft)
 }
 
 /// 月次 digest 生成成功を `audit_events` に同期記録するヘルパー。
@@ -330,12 +306,12 @@ async fn append_digest_ledger_entry(
 /// 成功は `monthly_digest` ledger entry に加えて `audit_events` にも記録する
 /// （「成功・失敗に関係なく全操作を記録する」方針。`monthly_digest_generate` は
 /// success+failure 両方を受け付ける action）。
-/// 監査記録自体の失敗はログに記録するが、生成成功そのものは覆さない。
+/// 成功監査とledgerのいずれかが失敗した場合、成功を返さない。
 pub async fn record_monthly_digest_success_audit(
-    audit_recorder: &Arc<AuditRecorder<SupabaseAuditAppender>>,
+    ledger_appender: &Arc<LedgerAppender>,
     request_id: &RequestId,
     signed_digest: &SignedMonthlyDigest,
-) {
+) -> Result<(), GenerateMonthlyDigestError> {
     let audit_event_id = match crate::audit::AuditEventId::generate() {
         Ok(id) => id,
         Err(err) => {
@@ -343,7 +319,9 @@ pub async fn record_monthly_digest_success_audit(
                 error = %err,
                 "failed to generate audit event id for monthly_digest_generate success audit"
             );
-            return;
+            return Err(GenerateMonthlyDigestError::BuildFailed {
+                code: err.to_string(),
+            });
         }
     };
 
@@ -364,7 +342,9 @@ pub async fn record_monthly_digest_success_audit(
                 error = %err,
                 "failed to build audit metadata for monthly_digest_generate success audit"
             );
-            return;
+            return Err(GenerateMonthlyDigestError::BuildFailed {
+                code: err.to_string(),
+            });
         }
     };
 
@@ -383,29 +363,33 @@ pub async fn record_monthly_digest_success_audit(
                 error = %err,
                 "failed to build audit event for monthly_digest_generate success audit"
             );
-            return;
+            return Err(GenerateMonthlyDigestError::BuildFailed {
+                code: err.to_string(),
+            });
         }
     };
 
-    match audit_recorder.record(&event).await {
-        Ok(outcome) => {
-            tracing::info!(
-                request_id = %request_id.as_canonical_string(),
-                period = signed_digest.period.as_str(),
-                audit_record_outcome = ?outcome,
-                "monthly digest success audit recorded"
-            );
-        }
-        Err(record_error) => {
-            tracing::error!(
-                request_id = %request_id.as_canonical_string(),
-                period = signed_digest.period.as_str(),
-                error = %record_error,
-                error_code = "monthly_digest_success_audit_record_failed",
-                "monthly digest success audit primary and fallback recording failed"
-            );
-        }
-    }
+    let draft = build_digest_ledger_draft(signed_digest, &event)?;
+    ledger_appender
+        .append_with_audit_event(&event, &draft)
+        .await
+        .map_err(|error| match error {
+            crate::server::ledger_appender::LedgerAppendError::Conflict {
+                failure: crate::types::supabase::LedgerAppendRpcFailure::MonthlyDigestDuplicate,
+                ..
+            } => GenerateMonthlyDigestError::DuplicateDigest,
+            other => GenerateMonthlyDigestError::AppendFailed {
+                code: other.as_error_code(),
+            },
+        })?;
+
+    tracing::info!(
+        request_id = %request_id.as_canonical_string(),
+        period = signed_digest.period.as_str(),
+        audit_record_outcome = "primary_succeeded",
+        "monthly digest success audit and ledger recorded"
+    );
+    Ok(())
 }
 
 /// 月次 digest 生成失敗を `audit_events` に同期記録するヘルパー。

@@ -20,11 +20,37 @@ fn ledger_canonical_payload_matches_fixed_vector_and_is_stable() -> TestResult {
 
     assert_eq!(canonical, CANONICAL_VECTOR);
     assert_eq!(entry.entry_hash().to_hex(), CANONICAL_VECTOR_HASH);
+    // OpenSSL Ed25519 over the exact UTF-8 payload with the existing test seed.
+    assert_eq!(
+        entry.signature().to_lower_hex(),
+        concat!(
+            "8e6a0533248f85f09b517b488da4eea341844f534c00a47a657df1fc740ec7e9",
+            "aafe4546749d917bd40ee142fcb01a061a6827756d676cd29ae5858ffda8ed06"
+        )
+    );
     assert_eq!(
         entry.canonical_payload().as_bytes(),
         CANONICAL_VECTOR.as_bytes()
     );
 
+    Ok(())
+}
+
+#[test]
+fn verifies_rfc8032_section_7_1_vector_2_and_rejects_changed_message() -> TestResult {
+    let public_key =
+        hex::decode("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")?;
+    let key =
+        LedgerVerifyingKey::from_public_key_bytes(LedgerSignatureKeyVersion::new(1)?, &public_key)?;
+    let signature = mipsorcu::LedgerSignature::from_lower_hex(concat!(
+        "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da",
+        "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+    ))?;
+    key.verify_digest_bytes(&[0x72], &signature)?;
+    assert!(matches!(
+        key.verify_digest_bytes(&[0x73], &signature),
+        Err(LedgerError::DigestSignatureInvalid)
+    ));
     Ok(())
 }
 

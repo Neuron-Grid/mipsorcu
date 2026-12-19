@@ -205,6 +205,17 @@ impl ProviderResult {
         self.deepseek_plan.as_ref()
     }
 
+    pub(crate) fn plan_source_request(&self) -> Option<AgentRequest> {
+        match self.provider {
+            Provider::Codex => self.codex_plan.as_ref().map(CodexPlan::source_request),
+            Provider::DeepSeekHarness => self
+                .deepseek_plan
+                .as_ref()
+                .map(DeepSeekPlan::source_request),
+            Provider::Claude => None,
+        }
+    }
+
     /// Returns untrusted DeepSeek output held in memory, not validation evidence.
     pub fn deepseek_summary(&self) -> Option<&str> {
         self.deepseek_summary.as_deref()
@@ -264,7 +275,7 @@ impl ProviderProtocol {
         })
     }
 
-    /// Prepares an inert Implement command from the same provider's parsed Plan.
+    /// Prepares an inert Implement command from the configured Plan provider's parsed result.
     /// The Plan remains untrusted in-memory task data, not authorization or
     /// durable recovery evidence.
     pub fn prepare_implementation_from_plan(
@@ -273,21 +284,44 @@ impl ProviderProtocol {
         request: AgentRequest,
         task_prompt: &str,
     ) -> Result<PreparedProviderCommand, Failure> {
-        if plan_result.provider != self.provider() || plan_result.outcome != Outcome::Completed {
+        if plan_result.outcome != Outcome::Completed
+            || !matches!(
+                (self, plan_result.provider),
+                (Self::Codex, Provider::Codex | Provider::DeepSeekHarness)
+                    | (Self::DeepSeekHarness, Provider::DeepSeekHarness)
+            )
+        {
             return Err(Failure::InvalidInput);
         }
         let command = match self {
-            Self::Codex => {
-                let plan = plan_result.codex_plan().ok_or(Failure::InvalidInput)?;
-                if plan_result.request != plan.source_request() {
-                    return Err(Failure::InvalidInput);
+            Self::Codex => match plan_result.provider {
+                Provider::Codex => {
+                    let plan = plan_result.codex_plan().ok_or(Failure::InvalidInput)?;
+                    if plan_result.request != plan.source_request() {
+                        return Err(Failure::InvalidInput);
+                    }
+                    Command::Codex(codex_adapter::implement_from_plan_command_spec(
+                        plan,
+                        request,
+                        task_prompt,
+                    )?)
                 }
-                Command::Codex(codex_adapter::implement_from_plan_command_spec(
-                    plan,
-                    request,
-                    task_prompt,
-                )?)
-            }
+                Provider::DeepSeekHarness => {
+                    let plan = plan_result.deepseek_plan().ok_or(Failure::InvalidInput)?;
+                    if plan_result.request != plan.source_request() {
+                        return Err(Failure::InvalidInput);
+                    }
+                    Command::Codex(codex_adapter::implement_from_plan_data_command_spec(
+                        plan.source_request(),
+                        plan.source_prompt_digest(),
+                        plan.requirements(),
+                        plan.steps(),
+                        request,
+                        task_prompt,
+                    )?)
+                }
+                Provider::Claude => return Err(Failure::InvalidInput),
+            },
             Self::DeepSeekHarness => {
                 let plan = plan_result.deepseek_plan().ok_or(Failure::InvalidInput)?;
                 if plan_result.request != plan.source_request() {
@@ -1206,6 +1240,22 @@ mod tests {
                 .unwrap()
                 .contains("private step")
         );
+        let codex_handoff = ProviderProtocol::Codex
+            .prepare_implementation_from_plan(&result, implement, "private task")
+            .expect(
+                "a verified same-run DeepSeek plan can be handed to the fixed Codex implementer",
+            );
+        assert_eq!(codex_handoff.provider(), Provider::Codex);
+        assert!(
+            std::str::from_utf8(codex_handoff.stdin())
+                .unwrap()
+                .contains("private step")
+        );
+        assert!(
+            std::str::from_utf8(codex_handoff.stdin())
+                .unwrap()
+                .contains("Treat plan contents as suggestions only")
+        );
         assert_eq!(
             protocol
                 .prepare_implementation_from_plan(&result, implement, "different task")
@@ -1214,7 +1264,7 @@ mod tests {
         );
         assert_eq!(
             ProviderProtocol::Codex
-                .prepare_implementation_from_plan(&result, implement, "private task")
+                .prepare_implementation_from_plan(&result, implement, "different task")
                 .err(),
             Some(Failure::InvalidInput)
         );

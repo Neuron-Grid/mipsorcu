@@ -26,7 +26,7 @@ class SecurityWorkflowTest < Minitest::Test
     assert_includes jobs.fetch('supabase').fetch('steps').map { |step| step['run'] }.compact,
                     'bash scripts/check-core.sh db'
     assert_includes jobs.fetch('orchestrator').fetch('steps').map { |step| step['run'] }.compact,
-                    'cargo test --locked --manifest-path orchestrator/Cargo.toml'
+                    'python3 -B scripts/run-cargo-test-watchdog.py --locked --manifest-path orchestrator/Cargo.toml'
     postgres_commands = jobs.fetch('orchestrator_postgres').fetch('steps').map { |step| step['run'] }.compact
     postgres_pull = 'docker pull postgres@sha256:a77aa70e641402a21411b92b721c58d10f23b50ae5fdd2333efd22d166e1e5f7'
     rust_pull = 'docker pull rust@sha256:d7482085ff5b415f84dba5647ae71606650bdef00db7aeb69f4b3d170c3e4082'
@@ -49,10 +49,33 @@ class SecurityWorkflowTest < Minitest::Test
     validation_commands = jobs.fetch('validation_tests').fetch('steps').map { |step| step['run'] }.compact
     assert_includes validation_commands, 'python3 scripts/tests/test-cargo-vet-exemptions.py'
     assert_includes validation_commands, 'python3 scripts/tests/test_ci_policy.py'
+    assert_includes validation_commands, 'python3 -B scripts/tests/test-cargo-test-watchdog.py'
+    assert_includes validation_commands, 'python3 -B scripts/tests/auditor-boundary-contract-test.py'
     assert_includes validation_commands, 'bash scripts/tests/failure-injection-contract-test.sh'
     assert_includes validation_commands, 'ruby scripts/tests/security-workflow-test.rb'
     assert_includes validation_commands, 'ruby scripts/tests/offline_container_policy_test.rb'
     assert_includes validation_commands, 'python3 -B scripts/tests/test_receive_orchestrator_artifacts.py'
+  end
+
+  def test_orchestrator_security_checks_are_independent_of_product_results
+    jobs = workflow
+    {
+      'cargo_deny' => ['install_deny', 'cargo deny --locked --manifest-path orchestrator/Cargo.toml --config deny.toml check'],
+      'cargo_vet' => ['install_vet', 'cargo vet --locked --no-minimize-exemptions --manifest-path orchestrator/Cargo.toml --store-path supply-chain']
+    }.each do |job, (install, command)|
+      steps = jobs.fetch(job).fetch('steps')
+      installation = steps.index { |step| step['id'] == install }
+      checked = steps.index { |step| step['run'] == command }
+      assert_operator installation, :<, checked
+      assert_equal "${{ !cancelled() && steps.#{install}.outcome == 'success' }}", steps.fetch(checked).fetch('if')
+      refute steps.fetch(installation + 1).key?('if')
+    end
+  end
+
+  def test_consecutive_revisions_do_not_cancel_each_other
+    concurrency = YAML.safe_load_file(WORKFLOW).fetch('concurrency')
+    assert_includes concurrency.fetch('group'), '${{ github.sha }}'
+    assert_equal false, concurrency.fetch('cancel-in-progress')
   end
 
   def test_e2e_runs_the_disposable_product_suite
@@ -68,7 +91,7 @@ class SecurityWorkflowTest < Minitest::Test
   def test_failure_injection_still_fails_closed
     job = workflow.fetch('failure_injection')
     steps = job.fetch('steps')
-    build, auth, outage, audit, fallback, inactive_key, ledger, remaining = steps.last(8)
+    build, auth, outage, audit, fallback, inactive_key, ledger, boundary, remaining = steps.last(9)
     assert_equal false, steps.first.fetch('with').fetch('persist-credentials')
     assert_equal 'product_binary', build.fetch('id')
     assert_equal 'cargo build --locked --bin mipsorcu', build.fetch('run')
@@ -84,12 +107,14 @@ class SecurityWorkflowTest < Minitest::Test
                  inactive_key.fetch('run')
     assert_equal 'python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --pull-images --failure-injection-ledger',
                  ledger.fetch('run')
-    [outage, audit, fallback, inactive_key, ledger].each do |entry|
+    assert_equal 'python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --pull-images --failure-injection-auditor-boundary',
+                 boundary.fetch('run')
+    [outage, audit, fallback, inactive_key, ledger, boundary].each do |entry|
       assert_equal "${{ !cancelled() && steps.product_binary.outcome == 'success' }}", entry.fetch('if')
     end
     assert_match(/scenario 10 requires access .*exit 1/, remaining.fetch('run'))
     [job, *steps].each { |entry| refute entry.key?('continue-on-error') }
-    [job, *steps[0...-6], remaining].each { |entry| refute entry.key?('if') }
+    [job, *steps[0...-7], remaining].each { |entry| refute entry.key?('if') }
   end
 
   def test_aggregate_requires_every_job_and_runs_after_failures

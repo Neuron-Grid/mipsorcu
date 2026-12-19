@@ -477,7 +477,7 @@ impl CandidateCheckProfile {
     fn identifier(self) -> &'static str {
         match self {
             Self::Compile => "offline-cargo-check-v1",
-            Self::RustChecks => "offline-rust-checks-v1",
+            Self::RustChecks => "offline-rust-checks-v2",
         }
     }
 
@@ -3788,6 +3788,7 @@ impl Gate {
 
 #[cfg(test)]
 mod tests {
+    use super::CandidateCheckProfile;
     use std::{
         collections::BTreeMap,
         fs,
@@ -3805,6 +3806,23 @@ mod tests {
     use reqwest::{Client, redirect::Policy, retry};
     use serde_json::json;
     use uuid::Uuid;
+
+    #[test]
+    fn rust_checks_profile_version_tracks_root_and_orchestrator_validation() {
+        assert_eq!(
+            CandidateCheckProfile::RustChecks.identifier(),
+            "offline-rust-checks-v2"
+        );
+        assert_ne!(
+            CandidateCheckProfile::Compile.identifier(),
+            CandidateCheckProfile::RustChecks.identifier()
+        );
+        assert!(
+            CandidateCheckProfile::RustChecks
+                .bootstrap()
+                .contains("/source/orchestrator/Cargo.toml")
+        );
+    }
 
     use crate::{
         agent::{AgentRequest, AgentRole, AgentSettings, AgentStage, Cancellation, Provider},
@@ -7265,7 +7283,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn uncertain_in_flight_create_reconciles_without_starting_or_removing() {
-        use std::sync::mpsc;
+        use tokio::sync::oneshot;
 
         let root =
             std::env::temp_dir().join(format!("mipsorcu-supervisor-abort-{}", Uuid::new_v4()));
@@ -7306,9 +7324,12 @@ mod tests {
         let server_requests = Arc::clone(&requests);
         let cancellation = Cancellation::default();
         let server_cancellation = cancellation.clone();
-        let (received_create_tx, received_create_rx) = mpsc::channel();
-        let (reconciliation_tx, reconciliation_rx) = mpsc::channel();
+        let (received_create_tx, received_create_rx) = oneshot::channel();
+        let (received_reconciliation_tx, received_reconciliation_rx) = oneshot::channel();
+        let (reconciliation_tx, reconciliation_rx) = oneshot::channel();
         let server = thread::spawn(move || {
+            // This is a watchdog for a test fixture, not the synchronization
+            // mechanism. Phase channels below identify where progress stops.
             let deadline = std::time::Instant::now() + Duration::from_secs(4);
             let (mut stream, method, path) = loop {
                 match listener.accept() {
@@ -7369,6 +7390,9 @@ mod tests {
                 .push((method.clone(), path.clone()));
             assert_eq!(method, "GET");
             assert!(path.starts_with("/containers/json?"));
+            received_reconciliation_tx
+                .send(())
+                .expect("test is waiting for read-only reconciliation request");
             extra
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]")
                 .expect("return empty create reconciliation");
@@ -7421,22 +7445,26 @@ mod tests {
                 )
                 .await
         });
-        tokio::task::spawn_blocking(move || {
-            received_create_rx.recv_timeout(Duration::from_secs(2))
-        })
-        .await
-        .expect("wait task failed")
-        .expect("fake daemon did not receive create");
+        tokio::time::timeout(Duration::from_secs(2), received_create_rx)
+            .await
+            .expect("fake daemon did not receive create")
+            .expect("create fixture stopped");
         run.abort();
         assert!(
             run.await
                 .expect_err("caller must be dropped")
                 .is_cancelled()
         );
-        tokio::task::spawn_blocking(move || reconciliation_rx.recv_timeout(Duration::from_secs(2)))
-            .await
-            .expect("reconciliation wait task failed")
-            .expect("owner did not finish the read-only reconciliation response");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            received_reconciliation_rx
+                .await
+                .expect("fixture stopped before reconciliation request");
+            reconciliation_rx
+                .await
+                .expect("fixture stopped before reconciliation response");
+        })
+        .await
+        .expect("owner did not finish read-only reconciliation");
         server.join().expect("fake Docker server");
         tokio::time::timeout(Duration::from_secs(2), async {
             while Arc::strong_count(&lock) != 1 {
@@ -7587,6 +7615,12 @@ mod tests {
     pub(super) fn read_http_request_body(
         mut stream: std::os::unix::net::UnixStream,
     ) -> (String, String, Vec<u8>) {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("bound fake daemon read");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .expect("bound fake daemon write");
         let mut reader = BufReader::new(&mut stream);
         let mut first_line = String::new();
         reader

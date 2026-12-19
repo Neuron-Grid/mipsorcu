@@ -17,7 +17,6 @@ use crate::server::state::AppState;
 use crate::types::SourceEventAt;
 
 use super::SchedulerConfig;
-use super::audit::{SchedulerLedgerEntryRecord, append_scheduler_ledger_entry};
 use super::catalog::ScheduledJobName;
 use super::jobs::{
     elapsed_ms, fetch_signed_digest, previous_month_period, run_archive_export_job,
@@ -609,6 +608,25 @@ async fn record_scheduler_job_result(
         }
     };
 
+    if matches!(result, AuditResult::Success) {
+        let spec = super::catalog::SCHEDULED_JOB_SPECS
+            .iter()
+            .find(|spec| spec.name == job_name)
+            .ok_or("unknown_job")?;
+        let summary = super::jobs::JobExecutionSummary {
+            result_summary: serde_json::json!({}),
+            duration_ms,
+            target_year_month: period,
+        };
+        return super::audit::record_scheduler_completed(
+            state,
+            *spec,
+            &source_event_at,
+            &source_event_at,
+            &summary,
+        )
+        .await;
+    }
     let metadata = build_scheduler_job_metadata(
         job_name,
         source_event_at.clone(),
@@ -637,28 +655,6 @@ async fn record_scheduler_job_result(
         );
         return Err("scheduler_audit_record_failed");
     }
-    append_scheduler_ledger_entry(
-        job_name,
-        SchedulerLedgerEntryRecord {
-            state,
-            result,
-            error_code,
-            period,
-            duration_ms,
-            request_id,
-            source_event_at,
-            source_event_id: Some(event.audit_event_id().clone()),
-        },
-    )
-    .await
-    .inspect_err(|&error_code| {
-        tracing::error!(
-            job_name = job_name.as_str(),
-            result = result.as_str(),
-            error_code,
-            "scheduler ledger recording failed"
-        );
-    })?;
 
     Ok(())
 }

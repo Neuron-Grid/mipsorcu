@@ -11,12 +11,41 @@ require 'timeout'
 class OfflineContainerPolicyTest < Minitest::Test
   SCRIPT = File.expand_path('../test-orchestrator-offline-container.sh', __dir__)
   SOURCE = File.read(SCRIPT)
+  CANDIDATE_RUST_CHECKS = File.read(File.expand_path('../../orchestrator/src/supervisor/validate_candidate_rust.sh', __dir__))
   CAPTURE_FUNCTION = SOURCE[/^capture_bounded\(\) \{.*?^\}/m]
   DOCKER_CONTROL_FUNCTION = SOURCE[/^bounded_docker_control\(\) \{.*?^\}/m]
   POSTGRES_READY_FUNCTION = SOURCE[/^    wait_for_test_postgres\(\) \{.*?^    \}/m]
   ENVIRONMENT_GUARD = SOURCE[/^assert_container_environment\(\) \{.*?^\}/m]
   POSTGRES_GUARD = SOURCE[/python3 - "\$postgres_host_config" <<'PY'\n(.*?)^PY$/m, 1]
   LIMIT = 4 * 1024 * 1024
+
+  def test_candidate_rust_checks_cover_both_rust_crates_offline
+    assert_includes CANDIDATE_RUST_CHECKS, '/source/Cargo.toml'
+    assert_includes CANDIDATE_RUST_CHECKS, '/source/Cargo.lock'
+    assert_includes CANDIDATE_RUST_CHECKS, '/source/orchestrator/Cargo.toml'
+    assert_includes CANDIDATE_RUST_CHECKS, '/source/orchestrator/Cargo.lock'
+
+    assert_equal 2, CANDIDATE_RUST_CHECKS.scan('cargo +1.95.0 fmt').length
+    assert_equal 2, CANDIDATE_RUST_CHECKS.scan('cargo +1.95.0 clippy').length
+    assert_equal 2, CANDIDATE_RUST_CHECKS.scan('cargo +1.95.0 test').length
+    ['/source/Cargo.toml', '/source/orchestrator/Cargo.toml'].each do |manifest|
+      assert_includes CANDIDATE_RUST_CHECKS, "--manifest-path #{manifest}"
+    end
+    assert_includes CANDIDATE_RUST_CHECKS, 'export CARGO_NET_OFFLINE=true'
+    assert_includes CANDIDATE_RUST_CHECKS, '--locked'
+    assert_includes CANDIDATE_RUST_CHECKS, 'exit 101'
+  end
+
+  def test_candidate_rust_checks_reject_cargo_configuration_in_both_crates
+    ['/source/.cargo/config', '/source/.cargo/config.toml',
+     '/source/orchestrator/.cargo/config', '/source/orchestrator/.cargo/config.toml'].each do |path|
+      assert_includes CANDIDATE_RUST_CHECKS, path
+    end
+  end
+
+  def test_candidate_rust_checks_require_no_lazy_fetch_git_support
+    assert_includes CANDIDATE_RUST_CHECKS, 'git --no-lazy-fetch --version >/dev/null 2>&1 || exit 125'
+  end
 
   def test_postgres_readiness_waits_past_socket_only_initialization
     script = <<~BASH

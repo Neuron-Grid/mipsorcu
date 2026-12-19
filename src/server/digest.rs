@@ -231,8 +231,21 @@ async fn run_generate_command(
 
     match generate_monthly_digest(&supabase_client, &ledger_appender, input).await {
         Ok(signed_digest) => {
-            // 生成成功を audit_events に同期記録する
-            record_monthly_digest_success_audit(&audit_recorder, &request_id, &signed_digest).await;
+            // 成功監査と ledger が同じ RPC transaction で記録できた場合だけ成功を返す。
+            if let Err(error) =
+                record_monthly_digest_success_audit(&ledger_appender, &request_id, &signed_digest)
+                    .await
+            {
+                record_monthly_digest_failure_audit(
+                    &audit_recorder,
+                    &request_id,
+                    &period,
+                    &error,
+                    &generated_at,
+                )
+                .await;
+                return Err(DigestCliError::GenerateFailed(error));
+            }
 
             Ok(DigestGenerateOutput {
                 period: signed_digest.period.as_str().to_owned(),

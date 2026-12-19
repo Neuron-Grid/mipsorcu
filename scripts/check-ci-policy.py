@@ -18,16 +18,44 @@ PROTECTED_PREFIXES = (
     "supabase/tests/",
     "supply-chain/",
     ".cargo/",
+    "orchestrator/src/engine/",
+    "orchestrator/src/github/",
+    "orchestrator/src/supervisor/",
+    "orchestrator/migrations/",
 )
-PROTECTED_FILES = {"Cargo.toml", "Cargo.lock", "deny.toml", "supabase/config.toml"}
-PROTECTED_BASENAMES = {"AGENTS.md", "CODEOWNERS"}
+PROTECTED_FILES = {
+    "supabase/config.toml",
+    # These modules jointly decide whether a PR has satisfied the trusted
+    # policy and whether the merge boundary may be crossed. Keep their tests
+    # protected with the implementation because several are inline Rust tests.
+    "orchestrator/src/domain.rs",
+    "orchestrator/src/engine.rs",
+    "orchestrator/src/github.rs",
+    "orchestrator/src/supervisor.rs",
+    "orchestrator/src/supervisor_lock.rs",
+    "orchestrator/src/published_revision.rs",
+    "orchestrator/src/github_evidence.rs",
+    "orchestrator/src/policy.rs",
+    "orchestrator/src/pr_effect.rs",
+}
+PROTECTED_BASENAMES = {
+    "AGENTS.md",
+    "CODEOWNERS",
+    "Cargo.toml",
+    "Cargo.lock",
+    "build.rs",
+    "deny.toml",
+}
+PROTECTED_PATH_COMPONENTS = {".cargo", "scripts", "supply-chain", "tests"}
 
 
 def protected(path: str) -> bool:
+    components = path.split("/")
     return (
         path in PROTECTED_FILES
         or path.startswith(PROTECTED_PREFIXES)
-        or path.rsplit("/", 1)[-1] in PROTECTED_BASENAMES
+        or bool(PROTECTED_PATH_COMPONENTS.intersection(components[:-1]))
+        or components[-1] in PROTECTED_BASENAMES
     )
 
 

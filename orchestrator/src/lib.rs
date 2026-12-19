@@ -19,6 +19,9 @@ pub mod engine;
 pub mod experiential_account;
 #[cfg(target_os = "linux")]
 pub mod experiential_plan_transport;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../tests/support/git.rs"]
+mod git_test_support;
 pub mod github;
 pub mod github_evidence;
 pub mod mock;

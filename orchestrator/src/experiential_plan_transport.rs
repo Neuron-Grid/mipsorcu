@@ -346,7 +346,10 @@ mod tests {
         for (field, value) in [
             ("model", json!("other-model")),
             ("gateway", json!({"routing": {"allow_fallbacks": true}})),
+            ("gateway", json!({"routing": {"route_id": "rt_unapproved"}})),
+            ("gateway", json!({"retry": {"max_total_attempts": 8}})),
             ("provider", json!({"only": ["other-provider"]})),
+            ("provider", json!({"allow_fallbacks": true})),
             ("tools", json!([{"type": "web_search"}])),
             ("max_tokens", json!(0)),
             ("stream", json!(false)),

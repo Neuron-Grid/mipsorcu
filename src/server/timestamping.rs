@@ -11,8 +11,9 @@
 //!
 //! 信頼境界ノート: backend へ渡るのは `&DigestHash`（32B SHA3-256）と token のみ。
 //! 平文・鍵・JWT・TSA credential を型レベル / ログレベルで漏らさない。`send` は
-//! `digest_timestamped` ledger + `digest_timestamping` 監査を記録し（use case 経由）、
-//! 取得した token を archive の opaque object 経路で保管する。`verify` は read-only で
+//! 取得した token を archive の opaque object 経路で保管・照合してから、
+//! `digest_timestamped` ledger + `digest_timestamping` 監査を同じ RPC で記録する。
+//! `verify` は read-only で
 //! あり新規 audit action を足さず、不一致時は既存 `incident_detected` 経路に記録する。
 
 use std::sync::Arc;
@@ -31,7 +32,8 @@ use crate::server::config::AppConfig;
 use crate::server::ledger_appender::LedgerAppender;
 use crate::server::supabase::SupabaseClient;
 use crate::server::use_cases::request_timestamping_for_digest::{
-    RequestTimestampingError, request_timestamping_for_digest,
+    RequestTimestampingError, acquire_token, record_digest_timestamping_failure_audit,
+    record_digest_timestamping_success,
 };
 use crate::server::use_cases::verify_monthly_digest::{
     VerifyMonthlyDigestInput, record_monthly_digest_verify_failure_audit,
@@ -274,34 +276,119 @@ async fn run_send_command(
     let provider = build_provider(config)?;
     let provider_kind = provider.kind_label().to_owned();
 
-    // 4. timestamping 要求（digest_timestamped ledger + digest_timestamping 監査）。
-    let ledger_appender = build_ledger_appender(config, supabase_client.clone());
+    // 4. 既存 token を digest に対して検証し、なければ TSA から取得する。
     let request_timestamping_id =
         RequestId::generate().map_err(|error| TimestampingCliError::Config(error.to_string()))?;
     let requested_at = SourceEventAt::now_utc()
         .map_err(|error| TimestampingCliError::Config(error.to_string()))?;
-    let token = request_timestamping_for_digest(
-        &provider,
+    let backend = build_backend(config)?;
+    let object_key = ArchiveObjectKey::for_timestamping_token(&period)
+        .map_err(|error| TimestampingCliError::Config(error.to_string()))?;
+    let token = match backend
+        .get_opaque_object(&object_key)
+        .await
+        .map_err(|error| TimestampingCliError::ArchivePersistFailed(error.to_string()))?
+    {
+        Some(bytes) => {
+            let token = TimestampingToken::new(bytes).map_err(|_| {
+                TimestampingCliError::ArchivePersistFailed(
+                    "stored timestamp token is invalid".to_owned(),
+                )
+            })?;
+            match provider
+                .verify_timestamp(&token, &signed_digest.digest_hash)
+                .await
+            {
+                Ok(TimestampVerification::Valid(_)) => token,
+                Ok(TimestampVerification::Invalid { .. }) | Err(_) => {
+                    let error = RequestTimestampingError::BackendFailed {
+                        code: "digest_timestamping_stored_token_invalid".to_owned(),
+                    };
+                    record_digest_timestamping_failure_audit(
+                        &audit_recorder,
+                        &request_timestamping_id,
+                        &period,
+                        &signed_digest.digest_hash.to_hex(),
+                        error.as_error_code(),
+                        &requested_at,
+                    )
+                    .await;
+                    return Err(map_request_error(error));
+                }
+            }
+        }
+        None => {
+            let token = acquire_token(
+                &provider,
+                &audit_recorder,
+                &signed_digest,
+                request_timestamping_id.clone(),
+                requested_at.clone(),
+            )
+            .await
+            .map_err(map_request_error)?;
+            if !matches!(
+                provider
+                    .verify_timestamp(&token, &signed_digest.digest_hash)
+                    .await,
+                Ok(TimestampVerification::Valid(_))
+            ) {
+                let code = "digest_timestamping_invalid_response";
+                record_digest_timestamping_failure_audit(
+                    &audit_recorder,
+                    &request_timestamping_id,
+                    &period,
+                    &signed_digest.digest_hash.to_hex(),
+                    code,
+                    &requested_at,
+                )
+                .await;
+                return Err(TimestampingCliError::RequestFailed(code.to_owned()));
+            }
+            let object = ArchiveOpaqueObject::from_timestamping_token(&token);
+            backend
+                .put_opaque_object(&object_key, &object)
+                .await
+                .map_err(|error| TimestampingCliError::ArchivePersistFailed(error.to_string()))?;
+            match backend
+                .get_opaque_object(&object_key)
+                .await
+                .map_err(|error| TimestampingCliError::ArchivePersistFailed(error.to_string()))?
+            {
+                Some(stored_bytes) if stored_bytes == token.as_bytes() => token,
+                _ => {
+                    let error = RequestTimestampingError::BackendFailed {
+                        code: "digest_timestamping_token_persist_mismatch".to_owned(),
+                    };
+                    record_digest_timestamping_failure_audit(
+                        &audit_recorder,
+                        &request_timestamping_id,
+                        &period,
+                        &signed_digest.digest_hash.to_hex(),
+                        error.as_error_code(),
+                        &requested_at,
+                    )
+                    .await;
+                    return Err(map_request_error(error));
+                }
+            }
+        }
+    };
+
+    // 5. archive への保存と照合後に成功監査と ledger を同時記録する。
+    let ledger_appender = build_ledger_appender(config, supabase_client.clone());
+    record_digest_timestamping_success(
         &audit_recorder,
         &ledger_appender,
         &signed_digest,
-        request_timestamping_id,
-        requested_at,
+        &token,
+        &request_timestamping_id,
+        &requested_at,
     )
     .await
     .map_err(map_request_error)?;
 
     let token_hash_hex = TimestampingTokenHash::from_token(&token).to_hex();
-
-    // 5. TSA token を archive の opaque object 経路で保管する（§6.2.3）。
-    let backend = build_backend(config)?;
-    let object_key = ArchiveObjectKey::for_timestamping_token(&period)
-        .map_err(|error| TimestampingCliError::Config(error.to_string()))?;
-    let object = ArchiveOpaqueObject::from_timestamping_token(&token);
-    backend
-        .put_opaque_object(&object_key, &object)
-        .await
-        .map_err(|error| TimestampingCliError::ArchivePersistFailed(error.to_string()))?;
 
     // 6. 取得した token を自己検証し、serial / gen_time を出力に載せる（best-effort）。
     let (tsa_serial, gen_time) = match provider

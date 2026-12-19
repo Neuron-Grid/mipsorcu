@@ -126,49 +126,70 @@ pub async fn export_digest_to_archive<B: ArchiveBackend>(
         return Err(ExportDigestToArchiveError::BackendFailed { code: error_code });
     }
 
-    // ── 4. ledger entry を追記 ──
-    let ledger_result = append_archive_exported_ledger_entry(
-        ledger_appender,
-        digest,
-        &key,
-        &request_id,
-        &exported_at,
-    )
-    .await;
-
-    // ── 5. 成功監査を記録（ledger 追記結果に関わらず） ──
-    record_archive_export_success_audit(
-        audit_recorder,
+    // ── 4. 成功監査と ledger entry を同じ DB transaction に追記 ──
+    let event = match build_archive_export_success_event(
         &request_id,
         period,
         &key,
         &digest_hash_hex,
         &exported_at,
-    )
-    .await;
-
-    match ledger_result {
-        Ok(()) => {
-            tracing::info!(
-                request_id = %request_id.as_canonical_string(),
-                period = period.as_str(),
-                archive_key = key.as_str(),
-                digest_hash = %digest_hash_hex,
-                "archive export succeeded"
-            );
-            Ok(key)
-        }
+    ) {
+        Ok(event) => event,
         Err(code) => {
-            tracing::error!(
-                request_id = %request_id.as_canonical_string(),
-                period = period.as_str(),
-                archive_key = key.as_str(),
-                error_code = code,
-                "archive export ledger append failed (archive was saved)"
-            );
-            Err(ExportDigestToArchiveError::LedgerAppendFailed { code })
+            record_archive_export_failure_audit(
+                audit_recorder,
+                &request_id,
+                period,
+                code,
+                &exported_at,
+            )
+            .await;
+            return Err(ExportDigestToArchiveError::LedgerAppendFailed { code });
         }
+    };
+    let draft = match build_archive_export_ledger_draft(digest, &key, &event) {
+        Ok(draft) => draft,
+        Err(code) => {
+            record_archive_export_failure_audit(
+                audit_recorder,
+                &request_id,
+                period,
+                code,
+                &exported_at,
+            )
+            .await;
+            return Err(ExportDigestToArchiveError::LedgerAppendFailed { code });
+        }
+    };
+    if let Err(error) = ledger_appender
+        .append_with_audit_event(&event, &draft)
+        .await
+    {
+        let code = error.as_error_code();
+        tracing::error!(
+            request_id = %request_id.as_canonical_string(),
+            error_code = code,
+            "archive export audit and ledger append failed (archive was saved)"
+        );
+        record_archive_export_failure_audit(
+            audit_recorder,
+            &request_id,
+            period,
+            code,
+            &exported_at,
+        )
+        .await;
+        return Err(ExportDigestToArchiveError::LedgerAppendFailed { code });
     }
+
+    tracing::info!(
+        request_id = %request_id.as_canonical_string(),
+        period = period.as_str(),
+        archive_key = key.as_str(),
+        digest_hash = %digest_hash_hex,
+        "archive export succeeded"
+    );
+    Ok(key)
 }
 
 /// PUT 済みオブジェクトを `verify_object` で検証し、未検出・内容不一致・検証失敗を
@@ -284,13 +305,11 @@ fn backend_error_code(error: &ArchiveBackendError) -> String {
     }
 }
 
-async fn append_archive_exported_ledger_entry(
-    ledger_appender: &LedgerAppender,
+fn build_archive_export_ledger_draft(
     digest: &SignedMonthlyDigest,
     key: &ArchiveObjectKey,
-    request_id: &RequestId,
-    exported_at: &SourceEventAt,
-) -> Result<(), &'static str> {
+    event: &crate::audit::AuditEvent,
+) -> Result<LedgerAppendDraft, &'static str> {
     let entry_type = LedgerEntryType::ArchiveExported;
     let payload = LedgerPayload::new(
         entry_type,
@@ -302,7 +321,7 @@ async fn append_archive_exported_ledger_entry(
     )
     .map_err(|error| {
         tracing::error!(
-            request_id = %request_id.as_canonical_string(),
+            request_id = %event.request_id().as_canonical_string(),
             error = %error,
             "archive export ledger payload build failed"
         );
@@ -315,9 +334,11 @@ async fn append_archive_exported_ledger_entry(
     let draft = LedgerAppendDraft::new(LedgerAppendDraftParts {
         ledger_entry_id,
         entry_type,
-        source_event_at: exported_at.clone(),
-        request_id: request_id.clone(),
-        source_event_id: None,
+        source_event_at: event
+            .source_event_at()
+            .map_err(|_| "archive_exported_event_time_invalid")?,
+        request_id: event.request_id().clone(),
+        source_event_id: Some(event.audit_event_id().clone()),
         target_secret_id: None,
         target_secret_version_id: None,
         actor_user_id: None,
@@ -328,45 +349,39 @@ async fn append_archive_exported_ledger_entry(
     })
     .map_err(|error| {
         tracing::error!(
-            request_id = %request_id.as_canonical_string(),
+            request_id = %event.request_id().as_canonical_string(),
             error = %error,
             "archive export ledger draft build failed"
         );
         "archive_exported_draft_build_failed"
     })?;
 
-    ledger_appender
-        .append(&draft)
-        .await
-        .map_err(|error| {
-            tracing::error!(
-                request_id = %request_id.as_canonical_string(),
-                error_code = error.as_error_code(),
-                "archive export ledger append failed"
-            );
-            "archive_exported_append_failed"
-        })
-        .map(|_| ())
+    Ok(draft)
 }
 
-async fn record_archive_export_success_audit(
-    audit_recorder: &Arc<AuditRecorder<SupabaseAuditAppender>>,
+fn build_archive_export_success_event(
     request_id: &RequestId,
     period: &MonthlyDigestPeriod,
     key: &ArchiveObjectKey,
     digest_hash_hex: &str,
     exported_at: &SourceEventAt,
-) {
-    record_archive_export_audit(
-        audit_recorder,
-        request_id,
-        period,
-        AuditResult::Success,
-        ArchiveExportMetadata::new(period, exported_at.clone())
-            .with_archive_key(key)
-            .with_digest_hash(digest_hash_hex),
-    )
-    .await;
+) -> Result<crate::audit::AuditEvent, &'static str> {
+    let audit_event_id = AuditEventId::generate().map_err(|_| "archive_export_audit_id_failed")?;
+    let metadata = ArchiveExportMetadata::new(period, exported_at.clone())
+        .with_archive_key(key)
+        .with_digest_hash(digest_hash_hex)
+        .build()
+        .map_err(|_| "archive_export_audit_metadata_failed")?;
+    build_operational_audit_event(OperationalAuditEvent {
+        audit_event_id,
+        request_id: request_id.clone(),
+        actor_user_id: None,
+        action: AuditAction::ArchiveExport,
+        result: AuditResult::Success,
+        key_version: None,
+        metadata,
+    })
+    .map_err(|_| "archive_export_audit_event_failed")
 }
 
 /// archive export 失敗を `audit_events` に同期記録するヘルパー（non-propagating）。

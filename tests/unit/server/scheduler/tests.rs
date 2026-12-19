@@ -1,3 +1,4 @@
+use crate::timestamping::TimestampingService;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -370,6 +371,18 @@ async fn mock_scheduler_supabase() -> MockServer {
     Mock::given(method("POST"))
         .and(path("/rest/v1/rpc/rpc_append_audit_event"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_append_audit_event_with_ledger"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+            "ledger_entry_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            "sequence_no": 1,
+            "entry_hash": "\\x1111111111111111111111111111111111111111111111111111111111111111",
+            "chain_last_sequence_no": 1,
+            "chain_last_entry_hash": "\\x1111111111111111111111111111111111111111111111111111111111111111",
+            "replayed": false
+        }])))
         .mount(&server)
         .await;
     server
@@ -765,6 +778,40 @@ async fn monthly_timestamping_job_with_no_archive_backend_persists_token_to_loca
 
     let stored = fs::read(token_path(&local_archive_dir, &period))?;
     assert_eq!(stored, token.as_bytes());
+    Ok(())
+}
+
+#[tokio::test]
+async fn timestamping_restart_reuses_verified_token_and_rejects_changed_bytes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let supabase = mock_scheduler_supabase().await;
+    let state = test_app_state(&supabase.uri(), unique_temp_path("job-restart-audit"))?;
+    let archive = unique_temp_path("job-restart");
+    let digest = test_signed_monthly_digest();
+    let period = digest.period.clone();
+    let service = Arc::new(AnyTimestampingProvider::LocalDummy(
+        InMemoryTimestampingService::new(),
+    ));
+    let config = test_scheduler_config(archive.clone(), None, Some(service.clone()));
+    let token = InMemoryTimestampingService::new()
+        .request_timestamp(&digest.digest_hash)
+        .await?;
+    persist_timestamping_token_to_archive(&config, &period, &token)
+        .await
+        .map_err(std::io::Error::other)?;
+    let resumed = run_monthly_timestamping_obtain_job(&state, &config, digest.clone())
+        .await
+        .map_err(std::io::Error::other)?;
+    assert_eq!(token, resumed);
+    fs::write(token_path(&archive, &period), b"invalid")?;
+    assert_eq!(
+        run_monthly_timestamping_obtain_job(&state, &config, digest).await,
+        Err("digest_timestamping_stored_token_invalid")
+    );
+    let AnyTimestampingProvider::LocalDummy(provider) = service.as_ref() else {
+        unreachable!()
+    };
+    assert_eq!(provider.issued_count(), 0);
     Ok(())
 }
 

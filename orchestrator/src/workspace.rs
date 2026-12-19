@@ -453,8 +453,6 @@ mod tests {
     use std::ffi::OsStr;
     #[cfg(not(target_os = "linux"))]
     use std::path::Path;
-    #[cfg(target_os = "linux")]
-    use std::path::PathBuf;
 
     #[test]
     fn accepts_only_uuid_task_ids_and_full_git_object_ids() {
@@ -483,14 +481,22 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn refuses_a_base_sha_that_does_not_match_repository_head() {
+    fn refuses_a_base_sha_that_does_not_match_synthetic_repository_head() {
+        let root =
+            std::env::temp_dir().join(format!("mipsorcu-workspace-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let repo = root.join("repository");
+        let _fixture = crate::git_test_support::create_synthetic_repository(&repo);
+        let workspace_root = root.join("workspaces");
+        std::fs::create_dir(&workspace_root).unwrap();
         let request = WorkspaceRequest {
             task_id: "01234567-89ab-cdef-0123-456789abcdef".to_owned(),
             base_sha: "0".repeat(40),
-            repo: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."),
-            workspace_root: std::env::temp_dir(),
+            repo,
+            workspace_root,
         };
         assert_eq!(request.plan(), Err(WorkspaceError::StaleBase));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(target_os = "linux")]

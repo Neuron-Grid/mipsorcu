@@ -1415,12 +1415,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn invokes_explicit_cli_with_clean_environment_and_accepts_synthetic_response() {
-        let socket = temp_path("fixture-socket");
-        let listener = UnixListener::bind(&socket).unwrap();
-        let result = run_cli_fixture(&socket, &format!("printf '%s\\n' '{GOOD_INFO}'"));
-        drop(listener);
-        fs::remove_file(socket).unwrap();
-        assert_eq!(result, Ok(()));
+        // Like the failure cases, create and exec the script in a dedicated
+        // process. Concurrent forks must not inherit its writable descriptor.
+        run_isolated_child("cli-success");
     }
 
     #[cfg(target_os = "linux")]
@@ -2061,6 +2058,13 @@ mod tests {
         }
         let socket = temp_path("isolated-socket");
         let listener = UnixListener::bind(&socket).unwrap();
+        if case == "cli-success" {
+            let result = run_cli_fixture(&socket, &format!("printf '%s\\n' '{GOOD_INFO}'"));
+            drop(listener);
+            fs::remove_file(socket).unwrap();
+            assert_eq!(result, Ok(()));
+            return;
+        }
         let pid_file = temp_path("grandchild-pid");
         let (body, expected, retry_error) = match case.as_str() {
             "timeout" => (

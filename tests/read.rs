@@ -328,6 +328,7 @@ fn decrypt_rejects_aad_context_metadata_tampering() -> TestResult<()> {
         ("owner_user_id", json!(OTHER_USER_ID)),
         ("classification", json!("restricted")),
         ("created_at", json!("2026-04-08T12:01:00Z")),
+        ("created_at", json!("2026-04-08T12:00:00.000001Z")),
     ];
 
     for (field, value) in cases {

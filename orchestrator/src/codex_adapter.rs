@@ -233,9 +233,26 @@ pub(crate) fn implement_from_plan_command_spec(
     request: AgentRequest,
     task_prompt: &str,
 ) -> Result<CodexCommand, Failure> {
+    implement_from_plan_data_command_spec(
+        plan.source_request,
+        plan.source_prompt_digest,
+        &plan.requirements,
+        &plan.steps,
+        request,
+        task_prompt,
+    )
+}
+
+pub(crate) fn implement_from_plan_data_command_spec(
+    source_request: AgentRequest,
+    source_prompt_digest: [u8; 32],
+    requirements: &[String],
+    steps: &[String],
+    request: AgentRequest,
+    task_prompt: &str,
+) -> Result<CodexCommand, Failure> {
     validate_request(request)?;
     validate_prompt(task_prompt)?;
-    let source_request = plan.source_request;
     let prompt_digest: [u8; 32] = Sha3_256::digest(task_prompt.as_bytes()).into();
     if validate_request(source_request).is_err()
         || source_request.stage != AgentStage::Plan
@@ -244,7 +261,21 @@ pub(crate) fn implement_from_plan_command_spec(
         || request.task_id != source_request.task_id
         || request.attempt != source_request.attempt
         || request.operation_id == source_request.operation_id
-        || prompt_digest != plan.source_prompt_digest
+        || prompt_digest != source_prompt_digest
+        || requirements.is_empty()
+        || steps.is_empty()
+        || requirements.len() > 32
+        || steps.len() > 32
+        || requirements
+            .iter()
+            .chain(steps)
+            .any(|item| item.trim().is_empty() || item.len() > 512 || item.contains('\0'))
+        || requirements
+            .iter()
+            .chain(steps)
+            .map(String::len)
+            .sum::<usize>()
+            > MAX_PLAN_TEXT_BYTES
     {
         return Err(Failure::InvalidInput);
     }
@@ -252,8 +283,8 @@ pub(crate) fn implement_from_plan_command_spec(
     let data = serde_json::json!({
         "task_prompt": task_prompt,
         "plan": {
-            "requirements": plan.requirements,
-            "steps": plan.steps,
+            "requirements": requirements,
+            "steps": steps,
         },
     });
     let prompt = format!(

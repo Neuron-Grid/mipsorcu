@@ -98,9 +98,97 @@ fn parse_hex_plaintext(value: &str) -> Result<Plaintext, ApiError> {
 }
 
 fn current_created_at() -> Result<CreatedAt, ApiError> {
-    let rfc3339 = OffsetDateTime::now_utc()
+    write_timestamp(OffsetDateTime::now_utc())
+}
+
+fn write_timestamp(now: OffsetDateTime) -> Result<CreatedAt, ApiError> {
+    // The timestamp is authenticated before PostgreSQL stores it at microsecond precision.
+    let nanosecond = (now.nanosecond() / 1_000) * 1_000;
+    let normalized = now
+        .replace_nanosecond(nanosecond)
+        .map_err(|error| ApiError::InternalError(error.to_string()))?;
+    let rfc3339 = normalized
         .format(&Rfc3339)
         .map_err(|error| ApiError::InternalError(error.to_string()))?;
 
     CreatedAt::parse(&rfc3339).map_err(|error| ApiError::InternalError(error.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::write_timestamp;
+    use crate::aad::AadV1;
+    use time::OffsetDateTime;
+
+    fn fixed_timestamp(value: &str) -> OffsetDateTime {
+        OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
+            .expect("fixed test timestamp should parse")
+    }
+
+    #[test]
+    fn floors_new_write_timestamp_to_microsecond_precision() {
+        let cases = [
+            ("2026-12-17T12:00:00Z", "2026-12-17T12:00:00Z"),
+            ("2024-02-29T23:59:59.1000009Z", "2024-02-29T23:59:59.1Z"),
+            (
+                "2026-12-31T23:59:59.99999999Z",
+                "2026-12-31T23:59:59.999999Z",
+            ),
+            ("2026-12-17T12:00:00.000000001Z", "2026-12-17T12:00:00Z"),
+            (
+                "2026-12-17T12:00:00.000001999Z",
+                "2026-12-17T12:00:00.000001Z",
+            ),
+            ("2026-12-17T12:00:00.123456Z", "2026-12-17T12:00:00.123456Z"),
+            (
+                "2026-12-17T12:00:00.123456789Z",
+                "2026-12-17T12:00:00.123456Z",
+            ),
+            (
+                "2026-12-17T23:59:59.999999999Z",
+                "2026-12-17T23:59:59.999999Z",
+            ),
+        ];
+
+        for (input, expected) in cases {
+            let created_at = write_timestamp(fixed_timestamp(input))
+                .expect("timestamp normalization should succeed");
+            assert_eq!(
+                created_at
+                    .as_rfc3339_utc()
+                    .expect("normalized timestamp should format"),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn aad_matches_microsecond_row_even_when_raw_time_would_round_to_tomorrow() {
+        let raw = "2026-12-17T23:59:59.999999999Z";
+        let aad = |timestamp| {
+            AadV1::parse(
+                "550e8400-e29b-41d4-a716-446655440000",
+                1,
+                "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+                "confidential",
+                timestamp,
+            )
+            .expect("fixed test AAD")
+        };
+        let row = aad("2026-12-17T23:59:59.999999+00:00");
+        let normalized = write_timestamp(fixed_timestamp(raw))
+            .expect("timestamp")
+            .as_rfc3339_utc()
+            .expect("UTC");
+        let stored = AadV1::from_stored_context(&aad(&normalized).to_stored_context().unwrap())
+            .expect("stored context");
+        assert_eq!(
+            stored.canonical_bytes().unwrap(),
+            row.canonical_bytes().unwrap()
+        );
+        assert_ne!(
+            aad(raw).canonical_bytes().unwrap(),
+            aad("2026-12-18T00:00:00Z").canonical_bytes().unwrap()
+        );
+    }
 }

@@ -107,7 +107,7 @@ impl SchedulerStatusState {
             jobs.sort_by_key(|job| job.job_name);
             SchedulerStatusSnapshot {
                 enabled: inner.enabled,
-                engine: "tokio_cron_scheduler",
+                engine: "tokio",
                 startup_delay_seconds: inner.startup_delay.as_secs(),
                 jobs,
             }

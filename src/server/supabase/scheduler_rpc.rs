@@ -1,19 +1,65 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+use uuid::Uuid;
 
 use super::response::ensure_success;
 use super::{SupabaseClient, SupabaseRpcError};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SchedulerLease {
+    pub(crate) owner_id: Uuid,
+    pub(crate) fencing_token: i64,
+    pub(crate) scheduled_at: OffsetDateTime,
+}
+
 impl SupabaseClient {
-    pub async fn acquire_scheduler_lock(
+    pub(crate) async fn acquire_scheduler_lock(
         &self,
         job_name: &str,
+        owner_id: Uuid,
+        scheduled_at: OffsetDateTime,
         ttl_seconds: u32,
-    ) -> Result<bool, SupabaseRpcError> {
+    ) -> Result<Option<SchedulerLease>, SupabaseRpcError> {
         let params = SchedulerAcquireLockParams {
             p_job_name: job_name.to_owned(),
+            p_owner_id: owner_id.hyphenated().to_string(),
+            p_scheduled_at: scheduled_at
+                .format(&time::format_description::well_known::Rfc3339)
+                .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?,
             p_ttl_seconds: ttl_seconds,
         };
         let response = self.post_rpc("rpc_acquire_scheduler_lock", &params).await?;
+        let result = ensure_success(response)
+            .await?
+            .json::<SchedulerAcquireLockResult>()
+            .await
+            .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?;
+        match (result.acquired, result.fencing_token) {
+            (true, Some(fencing_token)) if fencing_token > 0 => Ok(Some(SchedulerLease {
+                owner_id,
+                fencing_token,
+                scheduled_at,
+            })),
+            (false, None) => Ok(None),
+            _ => Err(SupabaseRpcError::InvalidResponse(
+                "invalid scheduler lease response".to_owned(),
+            )),
+        }
+    }
+
+    pub(crate) async fn renew_scheduler_lock(
+        &self,
+        job_name: &str,
+        lease: SchedulerLease,
+        ttl_seconds: u32,
+    ) -> Result<bool, SupabaseRpcError> {
+        let params = SchedulerRenewLockParams {
+            p_job_name: job_name.to_owned(),
+            p_owner_id: lease.owner_id.hyphenated().to_string(),
+            p_fencing_token: lease.fencing_token,
+            p_ttl_seconds: ttl_seconds,
+        };
+        let response = self.post_rpc("rpc_renew_scheduler_lock", &params).await?;
         ensure_success(response)
             .await?
             .json::<bool>()
@@ -21,9 +67,37 @@ impl SupabaseClient {
             .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))
     }
 
-    pub async fn release_scheduler_lock(&self, job_name: &str) -> Result<bool, SupabaseRpcError> {
+    pub(crate) async fn complete_scheduler_run(
+        &self,
+        job_name: &str,
+        lease: SchedulerLease,
+    ) -> Result<bool, SupabaseRpcError> {
+        let params = SchedulerCompleteRunParams {
+            p_job_name: job_name.to_owned(),
+            p_owner_id: lease.owner_id.hyphenated().to_string(),
+            p_fencing_token: lease.fencing_token,
+            p_scheduled_at: lease
+                .scheduled_at
+                .format(&time::format_description::well_known::Rfc3339)
+                .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?,
+        };
+        let response = self.post_rpc("rpc_complete_scheduler_run", &params).await?;
+        ensure_success(response)
+            .await?
+            .json::<bool>()
+            .await
+            .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))
+    }
+
+    pub(crate) async fn release_scheduler_lock(
+        &self,
+        job_name: &str,
+        lease: SchedulerLease,
+    ) -> Result<bool, SupabaseRpcError> {
         let params = SchedulerReleaseLockParams {
             p_job_name: job_name.to_owned(),
+            p_owner_id: lease.owner_id.hyphenated().to_string(),
+            p_fencing_token: lease.fencing_token,
         };
         let response = self.post_rpc("rpc_release_scheduler_lock", &params).await?;
         ensure_success(response)
@@ -37,10 +111,36 @@ impl SupabaseClient {
 #[derive(Serialize)]
 struct SchedulerAcquireLockParams {
     p_job_name: String,
+    p_owner_id: String,
+    p_scheduled_at: String,
     p_ttl_seconds: u32,
+}
+
+#[derive(Deserialize)]
+struct SchedulerAcquireLockResult {
+    acquired: bool,
+    fencing_token: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct SchedulerRenewLockParams {
+    p_job_name: String,
+    p_owner_id: String,
+    p_fencing_token: i64,
+    p_ttl_seconds: u32,
+}
+
+#[derive(Serialize)]
+struct SchedulerCompleteRunParams {
+    p_job_name: String,
+    p_owner_id: String,
+    p_fencing_token: i64,
+    p_scheduled_at: String,
 }
 
 #[derive(Serialize)]
 struct SchedulerReleaseLockParams {
     p_job_name: String,
+    p_owner_id: String,
+    p_fencing_token: i64,
 }

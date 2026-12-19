@@ -39,6 +39,28 @@ AUTH_FAILURE_SCENARIOS = (
     "03-cross-user.sh",
     "04-non-auditor-audit-api.sh",
 )
+AUDITOR_BOUNDARY_ROUTES = (
+    "/audit/v1/secrets",
+    "/audit/v1/audit-events",
+    "/audit/v1/ledger-entries",
+    "/audit/v1/integrity-status",
+    "/audit/v1/verification/hash-chain",
+    "/audit/v1/verification/signatures",
+    "/audit/v1/verification/monthly-digest?year_month=2026-05",
+    "/audit/v1/verification/failures?period_start=2000-01-01T00:00:00Z&period_end=2100-01-01T00:00:00Z",
+    "/audit/v1/verification/summary?period_start=2000-01-01T00:00:00Z&period_end=2100-01-01T00:00:00Z",
+)
+AUDITOR_BOUNDARY_READ_RPCS = {
+    "rpc_audit_ui_secret_inventory",
+    "rpc_audit_ui_audit_events",
+    "rpc_audit_ui_ledger_entries",
+    "rpc_audit_ui_integrity_status",
+    "rpc_audit_ui_verification_failures",
+    "rpc_verify_ledger_hash_chain",
+    "rpc_export_ledger_verification_materials",
+    "rpc_audit_report_summary",
+    "rpc_fetch_monthly_digest_for_verification",
+}
 
 
 def checked(stage, command, *, env=None, data=None, timeout=30, visible=False):
@@ -425,6 +447,7 @@ def run(binary, pull, stage_command):
             test_stage = Path(stage)
             paths = {
                 "_outage_server": (),
+                "_failure_injection_auditor_boundary": (),
                 "_failure_injection_audit": ("disposable_audit.py",),
                 "_failure_injection_readonly_fallback": (
                     "disposable_audit.py",
@@ -645,6 +668,7 @@ COMMIT;
             label = {
                 "_suite": "product E2E",
                 "_failure_injection_auth": "disposable auth failure injection",
+                "_failure_injection_auditor_boundary": "disposable auditor API boundary",
                 "_failure_injection_audit": "disposable audit failure injection",
                 "_failure_injection_readonly_fallback": "disposable read-only audit fallback",
                 "_failure_injection_inactive_key": "disposable inactive signing key check",
@@ -669,6 +693,9 @@ class Gateway(BaseHTTPRequestHandler):
         audit_append_rejected,
         ledger_fault,
         readonly_fallback_fault,
+        audit_boundary_capture,
+        audit_boundary_events,
+        audit_boundary_lock,
         **kwargs,
     ):
         self.jwks = jwks
@@ -676,6 +703,9 @@ class Gateway(BaseHTTPRequestHandler):
         self.audit_append_rejected = audit_append_rejected
         self.ledger_fault = ledger_fault
         self.readonly_fallback_fault = readonly_fallback_fault
+        self.audit_boundary_capture = audit_boundary_capture
+        self.audit_boundary_events = audit_boundary_events
+        self.audit_boundary_lock = audit_boundary_lock
         super().__init__(*args, **kwargs)
 
     def log_message(self, *_args):
@@ -699,6 +729,23 @@ class Gateway(BaseHTTPRequestHandler):
             self.send_error(413)
             return
         request_body = self.rfile.read(length)
+        event = None
+        if self.audit_boundary_capture.is_set():
+            event = {"method": self.command, "path": self.path}
+            if self.path == "/rest/v1/rpc/rpc_append_audit_event":
+                try:
+                    params = json.loads(request_body)
+                    metadata = params.get("p_metadata_json", {})
+                    event.update(
+                        action=params.get("p_action"),
+                        result=params.get("p_result"),
+                        endpoint=metadata.get("endpoint"),
+                        resource=metadata.get("resource"),
+                    )
+                except (ValueError, AttributeError):
+                    event["invalid_audit_payload"] = True
+            with self.audit_boundary_lock:
+                self.audit_boundary_events.append(event)
         if (
             self.readonly_fallback_fault is not None
             and self.readonly_fallback_fault.rejects(
@@ -739,6 +786,9 @@ class Gateway(BaseHTTPRequestHandler):
                 self.send_error(502)
                 return
             response = upstream.getresponse()
+            if event is not None:
+                with self.audit_boundary_lock:
+                    event["status"] = response.status
             if self.ledger_fault is not None and self.ledger_fault.applies_to(
                 self.command, self.path, response.status, request_body
             ):
@@ -806,6 +856,21 @@ def loopback_request(port, method, route, *, body=None, bearer=None):
             ) from error
 
 
+def loopback_status_request(port, method, route, *, body=None, bearer=None):
+    headers = {}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    if bearer is not None:
+        headers["Authorization"] = f"Bearer {bearer}"
+    with closing(HTTPConnection(LOOPBACK, port, timeout=10)) as connection:
+        connection.request(method, route, body=body, headers=headers)
+        response = connection.getresponse()
+        payload = response.read(65537)
+        if len(payload) > 65536:
+            raise RuntimeError("test request received an oversized response")
+        return response.status, payload
+
+
 def assert_inactive_key_startup(app_env):
     unregistered_version = 2147483647
     result = subprocess.run(
@@ -855,6 +920,164 @@ def secret_create_test_payload():
             "device_id": "failure-injection-sbc",
             "plaintext_hex": secrets.token_hex(16),
         },
+    )
+
+
+def assert_auditor_boundary_backend(events):
+    expected_endpoints = {
+        "/audit/v1/secrets": "secrets",
+        "/audit/v1/audit-events": "audit_events",
+        "/audit/v1/ledger-entries": "ledger_entries",
+        "/audit/v1/integrity-status": "integrity_status",
+        "/audit/v1/verification/hash-chain": "hash_chain",
+        "/audit/v1/verification/signatures": "signatures",
+        "/audit/v1/verification/monthly-digest": "monthly_digest",
+        "/audit/v1/verification/failures": "verification_failures",
+        "/audit/v1/verification/summary": "summary",
+    }
+    required_reads = AUDITOR_BOUNDARY_READ_RPCS
+    expected_read_counts = {
+        rpc: 1 for rpc in required_reads
+    }
+    expected_read_counts["rpc_export_ledger_verification_materials"] = 2
+    observed_read_counts = {}
+    chain_head_reads = 0
+    audit_records = []
+    monthly_digest_records = []
+    for event in events:
+        path = event["path"]
+        method = event["method"]
+        if not 200 <= event.get("status", 0) < 300:
+            raise RuntimeError("auditor backend read or audit append failed")
+        if path == "/rest/v1/rpc/rpc_append_audit_event":
+            if method != "POST":
+                raise RuntimeError("audit append did not use its write RPC method")
+            if event.get("invalid_audit_payload"):
+                raise RuntimeError("audit endpoint sent an invalid audit append")
+            if event.get("action") not in {
+                "audit_ui_read",
+                "monthly_digest_verify",
+                "auth_failure",
+            }:
+                raise RuntimeError("auditor endpoint emitted a non-read audit action")
+            if event.get("action") == "audit_ui_read":
+                audit_records.append(event)
+            elif event.get("action") == "monthly_digest_verify":
+                monthly_digest_records.append(event)
+            continue
+        if method != "POST" or not path.startswith("/rest/v1/rpc/"):
+            if method == "GET" and path.startswith(
+                "/rest/v1/ledger_chain_state?"
+            ):
+                chain_head_reads += 1
+                continue
+            raise RuntimeError("auditor endpoint accessed a non-RPC business resource")
+        rpc = path.removeprefix("/rest/v1/rpc/").split("?", 1)[0]
+        if rpc not in required_reads:
+            raise RuntimeError("auditor endpoint invoked an unapproved RPC")
+        observed_read_counts[rpc] = observed_read_counts.get(rpc, 0) + 1
+
+    if observed_read_counts != expected_read_counts or chain_head_reads != 1:
+        raise RuntimeError("auditor read route backend calls differed from expectation")
+    counts = {}
+    for record in audit_records:
+        endpoint = record.get("endpoint")
+        resource = record.get("resource")
+        result = record.get("result")
+        if (
+            endpoint not in expected_endpoints
+            or expected_endpoints[endpoint] != resource
+            or result not in {"success", "failure"}
+        ):
+            raise RuntimeError("auditor endpoint audit metadata was incomplete")
+        counts[(endpoint, result)] = counts.get((endpoint, result), 0) + 1
+    for endpoint in expected_endpoints:
+        if counts.get((endpoint, "success")) != 1:
+            raise RuntimeError("auditor read success audit was missing or duplicated")
+        if counts.get((endpoint, "failure")) != 1:
+            raise RuntimeError("non-auditor denial audit was missing or duplicated")
+    if len(monthly_digest_records) != 1 or monthly_digest_records[0].get(
+        "result"
+    ) not in {"success", "failure"}:
+        raise RuntimeError("monthly digest verification audit was missing")
+
+
+def run_auditor_boundary_scenario(request, capture, events, lock, config):
+    payload = json.loads(secret_create_test_payload())
+    plaintext_hex = payload["plaintext_hex"]
+    status, created = request(
+        APP_PORT,
+        "POST",
+        "/v1/secrets",
+        body=json.dumps(payload),
+        bearer=config["owner"],
+    )
+    if status != 201 or not isinstance(created, dict):
+        raise RuntimeError("could not seed isolated auditor boundary data")
+    secret_id = created.get("secret_id")
+    try:
+        uuid.UUID(secret_id)
+    except (ValueError, TypeError, AttributeError) as error:
+        raise RuntimeError("seeded auditor boundary secret ID was invalid") from error
+
+    def assert_safe_response(result):
+        serialized = json.dumps(result, sort_keys=True).lower()
+        forbidden_values = (
+            plaintext_hex.lower(),
+            "wrapped_dek",
+            "encrypted_data_key",
+            "master_key",
+            "ledger_signing_private_key",
+            "service_role_key",
+            "access_token",
+            "plaintext_hex",
+        )
+        if any(value in serialized for value in forbidden_values):
+            raise RuntimeError("auditor endpoint response exposed a forbidden value")
+
+    with lock:
+        events.clear()
+    capture.set()
+    try:
+        for route in AUDITOR_BOUNDARY_ROUTES:
+            status, result = request(
+                APP_PORT, "GET", route, bearer=config["auditor"]
+            )
+            if status != 200 or not isinstance(result, (dict, list)):
+                raise RuntimeError("auditor GET route did not succeed")
+            assert_safe_response(result)
+
+        for route in AUDITOR_BOUNDARY_ROUTES:
+            status, result = request(APP_PORT, "GET", route, bearer=config["owner"])
+            if status != 403:
+                raise RuntimeError("non-auditor accessed a private audit endpoint")
+            assert_safe_response(result)
+
+        for route in AUDITOR_BOUNDARY_ROUTES:
+            status, result = request(APP_PORT, "GET", route)
+            if status != 401:
+                raise RuntimeError("unauthenticated request reached an audit endpoint")
+            assert_safe_response(result)
+
+        for method in ("POST", "PUT", "PATCH", "DELETE"):
+            for route in AUDITOR_BOUNDARY_ROUTES:
+                status, result = loopback_status_request(
+                    APP_PORT,
+                    method,
+                    route,
+                    body="{}",
+                    bearer=config["auditor"],
+                )
+                if status != 405:
+                    raise RuntimeError("audit endpoint accepted a forbidden method")
+                if plaintext_hex.encode() in result:
+                    raise RuntimeError("forbidden method response exposed plaintext")
+    finally:
+        capture.clear()
+    assert_auditor_boundary_backend(events)
+    print(
+        "Passed nine auditor GET routes, auth and method denials, private API isolation, and audit-only backend writes",
+        flush=True,
     )
 
 
@@ -965,6 +1188,9 @@ def suite(stage):
         )
         audit_append_unavailable = threading.Event()
         audit_append_rejected = threading.Event()
+        audit_boundary_capture = threading.Event()
+        audit_boundary_events = []
+        audit_boundary_lock = threading.Lock()
         readonly_fallback_fault = None
         if stage == "_failure_injection_readonly_fallback":
             from disposable_readonly_fallback import ReadonlyFallbackFault
@@ -989,6 +1215,9 @@ def suite(stage):
                 audit_append_rejected=audit_append_rejected,
                 ledger_fault=ledger_fault,
                 readonly_fallback_fault=readonly_fallback_fault,
+                audit_boundary_capture=audit_boundary_capture,
+                audit_boundary_events=audit_boundary_events,
+                audit_boundary_lock=audit_boundary_lock,
             ),
         ) as gateway:
             threading.Thread(target=gateway.serve_forever, daemon=True).start()
@@ -1057,6 +1286,14 @@ def suite(stage):
                             print(f"Passed auth failure scenario {name}", flush=True)
                     if failed:
                         raise RuntimeError("one or more auth failure scenarios failed")
+                elif stage == "_failure_injection_auditor_boundary":
+                    run_auditor_boundary_scenario(
+                        loopback_request,
+                        audit_boundary_capture,
+                        audit_boundary_events,
+                        audit_boundary_lock,
+                        config,
+                    )
                 elif stage == "_failure_injection_audit":
                     from disposable_audit import run_audit_fallback_scenario
 
@@ -1136,6 +1373,7 @@ def main():
         ["_public_key"],
         ["_suite"],
         ["_failure_injection_auth"],
+        ["_failure_injection_auditor_boundary"],
         ["_failure_injection_audit"],
         ["_failure_injection_readonly_fallback"],
         ["_failure_injection_inactive_key"],
@@ -1165,6 +1403,13 @@ def main():
         action="store_const",
         const="_failure_injection_auth",
         help="run only the four authentication and authorization failure scenarios",
+    )
+    modes.add_argument(
+        "--failure-injection-auditor-boundary",
+        dest="stage_command",
+        action="store_const",
+        const="_failure_injection_auditor_boundary",
+        help="verify all auditor API routes, authorization, methods, and read-only backend access",
     )
     modes.add_argument(
         "--failure-injection-outage",

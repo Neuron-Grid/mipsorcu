@@ -2,7 +2,7 @@
 //!
 //! - dummy backend での happy path（ledger 追記 + 成功監査）
 //! - backend 失敗時の挙動（失敗監査のみ、ledger 追記なし）
-//! - ledger 追記失敗時の挙動（token 取得済み、成功監査記録、LedgerAppendFailed エラー）
+//! - ledger 追記失敗時の挙動（token 取得済み、失敗監査記録、LedgerAppendFailed エラー）
 //! - 送信ペイロードの型レベル排除確認（trait 引数が `&DigestHash` のみ）
 
 use std::io::{Read as _, Write as _};
@@ -10,7 +10,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -91,9 +91,14 @@ fn test_supabase_client(base_url: String) -> Arc<SupabaseClient> {
 }
 
 fn test_audit_recorder(client: Arc<SupabaseClient>) -> Arc<AuditRecorder<SupabaseAuditAppender>> {
-    let path = std::env::temp_dir().join("mipsorcu-timestamping-audit-fallback.jsonl");
+    let path = std::env::temp_dir().join(format!(
+        "mipsorcu-timestamping-{}.jsonl",
+        RequestId::generate()
+            .expect("generate fixture id")
+            .as_canonical_string()
+    ));
     let archive_dir = std::env::temp_dir().join("mipsorcu-timestamping-audit-fallback-archive");
-    let _ = std::fs::remove_file(&path);
+
     Arc::new(AuditRecorder::new(
         SupabaseAuditAppender::new(client),
         LocalAuditFallbackStore::with_rollover_config(path, archive_dir, 1024 * 1024),
@@ -220,16 +225,35 @@ struct MockServer {
 fn spawn_mock_supabase(config: MockConfig) -> std::io::Result<MockServer> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?;
+    listener.set_nonblocking(true)?;
     let (sender, receiver) = mpsc::channel();
     let thread = thread::spawn(move || -> std::io::Result<()> {
         for _ in 0..config.expected_requests {
-            let (mut stream, _) = listener.accept()?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "missing timestamping RPC",
+                            ));
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
+            stream.set_nonblocking(false)?;
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            stream.set_write_timeout(Some(Duration::from_secs(5)))?;
             let request = read_http_request(&mut stream)?;
 
             let is_chain = request.path.starts_with("/rest/v1/ledger_chain_state");
             let is_append_ledger = request
                 .path
-                .ends_with("/rest/v1/rpc/rpc_append_ledger_entry");
+                .ends_with("/rest/v1/rpc/rpc_append_audit_event_with_ledger");
             let response_body_for_append = if is_append_ledger {
                 Some(append_ledger_success_body(&request.body))
             } else {
@@ -400,7 +424,7 @@ async fn happy_path_records_ledger_and_success_audit() -> Result<(), Box<dyn std
     let server = spawn_mock_supabase(MockConfig {
         chain_head_status: 200,
         append_ledger_status: 200,
-        expected_requests: 3, // chain_head + append_ledger + audit
+        expected_requests: 2, // chain head and the atomic append
     })?;
     let supabase_client = test_supabase_client(server.url.clone());
     let audit_recorder = test_audit_recorder(supabase_client.clone());
@@ -433,8 +457,11 @@ async fn happy_path_records_ledger_and_success_audit() -> Result<(), Box<dyn std
 
     let append_ledger = requests
         .iter()
-        .find(|r| r.path.ends_with("/rest/v1/rpc/rpc_append_ledger_entry"))
-        .expect("expected rpc_append_ledger_entry request");
+        .find(|r| {
+            r.path
+                .ends_with("/rest/v1/rpc/rpc_append_audit_event_with_ledger")
+        })
+        .expect("expected rpc_append_audit_event_with_ledger request");
     assert_eq!(append_ledger.body["p_entry_type"], "digest_timestamped");
     let payload = &append_ledger.body["p_payload"];
     let token_hash_hex = TimestampingTokenHash::from_token(&token).to_hex();
@@ -442,10 +469,17 @@ async fn happy_path_records_ledger_and_success_audit() -> Result<(), Box<dyn std
     assert_eq!(payload["target_year_month"], "2026-05");
     assert_eq!(payload["timestamp_token_hash"], token_hash_hex);
 
-    let audit_request = requests
-        .iter()
-        .find(|r| r.path.ends_with("/rest/v1/rpc/rpc_append_audit_event"))
-        .expect("expected rpc_append_audit_event request");
+    assert_eq!(requests.len(), 2);
+    let audit_request = append_ledger;
+    assert!(audit_request.body["p_audit_event_id"].is_string());
+    assert_eq!(
+        audit_request.body["p_source_event_id"],
+        audit_request.body["p_audit_event_id"]
+    );
+    assert_eq!(
+        audit_request.body["p_source_event_at"],
+        audit_request.body["p_metadata_json"]["source_event_at"]
+    );
     assert_eq!(audit_request.body["p_action"], "digest_timestamping");
     assert_eq!(audit_request.body["p_result"], "success");
     assert_eq!(
@@ -524,10 +558,10 @@ async fn backend_failure_records_failure_audit_and_skips_ledger()
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[tokio::test(flavor = "multi_thread")]
-async fn ledger_append_failure_after_token_acquired_records_success_audit_and_returns_error()
+async fn ledger_append_failure_after_token_acquired_records_failure_audit_and_returns_error()
 -> Result<(), Box<dyn std::error::Error>> {
-    // chain_head は成功するが、append_ledger_entry が 500 を返す。
-    // expected_requests = chain_head + retries(2) + audit
+    // chain_head は成功するが、append_audit_event_with_ledger が 500 を返す。
+    // expected_requests = chain head + rejected atomic append + failure audit
     let server = spawn_mock_supabase(MockConfig {
         chain_head_status: 200,
         append_ledger_status: 500,
@@ -551,7 +585,7 @@ async fn ledger_append_failure_after_token_acquired_records_success_audit_and_re
 
     match result {
         Err(RequestTimestampingError::LedgerAppendFailed { code }) => {
-            assert_eq!(code, "digest_timestamped_append_failed");
+            assert_eq!(code, "ledger_append_failed");
         }
         other => panic!("expected LedgerAppendFailed, got {other:?}"),
     }
@@ -563,9 +597,9 @@ async fn ledger_append_failure_after_token_acquired_records_success_audit_and_re
     let audit_request = requests
         .iter()
         .find(|r| r.path.ends_with("/rest/v1/rpc/rpc_append_audit_event"))
-        .expect("success audit must be recorded even when ledger append fails");
+        .expect("failed combined RPC must produce a failure audit");
     assert_eq!(audit_request.body["p_action"], "digest_timestamping");
-    assert_eq!(audit_request.body["p_result"], "success");
+    assert_eq!(audit_request.body["p_result"], "failure");
     Ok(())
 }
 

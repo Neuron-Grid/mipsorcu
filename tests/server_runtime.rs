@@ -1607,7 +1607,7 @@ async fn scheduler_status_endpoint_returns_non_secret_snapshot() {
 
     assert_eq!(status, reqwest::StatusCode::OK);
     assert_eq!(body["enabled"], false);
-    assert_eq!(body["engine"], "tokio_cron_scheduler");
+    assert_eq!(body["engine"], "tokio");
     assert_eq!(body["startup_delay_seconds"].as_u64(), Some(30));
     assert_eq!(body["jobs"].as_array().map(|jobs| jobs.len()), Some(0));
     assert!(body.get("master_key").is_none());

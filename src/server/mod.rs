@@ -1,6 +1,6 @@
 pub mod archive;
 pub mod audit_report;
-mod audit_reporter;
+pub(crate) mod audit_reporter;
 pub mod auditor;
 mod background;
 pub mod config;
