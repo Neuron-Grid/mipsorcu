@@ -47,7 +47,7 @@ pub use ledger_public_key_rpc::{
     LedgerSigningPublicKeyStatus, RegisterPublicKeyError, classify_register_public_key_error,
 };
 pub use ledger_rpc::classify_append_ledger_error;
-pub(crate) use scheduler_rpc::SchedulerLease;
+pub(crate) use scheduler_rpc::{SchedulerLease, SchedulerRunOutcome};
 pub use verify_digest_rpc::{
     MonthlyDigestVerificationMaterials, VerifyDigestRpcError, classify_verify_digest_rpc_error,
 };

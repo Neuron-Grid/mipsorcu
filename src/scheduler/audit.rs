@@ -1,7 +1,8 @@
 use serde_json::json;
 
 use crate::audit::{
-    AuditAction, AuditEvent, AuditEventId, AuditMetadata, AuditResult, AuditTrigger, RequestId,
+    AuditAction, AuditEvent, AuditEventId, AuditMetadata, AuditRecordOutcome, AuditResult,
+    AuditTrigger, RequestId,
 };
 use crate::ledger::{LedgerEntryId, LedgerEntryType, LedgerPayload, LedgerResult};
 use crate::server::audit_reporter::{OperationalAuditEvent, build_operational_audit_event};
@@ -96,7 +97,10 @@ pub(crate) async fn record_scheduler_failed(
         metadata,
     )
     .await
-    .map(|_| ())
+    .and_then(|outcome| match outcome {
+        AuditRecordOutcome::PrimarySucceeded => Ok(()),
+        AuditRecordOutcome::FallbackSucceeded => Err("scheduler_failure_audit_pending"),
+    })
 }
 
 pub(crate) async fn record_scheduler_skipped(
@@ -153,26 +157,17 @@ async fn record_scheduler_audit_event(
     action: AuditAction,
     result: AuditResult,
     metadata: AuditMetadata,
-) -> Result<(RequestId, AuditEventId), &'static str> {
+) -> Result<AuditRecordOutcome, &'static str> {
     let request_id = RequestId::generate().map_err(|_| "scheduler_request_id_failed")?;
     let event = AuditEvent::build_with_current_source_event_at(
-        request_id.clone(),
-        None,
-        None,
-        action,
-        None,
-        result,
-        None,
-        metadata,
+        request_id, None, None, action, None, result, None, metadata,
     )
     .map_err(|_| "scheduler_audit_event_build_failed")?;
-    let audit_event_id = event.audit_event_id().clone();
     state
         .audit_recorder
         .record(&event)
         .await
-        .map_err(|_| "scheduler_audit_record_failed")?;
-    Ok((request_id, audit_event_id))
+        .map_err(|_| "scheduler_audit_record_failed")
 }
 
 fn build_scheduler_ledger_draft(

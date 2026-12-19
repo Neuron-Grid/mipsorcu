@@ -12,6 +12,13 @@ pub(crate) struct SchedulerLease {
     pub(crate) scheduled_at: OffsetDateTime,
 }
 
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SchedulerRunOutcome {
+    Completed,
+    Failed,
+}
+
 impl SupabaseClient {
     pub(crate) async fn acquire_scheduler_lock(
         &self,
@@ -71,8 +78,10 @@ impl SupabaseClient {
         &self,
         job_name: &str,
         lease: SchedulerLease,
+        outcome: SchedulerRunOutcome,
     ) -> Result<bool, SupabaseRpcError> {
         let params = SchedulerCompleteRunParams {
+            p_outcome: outcome,
             p_job_name: job_name.to_owned(),
             p_owner_id: lease.owner_id.hyphenated().to_string(),
             p_fencing_token: lease.fencing_token,
@@ -132,6 +141,7 @@ struct SchedulerRenewLockParams {
 
 #[derive(Serialize)]
 struct SchedulerCompleteRunParams {
+    p_outcome: SchedulerRunOutcome,
     p_job_name: String,
     p_owner_id: String,
     p_fencing_token: i64,

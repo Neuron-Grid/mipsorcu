@@ -128,6 +128,20 @@ select is(
 );
 
 select is(
+    public.rpc_complete_scheduler_run(
+        'monthly_hash_chain_verify', '00000000-0000-4000-8000-000000000002',
+        2, transaction_timestamp() - interval '1 second', 'failed'
+    ), false, 'a stale fence cannot settle a failed verification'
+);
+
+select is(
+    public.rpc_complete_scheduler_run(
+        'monthly_hash_chain_verify', '00000000-0000-4000-8000-000000000002',
+        3, transaction_timestamp() - interval '1 second', 'failed'
+    ), true, 'current owner can settle a finished verification as failed'
+);
+
+select is(
     public.rpc_release_scheduler_lock(
         'monthly_hash_chain_verify',
         '00000000-0000-4000-8000-000000000002',
@@ -139,6 +153,20 @@ select is(
 
 select is(
     public.rpc_acquire_scheduler_lock(
+        'monthly_hash_chain_verify', '00000000-0000-4000-8000-000000000003',
+        transaction_timestamp() - interval '1 second', 3600
+    ) ->> 'acquired', 'false', 'a failed verification cannot be replayed for the same slot'
+);
+
+select is(
+    public.rpc_acquire_scheduler_lock(
+        'monthly_hash_chain_verify', '00000000-0000-4000-8000-000000000003',
+        transaction_timestamp(), 3600
+    ) ->> 'acquired', 'true', 'a settled failure permits the next verification slot'
+);
+
+select is(
+    public.rpc_acquire_scheduler_lock(
         'siem_buffer_flush',
         '00000000-0000-4000-8000-000000000003',
         transaction_timestamp() - interval '1 minute',
@@ -146,6 +174,13 @@ select is(
     ) ->> 'acquired',
     'true',
     'uninterrupted jobs can claim a different job slot'
+);
+
+select throws_ok(
+    $$select public.rpc_complete_scheduler_run(
+        'siem_buffer_flush', '00000000-0000-4000-8000-000000000003',
+        1, transaction_timestamp() - interval '1 minute', 'failed'
+    )$$, '22023', 'invalid_rpc_input', 'an external delivery cannot be settled as failed'
 );
 
 select is(

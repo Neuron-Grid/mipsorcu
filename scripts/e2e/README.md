@@ -69,7 +69,7 @@ python3 -B "scripts/e2e/disposable.py" --binary "target/debug/mipsorcu" --pull-i
 
 使い捨て DB には Supabase Auth のマイグレーションを適用し、PostgREST が渡す JWT の claims を `auth.uid()` で参照できるようにします。認証にはテスト内で生成した JWT と JWKS を使います。最初の ledger 公開鍵は製品バイナリで導出し、使い捨て DB の owner role から `rpc_register_ledger_signing_public_key` を呼び出して登録します。検証範囲は、この初期設定後の製品 API と CLI です。
 
-シークレット作成後の読み取りで PostgREST が `PGRST201` を返し、E2E ジョブが失敗します。`secret_versions` と `secrets` は二つの外部キーで結ばれていますが、読み取りクエリの `secrets!inner(...)` は使う外部キーを指定していません。同じ外部キーと合成データを用意した使い捨て DB で、このクエリが HTTP 300 を返すことを確認しました。`secret_versions_secret_id_fkey` を明示すると HTTP 200 になり、対象のバージョンと所有者の値を取得できました。
+`secret_versions` と `secrets` は二つの外部キーで結ばれています。読み取り時に `secret_versions_secret_id_fkey` を指定し、PostgREST の結合先を固定します。所有者による復号まで確認してください。結合が正しくても、暗号化に使った作成時刻と DB から取得した時刻が異なると、復号時の AAD 認証に失敗します。
 
 ## 使い捨て環境での障害注入
 
@@ -82,6 +82,7 @@ python3 -B "scripts/e2e/disposable.py" --binary "target/debug/mipsorcu" --pull-i
 python3 -B "scripts/e2e/disposable.py" --binary "target/debug/mipsorcu" --pull-images --failure-injection-readonly-fallback
 python3 -B "scripts/e2e/disposable.py" --binary "target/debug/mipsorcu" --pull-images --failure-injection-inactive-key
 python3 -B "scripts/e2e/disposable.py" --binary "target/debug/mipsorcu" --pull-images --failure-injection-ledger
+python3 -B "scripts/e2e/disposable.py" --binary "target/debug/mipsorcu" --pull-images --failure-injection-auditor-boundary
 ```
 
 runner は owner、別ユーザー、auditor の JWT を生成し、拒否応答に対応する監査イベントを `request_id` で照合します。シナリオごとに実行結果を表示し、1 件でも失敗すれば終了コード 1 を返します。
@@ -92,13 +93,13 @@ runner は owner、別ユーザー、auditor の JWT を生成し、拒否応答
 
 シナリオ 07 は、ゲートウェイで作成 RPC と失敗監査 RPC を拒否し、ローカル退避ファイルを書き込み不可にします。要求 ID で両 RPC の拒否と `both_failed` 診断を照合し、シークレット・バージョン・監査・台帳に対象レコードが残らないことを確認します。障害解除後に新しいシークレットを作成できることも検証します。
 
-07 の復号検証は、正常時に復号できることを確かめてから、復号成功の監査・台帳 RPC を拒否します。現行の使い捨て環境では所有者の復号が `PGRST201` で HTTP 502 になるため、07 全体は失敗します。
+07 の復号検証では、正常時に所有者が復号できることを確かめてから、復号成功の監査・台帳 RPC を拒否します。HTTP 502 の応答に平文が含まれず、監査と台帳に成功記録が残らず、復旧後に同じシークレットを復号できることを確認します。
 
 シナリオ 08 は、登録済みの鍵とは別の鍵バージョンを指定して起動を試みます。製品が専用のエラーコードを出して終了したことを確認し、元の有効な鍵で起動してシークレットを作成します。
 
 シナリオ 09 は製品 API で作成した署名付き台帳の先頭 1 件を `auditor verify` で検証します。テスト用ゲートウェイが読み取り応答の署名だけを置き換えたときに、CLI が `signature_invalid` と該当するシーケンス番号を返します。元の応答に戻し、検証が再び成功することまで確認します。
 
-現行の製品コードでは 01・02・04・05・06・08・09 が通り、03 は PostgREST の `PGRST201` により HTTP 502 で失敗します。10 は非公開の audit-ui リポジトリに対する CI の読み取り権限が未確認です。必須の障害注入ジョブは全シナリオが成功するまで失敗します。
+`--failure-injection-auditor-boundary` は本体の監査 API 9 経路で認証と権限、書き込みメソッドの拒否、機密情報の非公開、バックエンドの RPC と監査記録を検証します。外部 UI の guard を確認するシナリオ 10 は別の必須検査です。現行 CI では固定コミットを利用できず、この検査は失敗扱いです。
 
 ## audit-ui の guard
 

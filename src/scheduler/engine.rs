@@ -8,7 +8,7 @@ use tokio::time::MissedTickBehavior;
 use uuid::Uuid;
 
 use crate::server::state::AppState;
-use crate::server::supabase::SchedulerLease;
+use crate::server::supabase::{SchedulerLease, SchedulerRunOutcome};
 use crate::types::SourceEventAt;
 
 use super::SchedulerConfig;
@@ -186,7 +186,11 @@ async fn run_scheduled_job(
                 Ok(()) => {
                     match state
                         .supabase_client
-                        .complete_scheduler_run(spec.name.as_str(), lease)
+                        .complete_scheduler_run(
+                            spec.name.as_str(),
+                            lease,
+                            SchedulerRunOutcome::Completed,
+                        )
                         .await
                     {
                         Ok(true) => state.scheduler_status.mark_completed(spec, &completed_at),
@@ -219,9 +223,28 @@ async fn run_scheduled_job(
                 }
             }
         }
-        Err(error_code) => {
+        Err(failure) => {
             let failed_at = source_event_at_or(&started_at);
-            record_job_failed(&state, spec, &started_at, &failed_at, error_code).await;
+            let audited =
+                record_job_failed(&state, spec, &started_at, &failed_at, failure.code()).await;
+            if audited && failure.can_close_slot(spec) {
+                let receipt = state
+                    .supabase_client
+                    .complete_scheduler_run(spec.name.as_str(), lease, SchedulerRunOutcome::Failed)
+                    .await;
+                if !matches!(receipt, Ok(true)) {
+                    tracing::error!(
+                        job_name = spec.name.as_str(),
+                        "scheduler failure receipt unconfirmed"
+                    );
+                }
+            } else {
+                tracing::error!(
+                    job_name = spec.name.as_str(),
+                    error_code = failure.code(),
+                    "scheduler run requires reconciliation before later slots"
+                );
+            }
         }
     }
 
@@ -331,13 +354,30 @@ async fn renew_lease(
     }
 }
 
+enum JobFailure {
+    Finished(&'static str),
+    Uncertain(&'static str),
+}
+
+impl JobFailure {
+    fn code(&self) -> &'static str {
+        match self {
+            Self::Finished(code) | Self::Uncertain(code) => code,
+        }
+    }
+
+    fn can_close_slot(&self, spec: ScheduledJobSpec) -> bool {
+        matches!(self, Self::Finished(_)) && spec.catch_up
+    }
+}
+
 async fn run_job_with_lease(
     state: &AppState,
     config: &SchedulerConfig,
     spec: ScheduledJobSpec,
     lease: SchedulerLease,
     scheduled_at: OffsetDateTime,
-) -> Result<JobExecutionSummary, &'static str> {
+) -> Result<JobExecutionSummary, JobFailure> {
     let body = run_job_body_for_slot(state, config, spec, scheduled_at);
     tokio::pin!(body);
     let mut renewals = tokio::time::interval(LEASE_RENEW_INTERVAL);
@@ -348,17 +388,16 @@ async fn run_job_with_lease(
         loop {
             tokio::select! {
                 biased;
-                _ = renewals.tick() => renew_lease(state, spec, lease).await?,
+                _ = renewals.tick() => renew_lease(state, spec, lease).await.map_err(JobFailure::Uncertain)?,
                 result = &mut body => {
-                    let summary = result?;
-                    renew_lease(state, spec, lease).await?;
-                    return Ok(summary);
+                    renew_lease(state, spec, lease).await.map_err(JobFailure::Uncertain)?;
+                    return result.map_err(JobFailure::Finished);
                 }
             }
         }
     })
     .await
-    .map_err(|_| "scheduler_job_timeout")?
+    .map_err(|_| JobFailure::Uncertain("scheduler_job_timeout"))?
 }
 
 async fn record_job_failed(
@@ -367,12 +406,13 @@ async fn record_job_failed(
     started_at: &SourceEventAt,
     failed_at: &SourceEventAt,
     error_code: &'static str,
-) {
+) -> bool {
     let failure_streak = state.scheduler_status.mark_failed(spec, failed_at);
-    let _ = record_scheduler_failed(state, spec, started_at, failed_at, error_code).await;
+    let recorded = record_scheduler_failed(state, spec, started_at, failed_at, error_code).await;
     if failure_streak >= 3 {
         record_scheduler_failure_incident(state, spec, failure_streak, error_code).await;
     }
+    recorded.is_ok()
 }
 
 async fn release_job_lock(state: &AppState, spec: ScheduledJobSpec, lease: SchedulerLease) {
@@ -425,6 +465,23 @@ async fn sleep_until_first_run(
 mod tests {
     use super::*;
     use time::macros::datetime;
+
+    #[test]
+    fn only_finished_verification_failures_allow_the_next_slot() {
+        use super::super::catalog::ScheduledJobName;
+        for &spec in SCHEDULED_JOB_SPECS {
+            let verification = matches!(
+                spec.name,
+                ScheduledJobName::MonthlyHashChainVerify | ScheduledJobName::MonthlySignatureVerify
+            );
+            assert_eq!(
+                JobFailure::Finished("ledger_export_failed").can_close_slot(spec),
+                verification
+            );
+            assert!(!JobFailure::Uncertain("scheduler_job_timeout").can_close_slot(spec));
+            assert!(!JobFailure::Uncertain("scheduler_lease_lost").can_close_slot(spec));
+        }
+    }
 
     #[test]
     fn restart_and_clock_jumps_only_allow_reconcilable_missed_jobs() {

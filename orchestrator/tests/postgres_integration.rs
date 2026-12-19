@@ -1357,6 +1357,37 @@ async fn postgres_claim_idempotency_expiry_fencing_and_recovery() {
         .expect("read BLOCKED task after the second lease release");
     assert_eq!(still_blocked.state, State::Blocked);
     assert_eq!(still_blocked.checkpoint, Some(State::Planning));
+    // Simulate suspension beyond the runtime budget, without a wall-clock sleep.
+    assert_eq!(
+        bootstrap
+            .execute(
+                "UPDATE orchestrator.tasks SET execution_started_at = statement_timestamp() - interval '601 seconds', execution_deadline = statement_timestamp() - interval '1 second' WHERE id = $1",
+                &[&task_c.task_id],
+            )
+            .await
+            .expect("advance the blocked test task beyond its runtime budget"),
+        1
+    );
+    assert!(matches!(
+        restarted
+            .claim_resume(
+                task_c.task_id,
+                "recovery-worker",
+                Duration::from_secs(1),
+                &policy,
+                &facts,
+            )
+            .await,
+        Err(StoreError::InvalidRecord)
+    ));
+    assert_eq!(
+        restarted
+            .get(task_c.task_id)
+            .await
+            .expect("read blocked task after over-budget resume")
+            .state,
+        State::Blocked
+    );
     let task_b_lease = restarted
         .claim(
             task_b.task_id,
