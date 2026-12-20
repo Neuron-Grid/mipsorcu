@@ -1,0 +1,453 @@
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+use time::macros::datetime;
+use wiremock::matchers::{body_partial_json, method, path};
+use wiremock::{Mock, MockBuilder, MockServer, ResponseTemplate};
+
+use self::Call::*;
+use super::super::catalog::ScheduledJobName::{self, *};
+use super::super::tests::{
+    mock_scheduler_with_digest, test_app_state, test_scheduler_config, unique_temp_path,
+};
+use super::{AppState, SCHEDULED_JOB_SPECS, ScheduledJobSpec, SchedulerConfig, run_scheduled_job};
+use crate::audit::AuditAction;
+use crate::timestamping::{AnyTimestampingProvider, InMemoryTimestampingService};
+
+const JOBS: [ScheduledJobName; 3] = [
+    MonthlyHashChainVerify,
+    MonthlySignatureVerify,
+    MonthlyTimestampingObtain,
+];
+const FENCE: i64 = 71;
+
+#[derive(Debug, PartialEq, Eq)]
+enum Call {
+    Acquire,
+    Start,
+    Skip,
+    Renew,
+    Head,
+    Export,
+    Digest,
+    Timestamp,
+    Completion,
+    Failure,
+    SettleCompleted,
+    SettleFailed,
+    Release,
+}
+
+fn spec(name: ScheduledJobName) -> ScheduledJobSpec {
+    SCHEDULED_JOB_SPECS
+        .iter()
+        .copied()
+        .find(|s| s.name == name)
+        .expect("job spec")
+}
+
+fn rpc(name: &str) -> MockBuilder {
+    Mock::given(method("POST")).and(path(format!("/rest/v1/rpc/{name}")))
+}
+
+fn ok(value: Value) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(value)
+}
+
+struct Job {
+    dir: PathBuf,
+    server: MockServer,
+    state: AppState,
+    config: SchedulerConfig,
+    tsa: InMemoryTimestampingService,
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Job {
+    async fn new() -> Self {
+        let server = mock_scheduler_with_digest().await;
+        rpc("rpc_acquire_scheduler_lock")
+            .respond_with(ok(json!({"acquired": true, "fencing_token": FENCE})))
+            .mount(&server)
+            .await;
+        for name in [
+            "rpc_renew_scheduler_lock",
+            "rpc_complete_scheduler_run",
+            "rpc_release_scheduler_lock",
+        ] {
+            rpc(name).respond_with(ok(json!(true))).mount(&server).await;
+        }
+
+        // A nonempty chain forces both verification jobs to call export.
+        // Fail there so only an actually finished verification may send failed.
+        Mock::given(method("GET"))
+            .and(path("/rest/v1/ledger_chain_state"))
+            .respond_with(ok(json!([{
+                "last_sequence_no": 1,
+                "last_entry_hash": format!("\\x{}", "11".repeat(32)),
+            }])))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        rpc("rpc_export_ledger_verification_materials")
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+
+        let dir = unique_temp_path("start-audit");
+        fs::create_dir(&dir).expect("unique scheduler test directory");
+        let state = test_app_state(&server.uri(), dir.join("fallback.jsonl")).expect("test state");
+        let tsa = InMemoryTimestampingService::new();
+        let config = test_scheduler_config(
+            dir.join("archive"),
+            None,
+            Some(Arc::new(AnyTimestampingProvider::LocalDummy(tsa.clone()))),
+        );
+        Self {
+            dir,
+            server,
+            state,
+            config,
+            tsa,
+        }
+    }
+
+    async fn fail_audit(&self, action: AuditAction, response: ResponseTemplate) {
+        rpc("rpc_append_audit_event")
+            .and(body_partial_json(json!({"p_action": action.as_str()})))
+            .respond_with(response)
+            .with_priority(1)
+            .mount(&self.server)
+            .await;
+    }
+
+    fn block_fallback(&self) {
+        // Opening a directory for append fails regardless of the process's permissions.
+        fs::create_dir(self.state.audit_fallback_store.path()).expect("unused fallback path");
+    }
+
+    fn pending(&self) -> Vec<AuditAction> {
+        self.state
+            .audit_fallback_store
+            .pending_events()
+            .expect("valid test fallback")
+            .iter()
+            .map(|event| event.action())
+            .collect()
+    }
+
+    async fn run(&self, name: ScheduledJobName) -> Vec<Call> {
+        self.run_slot(spec(name)).await
+    }
+
+    async fn run_slot(&self, spec: ScheduledJobSpec) -> Vec<Call> {
+        let slot = spec
+            .schedule
+            .due_slot(datetime!(2026-06-01 04:00 UTC))
+            .expect("June slot");
+        run_scheduled_job(self.state.clone(), self.config.clone(), spec, slot).await;
+        self.calls(spec.name).await
+    }
+
+    async fn calls(&self, name: ScheduledJobName) -> Vec<Call> {
+        // Compare only safe operation names. Never dump a request on assertion failure.
+        let mut owner = None;
+        let mut calls = Vec::new();
+        for request in self
+            .server
+            .received_requests()
+            .await
+            .expect("request recording enabled")
+        {
+            if request.url.path() == "/rest/v1/ledger_chain_state" {
+                calls.push(Head);
+                continue;
+            }
+            let body = request.body_json::<Value>().expect("JSON RPC");
+            let call = match request.url.path().strip_prefix("/rest/v1/rpc/") {
+                Some("rpc_acquire_scheduler_lock") => {
+                    assert!(body["p_job_name"] == name.as_str());
+                    owner = Some(body["p_owner_id"].as_str().expect("owner").to_owned());
+                    Acquire
+                }
+                Some("rpc_renew_scheduler_lock") => Renew,
+                Some("rpc_release_scheduler_lock") => Release,
+                Some("rpc_complete_scheduler_run") => match body["p_outcome"].as_str() {
+                    Some("completed") => SettleCompleted,
+                    Some("failed") => SettleFailed,
+                    _ => panic!("unexpected scheduler outcome"),
+                },
+                Some("rpc_append_audit_event") => match body["p_action"].as_str() {
+                    Some("scheduler_job_started") => Start,
+                    Some("scheduler_job_skipped") => Skip,
+                    Some("scheduler_job_failed") => Failure,
+                    _ => panic!("unexpected standalone audit"),
+                },
+                Some("rpc_append_audit_event_with_ledger") => match body["p_action"].as_str() {
+                    Some("scheduler_job_completed") => Completion,
+                    Some("digest_timestamping") => Timestamp,
+                    _ => panic!("unexpected paired audit"),
+                },
+                Some("rpc_export_ledger_verification_materials") => Export,
+                Some("rpc_fetch_monthly_digest_for_verification") => Digest,
+                _ => panic!("unexpected scheduler request"),
+            };
+            if matches!(call, Renew | Release | SettleCompleted | SettleFailed) {
+                assert!(body["p_job_name"] == name.as_str());
+                assert!(owner.is_some() && body["p_owner_id"].as_str() == owner.as_deref());
+                assert!(body["p_fencing_token"] == FENCE);
+            }
+            calls.push(call);
+        }
+        calls
+    }
+
+    async fn assert_failed_once(&self, code: &str) {
+        let snapshot = self.state.scheduler_status.snapshot();
+        assert_eq!(snapshot.jobs.len(), 1);
+        let job = &snapshot.jobs[0];
+        assert!(!job.running);
+        assert_eq!(job.last_status, Some("failed"));
+        assert_eq!(job.failure_streak, 1);
+        assert!(job.last_completed_at.is_none());
+        let requests = self
+            .server
+            .received_requests()
+            .await
+            .expect("request recording enabled");
+        let failure = requests
+            .iter()
+            .filter(|request| request.url.path() == "/rest/v1/rpc/rpc_append_audit_event")
+            .filter_map(|request| request.body_json::<Value>().ok())
+            .find(|body| body["p_action"] == "scheduler_job_failed")
+            .expect("failure audit attempted");
+        assert!(failure["p_metadata_json"]["error_code"] == code);
+        if let Some(start) = &job.last_started_at {
+            assert!(failure["p_metadata_json"]["started_at"].as_str() == Some(start.as_str()));
+        }
+    }
+
+    async fn assert_start_blocked(&self, name: ScheduledJobName) {
+        let calls = self.run(name).await;
+        assert_eq!(calls, [Acquire, Start, Failure, Release], "{name:?}");
+        self.assert_failed_once("scheduler_audit_record_failed")
+            .await;
+        assert_eq!(self.tsa.issued_count(), 0);
+        assert!(!self.config.local_archive_dir.exists());
+    }
+}
+
+async fn both_failed(name: ScheduledJobName) {
+    let job = Job::new().await;
+    job.block_fallback();
+    job.fail_audit(AuditAction::SchedulerJobStarted, ResponseTemplate::new(503))
+        .await;
+    job.assert_start_blocked(name).await;
+}
+
+#[tokio::test]
+async fn unavailable_start_audit_blocks_hash_chain_verification() {
+    both_failed(MonthlyHashChainVerify).await;
+}
+
+#[tokio::test]
+async fn unavailable_start_audit_blocks_signature_verification() {
+    both_failed(MonthlySignatureVerify).await;
+}
+
+#[tokio::test]
+async fn unavailable_start_audit_blocks_timestamping() {
+    both_failed(MonthlyTimestampingObtain).await;
+}
+
+#[tokio::test]
+async fn start_conflict_never_settles_even_when_failure_audit_succeeds() {
+    for name in JOBS {
+        let job = Job::new().await;
+        job.fail_audit(
+            AuditAction::SchedulerJobStarted,
+            ResponseTemplate::new(409).set_body_json(json!({"details":"audit_event_id_conflict"})),
+        )
+        .await;
+        job.assert_start_blocked(name).await;
+        assert!(job.pending().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn failed_cleanup_does_not_retry_or_resume_the_job() {
+    for name in JOBS {
+        let job = Job::new().await;
+        job.block_fallback();
+        for action in [
+            AuditAction::SchedulerJobStarted,
+            AuditAction::SchedulerJobFailed,
+        ] {
+            job.fail_audit(action, ResponseTemplate::new(503)).await;
+        }
+        rpc("rpc_release_scheduler_lock")
+            .respond_with(ResponseTemplate::new(503))
+            .with_priority(1)
+            .mount(&job.server)
+            .await;
+        job.assert_start_blocked(name).await;
+    }
+}
+
+#[tokio::test]
+async fn recorded_start_allows_one_execution_after_renewal() {
+    for name in JOBS {
+        for fallback in [false, true] {
+            let job = Job::new().await;
+            if fallback {
+                job.fail_audit(AuditAction::SchedulerJobStarted, ResponseTemplate::new(503))
+                    .await;
+            }
+            let calls = job.run(name).await;
+            if fallback {
+                assert_eq!(job.pending(), [AuditAction::SchedulerJobStarted]);
+            } else {
+                assert!(job.pending().is_empty());
+            }
+            if name == MonthlyTimestampingObtain {
+                assert_eq!(
+                    calls,
+                    [
+                        Acquire,
+                        Start,
+                        Renew,
+                        Digest,
+                        Head,
+                        Timestamp,
+                        Renew,
+                        Head,
+                        Completion,
+                        SettleCompleted,
+                        Release
+                    ]
+                );
+                assert_eq!(job.tsa.issued_count(), 1);
+            } else {
+                assert_eq!(
+                    calls,
+                    [
+                        Acquire,
+                        Start,
+                        Renew,
+                        Head,
+                        Export,
+                        Renew,
+                        Failure,
+                        SettleFailed,
+                        Release
+                    ]
+                );
+                job.assert_failed_once("ledger_export_failed").await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn initial_renewal_rejection_prevents_even_the_first_body_request() {
+    for name in JOBS {
+        let job = Job::new().await;
+        rpc("rpc_renew_scheduler_lock")
+            .respond_with(ok(json!(false)))
+            .with_priority(1)
+            .mount(&job.server)
+            .await;
+        assert_eq!(
+            job.run(name).await,
+            [Acquire, Start, Renew, Failure, Release]
+        );
+        job.assert_failed_once("scheduler_lease_lost").await;
+        assert_eq!(job.tsa.issued_count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn fallback_only_failure_audit_keeps_the_verification_unsettled() {
+    let job = Job::new().await;
+    job.fail_audit(AuditAction::SchedulerJobFailed, ResponseTemplate::new(503))
+        .await;
+    assert_eq!(
+        job.run(MonthlyHashChainVerify).await,
+        [Acquire, Start, Renew, Head, Export, Renew, Failure, Release]
+    );
+    assert_eq!(job.pending(), [AuditAction::SchedulerJobFailed]);
+    job.assert_failed_once("ledger_export_failed").await;
+}
+
+#[tokio::test]
+async fn lost_final_renewal_keeps_the_verification_unsettled() {
+    let job = Job::new().await;
+    rpc("rpc_renew_scheduler_lock")
+        .respond_with(ok(json!(true)))
+        .with_priority(1)
+        .up_to_n_times(1)
+        .mount(&job.server)
+        .await;
+    rpc("rpc_renew_scheduler_lock")
+        .respond_with(ok(json!(false)))
+        .with_priority(2)
+        .mount(&job.server)
+        .await;
+    assert_eq!(
+        job.run(MonthlySignatureVerify).await,
+        [Acquire, Start, Renew, Head, Export, Renew, Failure, Release]
+    );
+    job.assert_failed_once("scheduler_lease_lost").await;
+}
+
+#[tokio::test]
+async fn denied_lease_skips_without_start_or_release() {
+    let job = Job::new().await;
+    rpc("rpc_acquire_scheduler_lock")
+        .respond_with(ok(json!({"acquired": false, "fencing_token": null})))
+        .with_priority(1)
+        .mount(&job.server)
+        .await;
+    // The current skip reason is rejected by metadata validation before the RPC.
+    // This existing discrepancy is tracked in known-limitations, section 1.
+    assert_eq!(job.run(MonthlyHashChainVerify).await, [Acquire]);
+    let snapshot = job.state.scheduler_status.snapshot();
+    let status = &snapshot.jobs[0];
+    assert_eq!(status.last_status, Some("skipped"));
+    assert!(!status.running);
+    assert!(status.last_started_at.is_none());
+    assert_eq!(status.failure_streak, 0);
+}
+
+#[tokio::test]
+async fn acquire_error_records_failure_without_start_or_release() {
+    let job = Job::new().await;
+    rpc("rpc_acquire_scheduler_lock")
+        .respond_with(ResponseTemplate::new(503))
+        .with_priority(1)
+        .mount(&job.server)
+        .await;
+    assert_eq!(job.run(MonthlyHashChainVerify).await, [Acquire, Failure]);
+    job.assert_failed_once("scheduler_lock_acquire_failed")
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn verification_timeout_cannot_settle_even_with_a_recorded_failure() {
+    let job = Job::new().await;
+    let mut verification = spec(MonthlySignatureVerify);
+    verification.timeout = std::time::Duration::ZERO;
+    let calls = job.run_slot(verification).await;
+    assert!(calls.starts_with(&[Acquire, Start]));
+    assert!(calls.ends_with(&[Failure, Release]));
+    assert!(!calls.contains(&SettleFailed));
+    assert!(!calls.contains(&SettleCompleted));
+    job.assert_failed_once("scheduler_job_timeout").await;
+}

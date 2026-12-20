@@ -49,7 +49,7 @@ fn dt(year: i32, month: Month, day: u8, hour: u8) -> OffsetDateTime {
     date.with_time(time).assume_utc()
 }
 
-fn unique_temp_path(label: &str) -> PathBuf {
+pub(super) fn unique_temp_path(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("system clock must be after UNIX_EPOCH for tests")
@@ -67,7 +67,7 @@ fn token_path(base_dir: &Path, period: &MonthlyDigestPeriod) -> PathBuf {
         .join("token.tsr")
 }
 
-fn test_scheduler_config(
+pub(super) fn test_scheduler_config(
     local_archive_dir: PathBuf,
     archive_backend: Option<Arc<AnyArchiveBackend>>,
     timestamping_provider: Option<Arc<AnyTimestampingProvider>>,
@@ -250,23 +250,27 @@ fn corrupt_signature_hex(signature_hex: &str) -> String {
     corrupted
 }
 
-async fn mock_digest_fetch(body: Value) -> MockServer {
-    let server = MockServer::start().await;
+async fn mount_digest_fetch(server: &MockServer, body: Value) {
     Mock::given(method("POST"))
         .and(path(
             "/rest/v1/rpc/rpc_fetch_monthly_digest_for_verification",
         ))
         .respond_with(ResponseTemplate::new(200).set_body_json(body))
-        .mount(&server)
+        .mount(server)
         .await;
+}
+
+async fn mock_digest_fetch(body: Value) -> MockServer {
+    let server = MockServer::start().await;
+    mount_digest_fetch(&server, body).await;
     server
 }
 
-fn test_app_state(
+pub(super) fn test_app_state(
     supabase_url: &str,
     audit_fallback_path: PathBuf,
 ) -> Result<AppState, Box<dyn std::error::Error>> {
-    let http_client = reqwest::Client::new();
+    let http_client = reqwest::Client::builder().no_proxy().build()?;
     let supabase_client = Arc::new(SupabaseClient::new(
         http_client,
         supabase_url.to_owned(),
@@ -344,6 +348,12 @@ fn test_app_state(
         http_rate_limit_window: Duration::from_secs(60),
         scheduler_status: SchedulerStatusState::default(),
     })
+}
+
+pub(super) async fn mock_scheduler_with_digest() -> MockServer {
+    let server = mock_scheduler_supabase().await;
+    mount_digest_fetch(&server, digest_fetch_body(&digest_fetch_fixture())).await;
+    server
 }
 
 async fn mock_scheduler_supabase() -> MockServer {

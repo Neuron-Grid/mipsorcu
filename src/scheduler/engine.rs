@@ -174,8 +174,18 @@ async fn run_scheduled_job(
         JobLockOutcome::Failed => return,
     };
 
-    let started_at = mark_job_started(&state, spec, &scheduled_at_source).await;
-    let result = run_job_with_lease(&state, &config, spec, lease, scheduled_at).await;
+    let started_at = source_event_at_or(&scheduled_at_source);
+    let result = match mark_job_started(&state, spec, &scheduled_at_source, &started_at).await {
+        Ok(()) => run_job_with_lease(&state, &config, spec, lease, scheduled_at).await,
+        Err(error_code) => {
+            tracing::error!(
+                job_name = spec.name.as_str(),
+                error_code,
+                "scheduler started audit recording failed"
+            );
+            Err(JobFailure::Uncertain(error_code))
+        }
+    };
 
     match result {
         Ok(summary) => {
@@ -322,19 +332,10 @@ async fn mark_job_started(
     state: &AppState,
     spec: ScheduledJobSpec,
     scheduled_at: &SourceEventAt,
-) -> SourceEventAt {
-    let started_at = source_event_at_or(scheduled_at);
-    state.scheduler_status.mark_started(spec, &started_at);
-    if record_scheduler_started(state, spec, scheduled_at, &started_at)
-        .await
-        .is_err()
-    {
-        tracing::error!(
-            job_name = spec.name.as_str(),
-            "scheduler started audit recording failed"
-        );
-    }
-    started_at
+    started_at: &SourceEventAt,
+) -> Result<(), &'static str> {
+    state.scheduler_status.mark_started(spec, started_at);
+    record_scheduler_started(state, spec, scheduled_at, started_at).await
 }
 
 async fn renew_lease(
@@ -378,13 +379,14 @@ async fn run_job_with_lease(
     lease: SchedulerLease,
     scheduled_at: OffsetDateTime,
 ) -> Result<JobExecutionSummary, JobFailure> {
-    let body = run_job_body_for_slot(state, config, spec, scheduled_at);
-    tokio::pin!(body);
     let mut renewals = tokio::time::interval(LEASE_RENEW_INTERVAL);
     renewals.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    // Check the fence after the start audit, on renewal, and before reporting
-    // success. Never advance a suspended job while renewal is uncertain.
     tokio::time::timeout(spec.timeout, async {
+        // A biased select can poll the body while the first tick is still pending.
+        renewals.tick().await;
+        renew_lease(state, spec, lease).await.map_err(JobFailure::Uncertain)?;
+        let body = run_job_body_for_slot(state, config, spec, scheduled_at);
+        tokio::pin!(body);
         loop {
             tokio::select! {
                 biased;
@@ -423,7 +425,7 @@ async fn release_job_lock(state: &AppState, spec: ScheduledJobSpec, lease: Sched
     {
         tracing::error!(
             job_name = spec.name.as_str(),
-            error = %error,
+            upstream_status = error.upstream_status(),
             "scheduler lease release RPC failed"
         );
     }
@@ -460,6 +462,10 @@ async fn sleep_until_first_run(
         _ = tokio::time::sleep(startup_delay) => false,
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/server/scheduler/start_audit_tests.rs"]
+mod start_audit_tests;
 
 #[cfg(test)]
 mod tests {
