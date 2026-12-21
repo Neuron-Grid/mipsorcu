@@ -9,8 +9,8 @@ use serde_json::{Map, Value};
 
 use super::allowlists::{allowed_metadata_keys, required_metadata_keys};
 use super::{
-    AuditAction, AuditEventError, AuditEventId, AuditResult, SOURCE_EVENT_AT_KEY, SecretVersionId,
-    SourceEventAt,
+    AuditAction, AuditEventError, AuditEventId, AuditResult, SOURCE_EVENT_AT_KEY,
+    SchedulerSkipReason, SecretVersionId, SourceEventAt,
 };
 
 /// Validates that all top-level keys in `object` are in the allowlist for the
@@ -362,7 +362,7 @@ fn validate_string_metadata_values(
 
     if let Some(value) = object.get("reason") {
         if action == AuditAction::SchedulerJobSkipped {
-            validate_enum_metadata_value("reason", value, &["lock_not_acquired"])?;
+            validate_enum_metadata_value("reason", value, SchedulerSkipReason::ALLOWED)?;
         } else if action == AuditAction::IncidentNotificationSuppressed {
             validate_enum_metadata_value("reason", value, &["rate_limited"])?;
         } else {

@@ -6,6 +6,7 @@ mod validation;
 
 pub use action::{AuditAction, AuditResult};
 pub use id::{AuditEventId, RequestId};
+pub(crate) use metadata::SchedulerSkipReason;
 pub use metadata::{
     ArchiveExportMetadata, AuditMetadata, AuditReportGenerateMetadata, AuditTrigger,
     AuditUiReadMetadata, AuthFailureMetadata, DecryptMetadata, DigestTimestampingMetadata,

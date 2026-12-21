@@ -1773,7 +1773,7 @@ select is(
         )
     ),
     'ok',
-    'scheduler_job_skipped accepts lock contention metadata'
+    'scheduler_job_skipped accepts a denied lease'
 );
 
 select is(
@@ -2528,6 +2528,18 @@ values
         array['job_name', 'skipped_at', 'reason', 'source_event_at']
     ),
     (
+        'scheduler_job_skipped missed slot',
+        'scheduler_job_skipped',
+        'success',
+        jsonb_build_object(
+            'job_name', 'monthly_timestamping_obtain',
+            'skipped_at', '2026-06-01T04:00:02Z',
+            'reason', 'missed_slot_not_reconcilable',
+            'source_event_at', '2026-06-01T04:00:02Z'
+        ),
+        array['job_name', 'skipped_at', 'reason', 'source_event_at']
+    ),
+    (
         'incident_detected failure',
         'incident_detected',
         'failure',
@@ -2768,6 +2780,73 @@ select ok(
     'key_rotation_envelope_failed missing required key is rejected'
 );
 
+-- Use the real standalone RPC in strict mode, then check the stored event independently.
+select is(
+    test_helpers.try_append_audit_event(
+        '10000000-0000-4000-8000-000000001571', '00000000-0000-4000-8000-000000001571',
+        null, null, action, null, result, null, metadata_json
+    ),
+    'ok',
+    'scheduler_job_skipped accepts a missed slot'
+)
+from canonical_audit_metadata_contract where contract_name = 'scheduler_job_skipped missed slot';
+
+select is(
+    (select count(*) from public.audit_events ae
+     where ae.id = expected.event_id
+       and ae.action = 'scheduler_job_skipped' and ae.result = 'success'
+       and ae.metadata_json = jsonb_build_object(
+           'job_name', expected.job_name, 'reason', expected.reason,
+           'skipped_at', expected.at_utc, 'source_event_at', expected.at_utc
+       )),
+    1::bigint, expected.reason || ' is stored once with the exact skip metadata'
+)
+from (values
+    ('10000000-0000-4000-8000-000000001223'::uuid, 'monthly_hash_chain_verify',
+     'lock_not_acquired', '2026-06-01T02:00:01Z'),
+    ('10000000-0000-4000-8000-000000001571'::uuid, 'monthly_timestamping_obtain',
+     'missed_slot_not_reconcilable', '2026-06-01T04:00:02Z')
+) as expected(event_id, job_name, reason, at_utc);
+
+select is(
+    (select count(*) from public.ledger_entries
+     where source_event_id in ('10000000-0000-4000-8000-000000001223', '10000000-0000-4000-8000-000000001571')),
+    0::bigint, 'neither skip reason appends a ledger entry'
+);
+
+select is(
+    test_helpers.try_append_audit_event(
+        gen_random_uuid(), gen_random_uuid(), null, null, c.action, null, bad.result, null,
+        (c.metadata_json - 'reason') || bad.extra
+    ),
+    'invalid_rpc_input',
+    'scheduler_job_skipped rejects ' || bad.description
+)
+from canonical_audit_metadata_contract c
+cross join (values
+    ('ambiguous reason', 'success', '{"reason":"slot_already_claimed"}'::jsonb),
+    ('numeric reason', 'success', '{"reason":1}'::jsonb),
+    ('null reason', 'success', '{"reason":null}'::jsonb),
+    ('missing reason', 'success', '{}'::jsonb),
+    ('notification reason', 'success', '{"reason":"rate_limited"}'::jsonb),
+    ('restore reason', 'success', '{"reason":"no_current_secret_versions"}'::jsonb),
+    ('failure result', 'failure', '{"reason":"missed_slot_not_reconcilable"}'::jsonb)
+) as bad(description, result, extra)
+where c.contract_name = 'scheduler_job_skipped success';
+
+select is(
+    test_helpers.try_append_audit_event(
+        gen_random_uuid(), gen_random_uuid(), null, null, c.action, null, c.result, null,
+        c.metadata_json || jsonb_build_object('reason', skipped.metadata_json -> 'reason')
+    ),
+    'invalid_rpc_input',
+    c.action || ' rejects ' || (skipped.metadata_json ->> 'reason')
+)
+from canonical_audit_metadata_contract c
+cross join canonical_audit_metadata_contract skipped
+where c.action in ('scheduler_job_started', 'incident_notification_suppressed', 'restore_test')
+  and skipped.action = 'scheduler_job_skipped';
+
 select is_empty(
     $$
     select c.contract_name, c.action, c.result
@@ -2846,6 +2925,21 @@ select is(
     false,
     'authenticated cannot execute audit metadata invalid value helper'
 );
+
+select is(
+    has_function_privilege(
+        role_name, 'public.audit_metadata_has_invalid_value_for_action_before_1390(text, text, jsonb)', 'EXECUTE'
+    ),
+    allowed, role_name || ' scheduler metadata guard privileges'
+)
+from (values ('service_role', true), ('anon', false), ('authenticated', false)) as roles(role_name, allowed);
+
+select ok(
+    not prosecdef and provolatile = 's' and proconfig @> array['search_path=public, pg_temp'],
+    'scheduler value guard remains stable and security invoker with fixed search path'
+)
+from pg_catalog.pg_proc
+where oid = 'public.audit_metadata_has_invalid_value_for_action_before_1390(text, text, jsonb)'::regprocedure;
 
 select is(
     has_function_privilege(

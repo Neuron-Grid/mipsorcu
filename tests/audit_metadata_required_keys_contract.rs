@@ -763,6 +763,18 @@ fn canonical_contracts() -> Vec<AuditMetadataContract> {
             required_keys: &["job_name", "skipped_at", "reason", "source_event_at"],
         },
         AuditMetadataContract {
+            name: "scheduler_job_skipped missed slot",
+            action: AuditAction::SchedulerJobSkipped,
+            result: AuditResult::Success,
+            metadata_json: json!({
+                "job_name": "monthly_digest_generate",
+                "skipped_at": "2026-06-01T02:00:01Z",
+                "reason": "missed_slot_not_reconcilable",
+                "source_event_at": "2026-06-01T02:00:01Z"
+            }),
+            required_keys: &["job_name", "skipped_at", "reason", "source_event_at"],
+        },
+        AuditMetadataContract {
             name: "incident_detected failure",
             action: AuditAction::IncidentDetected,
             result: AuditResult::Failure,

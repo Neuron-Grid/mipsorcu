@@ -2,7 +2,7 @@ use serde_json::json;
 
 use crate::audit::{
     AuditAction, AuditEvent, AuditEventId, AuditMetadata, AuditRecordOutcome, AuditResult,
-    AuditTrigger, RequestId,
+    AuditTrigger, RequestId, SchedulerSkipReason,
 };
 use crate::ledger::{LedgerEntryId, LedgerEntryType, LedgerPayload, LedgerResult};
 use crate::server::audit_reporter::{OperationalAuditEvent, build_operational_audit_event};
@@ -107,12 +107,12 @@ pub(crate) async fn record_scheduler_skipped(
     state: &AppState,
     spec: ScheduledJobSpec,
     skipped_at: &SourceEventAt,
-    reason: &'static str,
+    reason: SchedulerSkipReason,
 ) -> Result<(), &'static str> {
     let metadata = AuditMetadata::new(json!({
         "job_name": spec.name.as_str(),
         "skipped_at": skipped_at.as_str(),
-        "reason": reason,
+        "reason": reason.as_str(),
         "source_event_at": skipped_at.as_str(),
     }))
     .map_err(|_| "scheduler_metadata_build_failed")?;

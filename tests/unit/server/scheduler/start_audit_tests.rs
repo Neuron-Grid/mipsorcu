@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use time::macros::datetime;
@@ -12,9 +13,13 @@ use super::super::catalog::ScheduledJobName::{self, *};
 use super::super::tests::{
     mock_scheduler_with_digest, test_app_state, test_scheduler_config, unique_temp_path,
 };
-use super::{AppState, SCHEDULED_JOB_SPECS, ScheduledJobSpec, SchedulerConfig, run_scheduled_job};
-use crate::audit::AuditAction;
+use super::{
+    AppState, SCHEDULED_JOB_SPECS, ScheduledJobSpec, SchedulerConfig, SchedulerJobs,
+    run_scheduled_job,
+};
+use crate::audit::{AuditAction, SchedulerSkipReason};
 use crate::timestamping::{AnyTimestampingProvider, InMemoryTimestampingService};
+use crate::types::SourceEventAt;
 
 const JOBS: [ScheduledJobName; 3] = [
     MonthlyHashChainVerify,
@@ -147,6 +152,40 @@ impl Job {
         self.run_slot(spec(name)).await
     }
 
+    async fn deny_lease(&self) {
+        rpc("rpc_acquire_scheduler_lock")
+            .respond_with(ok(json!({"acquired": false, "fencing_token": null})))
+            .with_priority(1)
+            .mount(&self.server)
+            .await;
+    }
+
+    async fn poll_missed_slot(&self, started_at: time::OffsetDateTime, now: time::OffsetDateTime) {
+        let mut jobs = SchedulerJobs::default();
+        let spec = spec(MonthlyTimestampingObtain);
+        let poll = Duration::from_secs(5);
+        jobs.poll_job(&self.state, &self.config, spec, started_at, now, poll);
+        let name = jobs
+            .tasks
+            .join_next()
+            .await
+            .expect("scheduled task")
+            .expect("task completed");
+        assert_eq!(name, spec.name);
+        // Recheck after the task finishes so that only observed_slots can suppress it.
+        assert!(jobs.active.remove(&name));
+        jobs.poll_job(
+            &self.state,
+            &self.config,
+            spec,
+            started_at,
+            now + poll,
+            poll,
+        );
+        assert!(jobs.tasks.is_empty());
+        assert_eq!(self.calls(spec.name).await, [Skip]);
+    }
+
     async fn run_slot(&self, spec: ScheduledJobSpec) -> Vec<Call> {
         let slot = spec
             .schedule
@@ -207,6 +246,51 @@ impl Job {
             calls.push(call);
         }
         calls
+    }
+
+    async fn assert_skipped(&self, name: ScheduledJobName, reason: &str) -> Vec<String> {
+        let snapshot = self.state.scheduler_status.snapshot();
+        assert_eq!(snapshot.jobs.len(), 1);
+        let status = &snapshot.jobs[0];
+        assert_eq!(status.job_name, name.as_str());
+        assert_eq!(status.last_status, Some("skipped"));
+        assert!(!status.running);
+        assert!(status.last_started_at.is_none());
+        assert!(status.last_completed_at.is_none());
+        assert!(status.last_failed_at.is_none());
+        assert_eq!(status.failure_streak, 0);
+        assert_eq!(self.tsa.issued_count(), 0);
+        assert!(!self.config.local_archive_dir.exists());
+
+        let at = status.last_skipped_at.as_deref().expect("skip time");
+        assert!(SourceEventAt::parse(at).is_ok());
+        let mut ids = Vec::new();
+        for request in self
+            .server
+            .received_requests()
+            .await
+            .expect("recorded requests")
+        {
+            if request.url.path() != "/rest/v1/rpc/rpc_append_audit_event" {
+                continue;
+            }
+            let body = request.body_json::<Value>().expect("audit RPC");
+            assert!(body["p_action"] == "scheduler_job_skipped");
+            assert!(body["p_result"] == "success");
+            let metadata = &body["p_metadata_json"];
+            assert!(metadata["job_name"] == name.as_str());
+            assert!(metadata["reason"] == reason);
+            assert!(metadata["skipped_at"] == at);
+            assert!(metadata["source_event_at"] == at);
+            ids.push(
+                body["p_audit_event_id"]
+                    .as_str()
+                    .expect("event id")
+                    .to_owned(),
+            );
+        }
+        assert!(!ids.is_empty());
+        ids
     }
 
     async fn assert_failed_once(&self, code: &str) {
@@ -410,33 +494,141 @@ async fn lost_final_renewal_keeps_the_verification_unsettled() {
 #[tokio::test]
 async fn denied_lease_skips_without_start_or_release() {
     let job = Job::new().await;
-    rpc("rpc_acquire_scheduler_lock")
-        .respond_with(ok(json!({"acquired": false, "fencing_token": null})))
+    job.deny_lease().await;
+    assert_eq!(job.run(MonthlyHashChainVerify).await, [Acquire, Skip]);
+    assert_eq!(
+        job.assert_skipped(MonthlyHashChainVerify, "lock_not_acquired")
+            .await
+            .len(),
+        1
+    );
+    assert!(job.pending().is_empty());
+}
+
+#[tokio::test]
+async fn missed_slot_skips_once_without_acquiring_a_lease() {
+    let slot = datetime!(2026-06-01 04:00 UTC);
+    for (started_at, now) in [
+        (slot + Duration::from_secs(1), slot + Duration::from_secs(2)),
+        (
+            slot - Duration::from_secs(1),
+            slot + Duration::from_secs(11),
+        ),
+    ] {
+        let job = Job::new().await;
+        job.poll_missed_slot(started_at, now).await;
+        assert_eq!(
+            job.assert_skipped(MonthlyTimestampingObtain, "missed_slot_not_reconcilable")
+                .await
+                .len(),
+            1
+        );
+        assert!(job.pending().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn skip_audit_is_queued_and_resent_with_the_same_id_and_time() {
+    let job = Job::new().await;
+    rpc("rpc_append_audit_event")
+        .and(body_partial_json(
+            json!({"p_action": "scheduler_job_skipped"}),
+        ))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
         .with_priority(1)
         .mount(&job.server)
         .await;
-    // The current skip reason is rejected by metadata validation before the RPC.
-    // This existing discrepancy is tracked in known-limitations, section 1.
-    assert_eq!(job.run(MonthlyHashChainVerify).await, [Acquire]);
-    let snapshot = job.state.scheduler_status.snapshot();
-    let status = &snapshot.jobs[0];
-    assert_eq!(status.last_status, Some("skipped"));
-    assert!(!status.running);
-    assert!(status.last_started_at.is_none());
-    assert_eq!(status.failure_streak, 0);
+    let now = datetime!(2026-06-01 04:01 UTC);
+    job.poll_missed_slot(now, now).await;
+    let name = MonthlyTimestampingObtain;
+    let reason = "missed_slot_not_reconcilable";
+    let ids = job.assert_skipped(name, reason).await;
+    let pending = job
+        .state
+        .audit_fallback_store
+        .pending_events()
+        .expect("valid fallback");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].action(), AuditAction::SchedulerJobSkipped);
+    let id = pending[0].audit_event_id().as_canonical_string();
+    assert_eq!(ids, [id.as_str()]);
+
+    let sent = job
+        .state
+        .audit_recorder
+        .resend_pending()
+        .await
+        .expect("resend");
+    assert_eq!((sent.attempted, sent.sent, sent.failed), (1, 1, 0));
+    assert!(job.pending().is_empty());
+    assert_eq!(job.calls(name).await, [Skip, Skip]);
+    assert_eq!(
+        job.assert_skipped(name, reason).await,
+        [id.as_str(), id.as_str()]
+    );
+}
+
+#[tokio::test]
+async fn skip_recording_failure_or_conflict_never_starts_the_job() {
+    for conflict in [false, true] {
+        let job = Job::new().await;
+        job.deny_lease().await;
+        let response = if conflict {
+            ResponseTemplate::new(409).set_body_json(json!({"details":"audit_event_id_conflict"}))
+        } else {
+            job.block_fallback();
+            ResponseTemplate::new(503)
+        };
+        job.fail_audit(AuditAction::SchedulerJobSkipped, response)
+            .await;
+        assert_eq!(job.run(MonthlyHashChainVerify).await, [Acquire, Skip]);
+        assert_eq!(
+            job.assert_skipped(MonthlyHashChainVerify, "lock_not_acquired")
+                .await
+                .len(),
+            1
+        );
+        if conflict {
+            assert!(job.pending().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn skip_audit_reports_record_failure_when_both_stores_fail() {
+    let job = Job::new().await;
+    job.block_fallback();
+    job.fail_audit(AuditAction::SchedulerJobSkipped, ResponseTemplate::new(503))
+        .await;
+    let skipped_at = SourceEventAt::parse("2026-06-01T04:00:02Z").expect("skip time");
+    let result = super::record_scheduler_skipped(
+        &job.state,
+        spec(MonthlyHashChainVerify),
+        &skipped_at,
+        SchedulerSkipReason::LockNotAcquired,
+    )
+    .await;
+    assert_eq!(result, Err("scheduler_audit_record_failed"));
+    assert_eq!(job.calls(MonthlyHashChainVerify).await, [Skip]);
 }
 
 #[tokio::test]
 async fn acquire_error_records_failure_without_start_or_release() {
-    let job = Job::new().await;
-    rpc("rpc_acquire_scheduler_lock")
-        .respond_with(ResponseTemplate::new(503))
-        .with_priority(1)
-        .mount(&job.server)
-        .await;
-    assert_eq!(job.run(MonthlyHashChainVerify).await, [Acquire, Failure]);
-    job.assert_failed_once("scheduler_lock_acquire_failed")
-        .await;
+    for response in [
+        ResponseTemplate::new(503),
+        ok(json!({"acquired": false, "fencing_token": FENCE})),
+    ] {
+        let job = Job::new().await;
+        rpc("rpc_acquire_scheduler_lock")
+            .respond_with(response)
+            .with_priority(1)
+            .mount(&job.server)
+            .await;
+        assert_eq!(job.run(MonthlyHashChainVerify).await, [Acquire, Failure]);
+        job.assert_failed_once("scheduler_lock_acquire_failed")
+            .await;
+    }
 }
 
 #[tokio::test(start_paused = true)]

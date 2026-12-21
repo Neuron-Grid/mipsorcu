@@ -82,6 +82,26 @@ pub const FORBIDDEN_AUDIT_METADATA_KEYS: &[&str] = &[
 #[derive(Clone, PartialEq, Eq)]
 pub struct AuditMetadata(Value);
 
+#[derive(Clone, Copy)]
+pub(crate) enum SchedulerSkipReason {
+    LockNotAcquired,
+    MissedSlotNotReconcilable,
+}
+
+impl SchedulerSkipReason {
+    const ALLOWED: &[&str] = &[
+        Self::LockNotAcquired.as_str(),
+        Self::MissedSlotNotReconcilable.as_str(),
+    ];
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::LockNotAcquired => "lock_not_acquired",
+            Self::MissedSlotNotReconcilable => "missed_slot_not_reconcilable",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AuditTrigger {
     Startup,

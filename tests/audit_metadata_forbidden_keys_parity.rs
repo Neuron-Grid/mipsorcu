@@ -39,6 +39,9 @@ const NOTIFICATION_RESULT_START_MARKER: &str = "-- NOTIFICATION_RESULT_ALLOWLIST
 const NOTIFICATION_RESULT_END_MARKER: &str = "-- NOTIFICATION_RESULT_ALLOWLIST_END";
 const REQUIRED_KEY_START_MARKER: &str = "-- REQUIRED_KEY_START";
 const REQUIRED_KEY_END_MARKER: &str = "-- REQUIRED_KEY_END";
+const SCHEDULER_SKIP_REASON_START_MARKER: &str = "-- SCHEDULER_SKIP_REASON_ALLOWLIST_START";
+const SCHEDULER_SKIP_REASON_END_MARKER: &str = "-- SCHEDULER_SKIP_REASON_ALLOWLIST_END";
+const SCHEDULER_SKIP_REASONS: [&str; 2] = ["lock_not_acquired", "missed_slot_not_reconcilable"];
 const INTEGRITY_CHECK_ACTIONS_START_MARKER: &str = "-- INTEGRITY_CHECK_AUDIT_ACTIONS_START";
 const INTEGRITY_CHECK_ACTIONS_END_MARKER: &str = "-- INTEGRITY_CHECK_AUDIT_ACTIONS_END";
 
@@ -247,6 +250,26 @@ fn latest_value_guard_definitions_carry_value_markers() {
         latest_migration_containing(NOTIFICATION_RESULT_START_MARKER),
         "incident_notification_result_allowed の最新定義が NOTIFICATION_RESULT_ALLOWLIST マーカーを保持していない。\
          再定義する migration は NOTIFICATION_RESULT_ALLOWLIST_START/END 込みで全値を完全再掲すること（docs/coding-rules.md §14.3）。"
+    );
+}
+
+#[test]
+fn latest_scheduler_skip_reason_guard_has_a_two_value_marker_block() {
+    let latest = latest_migration_defining_function(
+        "audit_metadata_has_invalid_value_for_action_before_1390",
+    );
+    let containing = latest_migration_containing(SCHEDULER_SKIP_REASON_START_MARKER);
+    assert_eq!(latest, containing);
+
+    let sql = fs::read_to_string(latest).expect("latest scheduler reason guard should be readable");
+    let values = extract_sql_keys_between(
+        &sql,
+        SCHEDULER_SKIP_REASON_START_MARKER,
+        SCHEDULER_SKIP_REASON_END_MARKER,
+    );
+    assert_eq!(
+        values,
+        BTreeSet::from(SCHEDULER_SKIP_REASONS.map(str::to_owned))
     );
 }
 
@@ -694,18 +717,24 @@ fn rust_allowlist_accepts_scheduler_lifecycle_metadata() {
             .is_ok()
     );
 
-    let skipped = AuditMetadata::new(serde_json::json!({
-        "job_name": "monthly_hash_chain_verify",
-        "skipped_at": "2026-04-08T12:00:01Z",
-        "reason": "lock_not_acquired",
-        "source_event_at": "2026-04-08T12:00:01Z"
-    }))
-    .unwrap();
-    assert!(
-        skipped
-            .validate_allowlist_for_action(AuditAction::SchedulerJobSkipped, AuditResult::Success)
-            .is_ok()
-    );
+    for reason in SCHEDULER_SKIP_REASONS {
+        let skipped = AuditMetadata::new(serde_json::json!({
+            "job_name": "monthly_hash_chain_verify",
+            "skipped_at": "2026-04-08T12:00:01Z",
+            "reason": reason,
+            "source_event_at": "2026-04-08T12:00:01Z"
+        }))
+        .unwrap();
+        assert!(
+            skipped
+                .validate_allowlist_for_action(
+                    AuditAction::SchedulerJobSkipped,
+                    AuditResult::Success
+                )
+                .is_ok(),
+            "scheduler skip reason {reason} should be accepted"
+        );
+    }
 }
 
 #[test]
@@ -724,18 +753,78 @@ fn rust_allowlist_rejects_scheduler_lifecycle_invalid_values() {
         Err(mipsorcu::AuditEventError::InvalidMetadataValue { key: "retry_count" })
     ));
 
-    let reason = AuditMetadata::new(serde_json::json!({
-        "job_name": "monthly_hash_chain_verify",
-        "skipped_at": "2026-04-08T12:00:01Z",
-        "reason": "maintenance",
-        "source_event_at": "2026-04-08T12:00:01Z"
-    }))
-    .unwrap();
-    assert!(matches!(
-        reason
-            .validate_allowlist_for_action(AuditAction::SchedulerJobSkipped, AuditResult::Success),
-        Err(mipsorcu::AuditEventError::InvalidMetadataValue { key: "reason" })
-    ));
+    for reason in [
+        serde_json::json!("maintenance"),
+        serde_json::json!("slot_already_claimed"),
+        serde_json::json!("rate_limited"),
+        serde_json::json!("no_current_secret_versions"),
+        serde_json::json!(1),
+        serde_json::Value::Null,
+    ] {
+        let skipped = AuditMetadata::new(serde_json::json!({
+            "job_name": "monthly_hash_chain_verify",
+            "skipped_at": "2026-04-08T12:00:01Z",
+            "reason": reason,
+            "source_event_at": "2026-04-08T12:00:01Z"
+        }))
+        .unwrap();
+        assert!(matches!(
+            skipped.validate_allowlist_for_action(
+                AuditAction::SchedulerJobSkipped,
+                AuditResult::Success
+            ),
+            Err(mipsorcu::AuditEventError::InvalidMetadataValue { key: "reason" })
+        ));
+    }
+}
+
+#[test]
+fn scheduler_skip_reasons_are_action_specific() {
+    for reason in SCHEDULER_SKIP_REASONS {
+        let reused = AuditMetadata::new(serde_json::json!({
+            "job_name": "monthly_hash_chain_verify",
+            "started_at": "2026-04-08T12:00:01Z",
+            "scheduled_at": "2026-04-08T12:00:00Z",
+            "reason": reason,
+            "source_event_at": "2026-04-08T12:00:01Z"
+        }))
+        .unwrap();
+        assert!(matches!(
+            reused.validate_allowlist_for_action(AuditAction::SchedulerJobStarted, AuditResult::Success),
+            Err(mipsorcu::AuditEventError::UnknownMetadataKey { key }) if key == "reason"
+        ));
+
+        let restore = AuditMetadata::new(serde_json::json!({
+            "phase": "verify",
+            "sample_count": 0,
+            "trigger": "cli",
+            "duration_ms": 0,
+            "reason": reason,
+            "source_event_at": "2026-04-08T12:00:01Z"
+        }))
+        .unwrap();
+        assert!(matches!(
+            restore.validate_allowlist_for_action(AuditAction::RestoreTest, AuditResult::Success),
+            Err(mipsorcu::AuditEventError::InvalidMetadataValue { key: "reason" })
+        ));
+
+        let notification = AuditMetadata::new(serde_json::json!({
+            "incident_id": "550e8400-e29b-41d4-a716-446655440000",
+            "category": "scheduler_failure",
+            "reason": reason,
+            "suppressed_count": 1,
+            "window_remaining_sec": 30,
+            "source_event_at": "2026-04-08T12:00:01Z"
+        }))
+        .unwrap();
+        assert!(matches!(
+            notification.validate_allowlist_for_action(
+                AuditAction::IncidentNotificationSuppressed,
+                AuditResult::Success
+            ),
+            Err(mipsorcu::AuditEventError::InvalidMetadataValue { key: "reason" })
+        ));
+    }
 }
 
 #[test]

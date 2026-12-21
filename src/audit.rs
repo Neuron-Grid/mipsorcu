@@ -4,6 +4,7 @@ mod fallback;
 mod recorder;
 
 pub use error::{AuditAppendError, AuditEventError, AuditRecordError, LocalAuditStoreError};
+pub(crate) use event::SchedulerSkipReason;
 pub use event::{
     ArchiveExportMetadata, AuditAction, AuditEvent, AuditEventAppender, AuditEventId,
     AuditEventParts, AuditMetadata, AuditReportGenerateMetadata, AuditResult, AuditTrigger,

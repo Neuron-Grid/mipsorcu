@@ -7,6 +7,7 @@ use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
 use uuid::Uuid;
 
+use crate::audit::SchedulerSkipReason;
 use crate::server::state::AppState;
 use crate::server::supabase::{SchedulerLease, SchedulerRunOutcome};
 use crate::types::SourceEventAt;
@@ -16,7 +17,9 @@ use super::audit::{
     record_scheduler_completed, record_scheduler_failed, record_scheduler_failure_incident,
     record_scheduler_skipped, record_scheduler_started,
 };
-use super::catalog::{SCHEDULED_JOB_SPECS, SCHEDULER_LOCK_TTL_SECONDS, ScheduledJobSpec};
+use super::catalog::{
+    SCHEDULED_JOB_SPECS, SCHEDULER_LOCK_TTL_SECONDS, ScheduledJobName, ScheduledJobSpec,
+};
 use super::jobs::{JobExecutionSummary, run_job_body_for_slot};
 
 const LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(15 * 60);
@@ -41,9 +44,7 @@ pub async fn run_scheduler_loop(
         .max(Duration::from_secs(1));
     let mut tick = tokio::time::interval(poll_interval);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut observed_slots = HashMap::new();
-    let mut jobs = JoinSet::new();
-    let mut active_jobs = HashSet::new();
+    let mut jobs = SchedulerJobs::default();
 
     loop {
         tokio::select! {
@@ -55,36 +56,12 @@ pub async fn run_scheduler_loop(
             _ = tick.tick() => {
                 let now = OffsetDateTime::now_utc();
                 for &spec in SCHEDULED_JOB_SPECS {
-                    let Some(scheduled_at) = spec.schedule.due_slot(now) else {
-                        continue;
-                    };
-                    if active_jobs.contains(&spec.name) {
-                        continue;
-                    }
-                    if observed_slots
-                        .get(spec.name.as_str())
-                        .is_some_and(|last_slot| *last_slot >= scheduled_at)
-                    {
-                        continue;
-                    }
-                    observed_slots.insert(spec.name.as_str(), scheduled_at);
-
-                    let run_state = state.clone();
-                    let run_config = config.clone();
-                    active_jobs.insert(spec.name);
-                    jobs.spawn(async move {
-                        if should_dispatch(spec, scheduled_at, scheduler_started_at, now, poll_interval) {
-                            run_scheduled_job(run_state, run_config, spec, scheduled_at).await;
-                        } else if let Some(at) = source_event_at(scheduled_at) {
-                            record_job_skipped(&run_state, spec, &at, "missed_slot_not_reconcilable").await;
-                        }
-                        spec.name
-                    });
+                    jobs.poll_job(&state, &config, spec, scheduler_started_at, now, poll_interval);
                 }
             }
-            result = jobs.join_next(), if !jobs.is_empty() => {
+            result = jobs.tasks.join_next(), if !jobs.tasks.is_empty() => {
                 match result {
-                    Some(Ok(job_name)) => { active_jobs.remove(&job_name); }
+                    Some(Ok(job_name)) => { jobs.active.remove(&job_name); }
                     Some(Err(error)) => tracing::error!(error = %error, "scheduler job wrapper failed"),
                     None => {}
                 }
@@ -92,8 +69,57 @@ pub async fn run_scheduler_loop(
         }
     }
 
-    drain_jobs(&mut jobs).await;
+    drain_jobs(&mut jobs.tasks).await;
     tracing::info!("scheduler loop stopped");
+}
+
+#[derive(Default)]
+struct SchedulerJobs {
+    observed_slots: HashMap<ScheduledJobName, OffsetDateTime>,
+    active: HashSet<ScheduledJobName>,
+    tasks: JoinSet<ScheduledJobName>,
+}
+
+impl SchedulerJobs {
+    fn poll_job(
+        &mut self,
+        state: &AppState,
+        config: &SchedulerConfig,
+        spec: ScheduledJobSpec,
+        started_at: OffsetDateTime,
+        now: OffsetDateTime,
+        poll_interval: Duration,
+    ) {
+        let Some(scheduled_at) = spec.schedule.due_slot(now) else {
+            return;
+        };
+        if self.active.contains(&spec.name)
+            || self
+                .observed_slots
+                .get(&spec.name)
+                .is_some_and(|last| *last >= scheduled_at)
+        {
+            return;
+        }
+        self.observed_slots.insert(spec.name, scheduled_at);
+        self.active.insert(spec.name);
+        let state = state.clone();
+        let config = config.clone();
+        self.tasks.spawn(async move {
+            if should_dispatch(spec, scheduled_at, started_at, now, poll_interval) {
+                run_scheduled_job(state, config, spec, scheduled_at).await;
+            } else if let Some(at) = source_event_at(scheduled_at) {
+                record_job_skipped(
+                    &state,
+                    spec,
+                    &at,
+                    SchedulerSkipReason::MissedSlotNotReconcilable,
+                )
+                .await;
+            }
+            spec.name
+        });
+    }
 }
 
 fn should_dispatch(
@@ -110,7 +136,7 @@ fn should_dispatch(
         && (spec.catch_up || (scheduled_at >= started_at && now - scheduled_at <= grace))
 }
 
-async fn drain_jobs(jobs: &mut JoinSet<super::catalog::ScheduledJobName>) {
+async fn drain_jobs(jobs: &mut JoinSet<ScheduledJobName>) {
     let deadline = tokio::time::sleep(SHUTDOWN_DRAIN_TIMEOUT);
     tokio::pin!(deadline);
     while !jobs.is_empty() {
@@ -168,7 +194,13 @@ async fn run_scheduled_job(
     let lease = match acquire_job_lock(&state, spec, owner_id, scheduled_at).await {
         JobLockOutcome::Acquired(lease) => lease,
         JobLockOutcome::Skipped => {
-            record_job_skipped(&state, spec, &scheduled_at_source, "slot_already_claimed").await;
+            record_job_skipped(
+                &state,
+                spec,
+                &scheduled_at_source,
+                SchedulerSkipReason::LockNotAcquired,
+            )
+            .await;
             return;
         }
         JobLockOutcome::Failed => return,
@@ -315,7 +347,7 @@ async fn record_job_skipped(
     state: &AppState,
     spec: ScheduledJobSpec,
     scheduled_at: &SourceEventAt,
-    reason: &'static str,
+    reason: SchedulerSkipReason,
 ) {
     let skipped_at = source_event_at_or(scheduled_at);
     state.scheduler_status.mark_skipped(spec, &skipped_at);

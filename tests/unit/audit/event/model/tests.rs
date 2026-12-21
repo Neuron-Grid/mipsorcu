@@ -90,6 +90,35 @@ fn build_with_current_source_event_at_rejects_auth_failure_with_success() {
 }
 
 #[test]
+fn scheduler_skip_rejects_failure_result_with_valid_reason() {
+    let metadata = AuditMetadata::new(serde_json::json!({
+        "job_name": "monthly_hash_chain_verify",
+        "skipped_at": "2026-04-08T12:00:01Z",
+        "reason": "missed_slot_not_reconcilable",
+        "source_event_at": "2026-04-08T12:00:01Z"
+    }))
+    .unwrap();
+
+    let result = AuditEvent::build_with_current_source_event_at(
+        nil_request_id(),
+        None,
+        None,
+        AuditAction::SchedulerJobSkipped,
+        None,
+        AuditResult::Failure,
+        None,
+        metadata,
+    );
+
+    assert!(matches!(
+        result,
+        Err(AuditEventError::SuccessOnlyActionFailureNotAllowed {
+            action: AuditAction::SchedulerJobSkipped
+        })
+    ));
+}
+
+#[test]
 fn build_with_current_source_event_at_auth_failure_preserves_null_fields() {
     let metadata = AuditMetadata::new(serde_json::json!({
         "error_code": "authorization_header_missing"
