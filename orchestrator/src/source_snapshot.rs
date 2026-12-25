@@ -1140,21 +1140,8 @@ fn run_git_command(
 #[cfg(unix)]
 fn stop_git(child: &mut Child, process_group: u32) {
     let _ = child.kill();
-    stop_process_group(process_group);
+    crate::workspace::stop_process_group(process_group);
     let _ = child.wait();
-}
-
-#[cfg(unix)]
-fn stop_process_group(process_group: u32) {
-    let process_group = format!("-{process_group}");
-    let _ = Command::new("/bin/kill")
-        .env_clear()
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .arg("-KILL")
-        .arg(process_group)
-        .status();
 }
 
 fn valid_oid(value: &str) -> bool {

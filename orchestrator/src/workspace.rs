@@ -400,16 +400,23 @@ fn stop_git(child: &mut std::process::Child) {
 }
 
 #[cfg(unix)]
-fn stop_process_group(process_group: u32) {
-    let process_group = format!("-{process_group}");
-    let _ = Command::new("/bin/kill")
+pub(crate) fn stop_process_group(process_group: u32) {
+    let _ = group_kill_command(process_group).status();
+}
+
+#[cfg(unix)]
+fn group_kill_command(process_group: u32) -> Command {
+    let mut command = Command::new("/bin/kill");
+    command
         .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .arg("-KILL")
-        .arg(process_group)
-        .status();
+        // procps can parse a negative PGID as options and target -1 (all permitted processes).
+        .arg("--")
+        .arg(format!("-{process_group}"));
+    command
 }
 
 #[cfg(not(unix))]
@@ -453,6 +460,14 @@ mod tests {
     use std::ffi::OsStr;
     #[cfg(not(target_os = "linux"))]
     use std::path::Path;
+
+    #[cfg(unix)]
+    #[test]
+    fn group_kill_passes_the_entire_negative_pgid_as_an_operand() {
+        // Never execute a regressed command: it could signal the test runner itself.
+        let command = super::group_kill_command(11_572);
+        assert!(command.get_args().eq(["-KILL", "--", "-11572"]));
+    }
 
     #[test]
     fn accepts_only_uuid_task_ids_and_full_git_object_ids() {
