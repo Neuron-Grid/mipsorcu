@@ -280,12 +280,26 @@ pub(crate) fn private_parent(path: &Path) -> Result<fs::Metadata, EgressError> {
     if !path.is_absolute() || fs::canonicalize(path).map_err(|_| EgressError::Io)? != path {
         return Err(EgressError::InvalidPolicy);
     }
-    let metadata = fs::symlink_metadata(path).map_err(|_| EgressError::Io)?;
     let uid = crate::supervisor_lock::current_uid().map_err(|_| EgressError::Io)?;
+    let ancestors = crate::provider_task_input::operator_ancestor_identities(path, uid)
+        .map_err(|_| EgressError::InvalidPolicy)?;
+    let metadata = fs::symlink_metadata(path).map_err(|_| EgressError::Io)?;
+    let after = fs::symlink_metadata(path).map_err(|_| EgressError::Io)?;
     if !metadata.is_dir()
         || metadata.file_type().is_symlink()
         || metadata.mode() & 0o7777 != 0o700
         || metadata.uid() != uid
+        || !after.is_dir()
+        || (
+            metadata.dev(),
+            metadata.ino(),
+            metadata.uid(),
+            metadata.mode(),
+        ) != (after.dev(), after.ino(), after.uid(), after.mode())
+        || crate::provider_task_input::operator_ancestor_identities(path, uid)
+            .map_err(|_| EgressError::InvalidPolicy)?
+            != ancestors
+        || fs::canonicalize(path).map_err(|_| EgressError::Io)? != path
     {
         return Err(EgressError::InvalidPolicy);
     }

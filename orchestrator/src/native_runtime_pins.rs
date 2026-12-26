@@ -1,0 +1,1180 @@
+//! Private operator pins for constructing the five native runtime roles.
+//! Checking a pin set is not a qualification, lease, or execution permit.
+//! The expected manifest hash must come from a separate trusted input.
+
+use std::{
+    net::Ipv4Addr,
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+};
+
+use serde::Deserialize;
+use sha3::{Digest, Sha3_256};
+use uuid::Uuid;
+
+use crate::{
+    containerd_cgroup::NativeResourceLimits,
+    containerd_cli::NerdctlReadRecipe,
+    containerd_cli_transport::{
+        NativePatchApplyRuntime, NativeReviewRuntime, NativeSyntheticCreateTransport,
+        NativeValidationRuntime, NerdctlReadTransport,
+    },
+    containerd_local_target::ObservedLocalContainerdTarget,
+    containerd_oci_contract::{
+        PATCH_APPLY_MOUNT_ORDER, PinnedPatchApplyOciTemplate, PinnedReviewOciTemplate,
+        PinnedValidationOciTemplate, VALIDATION_MOUNT_ORDER, canonical_seccomp_digest,
+        exact_native_mount_order, native_read_mount_order, verify_fixed_native_static,
+        verify_validation_seccomp,
+    },
+    containerd_patch_apply_recipe::NativePatchApplyImage,
+    containerd_preflight::{
+        ContainerdDaemonIdentity, ContainerdScope, NativeOciIsolationPolicy, is_digest_image,
+    },
+    containerd_review_recipe::NativeReviewImage,
+    native_claude_channel_worker::NativeReadRole,
+    policy::PolicyBundle,
+    provider_task_input::{decode_disclosure_hash, read_private_operator_file},
+    run_preflight::NativeToolFreeRuntimeSet,
+    supervisor::CandidateCheckProfile,
+};
+
+const MAX_PIN_BYTES: usize = 64 * 1024;
+
+/// Canonical path and independently observed device/inode pair.
+pub(crate) type DirectoryIdentity = (PathBuf, (u64, u64));
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NativeRuntimePinError {
+    InvalidPin,
+    InvalidFile,
+    UnavailableTarget,
+}
+
+impl std::fmt::Display for NativeRuntimePinError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::InvalidPin => "native runtime pin set is invalid",
+            Self::InvalidFile => "native runtime pinned file does not match",
+            Self::UnavailableTarget => "pinned native runtime target is unavailable",
+        })
+    }
+}
+
+impl std::error::Error for NativeRuntimePinError {}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FilePin {
+    pub(crate) path: PathBuf,
+    sha3_256: String,
+}
+
+impl FilePin {
+    pub(crate) fn digest(&self) -> Result<[u8; 32], NativeRuntimePinError> {
+        if !absolute_clean(&self.path) {
+            return Err(NativeRuntimePinError::InvalidPin);
+        }
+        let digest = decode_disclosure_hash(&self.sha3_256)
+            .map_err(|_| NativeRuntimePinError::InvalidPin)?;
+        if digest == [0; 32] {
+            return Err(NativeRuntimePinError::InvalidPin);
+        }
+        Ok(digest)
+    }
+
+    fn read(&self) -> Result<Vec<u8>, NativeRuntimePinError> {
+        let bytes = read_private_operator_file(&self.path)
+            .map_err(|_| NativeRuntimePinError::InvalidFile)?;
+        if <[u8; 32]>::from(Sha3_256::digest(&bytes)) != self.digest()? {
+            return Err(NativeRuntimePinError::InvalidFile);
+        }
+        Ok(bytes)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BinaryPins {
+    nerdctl: FilePin,
+    ctr: FilePin,
+    tini: FilePin,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LimitsPin {
+    memory_bytes: u64,
+    cpu_quota_micros: u64,
+    cpu_period_micros: u64,
+    pids_limit: u64,
+}
+
+impl LimitsPin {
+    fn checked(self) -> Result<NativeResourceLimits, NativeRuntimePinError> {
+        if !(32 * 1024 * 1024..=4 * 1024 * 1024 * 1024).contains(&self.memory_bytes)
+            || !(1000..=1_000_000).contains(&self.cpu_period_micros)
+            || self.cpu_quota_micros == 0
+            || self.cpu_quota_micros > 4 * self.cpu_period_micros
+            || !(1..=128).contains(&self.pids_limit)
+        {
+            return Err(NativeRuntimePinError::InvalidPin);
+        }
+        Ok(NativeResourceLimits {
+            memory_bytes: self.memory_bytes,
+            cpu_quota_micros: self.cpu_quota_micros,
+            cpu_period_micros: self.cpu_period_micros,
+            pids_limit: self.pids_limit,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RolePin {
+    image: String,
+    work_root: PathBuf,
+    template: FilePin,
+    seccomp: FilePin,
+    limits: Option<LimitsPin>,
+    channel_parent: Option<PathBuf>,
+    worker_executable_sha3: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Roles {
+    plan: RolePin,
+    review: RolePin,
+    inference: RolePin,
+    apply: RolePin,
+    validation: RolePin,
+}
+
+impl Roles {
+    fn all(&self) -> [&RolePin; 5] {
+        [
+            &self.plan,
+            &self.review,
+            &self.inference,
+            &self.apply,
+            &self.validation,
+        ]
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HostPin {
+    uid: u32,
+    gid: u32,
+    gateway: Ipv4Addr,
+    deployment_id: Uuid,
+    daemon_uuid: Uuid,
+    daemon_pid: u32,
+    daemon_pid_namespace_inode: u64,
+    target_fingerprint: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PinFile {
+    version: u32,
+    task_id: Uuid,
+    configuration_fingerprint: String,
+    architecture: String,
+    host: HostPin,
+    binaries: BinaryPins,
+    roles: Roles,
+}
+
+/// Verified manifest identity and the five role-specific expected file pins.
+/// Referenced bytes are checked separately; the manifest alone never grants
+/// a model route or certifies runtime behavior.
+pub struct NativeRuntimePins {
+    pins: PinFile,
+    scope: ContainerdScope,
+    target_fingerprint: [u8; 32],
+    digest: [u8; 32],
+    manifest_path: Option<PathBuf>,
+}
+
+pub(crate) fn absolute_clean(path: &Path) -> bool {
+    path.is_absolute()
+        && path != Path::new("/")
+        && path
+            .components()
+            .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
+        && path
+            .to_str()
+            .is_some_and(|s| !s.contains(['\0', '\n', '\r']))
+}
+
+pub(crate) fn overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+fn digest_field(value: &str) -> Result<[u8; 32], NativeRuntimePinError> {
+    let digest = decode_disclosure_hash(value).map_err(|_| NativeRuntimePinError::InvalidPin)?;
+    if digest == [0; 32] {
+        return Err(NativeRuntimePinError::InvalidPin);
+    }
+    Ok(digest)
+}
+
+impl NativeRuntimePins {
+    /// Load a private manifest with an independently supplied expected hash.
+    /// This verifies static pins only. It does not contact containerd, read
+    /// profiles, look up credentials, or start a process.
+    pub fn load_operator_file(
+        path: &Path,
+        expected_sha3: [u8; 32],
+        bundle: &PolicyBundle,
+        task_id: Uuid,
+    ) -> Result<Self, NativeRuntimePinError> {
+        let bytes =
+            read_private_operator_file(path).map_err(|_| NativeRuntimePinError::InvalidFile)?;
+        let mut pins = Self::parse(&bytes, expected_sha3, bundle, task_id)?;
+        if !pins.disjoint_from_task_paths(&[path]) {
+            return Err(NativeRuntimePinError::InvalidPin);
+        }
+        pins.manifest_path = Some(path.to_owned());
+        Ok(pins)
+    }
+
+    pub fn parse(
+        bytes: &[u8],
+        expected_sha3: [u8; 32],
+        bundle: &PolicyBundle,
+        task_id: Uuid,
+    ) -> Result<Self, NativeRuntimePinError> {
+        use NativeRuntimePinError::InvalidPin;
+        if bytes.is_empty()
+            || bytes.len() > MAX_PIN_BYTES
+            || <[u8; 32]>::from(Sha3_256::digest(bytes)) != expected_sha3
+        {
+            return Err(InvalidPin);
+        }
+        let pins: PinFile = serde_json::from_slice(bytes).map_err(|_| InvalidPin)?;
+        let host = &pins.host;
+        let autonomy = bundle.autonomy_config();
+        if bundle.token_budget_mode() != crate::policy::TokenBudgetMode::DevelopmentPostUsage
+            || autonomy.planner != crate::agent::Provider::Codex
+            || autonomy.implementer != crate::agent::Provider::Codex
+            || autonomy.reviewer != crate::agent::Provider::Claude
+            || bundle.allowed_assignee_id().is_none()
+            || pins.version != 1
+            || task_id.is_nil()
+            || pins.task_id != task_id
+            || digest_field(&pins.configuration_fingerprint)?
+                != bundle.operator_configuration_fingerprint()
+            || !matches!(pins.architecture.as_str(), "arm64" | "amd64")
+            || host.uid == 0
+            || host.uid != host.gid
+            || host.gateway.is_unspecified()
+            || host.gateway.is_loopback()
+            || host.gateway.is_multicast()
+        {
+            return Err(InvalidPin);
+        }
+        let scope = ContainerdScope::new(
+            host.deployment_id,
+            ContainerdDaemonIdentity {
+                uuid: host.daemon_uuid,
+                pid: host.daemon_pid,
+                pid_namespace_inode: host.daemon_pid_namespace_inode,
+            },
+            "overlayfs",
+        )
+        .map_err(|_| InvalidPin)?;
+        let target_fingerprint = digest_field(&host.target_fingerprint)?;
+        let binary_pins = [
+            (&pins.binaries.nerdctl, "nerdctl"),
+            (&pins.binaries.ctr, "ctr"),
+            (&pins.binaries.tini, "tini"),
+        ];
+        for (file, name) in binary_pins {
+            file.digest()?;
+            if file.path.file_name().and_then(|v| v.to_str()) != Some(name) {
+                return Err(InvalidPin);
+            }
+        }
+        let roles = pins.roles.all();
+        for (index, role) in roles.iter().enumerate() {
+            role.template.digest()?;
+            role.seccomp.digest()?;
+            if !is_digest_image(&role.image)
+                || role.image.starts_with('-')
+                || !absolute_clean(&role.work_root)
+                || role.template.path == role.seccomp.path
+                || roles[..index].iter().any(|prior| {
+                    overlap(&prior.work_root, &role.work_root)
+                        || prior.template.path == role.template.path
+                })
+                || roles.iter().any(|other| {
+                    overlap(&other.work_root, &role.template.path)
+                        || overlap(&other.work_root, &role.seccomp.path)
+                        || binary_pins
+                            .iter()
+                            .any(|(binary, _)| overlap(&other.work_root, &binary.path))
+                })
+            {
+                return Err(InvalidPin);
+            }
+            if index < 3 {
+                let channel = role.channel_parent.as_deref().ok_or(InvalidPin)?;
+                if !absolute_clean(channel)
+                    || roles.iter().any(|other| {
+                        overlap(channel, &other.work_root)
+                            || overlap(channel, &other.template.path)
+                            || overlap(channel, &other.seccomp.path)
+                    })
+                    || binary_pins
+                        .iter()
+                        .any(|(binary, _)| overlap(channel, &binary.path))
+                {
+                    return Err(InvalidPin);
+                }
+                digest_field(role.worker_executable_sha3.as_deref().ok_or(InvalidPin)?)?;
+                role.limits.ok_or(InvalidPin)?.checked()?;
+            } else {
+                if role.channel_parent.is_some() || role.worker_executable_sha3.is_some() {
+                    return Err(InvalidPin);
+                }
+                if index == 3 {
+                    role.limits.ok_or(InvalidPin)?.checked()?;
+                } else if role.limits.is_some() {
+                    // Validation RustChecks resource limits are fixed by its recipe.
+                    return Err(InvalidPin);
+                }
+            }
+        }
+        Ok(Self {
+            pins,
+            scope,
+            target_fingerprint,
+            digest: expected_sha3,
+            manifest_path: None,
+        })
+    }
+
+    pub fn digest(&self) -> &[u8; 32] {
+        &self.digest
+    }
+    pub(crate) fn matches_task_policy(&self, bundle: &PolicyBundle, task_id: Uuid) -> bool {
+        !task_id.is_nil()
+            && self.pins.task_id == task_id
+            && digest_field(&self.pins.configuration_fingerprint).ok()
+                == Some(bundle.operator_configuration_fingerprint())
+    }
+
+    /// No task-controlled route directory or disclosure file may overlap the
+    /// fixed runtime work roots, sockets, executable or template pins.
+    /// This is a path preflight; dispatch still checks the live identities.
+    pub(crate) fn disjoint_from_task_paths(&self, paths: &[&Path]) -> bool {
+        let binaries = &self.pins.binaries;
+        let binary_paths = [
+            &binaries.nerdctl.path,
+            &binaries.ctr.path,
+            &binaries.tini.path,
+        ];
+        paths.iter().all(|path| {
+            absolute_clean(path)
+                && self
+                    .manifest_path
+                    .as_ref()
+                    .is_none_or(|manifest| !overlap(path, manifest))
+                && binary_paths.iter().all(|binary| !overlap(path, binary))
+                && self.pins.roles.all().iter().all(|role| {
+                    !overlap(path, &role.work_root)
+                        && !overlap(path, &role.template.path)
+                        && !overlap(path, &role.seccomp.path)
+                        && role
+                            .channel_parent
+                            .as_ref()
+                            .is_none_or(|channel| !overlap(path, channel))
+                })
+        })
+    }
+
+    /// Independently verify referenced private OCI and seccomp files. The
+    /// digest never comes from the file whose bytes are being checked.
+    pub fn verify_static_files(&self) -> Result<(), NativeRuntimePinError> {
+        use NativeRuntimePinError::{InvalidFile, InvalidPin};
+        for (index, role) in self.pins.roles.all().into_iter().enumerate() {
+            let bytes = role.template.read()?;
+            let digest = role.template.digest()?;
+            let parsed = match index {
+                0 => PinnedReviewOciTemplate::parse_plan(&bytes, digest, &role.image).map(|_| ()),
+                1 => PinnedReviewOciTemplate::parse(&bytes, digest, &role.image).map(|_| ()),
+                2 => PinnedReviewOciTemplate::parse_patch_inference(&bytes, digest, &role.image)
+                    .map(|_| ()),
+                3 => PinnedPatchApplyOciTemplate::parse(&bytes, digest, &role.image).map(|_| ()),
+                4 => PinnedValidationOciTemplate::parse(
+                    &bytes,
+                    digest,
+                    &role.image,
+                    CandidateCheckProfile::RustChecks,
+                )
+                .map(|_| ()),
+                _ => return Err(InvalidPin),
+            };
+            parsed.map_err(|_| InvalidFile)?;
+            self.check_template_role(index, role, &bytes)?;
+            self.seccomp_digest(role, &bytes)?;
+        }
+        Ok(())
+    }
+
+    fn check_template_role(
+        &self,
+        index: usize,
+        role: &RolePin,
+        bytes: &[u8],
+    ) -> Result<(), NativeRuntimePinError> {
+        use NativeRuntimePinError::{InvalidFile, InvalidPin};
+        const SLOT: &str = "@MIPSORCU_QUALIFIED_DYNAMIC@";
+        let expected: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| InvalidFile)?;
+        verify_fixed_native_static(&expected).map_err(|_| InvalidFile)?;
+        let (host, args, env, limits) = if index < 3 {
+            let kind = [
+                NativeReadRole::CodexPlan,
+                NativeReadRole::ClaudeReview,
+                NativeReadRole::CodexPatchInference,
+            ][index];
+            exact_native_mount_order(&expected, &native_read_mount_order(kind.run_directory()))
+                .map_err(|_| InvalidFile)?;
+            let host = kind.hostname();
+            (
+                host,
+                vec![
+                    "/sbin/tini",
+                    "--",
+                    "/usr/local/bin/mipsorcu-orchestrator",
+                    kind.wrapper_mode(),
+                    SLOT,
+                ],
+                vec![
+                    "PATH=/usr/local/bin:/usr/bin:/bin".into(),
+                    format!("HOSTNAME={host}"),
+                ],
+                role.limits.ok_or(InvalidPin)?.checked()?,
+            )
+        } else if index == 3 {
+            exact_native_mount_order(&expected, &PATCH_APPLY_MOUNT_ORDER)
+                .map_err(|_| InvalidFile)?;
+            (
+                "mipsorcu-apply",
+                vec![
+                    "/sbin/tini",
+                    "--",
+                    "/usr/local/bin/mipsorcu-orchestrator",
+                    "native-offline-apply-patch-file-worker",
+                    SLOT,
+                    SLOT,
+                    SLOT,
+                ],
+                vec![
+                    "PATH=/usr/local/bin:/usr/bin:/bin".into(),
+                    "HOSTNAME=mipsorcu-apply".into(),
+                ],
+                role.limits.ok_or(InvalidPin)?.checked()?,
+            )
+        } else if index == 4 {
+            exact_native_mount_order(&expected, &VALIDATION_MOUNT_ORDER)
+                .map_err(|_| InvalidFile)?;
+            let env: Vec<String> = serde_json::from_value(
+                expected
+                    .pointer("/process/env")
+                    .cloned()
+                    .ok_or(InvalidFile)?,
+            )
+            .map_err(|_| InvalidFile)?;
+            let mut required = crate::supervisor::COMPILE_ENV.to_vec();
+            required.push("HOSTNAME=mipsorcu-validate");
+            if env.len() != required.len()
+                || !required
+                    .iter()
+                    .all(|item| env.iter().filter(|value| value.as_str() == *item).count() == 1)
+            {
+                return Err(InvalidFile);
+            }
+            (
+                "mipsorcu-validate",
+                vec![
+                    "/sbin/tini",
+                    "--",
+                    "/bin/sh",
+                    "-ec",
+                    crate::containerd_validation_recipe::NATIVE_VALIDATION_GUARD,
+                    "mipsorcu-validate",
+                    CandidateCheckProfile::RustChecks.bootstrap(),
+                ],
+                env,
+                NativeResourceLimits {
+                    memory_bytes: CandidateCheckProfile::RustChecks.memory_bytes(),
+                    cpu_quota_micros: crate::supervisor::VALIDATION_CPU_NANOS
+                        * crate::supervisor::VALIDATION_CPU_PERIOD_MICROS
+                        / 1_000_000_000,
+                    cpu_period_micros: crate::supervisor::VALIDATION_CPU_PERIOD_MICROS,
+                    pids_limit: crate::supervisor::VALIDATION_PIDS_LIMIT,
+                },
+            )
+        } else {
+            return Err(InvalidPin);
+        };
+        let policy = NativeOciIsolationPolicy {
+            args: args.into_iter().map(str::to_owned).collect(),
+            env,
+            cwd: "/".into(),
+            uid: 0,
+            gid: 0,
+            additional_gids: vec![0],
+            memory_bytes: limits.memory_bytes,
+            cpu_quota_micros: limits.cpu_quota_micros,
+            cpu_period_micros: limits.cpu_period_micros,
+            pids_limit: limits.pids_limit,
+        };
+        if expected.get("hostname").and_then(serde_json::Value::as_str) != Some(host)
+            || !policy.matches_expected_value(&expected)
+        {
+            return Err(InvalidFile);
+        }
+        Ok(())
+    }
+
+    fn seccomp_digest(
+        &self,
+        role: &RolePin,
+        template: &[u8],
+    ) -> Result<[u8; 32], NativeRuntimePinError> {
+        use NativeRuntimePinError::InvalidFile;
+        // The typed template parser has already rejected duplicate JSON keys.
+        let spec: serde_json::Value = serde_json::from_slice(template).map_err(|_| InvalidFile)?;
+        let profile = spec.pointer("/linux/seccomp").ok_or(InvalidFile)?;
+        verify_validation_seccomp(profile, &self.pins.architecture).map_err(|_| InvalidFile)?;
+        let profile_bytes = serde_json::to_vec(profile).map_err(|_| InvalidFile)?;
+        let expected = canonical_seccomp_digest(&profile_bytes).map_err(|_| InvalidFile)?;
+        if canonical_seccomp_digest(&role.seccomp.read()?).map_err(|_| InvalidFile)? != expected {
+            return Err(InvalidFile);
+        }
+        Ok(expected)
+    }
+
+    /// Actual host metadata only; unlike the static file check the pinned
+    /// role directories must already exist. No runtime or channel directory
+    /// may alias another via a different path.
+    pub(crate) fn directory_identities(
+        &self,
+    ) -> Result<Vec<DirectoryIdentity>, NativeRuntimePinError> {
+        use NativeRuntimePinError::{InvalidPin, UnavailableTarget};
+        use std::os::unix::fs::MetadataExt;
+        let uid = crate::supervisor_lock::current_uid().map_err(|_| UnavailableTarget)?;
+        if uid != self.pins.host.uid {
+            return Err(InvalidPin);
+        }
+        let mut entries = Vec::new();
+        for role in self.pins.roles.all() {
+            crate::containerd_cli_transport::validate_private_layout(&role.work_root, uid)
+                .map_err(|_| UnavailableTarget)?;
+            for path in [
+                role.work_root.clone(),
+                role.work_root.join("home"),
+                role.work_root.join("config"),
+                role.work_root.join("data"),
+                role.work_root.join("nerdctl-data"),
+            ]
+            .into_iter()
+            .chain(role.channel_parent.clone())
+            {
+                let metadata = crate::inference_egress::private_parent(&path)
+                    .map_err(|_| UnavailableTarget)?;
+                entries.push((path, (metadata.dev(), metadata.ino())));
+            }
+        }
+        if !distinct_directory_identities(&entries) {
+            return Err(InvalidPin);
+        }
+        Ok(entries)
+    }
+
+    /// Assemble the existing native runtime types without credentials or a DB.
+    /// The explicitly selected host is observed read-only; no image pull,
+    /// unpack, create, task start or model call is issued. The caller must
+    /// separately hold actual runtime qualification and execution authority.
+    pub async fn prepare_runtime_set(
+        &self,
+    ) -> Result<NativeToolFreeRuntimeSet, NativeRuntimePinError> {
+        use NativeRuntimePinError::{InvalidFile, InvalidPin, UnavailableTarget};
+        self.verify_static_files()?;
+        let architecture = match std::env::consts::ARCH {
+            "aarch64" => "arm64",
+            "x86_64" => "amd64",
+            _ => return Err(InvalidPin),
+        };
+        if self.pins.architecture != architecture
+            || crate::supervisor_lock::current_uid().map_err(|_| InvalidPin)? != self.pins.host.uid
+            || rustix::process::getegid().as_raw() != self.pins.host.gid
+        {
+            return Err(InvalidPin);
+        }
+        let directories = self.directory_identities()?;
+        let plan = self.prepare_read(&self.pins.roles.plan, 0).await?;
+        let review = self.prepare_read(&self.pins.roles.review, 1).await?;
+        let inference = self.prepare_read(&self.pins.roles.inference, 2).await?;
+        let role = &self.pins.roles.apply;
+        let bytes = role.template.read()?;
+        let template =
+            PinnedPatchApplyOciTemplate::parse(&bytes, role.template.digest()?, &role.image)
+                .map_err(|_| InvalidFile)?;
+        let image = NativePatchApplyImage {
+            image: role.image.clone(),
+            architecture: self.pins.architecture.clone(),
+            init_binary: self.pins.binaries.tini.path.clone(),
+            seccomp_profile: role.seccomp.path.clone(),
+            seccomp_digest: self.seccomp_digest(role, &bytes)?,
+        };
+        let (transport, target) = self.prepare_transport(role).await?;
+        let apply = Arc::new(
+            NativePatchApplyRuntime::new(
+                transport,
+                target,
+                template,
+                image,
+                self.pins.host.gid,
+                self.pins.host.gateway,
+                role.limits.ok_or(InvalidPin)?.checked()?,
+            )
+            .map_err(|_| UnavailableTarget)?,
+        );
+        let role = &self.pins.roles.validation;
+        let bytes = role.template.read()?;
+        let template = PinnedValidationOciTemplate::parse(
+            &bytes,
+            role.template.digest()?,
+            &role.image,
+            CandidateCheckProfile::RustChecks,
+        )
+        .map_err(|_| InvalidFile)?;
+        self.seccomp_digest(role, &bytes)?;
+        let (transport, target) = self.prepare_transport(role).await?;
+        let validation = Arc::new(
+            NativeValidationRuntime::new(
+                transport,
+                target,
+                template,
+                role.image.clone(),
+                self.pins.binaries.tini.path.clone(),
+                role.seccomp.path.clone(),
+                self.pins.host.gid,
+                self.pins.host.gateway,
+            )
+            .map_err(|_| UnavailableTarget)?,
+        );
+        if self.directory_identities()? != directories {
+            return Err(UnavailableTarget);
+        }
+        Ok(NativeToolFreeRuntimeSet {
+            plan,
+            review,
+            inference,
+            apply,
+            validation,
+        })
+    }
+
+    async fn prepare_transport(
+        &self,
+        role: &RolePin,
+    ) -> Result<
+        (
+            NativeSyntheticCreateTransport,
+            ObservedLocalContainerdTarget,
+        ),
+        NativeRuntimePinError,
+    > {
+        use NativeRuntimePinError::{InvalidPin, UnavailableTarget};
+        let uid = self.pins.host.uid;
+        let binaries = &self.pins.binaries;
+        crate::containerd_cli_transport::verify_binary(
+            &binaries.tini.path,
+            uid,
+            binaries.tini.digest()?,
+        )
+        .map_err(|_| UnavailableTarget)?;
+        let target = ObservedLocalContainerdTarget::observe(self.scope.clone(), uid)
+            .await
+            .map_err(|_| UnavailableTarget)?;
+        if target.fingerprint().bytes() != &self.target_fingerprint {
+            return Err(UnavailableTarget);
+        }
+        let recipe = NerdctlReadRecipe::new(
+            binaries.nerdctl.path.clone(),
+            role.work_root.clone(),
+            uid,
+            self.scope.clone(),
+        )
+        .map_err(|_| InvalidPin)?;
+        let read = NerdctlReadTransport::new(recipe, binaries.nerdctl.digest()?);
+        read.check_native_info(&target)
+            .await
+            .map_err(|_| UnavailableTarget)?;
+        let transport = NativeSyntheticCreateTransport::new(
+            read,
+            binaries.ctr.path.clone(),
+            binaries.ctr.digest()?,
+            binaries.tini.digest()?,
+        );
+        transport
+            .check_preunpacked_image(&target, &role.image, &self.pins.architecture)
+            .await
+            .map_err(|_| UnavailableTarget)?;
+        Ok((transport, target))
+    }
+
+    async fn prepare_read(
+        &self,
+        role: &RolePin,
+        index: usize,
+    ) -> Result<Arc<NativeReviewRuntime>, NativeRuntimePinError> {
+        use NativeRuntimePinError::{InvalidFile, InvalidPin, UnavailableTarget};
+        let bytes = role.template.read()?;
+        let digest = role.template.digest()?;
+        let template = match index {
+            0 => PinnedReviewOciTemplate::parse_plan(&bytes, digest, &role.image),
+            1 => PinnedReviewOciTemplate::parse(&bytes, digest, &role.image),
+            2 => PinnedReviewOciTemplate::parse_patch_inference(&bytes, digest, &role.image),
+            _ => return Err(InvalidPin),
+        }
+        .map_err(|_| InvalidFile)?;
+        let image = NativeReviewImage {
+            image: role.image.clone(),
+            architecture: self.pins.architecture.clone(),
+            init_binary: self.pins.binaries.tini.path.clone(),
+            seccomp_profile: role.seccomp.path.clone(),
+            seccomp_digest: self.seccomp_digest(role, &bytes)?,
+            worker_executable_sha3: digest_field(
+                role.worker_executable_sha3.as_deref().ok_or(InvalidPin)?,
+            )?,
+        };
+        let (transport, target) = self.prepare_transport(role).await?;
+        let channel = role.channel_parent.clone().ok_or(InvalidPin)?;
+        let limits = role.limits.ok_or(InvalidPin)?.checked()?;
+        let gid = self.pins.host.gid;
+        let gateway = self.pins.host.gateway;
+        let runtime = match index {
+            0 => NativeReviewRuntime::new_plan(
+                transport, target, template, image, channel, gid, gateway, limits,
+            ),
+            1 => NativeReviewRuntime::new(
+                transport, target, template, image, channel, gid, gateway, limits,
+            ),
+            2 => NativeReviewRuntime::new_patch_inference(
+                transport, target, template, image, channel, gid, gateway, limits,
+            ),
+            _ => return Err(InvalidPin),
+        }
+        .map_err(|_| UnavailableTarget)?;
+        Ok(Arc::new(runtime))
+    }
+}
+
+fn distinct_directory_identities(entries: &[DirectoryIdentity]) -> bool {
+    entries.iter().enumerate().all(|(index, entry)| {
+        entries[..index].iter().all(|prior| {
+            // Exact shared channel paths may repeat; distinct aliases may not.
+            (prior.1 == entry.1) == (prior.0 == entry.0)
+        })
+    })
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    pub(crate) fn policy() -> PolicyBundle {
+        let bytes = br#"{
+          "version":3,"planner":"codex","token_budget_mode":"development_post_usage",
+          "repository":"org/repo","base_branch":"develop","base_sha":"0123456789012345678901234567890123456789",
+          "head_repository":"org/repo","head_ref_prefix":"orchestrator","pull_author":"orchestrator-bot",
+          "allowed_assignee":"codex-worker","allowed_assignee_id":42,
+          "required_checks":[{"name":"ci","app_id":42}],"minimum_approvals":1,"validation_check":"ci",
+          "limits":{"max_attempts":3,"max_runtime_seconds":600,"max_model_tokens":10000}
+        }"#;
+        PolicyBundle::parse(bytes).unwrap()
+    }
+
+    fn hex_digest(bytes: &[u8]) -> String {
+        Sha3_256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    pub(crate) fn fixture(bundle: &PolicyBundle, task: Uuid) -> Value {
+        let file = |path: String| json!({"path":path,"sha3_256":"01".repeat(32)});
+        let make_role = |name: &str| {
+            let mut role = json!({
+                "image":format!("example/worker@sha256:{}", "a".repeat(64)),
+                "work_root":format!("/private/runtime/{name}"),
+                "template":file(format!("/private/pins/{name}.json")),
+                "seccomp":file("/private/pins/seccomp.json".into()),
+                "limits":null,"channel_parent":null,"worker_executable_sha3":null
+            });
+            if name != "validation" {
+                role["limits"] = json!({"memory_bytes":134217728,"cpu_quota_micros":50000,"cpu_period_micros":100000,"pids_limit":32});
+            }
+            if matches!(name, "plan" | "review" | "inference") {
+                role["channel_parent"] = json!("/private/channels");
+                role["worker_executable_sha3"] = json!("02".repeat(32));
+            }
+            role
+        };
+        json!({
+            "version":1,"task_id":task,"configuration_fingerprint":bundle.operator_configuration_fingerprint().iter().map(|b|format!("{b:02x}")).collect::<String>(),
+            "architecture":"arm64",
+            "host":{"uid":1000,"gid":1000,"gateway":"192.0.2.1","deployment_id":Uuid::from_u128(1),
+              "daemon_uuid":Uuid::from_u128(2),"daemon_pid":42,"daemon_pid_namespace_inode":123,"target_fingerprint":"03".repeat(32)},
+            "binaries":{"nerdctl":file("/private/bin/nerdctl".into()),"ctr":file("/private/bin/ctr".into()),"tini":file("/private/bin/tini".into())},
+            "roles":{"plan":make_role("plan"),"review":make_role("review"),"inference":make_role("inference"),"apply":make_role("apply"),"validation":make_role("validation")}
+        })
+    }
+
+    fn parse(
+        value: &Value,
+        bundle: &PolicyBundle,
+        task: Uuid,
+    ) -> Result<NativeRuntimePins, NativeRuntimePinError> {
+        let bytes = serde_json::to_vec(value).unwrap();
+        NativeRuntimePins::parse(&bytes, Sha3_256::digest(&bytes).into(), bundle, task)
+    }
+
+    #[test]
+    fn distinct_paths_with_the_same_runtime_directory_identity_are_rejected() {
+        let a = (PathBuf::from("/private/a"), (3, 4));
+        assert!(distinct_directory_identities(&[a.clone(), a.clone()]));
+        assert!(!distinct_directory_identities(&[
+            a.clone(),
+            (PathBuf::from("/private/b"), (3, 4))
+        ]));
+        assert!(distinct_directory_identities(&[
+            a,
+            (PathBuf::from("/private/b"), (3, 5))
+        ]));
+    }
+
+    #[test]
+    fn independent_manifest_digest_and_all_roles_are_required() {
+        let bundle = policy();
+        let task = Uuid::new_v4();
+        let value = fixture(&bundle, task);
+        assert!(parse(&value, &bundle, task).is_ok());
+        assert!(parse(&value, &bundle, Uuid::new_v4()).is_err());
+        let bytes = serde_json::to_vec(&value).unwrap();
+        assert!(NativeRuntimePins::parse(&bytes, [1; 32], &bundle, task).is_err());
+        for (pointer, replacement) in [
+            ("/configuration_fingerprint", json!("ab".repeat(32))),
+            ("/host/uid", json!(0)),
+            ("/host/gid", json!(999)),
+            ("/host/target_fingerprint", json!("00".repeat(32))),
+            ("/host/gateway", json!("127.0.0.1")),
+            ("/binaries/ctr/path", json!("/private/bin/nerdctl")),
+            ("/roles/plan/image", json!("example/worker:latest")),
+            ("/roles/plan/worker_executable_sha3", Value::Null),
+            ("/roles/plan/template/sha3_256", json!("00".repeat(32))),
+            (
+                "/roles/review/work_root",
+                json!("/private/runtime/plan/sub"),
+            ),
+            (
+                "/roles/review/template/path",
+                json!("/private/pins/plan.json"),
+            ),
+            ("/roles/review/channel_parent", json!("/private/pins")),
+            ("/roles/apply/channel_parent", json!("/private/channels")),
+            (
+                "/roles/validation/limits",
+                json!({"memory_bytes":134217728,"cpu_quota_micros":50000,"cpu_period_micros":100000,"pids_limit":32}),
+            ),
+        ] {
+            let mut changed = value.clone();
+            *changed.pointer_mut(pointer).unwrap() = replacement;
+            assert!(parse(&changed, &bundle, task).is_err(), "{pointer}");
+        }
+        let mut changed = value.clone();
+        changed["roles"].as_object_mut().unwrap().remove("review");
+        assert!(parse(&changed, &bundle, task).is_err());
+        changed = value;
+        changed["roles"]["plan"]["credential"] = json!("not permitted");
+        assert!(parse(&changed, &bundle, task).is_err());
+    }
+
+    #[test]
+    fn manifest_file_pin_rejects_wrong_hash_and_permissive_file() {
+        let bundle = policy();
+        let task = Uuid::new_v4();
+        let bytes = serde_json::to_vec(&fixture(&bundle, task)).unwrap();
+        let root = std::env::temp_dir().join(format!("mipsorcu-pin-{}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = root.join("manifest.json");
+        fs::write(&path, &bytes).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let expected = Sha3_256::digest(&bytes).into();
+        assert!(NativeRuntimePins::load_operator_file(&path, expected, &bundle, task).is_ok());
+        assert!(NativeRuntimePins::load_operator_file(&path, [0; 32], &bundle, task).is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(NativeRuntimePins::load_operator_file(&path, expected, &bundle, task).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn private_file_rejects_writable_nonsticky_ancestor() {
+        let root = std::env::temp_dir().join(format!("mipsorcu-pin-ancestor-{}", Uuid::new_v4()));
+        let parent = root.join("private");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&parent).unwrap();
+        for dir in [&root, &parent] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let path = parent.join("policy.json");
+        fs::write(&path, b"fixture").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let pin = FilePin {
+            path,
+            sha3_256: hex_digest(b"fixture"),
+        };
+        assert!(pin.read().is_ok());
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(pin.read().is_err());
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pinned_file_content_must_match_independent_pin() {
+        let root = std::env::temp_dir().join(format!("mipsorcu-pinned-file-{}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = root.join("template.json");
+        fs::write(&path, b"fixture").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let pin = FilePin {
+            path: path.clone(),
+            sha3_256: hex_digest(b"fixture"),
+        };
+        assert_eq!(pin.read().unwrap(), b"fixture");
+        fs::write(&path, b"different").unwrap();
+        assert_eq!(pin.read(), Err(NativeRuntimePinError::InvalidFile));
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn all_five_role_templates_and_profile_bytes_are_checked_before_runtime() {
+        let bundle = policy();
+        let task = Uuid::new_v4();
+        let mut manifest = fixture(&bundle, task);
+        let root = std::env::temp_dir().join(format!("mipsorcu-static-pins-{}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let write = |name: &str, value: &Value| {
+            let path = root.join(name);
+            let bytes = serde_json::to_vec(value).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            json!({"path":path,"sha3_256":hex_digest(&bytes)})
+        };
+        let seccomp = json!({
+            "defaultAction":"SCMP_ACT_ERRNO","architectures":["SCMP_ARCH_AARCH64"],
+            "syscalls":[
+                {"names":["clone"],"action":"SCMP_ACT_ALLOW","args":[{"index":0,"value":0x7e020000,"valueTwo":0,"op":"SCMP_CMP_MASKED_EQ"}]},
+                {"names":["socket","socketpair"],"action":"SCMP_ACT_ALLOW","args":[{"index":0,"value":1,"op":"SCMP_CMP_EQ"}]}
+            ]
+        });
+        let seccomp_pin = write("seccomp.json", &seccomp);
+        let slot = "@MIPSORCU_QUALIFIED_DYNAMIC@";
+        let mut specs = std::collections::BTreeMap::new();
+        for (name, host, mode, run) in [
+            (
+                "plan",
+                "mipsorcu-plan",
+                "native-tool-free-codex-plan-channel",
+                "/run/mipsorcu/codex",
+            ),
+            (
+                "review",
+                "mipsorcu-review",
+                "native-tool-free-claude-review-channel",
+                "/run/mipsorcu/claude",
+            ),
+            (
+                "inference",
+                "mipsorcu-patch-inference",
+                "native-tool-free-codex-inference-channel",
+                "/run/mipsorcu/codex",
+            ),
+            (
+                "apply",
+                "mipsorcu-apply",
+                "native-offline-apply-patch-file-worker",
+                "/run/mipsorcu/codex",
+            ),
+            ("validation", "mipsorcu-validate", "", "/tmp"),
+        ] {
+            let (args, env, destinations, mem, quota, pids) = match name {
+                "validation" => {
+                    let mut env = crate::supervisor::COMPILE_ENV.to_vec();
+                    env.push("HOSTNAME=mipsorcu-validate");
+                    (
+                        vec![
+                            "/sbin/tini",
+                            "--",
+                            "/bin/sh",
+                            "-ec",
+                            crate::containerd_validation_recipe::NATIVE_VALIDATION_GUARD,
+                            "mipsorcu-validate",
+                            CandidateCheckProfile::RustChecks.bootstrap(),
+                        ],
+                        env.into_iter().map(str::to_owned).collect::<Vec<_>>(),
+                        vec![
+                            "/proc",
+                            "/dev",
+                            "/sys",
+                            "/tmp",
+                            "/source",
+                            "/sbin/tini",
+                            "/dev/pts",
+                            "/dev/shm",
+                            "/dev/mqueue",
+                            "/sys/fs/cgroup",
+                            "/run/mipsorcu/start-gate",
+                            "/etc/resolv.conf",
+                            "/etc/hosts",
+                            "/etc/hostname",
+                        ],
+                        4_294_967_296u64,
+                        100000,
+                        128,
+                    )
+                }
+                "apply" => (
+                    vec![
+                        "/sbin/tini",
+                        "--",
+                        "/usr/local/bin/mipsorcu-orchestrator",
+                        mode,
+                        slot,
+                        slot,
+                        slot,
+                    ],
+                    vec![
+                        "PATH=/usr/local/bin:/usr/bin:/bin".to_string(),
+                        format!("HOSTNAME={host}"),
+                    ],
+                    vec![
+                        "/proc",
+                        "/dev",
+                        "/sys",
+                        "/workspace",
+                        "/sbin/tini",
+                        "/dev/pts",
+                        "/dev/shm",
+                        "/dev/mqueue",
+                        "/sys/fs/cgroup",
+                        run,
+                        "/run/mipsorcu/start-gate",
+                        "/run/mipsorcu/patch-input",
+                        "/etc/resolv.conf",
+                        "/etc/hosts",
+                        "/etc/hostname",
+                    ],
+                    134217728,
+                    50000,
+                    32,
+                ),
+                _ => (
+                    vec![
+                        "/sbin/tini",
+                        "--",
+                        "/usr/local/bin/mipsorcu-orchestrator",
+                        mode,
+                        slot,
+                    ],
+                    vec![
+                        "PATH=/usr/local/bin:/usr/bin:/bin".to_string(),
+                        format!("HOSTNAME={host}"),
+                    ],
+                    vec![
+                        "/sys",
+                        "/proc",
+                        "/dev",
+                        "/dev/pts",
+                        "/dev/shm",
+                        "/dev/mqueue",
+                        "/sbin/tini",
+                        "/sys/fs/cgroup",
+                        run,
+                        "/run/mipsorcu/start-gate",
+                        "/run/mipsorcu/inference-profile",
+                        "/run/mipsorcu/provider-egress.sock",
+                        "/run/mipsorcu/worker-channel.sock",
+                        "/etc/resolv.conf",
+                        "/etc/hosts",
+                        "/etc/hostname",
+                    ],
+                    134217728,
+                    50000,
+                    32,
+                ),
+            };
+            // Synthetic, independently literal fixture. This is not runtime evidence.
+            let spec = json!({
+                "hostname":host,
+                "process":{"args":args,"env":env,"cwd":"/","user":{"uid":0,"gid":0,"additionalGids":[0]},"noNewPrivileges":true,"capabilities":{},
+                    "rlimits":[{"type":"RLIMIT_CORE","hard":0,"soft":0},{"type":"RLIMIT_NOFILE","hard":4096,"soft":4096}]},
+                "root":{"readonly":true},
+                "linux":{"cgroupsPath":slot,"seccomp":seccomp,
+                    "namespaces":(["mount","pid","network","ipc","uts","cgroup"].map(|kind|json!({"type":kind}))),
+                    "resources":{"memory":{"limit":mem,"swap":mem},"cpu":{"quota":quota,"period":100000},"pids":{"limit":pids}}},
+                "mounts":destinations.iter().map(|d|json!({"destination":d,"source":"fixture"})).collect::<Vec<_>>(),
+                "hooks":{"createRuntime":[{"path":"/usr/bin/nsenter","args":slot,"env":slot}],"poststop":[{"path":"/usr/bin/nsenter","args":slot,"env":slot}]}
+            });
+            manifest["roles"][name]["template"] = write(&format!("{name}.json"), &spec);
+            manifest["roles"][name]["seccomp"] = seccomp_pin.clone();
+            specs.insert(name, spec);
+        }
+        let pins = parse(&manifest, &bundle, task).unwrap();
+        assert!(pins.verify_static_files().is_ok());
+        for name in ["plan", "review", "inference", "apply", "validation"] {
+            let mut changed = manifest.clone();
+            let mut wrong = specs[name].clone();
+            wrong["mounts"].as_array_mut().unwrap().swap(0, 1);
+            changed["roles"][name]["template"] = write(&format!("{name}-wrong-order.json"), &wrong);
+            assert!(
+                parse(&changed, &bundle, task)
+                    .unwrap()
+                    .verify_static_files()
+                    .is_err()
+            );
+        }
+        let mut changed = manifest.clone();
+        changed["roles"]["review"]["template"] = write("wrong-role.json", &specs["plan"]);
+        assert!(
+            parse(&changed, &bundle, task)
+                .unwrap()
+                .verify_static_files()
+                .is_err()
+        );
+        let mut changed = manifest.clone();
+        let mut wrong = specs["apply"].clone();
+        wrong["linux"]["resources"]["memory"]["limit"] = json!(536870912);
+        changed["roles"]["apply"]["template"] = write("wrong-limits.json", &wrong);
+        assert!(
+            parse(&changed, &bundle, task)
+                .unwrap()
+                .verify_static_files()
+                .is_err()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+}

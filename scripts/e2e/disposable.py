@@ -372,17 +372,8 @@ def remove_test_image(docker, image, run_id):
         checked("remove disposable test image", [*docker, "image", "rm", image])
 
 
-def run(binary, pull, stage_command):
-    from disposable_auth import ISSUER, create_auth
-
-    docker = local_docker()
-    source = Path(__file__).resolve().parent
-    binary = binary.resolve(strict=True)
-    if not binary.is_file():
-        raise RuntimeError("a Linux mipsorcu ELF binary is required")
-    with binary.open("rb") as executable:
-        if executable.read(4) != b"\x7fELF":
-            raise RuntimeError("a Linux mipsorcu ELF binary is required")
+def prepare_test_images(docker, pull):
+    """Fetch only the four fixed digests when explicitly requested."""
     for image in (POSTGRES, AUTH, POSTGREST, BASE):
         if pull:
             checked(
@@ -391,10 +382,29 @@ def run(binary, pull, stage_command):
                 timeout=300,
                 visible=True,
             )
-        checked(
+        identity = checked(
             "inspect pinned test image",
             [*docker, "image", "inspect", "--format", "{{.Id}}", image],
         )
+        if not re.fullmatch(rb"sha256:[0-9a-f]{64}", identity.strip()):
+            raise RuntimeError("pinned test image identity is invalid")
+
+
+def run(binary, pull, stage_command):
+    docker = local_docker()
+    source = Path(__file__).resolve().parent
+    binary = binary.resolve(strict=True)
+    if not binary.is_file():
+        raise RuntimeError("a Linux mipsorcu ELF binary is required")
+    with binary.open("rb") as executable:
+        if executable.read(4) != b"\x7fELF":
+            raise RuntimeError("a Linux mipsorcu ELF binary is required")
+    prepare_test_images(docker, pull)
+    if stage_command == "_prepare_images_only":
+        print("Pinned disposable test images are locally available")
+        return
+
+    from disposable_auth import ISSUER, create_auth
 
     run_id = secrets.token_hex(12)
     image = f"mipsorcu-disposable-e2e:{run_id}"
@@ -1397,6 +1407,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--prepare-images-only",
+        dest="stage_command",
+        action="store_const",
+        const="_prepare_images_only",
+        help="verify fixed local test image digests (pull only with --pull-images); no containers or auth setup",
+    )
     modes.add_argument(
         "--failure-injection-auth",
         dest="stage_command",

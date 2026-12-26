@@ -859,7 +859,7 @@ async fn bounded_read(
     }
 }
 
-fn validate_private_layout(root: &Path, uid: u32) -> Result<(), ReadTransportError> {
+pub(crate) fn validate_private_layout(root: &Path, uid: u32) -> Result<(), ReadTransportError> {
     validate_ancestors(root, uid)?;
     for directory in [
         root.to_owned(),
@@ -902,7 +902,11 @@ fn validate_ancestors(path: &Path, uid: u32) -> Result<(), ReadTransportError> {
     Ok(())
 }
 
-fn verify_binary(path: &Path, uid: u32, expected: [u8; 32]) -> Result<(), ReadTransportError> {
+pub(crate) fn verify_binary(
+    path: &Path,
+    uid: u32,
+    expected: [u8; 32],
+) -> Result<(), ReadTransportError> {
     let invalid = ReadTransportError::InvalidConfiguration;
     validate_ancestors(path, uid)?;
     let before = fs::symlink_metadata(path).map_err(|_| invalid)?;
@@ -2556,7 +2560,7 @@ impl NativeSyntheticCreateTransport {
         })
     }
 
-    async fn check_preunpacked_image(
+    pub(crate) async fn check_preunpacked_image(
         &self,
         target: &ObservedLocalContainerdTarget,
         image: &str,

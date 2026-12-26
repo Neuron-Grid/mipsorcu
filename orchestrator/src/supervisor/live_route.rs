@@ -162,6 +162,11 @@ impl ToolFreeInferenceRoute {
     ) -> Result<Self, SupervisorError> {
         let metadata = crate::inference_egress::private_parent(profile)
             .map_err(|_| SupervisorError::UnsafeWorkspace)?;
+        if let InferenceRouteKind::Gateway(config) = &kind
+            && (metadata.dev(), metadata.ino()) == (config.device, config.inode)
+        {
+            return Err(SupervisorError::UnsafeWorkspace);
+        }
         Ok(Self {
             network: network.to_owned(),
             provider,
@@ -183,6 +188,11 @@ impl ToolFreeInferenceRoute {
     }
     pub(crate) fn profile_identity(&self) -> (u64, u64) {
         (self.profile_device, self.profile_inode)
+    }
+
+    pub(crate) fn gateway_identity(&self) -> Option<(u64, u64)> {
+        self.gateway()
+            .map(|gateway| (gateway.device, gateway.inode))
     }
 
     pub(crate) fn gateway(&self) -> Option<&ConfiguredGateway> {
@@ -218,6 +228,7 @@ impl ToolFreeInferenceRoute {
                 if overlap(&config.parent)
                     || self.profile.starts_with(&config.parent)
                     || config.parent.starts_with(&self.profile)
+                    || self.profile_identity() == (config.device, config.inode)
                 {
                     return Err(SupervisorError::UnsafeWorkspace);
                 }

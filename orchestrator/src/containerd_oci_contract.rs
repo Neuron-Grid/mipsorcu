@@ -485,23 +485,7 @@ impl PinnedValidationOciTemplate {
         // nerdctl v2.3.5 fixed role: default mounts, tini prepend, tmpfs
         // before ordered binds, Go 1.26 sort.Slice by slash depth, then
         // resolver/hosts/hostname. Preserve exact order, not a set.
-        let ordered = [
-            "/proc",
-            "/dev",
-            "/sys",
-            "/tmp",
-            "/source",
-            "/sbin/tini",
-            "/dev/pts",
-            "/dev/shm",
-            "/dev/mqueue",
-            "/sys/fs/cgroup",
-            "/run/mipsorcu/start-gate",
-            "/etc/resolv.conf",
-            "/etc/hosts",
-            "/etc/hostname",
-        ];
-        let mounts = exact_native_mount_order(&expected, &ordered)?;
+        let mounts = exact_native_mount_order(&expected, &VALIDATION_MOUNT_ORDER)?;
         for target in ["/source", "/run/mipsorcu/start-gate"] {
             let mount = mounts
                 .iter()
@@ -662,12 +646,7 @@ impl PinnedReviewOciTemplate {
         ),
         OciContractError,
     > {
-        use crate::{
-            codex_plan_worker::INFERENCE_PROFILE_DIRECTORY,
-            containerd_preflight::NativeOciIsolationPolicy,
-            inference_egress::WORKER_GATEWAY_SOCKET,
-            native_claude_channel_worker::WORKER_CHANNEL_SOCKET,
-        };
+        use crate::containerd_preflight::NativeOciIsolationPolicy;
         use serde_json::json;
         let invalid = OciContractError::InvalidExpectedSpec;
         if self.image != plan.image() || self.role != plan.role() {
@@ -711,25 +690,8 @@ impl PinnedReviewOciTemplate {
         // resolver/hosts/hostname. Preserve exact order, not a set.
         // Thirteen pre-network mounts cross pdqsort's insertion threshold
         // (12), so the equal-depth order differs from Validation and Apply.
-        let ordered = [
-            "/sys",
-            "/proc",
-            "/dev",
-            "/dev/pts",
-            "/dev/shm",
-            "/dev/mqueue",
-            "/sbin/tini",
-            "/sys/fs/cgroup",
-            plan.run_directory(),
-            "/run/mipsorcu/start-gate",
-            INFERENCE_PROFILE_DIRECTORY,
-            WORKER_GATEWAY_SOCKET,
-            WORKER_CHANNEL_SOCKET,
-            "/etc/resolv.conf",
-            "/etc/hosts",
-            "/etc/hostname",
-        ];
-        let mounts = exact_native_mount_order(&expected, &ordered)?;
+        let mounts =
+            exact_native_mount_order(&expected, &native_read_mount_order(plan.run_directory()))?;
         for (_, destination, readonly) in plan.mounts() {
             let mount = mounts
                 .iter()
@@ -800,10 +762,66 @@ impl PinnedReviewOciTemplate {
     }
 }
 
+pub(crate) const VALIDATION_MOUNT_ORDER: [&str; 14] = [
+    "/proc",
+    "/dev",
+    "/sys",
+    "/tmp",
+    "/source",
+    "/sbin/tini",
+    "/dev/pts",
+    "/dev/shm",
+    "/dev/mqueue",
+    "/sys/fs/cgroup",
+    "/run/mipsorcu/start-gate",
+    "/etc/resolv.conf",
+    "/etc/hosts",
+    "/etc/hostname",
+];
+
+pub(crate) const PATCH_APPLY_MOUNT_ORDER: [&str; 15] = [
+    "/proc",
+    "/dev",
+    "/sys",
+    "/workspace",
+    "/sbin/tini",
+    "/dev/pts",
+    "/dev/shm",
+    "/dev/mqueue",
+    "/sys/fs/cgroup",
+    crate::containerd_patch_apply_recipe::PATCH_RUNTIME,
+    "/run/mipsorcu/start-gate",
+    crate::patch_apply_worker::NATIVE_PATCH_INPUT,
+    "/etc/resolv.conf",
+    "/etc/hosts",
+    "/etc/hostname",
+];
+
+pub(crate) fn native_read_mount_order(run_directory: &str) -> [&str; 16] {
+    [
+        "/sys",
+        "/proc",
+        "/dev",
+        "/dev/pts",
+        "/dev/shm",
+        "/dev/mqueue",
+        "/sbin/tini",
+        "/sys/fs/cgroup",
+        run_directory,
+        "/run/mipsorcu/start-gate",
+        crate::codex_plan_worker::INFERENCE_PROFILE_DIRECTORY,
+        crate::inference_egress::WORKER_GATEWAY_SOCKET,
+        crate::native_claude_channel_worker::WORKER_CHANNEL_SOCKET,
+        "/etc/resolv.conf",
+        "/etc/hosts",
+        "/etc/hostname",
+    ]
+}
+
 /// Require the fixed, source-derived mount order before a role template can
 /// render. In particular, same-set reordering cannot become an OCI oracle.
 /// The complete rendered spec must still match live metadata exactly.
-fn exact_native_mount_order<'a>(
+pub(crate) fn exact_native_mount_order<'a>(
     expected: &'a Value,
     ordered: &[&str],
 ) -> Result<&'a [Value], OciContractError> {
@@ -865,7 +883,7 @@ impl PinnedPatchApplyOciTemplate {
     > {
         use crate::{
             containerd_patch_apply_recipe::PATCH_RUNTIME,
-            containerd_preflight::NativeOciIsolationPolicy, patch_apply_worker::NATIVE_PATCH_INPUT,
+            containerd_preflight::NativeOciIsolationPolicy,
         };
         use serde_json::json;
         let invalid = OciContractError::InvalidExpectedSpec;
@@ -907,24 +925,7 @@ impl PinnedPatchApplyOciTemplate {
         // nerdctl v2.3.5 fixed role: default mounts, tini prepend, tmpfs
         // before ordered binds, Go 1.26 sort.Slice by slash depth, then
         // resolver/hosts/hostname. Preserve exact order, not a set.
-        let ordered = [
-            "/proc",
-            "/dev",
-            "/sys",
-            "/workspace",
-            "/sbin/tini",
-            "/dev/pts",
-            "/dev/shm",
-            "/dev/mqueue",
-            "/sys/fs/cgroup",
-            PATCH_RUNTIME,
-            "/run/mipsorcu/start-gate",
-            NATIVE_PATCH_INPUT,
-            "/etc/resolv.conf",
-            "/etc/hosts",
-            "/etc/hostname",
-        ];
-        let mounts = exact_native_mount_order(&expected, &ordered)?;
+        let mounts = exact_native_mount_order(&expected, &PATCH_APPLY_MOUNT_ORDER)?;
         for (_, target, readonly) in plan.mounts() {
             let mount = mounts
                 .iter()
@@ -999,7 +1000,7 @@ impl PinnedPatchApplyOciTemplate {
     }
 }
 
-fn verify_fixed_native_static(expected: &Value) -> Result<(), OciContractError> {
+pub(crate) fn verify_fixed_native_static(expected: &Value) -> Result<(), OciContractError> {
     use serde_json::json;
     let invalid = OciContractError::InvalidExpectedSpec;
     if expected
@@ -1233,7 +1234,10 @@ fn render_fixed_native_dynamic(
 /// on direct socket. Use native ABI only, no multiplexed socketcall, and
 /// explicit local socket families. Also remove unused cross-process and
 /// kernel-configuration syscalls from the source-derived allow list.
-fn verify_validation_seccomp(profile: &Value, architecture: &str) -> Result<(), OciContractError> {
+pub(crate) fn verify_validation_seccomp(
+    profile: &Value,
+    architecture: &str,
+) -> Result<(), OciContractError> {
     use serde_json::json;
     let invalid = OciContractError::InvalidExpectedSpec;
     let native = match architecture {

@@ -72,6 +72,10 @@ pub mod mock_github;
 #[cfg(target_os = "linux")]
 pub mod native_claude_channel_worker;
 #[cfg(target_os = "linux")]
+pub mod native_runtime_pins;
+#[cfg(target_os = "linux")]
+pub mod native_task_pins;
+#[cfg(target_os = "linux")]
 mod offline_worker;
 #[cfg(target_os = "linux")]
 pub mod patch_apply_worker;

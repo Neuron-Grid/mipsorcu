@@ -134,26 +134,30 @@ jobs:
       - run: rustup toolchain install 1.95.0 --profile minimal && rustup default 1.95.0
       - id: product_binary
         run: cargo build --locked --bin mipsorcu
+      - name: Prepare fixed failure-injection images
+        id: pinned_images
+        run: python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --pull-images --prepare-images-only
       - name: Run disposable authentication and authorization failures
-        run: python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --pull-images --failure-injection-auth
+        if: ${{ !cancelled() && steps.product_binary.outcome == 'success' && steps.pinned_images.outcome == 'success' }}
+        run: python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --failure-injection-auth
       - name: Run disposable Supabase outage and recovery
-        if: ${{ !cancelled() && steps.product_binary.outcome == 'success' }}
-        run: python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --pull-images --failure-injection-outage
+        if: ${{ !cancelled() && steps.product_binary.outcome == 'success' && steps.pinned_images.outcome == 'success' }}
+        run: python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --failure-injection-outage
       - name: Run disposable audit RPC failure and resend
-        if: ${{ !cancelled() && steps.product_binary.outcome == 'success' }}
-        run: python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --pull-images --failure-injection-audit
+        if: ${{ !cancelled() && steps.product_binary.outcome == 'success' && steps.pinned_images.outcome == 'success' }}
+        run: python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --failure-injection-audit
       - name: Run disposable read-only audit fallback
-        if: ${{ !cancelled() && steps.product_binary.outcome == 'success' }}
-        run: python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --pull-images --failure-injection-readonly-fallback
+        if: ${{ !cancelled() && steps.product_binary.outcome == 'success' && steps.pinned_images.outcome == 'success' }}
+        run: python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --failure-injection-readonly-fallback
       - name: Run disposable inactive signing key startup
-        if: ${{ !cancelled() && steps.product_binary.outcome == 'success' }}
-        run: python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --pull-images --failure-injection-inactive-key
+        if: ${{ !cancelled() && steps.product_binary.outcome == 'success' && steps.pinned_images.outcome == 'success' }}
+        run: python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --failure-injection-inactive-key
       - name: Run disposable ledger signature verification
-        if: ${{ !cancelled() && steps.product_binary.outcome == 'success' }}
-        run: python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --pull-images --failure-injection-ledger
+        if: ${{ !cancelled() && steps.product_binary.outcome == 'success' && steps.pinned_images.outcome == 'success' }}
+        run: python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --failure-injection-ledger
       - name: Run disposable auditor read-only boundary
-        if: ${{ !cancelled() && steps.product_binary.outcome == 'success' }}
-        run: python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --pull-images --failure-injection-auditor-boundary
+        if: ${{ !cancelled() && steps.product_binary.outcome == 'success' && steps.pinned_images.outcome == 'success' }}
+        run: python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --failure-injection-auditor-boundary
       - name: Report unavailable audit-ui guard
         run: "echo 'FAIL: scenario 10 requires access to the pinned private audit-ui repository' >&2; exit 1"
 
@@ -173,6 +177,7 @@ jobs:
       - run: ruby scripts/tests/security-workflow-test.rb
       - run: ruby scripts/tests/offline_container_policy_test.rb
       - run: python3 -B scripts/tests/test_receive_orchestrator_artifacts.py
+      - run: python3 -B scripts/tests/test_disposable_image_preflight.py
 
   required:
     name: Required validation result

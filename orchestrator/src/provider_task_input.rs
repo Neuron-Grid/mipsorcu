@@ -155,6 +155,39 @@ impl PinnedIssueDisclosures {
         Ok(Self { entries })
     }
 
+    /// Before constructing a connected runner, check that an independently
+    /// pinned source scope has exactly one matching issue approval. This
+    /// checks static consistency only; it cannot authorize a dispatch or
+    /// replace the fenced live selection in select_for_dispatch.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn check_source_scope(
+        &self,
+        bundle: &PolicyBundle,
+        task_id: Uuid,
+        provider: Provider,
+        stage: AgentStage,
+        scope: &crate::source_context::PinnedSourceContext,
+    ) -> Result<&ApprovedIssueDisclosure, Failure> {
+        if !scope.matches_task(task_id) || !scope.matches_role(provider, stage, bundle) {
+            return Err(Failure::InvalidInput);
+        }
+        let now = unix_seconds()?;
+        let fingerprint = bundle.operator_configuration_fingerprint();
+        let mut approvals = self.entries.iter().filter(|approval| {
+            approval.configuration_fingerprint == fingerprint
+                && approval.task_id == task_id
+                && approval.provider == provider
+                && approval.stage == stage
+                && approval.source_sha == scope.source_sha()
+                && verify_expiry(approval, now).is_ok()
+        });
+        let approval = approvals.next().ok_or(Failure::InvalidInput)?;
+        if approvals.next().is_some() {
+            return Err(Failure::InvalidInput);
+        }
+        Ok(approval)
+    }
+
     /// Look up the one exact, currently valid approval. The caller still must
     /// verify the operation reservation and the independently authorized route.
     pub fn select(
@@ -217,6 +250,7 @@ pub(crate) fn read_private_operator_file(path: &std::path::Path) -> Result<Vec<u
     }
     let parent = path.parent().ok_or(Failure::InvalidInput)?;
     let uid = crate::supervisor_lock::current_uid().map_err(|_| Failure::Unavailable)?;
+    let ancestors = operator_ancestor_identities(path, uid)?;
     let private_directory = |metadata: &fs::Metadata| {
         metadata.is_dir() && metadata.uid() == uid && metadata.mode() & 0o7777 == 0o700
     };
@@ -266,12 +300,39 @@ pub(crate) fn read_private_operator_file(path: &std::path::Path) -> Result<Vec<u
         || !same_version(&opened, &after)
         || !private_directory(&current_directory)
         || !same_identity(&directory, &current_directory)
+        || operator_ancestor_identities(path, uid)? != ancestors
         || bytes.len() as u64 != before.len()
         || fs::canonicalize(path).map_err(|_| Failure::Unavailable)? != path
     {
         return Err(Failure::InvalidInput);
     }
     Ok(bytes)
+}
+
+/// Snapshot every ancestor that could replace a directory entry. Require
+/// root/operator ownership and no group/other write permission. A root-owned
+/// sticky shared directory (such as /tmp) cannot rename/remove the already
+/// checked root/operator-owned child; no other writable ancestor is allowed.
+/// Compare the identities and modes before and after reading the pinned file.
+#[cfg(target_os = "linux")]
+pub(crate) fn operator_ancestor_identities(
+    file: &std::path::Path,
+    uid: u32,
+) -> Result<Vec<(u64, u64, u32, u32)>, Failure> {
+    use std::{fs, os::unix::fs::MetadataExt};
+    file.ancestors()
+        .skip(1)
+        .map(|path| {
+            let metadata = fs::symlink_metadata(path).map_err(|_| Failure::Unavailable)?;
+            let mode = metadata.mode() & 0o7777;
+            let trusted = metadata.uid() == 0 || metadata.uid() == uid;
+            let write_protected = mode & 0o022 == 0 || (metadata.uid() == 0 && mode & 0o1000 != 0);
+            if !metadata.is_dir() || !trusted || !write_protected {
+                return Err(Failure::InvalidInput);
+            }
+            Ok((metadata.dev(), metadata.ino(), metadata.uid(), mode))
+        })
+        .collect()
 }
 
 fn same_disclosure_scope(left: &ApprovedIssueDisclosure, right: &ApprovedIssueDisclosure) -> bool {

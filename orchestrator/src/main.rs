@@ -184,6 +184,24 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         [command, ..] if command == "check-disclosure-registry" => Err(
             "usage: check-disclosure-registry <policy-file> <absolute-private-registry-file> <sha3-256>".into(),
         ),
+        #[cfg(target_os = "linux")]
+        [command, policy_path, pins_path, digest, task_id] if command == "check-native-runtime-pins" => {
+            check_native_runtime_pins(policy_path, pins_path, digest, task_id).await
+        }
+        #[cfg(target_os = "linux")]
+        [command, ..] if command == "check-native-runtime-pins" => Err(
+            "usage: check-native-runtime-pins <private-policy-file> <private-pin-file> <sha3-256> <task-uuid>".into(),
+        ),
+        #[cfg(target_os = "linux")]
+        [command, policy_path, runtime_path, runtime_digest, task_path, task_digest, task_id]
+            if command == "check-native-task-pins" =>
+        {
+            check_native_task_pins(policy_path, runtime_path, runtime_digest, task_path, task_digest, task_id).await
+        }
+        #[cfg(target_os = "linux")]
+        [command, ..] if command == "check-native-task-pins" => Err(
+            "usage: check-native-task-pins <private-policy-file> <private-runtime-pin-file> <runtime-sha3> <private-task-pin-file> <task-sha3> <task-uuid>".into(),
+        ),
         [command, policy_path, task_id] if matches!(command.as_str(), "run" | "resume") => {
             run_or_resume(command, policy_path, task_id).await
         }
@@ -202,7 +220,7 @@ fn print_help() {
     );
     #[cfg(target_os = "linux")]
     println!(
-        "\n  check-disclosure-registry <policy-file> <absolute-private-registry-file> <sha3-256>  Validate a locally pinned operator disclosure registry without accessing the database, GitHub, credentials or a provider. This is not an execution permit."
+        "\n  check-disclosure-registry <policy-file> <absolute-private-registry-file> <sha3-256>  Validate a locally pinned operator disclosure registry without accessing the database, GitHub, credentials or a provider. This is not an execution permit.\n  check-native-runtime-pins <private-policy-file> <private-pin-file> <sha3-256> <task-uuid>  Check the independent five-role OCI and seccomp pins. No daemon, credentials, provider or execution authorization.\n  check-native-task-pins <private-policy-file> <private-runtime-pin-file> <runtime-sha3> <private-task-pin-file> <task-sha3> <task-uuid>  Check matching task-specific source and issue disclosure pins and private gateway/profile boundaries. No gateway start, credentials, daemon, or execution authorization."
     );
     #[cfg(unix)]
     println!(
@@ -558,6 +576,95 @@ async fn check_disclosure_registry(
     )
 }
 
+#[cfg(target_os = "linux")]
+async fn check_native_runtime_pins(
+    policy_path: &str,
+    pins_path: &str,
+    digest: &str,
+    task_id: &str,
+) -> Result<(), String> {
+    use mipsorcu_orchestrator::{
+        native_runtime_pins::NativeRuntimePins, provider_task_input::decode_disclosure_hash,
+    };
+    let task_id = Uuid::parse_str(task_id)
+        .ok()
+        .filter(|id| !id.is_nil() && id.to_string() == task_id)
+        .ok_or("task id must be a canonical non-nil UUID")?;
+    let expected = decode_disclosure_hash(digest)
+        .map_err(|_| "native runtime pin digest must be canonical lowercase SHA3-256 hex")?;
+    let policy_path = PathBuf::from(policy_path);
+    let pins_path = PathBuf::from(pins_path);
+    tokio::task::spawn_blocking(move || {
+        let bundle = PolicyBundle::load_private_for_execution(&policy_path)
+            .map_err(|_| "could not load the operator policy file".to_owned())?;
+        let pins = NativeRuntimePins::load_operator_file(&pins_path, expected, &bundle, task_id)
+            .map_err(|err| err.to_string())?;
+        pins.verify_static_files().map_err(|err| err.to_string())
+    })
+    .await
+    .map_err(|_| "native runtime pin loader task failed".to_owned())??;
+    print_account_observation(&serde_json::json!({
+        "static_oci_and_seccomp_pins_verified": true,
+        "runtime_qualified": false,
+        "execution_authorized": false
+    }))
+}
+
+#[cfg(target_os = "linux")]
+async fn check_native_task_pins(
+    policy_path: &str,
+    runtime_path: &str,
+    runtime_digest: &str,
+    task_path: &str,
+    task_digest: &str,
+    task_id: &str,
+) -> Result<(), String> {
+    use mipsorcu_orchestrator::{
+        native_runtime_pins::NativeRuntimePins, native_task_pins::NativeTaskPins,
+        provider_task_input::decode_disclosure_hash,
+    };
+    let task_id = Uuid::parse_str(task_id)
+        .ok()
+        .filter(|id| !id.is_nil() && id.to_string() == task_id)
+        .ok_or("task id must be a canonical non-nil UUID")?;
+    let runtime_digest = decode_disclosure_hash(runtime_digest)
+        .map_err(|_| "runtime pin digest must be canonical lowercase SHA3-256 hex")?;
+    let task_digest = decode_disclosure_hash(task_digest)
+        .map_err(|_| "task pin digest must be canonical lowercase SHA3-256 hex")?;
+    let policy_path = PathBuf::from(policy_path);
+    let runtime_path = PathBuf::from(runtime_path);
+    let task_path = PathBuf::from(task_path);
+    tokio::task::spawn_blocking(move || {
+        let bundle = PolicyBundle::load_private_for_execution(&policy_path)
+            .map_err(|_| "could not load the operator policy file".to_owned())?;
+        let runtime =
+            NativeRuntimePins::load_operator_file(&runtime_path, runtime_digest, &bundle, task_id)
+                .map_err(|err| err.to_string())?;
+        runtime
+            .verify_static_files()
+            .map_err(|err| err.to_string())?;
+        NativeTaskPins::load_operator_file(
+            &task_path,
+            task_digest,
+            &bundle,
+            &runtime,
+            task_id,
+            &[&policy_path],
+        )
+        .map_err(|err| err.to_string())
+    })
+    .await
+    .map_err(|_| "native task pin loader task failed".to_owned())??;
+    print_account_observation(&serde_json::json!({
+        "static_oci_and_seccomp_pins_verified": true,
+        "static_task_disclosure_and_gateway_config_verified": true,
+        "live_issue_verified": false,
+        "gateway_started": false,
+        "runtime_qualified": false,
+        "execution_authorized": false
+    }))
+}
+
 /// `run` and `resume` stop at the preflight until a production provider
 /// supervisor exists. Arguments and the operator policy are checked first; no
 /// environment variable, database, GitHub, or provider is touched.
@@ -735,6 +842,69 @@ mod tests {
                 .unwrap_err()
                 .starts_with("usage: check-disclosure-registry")
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn native_runtime_pin_cli_rejects_invalid_identity_before_file_access() {
+        let task = "00000000-0000-0000-0000-000000000001";
+        for (digest, task_id, expected) in [
+            (
+                "bad",
+                task,
+                "native runtime pin digest must be canonical lowercase SHA3-256 hex",
+            ),
+            ("bad", "nil", "task id must be a canonical non-nil UUID"),
+        ] {
+            let result = super::run(vec![
+                "check-native-runtime-pins".into(),
+                "/not/read/policy".into(),
+                "/not/read/pins".into(),
+                digest.into(),
+                task_id.into(),
+            ])
+            .await;
+            assert_eq!(result.unwrap_err(), expected);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn native_task_pin_cli_checks_identity_before_file_access() {
+        let task = "00000000-0000-0000-0000-000000000001";
+        let valid = "01".repeat(32);
+        for (runtime_hash, task_hash, id, expected) in [
+            (
+                "bad",
+                valid.as_str(),
+                task,
+                "runtime pin digest must be canonical lowercase SHA3-256 hex",
+            ),
+            (
+                valid.as_str(),
+                "bad",
+                task,
+                "task pin digest must be canonical lowercase SHA3-256 hex",
+            ),
+            (
+                "bad",
+                "bad",
+                "nil",
+                "task id must be a canonical non-nil UUID",
+            ),
+        ] {
+            let result = super::run(vec![
+                "check-native-task-pins".into(),
+                "/unread/policy".into(),
+                "/unread/runtime".into(),
+                runtime_hash.into(),
+                "/unread/task".into(),
+                task_hash.into(),
+                id.into(),
+            ])
+            .await;
+            assert_eq!(result.unwrap_err(), expected);
+        }
     }
 
     #[tokio::test]

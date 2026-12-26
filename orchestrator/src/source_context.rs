@@ -128,6 +128,12 @@ impl PinnedSourceContext {
         !task_id.is_nil() && self.task_id == task_id
     }
 
+    /// Exact revision in a preapproved source context. This is an input to
+    /// static pin consistency checks, never proof of the current task state.
+    pub(crate) fn source_sha(&self) -> &str {
+        &self.source_sha
+    }
+
     /// Configuration-time check before any role is authorized. Exact task,
     /// source, lease and every file digest remain mandatory at dispatch.
     pub(crate) fn matches_role(

@@ -17,6 +17,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
+#[cfg(any(not(target_os = "linux"), test))]
 use std::process::{Command, Stdio};
 #[cfg(target_os = "linux")]
 use std::sync::{Arc, Mutex};
@@ -4440,6 +4441,12 @@ pub(crate) fn workspace_is_empty(path: &Path) -> Result<bool, SupervisorLockErro
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn current_uid() -> io::Result<u32> {
+    Ok(rustix::process::geteuid().as_raw())
+}
+
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn current_uid() -> io::Result<u32> {
     let output = Command::new("/usr/bin/id")
         .arg("-u")

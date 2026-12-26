@@ -55,6 +55,7 @@ class SecurityWorkflowTest < Minitest::Test
     assert_includes validation_commands, 'ruby scripts/tests/security-workflow-test.rb'
     assert_includes validation_commands, 'ruby scripts/tests/offline_container_policy_test.rb'
     assert_includes validation_commands, 'python3 -B scripts/tests/test_receive_orchestrator_artifacts.py'
+    assert_includes validation_commands, 'python3 -B scripts/tests/test_disposable_image_preflight.py'
   end
 
   def test_orchestrator_security_checks_are_independent_of_product_results
@@ -91,30 +92,33 @@ class SecurityWorkflowTest < Minitest::Test
   def test_failure_injection_still_fails_closed
     job = workflow.fetch('failure_injection')
     steps = job.fetch('steps')
-    build, auth, outage, audit, fallback, inactive_key, ledger, boundary, remaining = steps.last(9)
+    build, images, auth, outage, audit, fallback, inactive_key, ledger, boundary, remaining = steps.last(10)
     assert_equal false, steps.first.fetch('with').fetch('persist-credentials')
     assert_equal 'product_binary', build.fetch('id')
     assert_equal 'cargo build --locked --bin mipsorcu', build.fetch('run')
-    assert_equal 'python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --pull-images --failure-injection-auth',
+    assert_equal 'pinned_images', images.fetch('id')
+    assert_equal 'python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --pull-images --prepare-images-only',
+                 images.fetch('run')
+    assert_equal 'python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --failure-injection-auth',
                  auth.fetch('run')
-    assert_equal 'python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --pull-images --failure-injection-outage',
+    assert_equal 'python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --failure-injection-outage',
                  outage.fetch('run')
-    assert_equal 'python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --pull-images --failure-injection-audit',
+    assert_equal 'python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --failure-injection-audit',
                  audit.fetch('run')
-    assert_equal 'python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --pull-images --failure-injection-readonly-fallback',
+    assert_equal 'python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --failure-injection-readonly-fallback',
                  fallback.fetch('run')
-    assert_equal 'python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --pull-images --failure-injection-inactive-key',
+    assert_equal 'python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --failure-injection-inactive-key',
                  inactive_key.fetch('run')
-    assert_equal 'python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --pull-images --failure-injection-ledger',
+    assert_equal 'python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --failure-injection-ledger',
                  ledger.fetch('run')
-    assert_equal 'python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --pull-images --failure-injection-auditor-boundary',
+    assert_equal 'python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --failure-injection-auditor-boundary',
                  boundary.fetch('run')
-    [outage, audit, fallback, inactive_key, ledger, boundary].each do |entry|
-      assert_equal "${{ !cancelled() && steps.product_binary.outcome == 'success' }}", entry.fetch('if')
+    [auth, outage, audit, fallback, inactive_key, ledger, boundary].each do |entry|
+      assert_equal "${{ !cancelled() && steps.product_binary.outcome == 'success' && steps.pinned_images.outcome == 'success' }}", entry.fetch('if')
     end
     assert_match(/scenario 10 requires access .*exit 1/, remaining.fetch('run'))
     [job, *steps].each { |entry| refute entry.key?('continue-on-error') }
-    [job, *steps[0...-7], remaining].each { |entry| refute entry.key?('if') }
+    [job, *steps[0...-8], remaining].each { |entry| refute entry.key?('if') }
   end
 
   def test_aggregate_requires_every_job_and_runs_after_failures
