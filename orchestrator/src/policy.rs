@@ -18,6 +18,19 @@ const CONFIGURATION_FINGERPRINT_DOMAIN: &[u8] = b"mipsorcu:operator-configuratio
 const CONFIGURATION_FINGERPRINT_DOMAIN_V2: &[u8] = b"mipsorcu:operator-configuration-snapshot:v2";
 const CONFIGURATION_FINGERPRINT_DOMAIN_V3: &[u8] = b"mipsorcu:operator-configuration-snapshot:v3";
 const CONFIGURATION_FINGERPRINT_DOMAIN_V4: &[u8] = b"mipsorcu:operator-configuration-snapshot:v4";
+const CONFIGURATION_FINGERPRINT_DOMAIN_V5: &[u8] = b"mipsorcu:operator-configuration-snapshot:v5";
+
+/// Strict by default. The opt-in mode is limited to the development workflow
+/// and requires a separately authorized supervisor that measures usage. Plan
+/// and billing/quota administration is external to the orchestrator; this
+/// setting does not authorize any route or change the recorded usage limit.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenBudgetMode {
+    #[default]
+    Strict,
+    DevelopmentPostUsage,
+}
 
 #[derive(Clone)]
 pub struct PolicyBundle {
@@ -28,6 +41,7 @@ pub struct PolicyBundle {
     close_issue_on_merge: bool,
     allowed_assignee_id: Option<GitHubUserId>,
     planner_provider: Provider,
+    token_budget_mode: TokenBudgetMode,
     configuration_fingerprint: [u8; 32],
 }
 
@@ -61,7 +75,18 @@ struct PolicyFile {
     allowed_assignee_id: Option<GitHubUserId>,
     #[serde(default, deserialize_with = "deserialize_planner")]
     planner: Option<Provider>,
+    #[serde(default, deserialize_with = "deserialize_token_budget_mode")]
+    token_budget_mode: Option<TokenBudgetMode>,
     limits: LimitsFile,
+}
+
+fn deserialize_token_budget_mode<'de, D>(
+    deserializer: D,
+) -> Result<Option<TokenBudgetMode>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    TokenBudgetMode::deserialize(deserializer).map(Some)
 }
 
 fn deserialize_planner<'de, D>(deserializer: D) -> Result<Option<Provider>, D::Error>
@@ -172,6 +197,10 @@ impl PolicyBundle {
         self.planner_provider
     }
 
+    pub fn token_budget_mode(&self) -> TokenBudgetMode {
+        self.token_budget_mode
+    }
+
     /// Builds the fixed autonomy settings with this policy's planner selection.
     pub fn autonomy_config(&self) -> AutonomyConfig {
         AutonomyConfig {
@@ -188,7 +217,12 @@ impl PolicyBundle {
             serde_json::from_slice(bytes).map_err(|_| PolicyError::InvalidFormat)?;
         let planner_provider = match (file.version, file.planner) {
             (1, None) => Provider::Codex,
-            (2, planner) => planner.unwrap_or(Provider::DeepSeekHarness),
+            (2 | 3, planner) => planner.unwrap_or(Provider::DeepSeekHarness),
+            _ => return Err(PolicyError::InvalidValue),
+        };
+        let token_budget_mode = match (file.version, file.token_budget_mode) {
+            (1 | 2, None) => TokenBudgetMode::Strict,
+            (3, Some(mode)) => mode,
             _ => return Err(PolicyError::InvalidValue),
         };
         if !matches!(
@@ -267,6 +301,7 @@ impl PolicyBundle {
             close_issue_on_merge: file.close_issue_on_merge,
             allowed_assignee_id: file.allowed_assignee_id,
             planner_provider,
+            token_budget_mode,
             configuration_fingerprint,
         })
     }
@@ -292,6 +327,7 @@ fn fingerprint_policy_file(file: &PolicyFile) -> Result<[u8; 32], PolicyError> {
         close_issue_on_merge,
         allowed_assignee_id,
         planner,
+        token_budget_mode,
         limits,
     } = file;
     let LimitsFile {
@@ -303,7 +339,9 @@ fn fingerprint_policy_file(file: &PolicyFile) -> Result<[u8; 32], PolicyError> {
     let mut digest = Sha3_256::new();
     // Keep version 1 configurations on their historical fingerprint domains.
     // Version 2 binds the selected planner in a distinct fingerprint domain.
-    digest.update(if *version == 2 {
+    digest.update(if *version == 3 {
+        CONFIGURATION_FINGERPRINT_DOMAIN_V5
+    } else if *version == 2 {
         CONFIGURATION_FINGERPRINT_DOMAIN_V4
     } else if allowed_assignee_id.is_some() {
         CONFIGURATION_FINGERPRINT_DOMAIN_V3
@@ -396,7 +434,7 @@ fn fingerprint_policy_file(file: &PolicyFile) -> Result<[u8; 32], PolicyError> {
         hash_u64_field(&mut digest, b"allowed_assignee_id", assignee_id.get())?;
     }
 
-    if *version == 2 {
+    if matches!(*version, 2 | 3) {
         let planner = planner.unwrap_or(Provider::DeepSeekHarness);
         let planner_name: &[u8] = match planner {
             Provider::Codex => b"codex",
@@ -404,6 +442,15 @@ fn fingerprint_policy_file(file: &PolicyFile) -> Result<[u8; 32], PolicyError> {
             Provider::Claude => return Err(PolicyError::InvalidValue),
         };
         hash_bytes_field(&mut digest, b"planner", planner_name)?;
+    }
+
+    if *version == 3 {
+        let mode: &[u8] = match token_budget_mode {
+            Some(TokenBudgetMode::Strict) => b"strict",
+            Some(TokenBudgetMode::DevelopmentPostUsage) => b"development_post_usage",
+            None => return Err(PolicyError::InvalidValue),
+        };
+        hash_bytes_field(&mut digest, b"token_budget_mode", mode)?;
     }
 
     Ok(digest.finalize().into())
@@ -470,7 +517,7 @@ fn valid_sha(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{PolicyBundle, PolicyError};
+    use super::{PolicyBundle, PolicyError, TokenBudgetMode};
     use crate::agent::Provider;
 
     const VALID: &str = r#"{
@@ -487,6 +534,55 @@ mod tests {
         "validation_check": "ci",
         "limits": {"max_attempts": 3, "max_runtime_seconds": 600, "max_model_tokens": 10000}
     }"#;
+
+    #[test]
+    fn development_post_usage_is_explicit_versioned_and_fingerprint_bound() {
+        let old = PolicyBundle::parse(VALID.as_bytes()).unwrap();
+        assert_eq!(old.token_budget_mode(), TokenBudgetMode::Strict);
+        let mut value: serde_json::Value = serde_json::from_str(VALID).unwrap();
+        value["token_budget_mode"] = serde_json::json!("development_post_usage");
+        assert!(PolicyBundle::parse(value.to_string().as_bytes()).is_err());
+        value["version"] = serde_json::json!(3);
+        value["planner"] = serde_json::json!("codex");
+        let dev = PolicyBundle::parse(value.to_string().as_bytes()).unwrap();
+        assert_eq!(
+            dev.token_budget_mode(),
+            TokenBudgetMode::DevelopmentPostUsage
+        );
+        assert_eq!(dev.task_policy(), old.task_policy());
+        assert!(!dev.autonomy_config().allow_extra_api_billing);
+        assert_ne!(
+            dev.operator_configuration_fingerprint(),
+            old.operator_configuration_fingerprint()
+        );
+        value["token_budget_mode"] = serde_json::json!("strict");
+        let strict = PolicyBundle::parse(value.to_string().as_bytes()).unwrap();
+        assert_ne!(
+            dev.operator_configuration_fingerprint(),
+            strict.operator_configuration_fingerprint()
+        );
+        for bad in [
+            serde_json::Value::Null,
+            serde_json::json!("other"),
+            serde_json::json!(true),
+        ] {
+            value["token_budget_mode"] = bad;
+            assert!(PolicyBundle::parse(value.to_string().as_bytes()).is_err());
+        }
+        value.as_object_mut().unwrap().remove("token_budget_mode");
+        assert!(PolicyBundle::parse(value.to_string().as_bytes()).is_err());
+        value["token_budget_mode"] = serde_json::json!("development_post_usage");
+        value["planner"] = serde_json::json!("deepseek_harness");
+        let other = PolicyBundle::parse(value.to_string().as_bytes()).unwrap();
+        assert_eq!(
+            other.token_budget_mode(),
+            TokenBudgetMode::DevelopmentPostUsage
+        );
+        assert_ne!(
+            other.operator_configuration_fingerprint(),
+            dev.operator_configuration_fingerprint()
+        );
+    }
 
     #[test]
     fn parses_strict_policy_and_uses_pinned_base_sha() {

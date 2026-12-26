@@ -1,6 +1,8 @@
 pub mod agent;
 #[cfg(unix)]
 pub mod artifact_receiver;
+#[cfg(target_os = "linux")]
+pub mod candidate_commit;
 pub mod claude_account;
 pub mod claude_adapter;
 #[cfg(target_os = "linux")]
@@ -17,6 +19,7 @@ pub mod docker_preflight;
 pub mod domain;
 pub mod engine;
 pub mod experiential_account;
+pub mod experiential_plan_result;
 #[cfg(target_os = "linux")]
 pub mod experiential_plan_transport;
 #[cfg(all(test, target_os = "linux"))]
@@ -24,16 +27,26 @@ pub mod experiential_plan_transport;
 mod git_test_support;
 pub mod github;
 pub mod github_evidence;
+#[cfg(target_os = "linux")]
+pub mod inference_egress;
 pub mod mock;
 pub mod mock_github;
 #[cfg(target_os = "linux")]
 mod offline_worker;
+#[cfg(target_os = "linux")]
+pub mod patch_apply_worker;
 pub mod policy;
 pub mod postgres;
 mod pr_effect;
 #[cfg(unix)]
 pub mod provider_account;
+#[cfg(target_os = "linux")]
+mod provider_process;
 pub mod provider_protocol;
+pub mod provider_task_input;
+pub mod run_preflight;
+#[cfg(target_os = "linux")]
+pub mod source_context;
 pub mod source_snapshot;
 #[cfg(target_os = "linux")]
 pub mod supervisor;

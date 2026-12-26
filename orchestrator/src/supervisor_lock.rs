@@ -55,6 +55,10 @@ const WORKSPACE_TASK_PREFIX: &str = ".mipsorcu-supervisor.workspace-task-";
 #[cfg(target_os = "linux")]
 const RESOLVED_PREFIX: &str = ".mipsorcu-supervisor.resolved-";
 #[cfg(target_os = "linux")]
+const INFERENCE_PAIR_PREFIX: &str = ".mipsorcu-supervisor.inference-pair-";
+#[cfg(target_os = "linux")]
+const MAX_INFERENCE_PAIR_BYTES: u64 = 1024;
+#[cfg(target_os = "linux")]
 const COMPILE_PREFIX: &str = ".mipsorcu-supervisor.compile-";
 #[cfg(target_os = "linux")]
 const COMPILE_MAGIC: &[u8; 8] = b"MIPCMP01";
@@ -130,6 +134,31 @@ struct DurableWorkspaceBinding {
 pub(crate) struct SupervisorContainerBinding {
     pub(crate) intent: SupervisorIntent,
     pub(crate) container_id: String,
+}
+
+/// The immutable relation is registered before either worker is dispatched.
+/// Both intents are in the same lease and differ by their operation identity.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InferenceIntentPair {
+    pub(crate) parent: SupervisorIntent,
+    pub(crate) child: SupervisorIntent,
+}
+
+#[cfg(target_os = "linux")]
+impl InferenceIntentPair {
+    fn valid_for(&self, identity: &WorkerLeaseIdentity, parent_id: Uuid) -> bool {
+        self.parent.operation_id == parent_id
+            && !parent_id.is_nil()
+            && !self.child.operation_id.is_nil()
+            && self.parent.operation_id != self.child.operation_id
+            && self.parent.task_id == self.child.task_id
+            && self.parent.attempt == self.child.attempt
+            && self.parent.fencing_token == self.child.fencing_token
+            && identity.includes(self.parent)
+            && identity.includes(self.child)
+    }
 }
 
 /// Opaque evidence of a durable observation of the stopped container and its empty cgroup.
@@ -1228,6 +1257,173 @@ impl SupervisorLock {
         })
     }
 
+    /// Register once, before dispatch. Duplicate registration is not retry
+    /// authority, even if the bytes are identical. A malformed or partial
+    /// record is never replaced.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn register_inference_pair(
+        &self,
+        lease: &Lease,
+        pair: InferenceIntentPair,
+    ) -> Result<(), SupervisorLockError> {
+        let _operation = self
+            .operation_state
+            .lock()
+            .map_err(|_| SupervisorLockError::Io)?;
+        let identity = self.read_matching_worker_lease(lease)?;
+        if !pair.valid_for(&identity, pair.parent.operation_id)
+            || self.read_intent_record()?.is_some()
+            || self
+                .read_worker_lease(&self.directory_path.join(SEALED_LEASE_FILE))?
+                .is_some()
+        {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        for id in [pair.parent.operation_id, pair.child.operation_id] {
+            self.reject_resolved_intent(id)?;
+            self.reject_existing_gate(id)?;
+            if self.read_binding(id)?.is_some()
+                || self.read_container_binding(id)?.is_some()
+                || self
+                    .read_binding_record(&self.stopped_path(id), id)?
+                    .is_some()
+                || self
+                    .read_owned_record(&self.inference_pair_path(id), MAX_INFERENCE_PAIR_BYTES)?
+                    .is_some()
+            {
+                return Err(SupervisorLockError::InvalidIntentRecord);
+            }
+        }
+        let path = self.inference_pair_path(pair.parent.operation_id);
+        let bytes =
+            serde_json::to_vec(&pair).map_err(|_| SupervisorLockError::InvalidIntentRecord)?;
+        if bytes.len() as u64 > MAX_INFERENCE_PAIR_BYTES {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|_| SupervisorLockError::Io)?;
+        let opened = file.metadata().map_err(|_| SupervisorLockError::Io)?;
+        self.validate_owned_file(&path, &opened)?;
+        file.write_all(&bytes)
+            .map_err(|_| SupervisorLockError::Io)?;
+        self.sync_owned_record(
+            &path,
+            &file,
+            &opened,
+            &mut File::sync_all,
+            &mut File::sync_all,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn read_inference_pair(
+        &self,
+        lease: &Lease,
+        parent_id: Uuid,
+    ) -> Result<Option<InferenceIntentPair>, SupervisorLockError> {
+        let _operation = self
+            .operation_state
+            .lock()
+            .map_err(|_| SupervisorLockError::Io)?;
+        let identity = self.read_matching_worker_lease(lease)?;
+        self.read_inference_pair_locked(&identity, parent_id)
+    }
+
+    /// Only the exact registered pair can retire a member that has never
+    /// started. A competing launcher must win the single durable intent
+    /// first, in which case this operation fails rather than claiming stop.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn retire_missing_inference_member(
+        &self,
+        lease: &Lease,
+        pair: InferenceIntentPair,
+        member: SupervisorIntent,
+    ) -> Result<(), SupervisorLockError> {
+        {
+            let _operation = self
+                .operation_state
+                .lock()
+                .map_err(|_| SupervisorLockError::Io)?;
+            let identity = self.read_matching_worker_lease(lease)?;
+            if self.read_inference_pair_locked(&identity, pair.parent.operation_id)? != Some(pair)
+                || (member != pair.parent && member != pair.child)
+                || self.read_intent_record()?.is_some()
+            {
+                return Err(SupervisorLockError::InvalidIntentRecord);
+            }
+            if let Ok(record) =
+                self.verify_resolved_worker_operation_locked(&identity, member.operation_id)
+            {
+                return if record.intent == member {
+                    Ok(())
+                } else {
+                    Err(SupervisorLockError::InvalidIntentRecord)
+                };
+            }
+            self.reject_resolved_intent(member.operation_id)?;
+            self.reject_existing_gate(member.operation_id)?;
+            if self.read_binding(member.operation_id)?.is_some()
+                || self.read_container_binding(member.operation_id)?.is_some()
+                || self
+                    .read_binding_record(
+                        &self.stopped_path(member.operation_id),
+                        member.operation_id,
+                    )?
+                    .is_some()
+            {
+                return Err(SupervisorLockError::InvalidIntentRecord);
+            }
+            if member == pair.parent {
+                let child =
+                    self.verify_resolved_single_intent_locked(&identity, pair.child.operation_id)?;
+                if child.intent != pair.child {
+                    return Err(SupervisorLockError::InvalidIntentRecord);
+                }
+            }
+        }
+        self.persist_intent(member)?;
+        let proof = self.verify_never_dispatched(member)?;
+        self.resolve_never_dispatched(proof)?;
+        self.verify_resolved_worker_intent(lease, member)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_inference_pair_locked(
+        &self,
+        identity: &WorkerLeaseIdentity,
+        parent_id: Uuid,
+    ) -> Result<Option<InferenceIntentPair>, SupervisorLockError> {
+        if parent_id.is_nil() {
+            return Err(SupervisorLockError::InvalidIntent);
+        }
+        let path = self.inference_pair_path(parent_id);
+        let Some(bytes) = self.read_owned_record(&path, MAX_INFERENCE_PAIR_BYTES)? else {
+            return Ok(None);
+        };
+        let pair: InferenceIntentPair =
+            serde_json::from_slice(&bytes).map_err(|_| SupervisorLockError::InvalidIntentRecord)?;
+        if !pair.valid_for(identity, parent_id) {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        // A child may not itself be a parent. Never recurse on arbitrary
+        // records or accept a different relationship.
+        if self
+            .read_owned_record(
+                &self.inference_pair_path(pair.child.operation_id),
+                MAX_INFERENCE_PAIR_BYTES,
+            )?
+            .is_some()
+        {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        self.sync_existing_record(&path, &bytes, MAX_INFERENCE_PAIR_BYTES)?;
+        Ok(Some(pair))
+    }
+
     /// Verifies durable stop or no-dispatch evidence for one operation in this
     /// exact worker lease scope. The operation must already be resolved.
     #[cfg(target_os = "linux")]
@@ -1245,6 +1441,51 @@ impl SupervisorLock {
         }
         let identity = self.read_matching_worker_lease(lease)?;
         self.verify_resolved_worker_operation_locked(&identity, operation_id)?;
+        Ok(())
+    }
+
+    /// Verify a resolved stop or never-dispatched intent with its exact attempt,
+    /// task, operation and fence. A record for a different attempt cannot be
+    /// used as cancellation evidence even if the caller supplies its UUID.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn verify_resolved_worker_intent(
+        &self,
+        lease: &Lease,
+        intent: SupervisorIntent,
+    ) -> Result<(), SupervisorLockError> {
+        let _operation = self
+            .operation_state
+            .lock()
+            .map_err(|_| SupervisorLockError::Io)?;
+        if intent.operation_id.is_nil() {
+            return Err(SupervisorLockError::InvalidIntent);
+        }
+        let identity = self.read_matching_worker_lease(lease)?;
+        let record =
+            self.verify_resolved_worker_operation_locked(&identity, intent.operation_id)?;
+        if record.intent != intent {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        Ok(())
+    }
+
+    /// Requires exact evidence that this intent never dispatched a container.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn verify_never_dispatched_worker_operation(
+        &self,
+        lease: &Lease,
+        intent: SupervisorIntent,
+    ) -> Result<(), SupervisorLockError> {
+        let _operation = self
+            .operation_state
+            .lock()
+            .map_err(|_| SupervisorLockError::Io)?;
+        let identity = self.read_matching_worker_lease(lease)?;
+        let record =
+            self.verify_resolved_worker_operation_locked(&identity, intent.operation_id)?;
+        if record.intent != intent || record.phase != IntentPhase::Prepared {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
         Ok(())
     }
 
@@ -1390,6 +1631,29 @@ impl SupervisorLock {
         if self.read_intent_record()?.is_some() {
             return Err(SupervisorLockError::InvalidIntentRecord);
         }
+        let record = self.verify_resolved_single_intent_locked(identity, operation_id)?;
+        if let Some(pair) = self.read_inference_pair_locked(identity, operation_id)? {
+            let child =
+                self.verify_resolved_single_intent_locked(identity, pair.child.operation_id)?;
+            if pair.parent != record.intent
+                || child.intent != pair.child
+                || (record.phase == IntentPhase::CreateMayHaveBeenSent
+                    && child.phase != IntentPhase::CreateMayHaveBeenSent)
+            {
+                return Err(SupervisorLockError::InvalidIntentRecord);
+            }
+        }
+        Ok(record)
+    }
+
+    /// Used under the operation mutex. Unlike the public resolved check, it
+    /// does not reject an active parent: its child must already be resolved.
+    #[cfg(target_os = "linux")]
+    fn verify_resolved_single_intent_locked(
+        &self,
+        identity: &WorkerLeaseIdentity,
+        operation_id: Uuid,
+    ) -> Result<IntentRecord, SupervisorLockError> {
         let path = self.resolved_path(operation_id);
         let bytes = self
             .read_owned_record(&path, INTENT_BYTES as u64)?
@@ -1663,6 +1927,19 @@ impl SupervisorLock {
             || self.read_container_binding(intent.operation_id)?.is_some()
         {
             return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        if let Some(identity) =
+            self.read_worker_lease(&self.directory_path.join(WORKER_LEASE_FILE))?
+            && let Some(pair) = self.read_inference_pair_locked(&identity, intent.operation_id)?
+        {
+            let child =
+                self.verify_resolved_single_intent_locked(&identity, pair.child.operation_id)?;
+            if pair.parent != intent
+                || child.intent != pair.child
+                || child.phase != IntentPhase::CreateMayHaveBeenSent
+            {
+                return Err(SupervisorLockError::InvalidIntentRecord);
+            }
         }
         let path = self.directory_path.join(INTENT_FILE);
         let metadata = fs::symlink_metadata(&path).map_err(|_| SupervisorLockError::Io)?;
@@ -2292,6 +2569,12 @@ impl SupervisorLock {
     fn workspace_task_path(&self, task_id: Uuid) -> PathBuf {
         self.directory_path
             .join(format!("{WORKSPACE_TASK_PREFIX}{task_id}"))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn inference_pair_path(&self, parent_id: Uuid) -> PathBuf {
+        self.directory_path
+            .join(format!("{INFERENCE_PAIR_PREFIX}{parent_id}"))
     }
 
     #[cfg(target_os = "linux")]
@@ -3281,6 +3564,12 @@ pub(crate) mod tests {
         assert_eq!(lock.read_intent(), Ok(None));
         lock.verify_resolved_worker_operation(&lease, intent.operation_id)
             .unwrap();
+        lock.verify_stopped_worker_operation(&lease, intent)
+            .unwrap();
+        assert_eq!(
+            lock.verify_never_dispatched_worker_operation(&lease, intent),
+            Err(SupervisorLockError::InvalidIntentRecord)
+        );
         assert_eq!(
             lock.verify_resolved_worker_operation(
                 &Lease {
@@ -3361,6 +3650,111 @@ pub(crate) mod tests {
                 .expect("test fencing token fits in i64"),
         };
         (intent, lease)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn provider_output_requires_exact_durable_dispatched_stop_not_only_resolution() {
+        use crate::agent::{AgentRequest, AgentRole, AgentStage, Failure};
+        use crate::provider_task_input::verify_completed_worker;
+        let directory = TempDir::new();
+        let cgroup_root = TempDir::new();
+        let (intent, lease) = compile_test_identity();
+        let lock = acquire(directory.path()).unwrap();
+        lock.bind_worker_lease(&lease).unwrap();
+
+        let request = AgentRequest {
+            task_id: lease.task_id,
+            operation_id: intent.operation_id,
+            attempt: intent.attempt,
+            stage: AgentStage::Implement,
+            role: AgentRole::Implementer,
+        };
+        assert_eq!(
+            verify_completed_worker(&lock, &lease, request),
+            Err(Failure::Unavailable)
+        );
+        resolve_started_compile_intent(&lock, intent, cgroup_root.path());
+        assert_eq!(verify_completed_worker(&lock, &lease, request), Ok(()));
+        assert_eq!(lock.verify_resolved_worker_intent(&lease, intent), Ok(()));
+        assert_eq!(
+            lock.verify_resolved_worker_intent(
+                &lease,
+                SupervisorIntent {
+                    attempt: intent.attempt + 1,
+                    ..intent
+                }
+            ),
+            Err(SupervisorLockError::InvalidIntentRecord)
+        );
+
+        for changed in [
+            AgentRequest {
+                operation_id: Uuid::new_v4(),
+                ..request
+            },
+            AgentRequest {
+                attempt: request.attempt + 1,
+                ..request
+            },
+        ] {
+            assert_eq!(
+                verify_completed_worker(&lock, &lease, changed),
+                Err(Failure::Unavailable)
+            );
+        }
+        assert_eq!(
+            verify_completed_worker(
+                &lock,
+                &Lease {
+                    fencing_token: lease.fencing_token + 1,
+                    ..lease.clone()
+                },
+                request
+            ),
+            Err(Failure::Unavailable)
+        );
+        assert_eq!(
+            verify_completed_worker(
+                &lock,
+                &lease,
+                AgentRequest {
+                    role: AgentRole::Reviewer,
+                    ..request
+                }
+            ),
+            Err(Failure::InvalidInput)
+        );
+
+        let never_dispatched = SupervisorIntent {
+            operation_id: Uuid::new_v4(),
+            ..intent
+        };
+        lock.persist_intent(never_dispatched).unwrap();
+        let proof = lock.verify_never_dispatched(never_dispatched).unwrap();
+        lock.resolve_never_dispatched(proof).unwrap();
+        assert_eq!(
+            lock.verify_resolved_worker_intent(&lease, never_dispatched),
+            Ok(())
+        );
+        assert_eq!(
+            verify_completed_worker(
+                &lock,
+                &lease,
+                AgentRequest {
+                    operation_id: never_dispatched.operation_id,
+                    ..request
+                }
+            ),
+            Err(Failure::Unavailable)
+        );
+        drop(lock);
+        let reopened = acquire(directory.path()).unwrap();
+        assert_eq!(verify_completed_worker(&reopened, &lease, request), Ok(()));
+        assert_eq!(
+            reopened.verify_resolved_worker_intent(&lease, never_dispatched),
+            Ok(())
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -3518,6 +3912,125 @@ pub(crate) mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn inference_pair_survives_reopen_and_parent_never_dispatched_requires_child_resolution() {
+        let directory = TempDir::new();
+        let lease = Lease {
+            task_id: Uuid::from_u128(10),
+            owner: "worker".into(),
+            fencing_token: 4,
+        };
+        let parent = SupervisorIntent {
+            task_id: lease.task_id,
+            operation_id: Uuid::from_u128(11),
+            attempt: 0,
+            fencing_token: 4,
+        };
+        let child = SupervisorIntent {
+            operation_id: Uuid::from_u128(12),
+            ..parent
+        };
+        let pair = InferenceIntentPair { parent, child };
+        let lock = acquire(directory.path()).unwrap();
+        lock.bind_worker_lease(&lease).unwrap();
+        assert!(
+            lock.register_inference_pair(
+                &lease,
+                InferenceIntentPair {
+                    parent,
+                    child: parent
+                }
+            )
+            .is_err()
+        );
+        lock.register_inference_pair(&lease, pair).unwrap();
+        assert!(lock.register_inference_pair(&lease, pair).is_err());
+        drop(lock);
+        let lock = acquire(directory.path()).unwrap();
+        assert_eq!(
+            lock.read_inference_pair(&lease, parent.operation_id),
+            Ok(Some(pair))
+        );
+        let wrong = Lease {
+            fencing_token: 5,
+            ..lease.clone()
+        };
+        assert!(
+            lock.read_inference_pair(&wrong, parent.operation_id)
+                .is_err()
+        );
+        lock.persist_intent(parent).unwrap();
+        assert!(lock.mark_create_may_have_been_sent(parent).is_err());
+        let proof = lock.verify_never_dispatched(parent).unwrap();
+        lock.resolve_never_dispatched(proof).unwrap();
+        assert!(lock.verify_resolved_worker_intent(&lease, parent).is_err());
+        lock.persist_intent(child).unwrap();
+        let proof = lock.verify_never_dispatched(child).unwrap();
+        lock.resolve_never_dispatched(proof).unwrap();
+        lock.verify_resolved_worker_intent(&lease, parent).unwrap();
+        assert!(
+            lock.verify_stopped_worker_operation(&lease, parent)
+                .is_err()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cancel_registered_inference_pair_before_launch_retires_each_exact_member_once() {
+        let directory = TempDir::new();
+        let lease = Lease {
+            task_id: Uuid::from_u128(10),
+            owner: "worker".into(),
+            fencing_token: 4,
+        };
+        let parent = SupervisorIntent {
+            task_id: lease.task_id,
+            operation_id: Uuid::from_u128(21),
+            attempt: 0,
+            fencing_token: 4,
+        };
+        let child = SupervisorIntent {
+            operation_id: Uuid::from_u128(22),
+            ..parent
+        };
+        let pair = InferenceIntentPair { parent, child };
+        let lock = acquire(directory.path()).unwrap();
+        lock.bind_worker_lease(&lease).unwrap();
+        lock.register_inference_pair(&lease, pair).unwrap();
+        assert!(
+            lock.retire_missing_inference_member(&lease, pair, parent)
+                .is_err()
+        );
+        let other = SupervisorIntent {
+            operation_id: Uuid::from_u128(23),
+            ..child
+        };
+        assert!(
+            lock.retire_missing_inference_member(&lease, pair, other)
+                .is_err()
+        );
+        // A prior launcher wins the intent; cancellation cannot manufacture
+        // a no-dispatch receipt while its lifecycle is still active.
+        lock.persist_intent(child).unwrap();
+        assert!(
+            lock.retire_missing_inference_member(&lease, pair, child)
+                .is_err()
+        );
+        let proof = lock.verify_never_dispatched(child).unwrap();
+        lock.resolve_never_dispatched(proof).unwrap();
+        lock.retire_missing_inference_member(&lease, pair, child)
+            .unwrap();
+        lock.retire_missing_inference_member(&lease, pair, parent)
+            .unwrap();
+        lock.retire_missing_inference_member(&lease, pair, parent)
+            .unwrap();
+        assert!(lock.persist_intent(child).is_err());
+        assert!(lock.persist_intent(parent).is_err());
+        lock.verify_resolved_worker_intent(&lease, parent).unwrap();
+        assert!(lock.verify_stopped_worker_operation(&lease, child).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn sealed_worker_lease_requires_all_operations_resolved_and_rejects_new_dispatch() {
         let directory = TempDir::new();
         let lock = Arc::new(acquire(directory.path()).unwrap());
@@ -3576,6 +4089,26 @@ pub(crate) mod tests {
             .unwrap();
         lock.verify_resolved_worker_operation(&lease, second.operation_id)
             .unwrap();
+        lock.verify_never_dispatched_worker_operation(&lease, second)
+            .unwrap();
+        assert_eq!(
+            lock.verify_stopped_worker_operation(&lease, second),
+            Err(SupervisorLockError::InvalidIntentRecord)
+        );
+        assert_eq!(
+            lock.verify_never_dispatched_worker_operation(
+                &lease,
+                SupervisorIntent {
+                    attempt: 1,
+                    ..second
+                }
+            ),
+            Err(SupervisorLockError::InvalidIntentRecord)
+        );
+        assert_eq!(
+            lock.verify_never_dispatched_worker_operation(&wrong_owner, second),
+            Err(SupervisorLockError::InvalidIntentRecord)
+        );
         assert_eq!(
             lock.verify_resolved_worker_operation(&lease, Uuid::from_u128(99)),
             Err(SupervisorLockError::InvalidIntentRecord)

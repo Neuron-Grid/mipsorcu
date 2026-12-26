@@ -539,6 +539,9 @@ pub enum StageFailure {
     Timeout,
     Cancelled,
     Agent(Failure),
+    /// Independently stopped provider consumed a measured amount beyond the
+    /// reserved budget; no candidate exists and no apply was dispatched.
+    ModelBudgetExceeded(u64),
     MockGitHub(MockGitHubError),
     InvalidConfiguration,
     InvalidInput,
@@ -2491,6 +2494,90 @@ impl<
                         provider_result,
                     } = match execution {
                         Ok(execution) => execution,
+                        Err(StageFailure::ModelBudgetExceeded(tokens)) => {
+                            // An accounting-only stop cannot be replayed as a successful
+                            // implementation or create a local-candidate hint.
+                            let cumulative = task.model_tokens.checked_add(tokens);
+                            if !unpublished_implementation
+                                || self.mock_github.is_some()
+                                || tokens <= budget.remaining_model_tokens
+                                || cumulative.is_none_or(|n| {
+                                    n <= policy.max_model_tokens || i64::try_from(n).is_err()
+                                })
+                            {
+                                return self
+                                    .stop_and_block(
+                                        lease,
+                                        key,
+                                        &task,
+                                        &policy,
+                                        &before,
+                                        Some(StageFailure::InvalidOperationResult),
+                                    )
+                                    .await;
+                            }
+                            if !self.stop_and_verify_guarded(lease, key).await {
+                                return self
+                                    .block_after_stop(
+                                        lease,
+                                        &task,
+                                        &policy,
+                                        &before,
+                                        Some(StageFailure::InvalidOperationResult),
+                                        false,
+                                    )
+                                    .await;
+                            }
+                            let current = self.store.load(lease).await?;
+                            if current.model_tokens != task.model_tokens
+                                || request_hash(&current, stage) != hash
+                            {
+                                return self
+                                    .block_after_stop(
+                                        lease,
+                                        &current,
+                                        &policy,
+                                        &before,
+                                        Some(StageFailure::InvalidOperationResult),
+                                        true,
+                                    )
+                                    .await;
+                            }
+                            // Existing atomic operation completion records usage exactly once.
+                            // The distinct result type is intentionally rejected by the
+                            // normal successful-stage decoder. Crash recovery sees the
+                            // exceeded cumulative budget before any subsequent stage.
+                            let value = serde_json::json!({
+                                "result_type": "provider_usage_stop",
+                                "format_version": 1,
+                                "stage": Stage::Implement,
+                                "model_tokens": tokens,
+                                "reason": "model_budget_exceeded_no_candidate"
+                            });
+                            self.store
+                                .complete_operation(lease, key, &value, tokens)
+                                .await?;
+                            let current = self.store.load(lease).await?;
+                            if Some(current.model_tokens) != cumulative
+                                || request_hash(&current, stage) != hash
+                            {
+                                return Err(EngineError::InvalidOperationResult);
+                            }
+                            let mut paused = current.clone();
+                            domain::transition_from(
+                                &current,
+                                &mut paused,
+                                State::Paused,
+                                &policy,
+                                &before,
+                            )
+                            .map_err(EngineError::InvalidTransition)?;
+                            self.store
+                                .save(lease, current.state, &paused, &policy, &before)
+                                .await?;
+                            self.store.release(lease).await?;
+                            return Ok(StepResult::Advanced(State::Paused));
+                        }
                         Err(failure) => {
                             return self
                                 .stop_and_block(lease, key, &task, &policy, &before, Some(failure))
@@ -6431,6 +6518,8 @@ mod tests {
                 stdout,
                 final_message: Some(final_message),
                 exit_success: true,
+                #[cfg(target_os = "linux")]
+                patch_result: None,
                 observed_candidate: (request.stage == AgentStage::Implement).then(|| {
                     crate::artifact_receiver::StagedCandidateCommit::synthetic(
                         request.task_id,
@@ -6456,6 +6545,7 @@ mod tests {
         provider_runner: Option<provider_runner::ProviderStageRunner<FakeProviderSupervisor>>,
         wrong_plan_operation: bool,
         underreported_plan_usage: bool,
+        unapplied_budget_stop: Option<(u64, bool)>,
         review_feedback: Option<&'static str>,
         review_repair_ci_changes: Option<Arc<Mutex<ObservedFacts>>>,
     }
@@ -6479,6 +6569,10 @@ mod tests {
 
         fn requires_codex_plan_handoff(&self) -> bool {
             true
+        }
+
+        fn requires_unpublished_candidate_validation(&self) -> bool {
+            self.unapplied_budget_stop.is_some()
         }
 
         fn supports_review_repair_handoff(&self) -> bool {
@@ -6631,6 +6725,9 @@ mod tests {
                         return Err(StageFailure::InvalidOperationResult);
                     };
                     self.implement_calls.fetch_add(1, Ordering::SeqCst);
+                    if let Some((tokens, _)) = self.unapplied_budget_stop {
+                        return Err(StageFailure::ModelBudgetExceeded(tokens));
+                    }
                     let request = AgentRequest {
                         task_id: lease.task_id,
                         operation_id: operation_key,
@@ -6736,7 +6833,14 @@ mod tests {
         }
 
         async fn stop_and_verify(&self, _: &Lease, _: Uuid) -> Result<(), ()> {
-            Ok(())
+            if self
+                .unapplied_budget_stop
+                .is_some_and(|(_, stopped)| !stopped)
+            {
+                Err(())
+            } else {
+                Ok(())
+            }
         }
 
         fn verify_completed_operation(
@@ -6787,6 +6891,7 @@ mod tests {
             provider_runner: None,
             wrong_plan_operation: false,
             underreported_plan_usage: false,
+            unapplied_budget_stop: None,
             review_feedback: None,
             review_repair_ci_changes: None,
         }
@@ -7080,6 +7185,95 @@ mod tests {
             panic!("over-budget usage must remain recorded");
         };
         assert_eq!(result["model_tokens"], 13);
+    }
+
+    #[tokio::test]
+    async fn over_budget_unapplied_implementation_records_usage_without_candidate() {
+        let (mut base, db, task_id, _) = fixture();
+        base.policies.0.max_model_tokens = 15;
+        db.lock().unwrap().task.model_budget = 15;
+        let mut runner = fake_plan_runner();
+        runner.unapplied_budget_stop = Some((9, true));
+        let engine = engine_with_fake_plan_runner(base, runner);
+        assert_eq!(
+            engine.run_one(task_id, "test-owner").await.unwrap(),
+            StepResult::Advanced(State::Paused)
+        );
+        assert_eq!(
+            *engine.runner.stages.lock().unwrap(),
+            [Stage::Plan, Stage::Implement]
+        );
+        let db = db.lock().unwrap();
+        assert_eq!(db.task.model_tokens, 22);
+        assert_eq!(db.task.checkpoint, Some(State::Implementing));
+        assert!(db.task.head_sha.is_none());
+        let implement_key = operation_key(task_id, 0, State::Implementing, Stage::Implement);
+        let Some(OperationLookup::Completed { result, .. }) = db.ops.get(&implement_key) else {
+            panic!("usage stop should be recorded once");
+        };
+        assert_eq!(result["result_type"], "provider_usage_stop");
+        assert_eq!(result["model_tokens"], 9);
+        assert!(serde_json::from_value::<PersistedStageResultV1>(result.clone()).is_err());
+    }
+
+    #[tokio::test]
+    async fn unapplied_budget_stop_without_verified_stop_blocks_and_cannot_complete() {
+        let (mut base, db, task_id, _) = fixture();
+        base.policies.0.max_model_tokens = 15;
+        db.lock().unwrap().task.model_budget = 15;
+        let mut runner = fake_plan_runner();
+        runner.unapplied_budget_stop = Some((9, false));
+        let engine = engine_with_fake_plan_runner(base, runner);
+        assert_eq!(
+            engine.run_one(task_id, "test-owner").await.unwrap(),
+            StepResult::BlockedStageFailure(StageFailure::InvalidOperationResult)
+        );
+        let db = db.lock().unwrap();
+        assert_eq!(db.task.model_tokens, 13);
+        assert!(db.task.head_sha.is_none());
+        let implement_key = operation_key(task_id, 0, State::Implementing, Stage::Implement);
+        assert!(matches!(
+            db.ops.get(&implement_key),
+            Some(OperationLookup::Ambiguous)
+        ));
+    }
+
+    #[tokio::test]
+    async fn accounting_only_result_recovery_pauses_before_any_new_provider_call() {
+        let (mut base, db, task_id, _) = fixture();
+        base.policies.0.max_model_tokens = 15;
+        let key = operation_key(task_id, 0, State::Implementing, Stage::Implement);
+        {
+            let mut db = db.lock().unwrap();
+            db.task.model_budget = 15;
+            db.task.model_tokens = 22;
+            db.task.state = State::Implementing;
+            db.task.assignee = Some("bot".into());
+            db.task.implementer = Some("codex".into());
+            db.task.reviewer = Some("claude".into());
+            db.task.session_id = Some(Uuid::new_v4().to_string());
+            db.ops.insert(key, OperationLookup::Completed {
+                fencing_token: 1,
+                result: serde_json::json!({"result_type":"provider_usage_stop", "format_version":1,
+                    "stage":Stage::Implement, "model_tokens":9, "reason":"model_budget_exceeded_no_candidate"})
+            });
+        }
+        let mut runner = fake_plan_runner();
+        runner.unapplied_budget_stop = Some((9, true));
+        let engine = engine_with_fake_plan_runner(base, runner);
+        let lease = Lease {
+            task_id,
+            owner: "test-owner".into(),
+            fencing_token: 2,
+        };
+        assert_eq!(
+            engine.run_claimed(&lease).await.unwrap(),
+            StepResult::Advanced(State::Paused)
+        );
+        assert!(engine.runner.stages.lock().unwrap().is_empty());
+        let db = db.lock().unwrap();
+        assert_eq!(db.task.model_tokens, 22);
+        assert!(db.task.head_sha.is_none());
     }
 
     #[tokio::test]

@@ -206,6 +206,8 @@ impl ProviderSupervisor for FakeSupervisor {
             stdout,
             final_message,
             exit_success: true,
+            #[cfg(target_os = "linux")]
+            patch_result: None,
             observed_candidate: (request.stage == AgentStage::Implement).then(|| {
                 StagedCandidateCommit::synthetic(
                     request.task_id,
@@ -1485,4 +1487,32 @@ async fn unavailable_candidate_validator_does_not_access_provider_route() {
     assert!(calls.routes.is_empty());
     assert!(calls.prompts.is_empty());
     assert!(calls.dispatches.is_empty());
+}
+
+#[test]
+fn dev_post_usage_does_not_inherit_strict_route_authorization() {
+    let supervisor = FakeSupervisor::new(true);
+    assert!(supervisor.check_authorized_route(Provider::Codex).is_ok());
+    assert_eq!(
+        supervisor.check_authorized_route_for_mode(
+            Provider::Codex,
+            TokenBudgetMode::DevelopmentPostUsage
+        ),
+        Err(Failure::Unavailable)
+    );
+    let mut runner = ProviderStageRunner::new(AutonomyConfig::approved_mock_defaults(), supervisor);
+    runner.token_budget_mode = TokenBudgetMode::DevelopmentPostUsage;
+    assert_eq!(
+        runner.validate_configuration(),
+        Err(ConfigError::ProviderUnavailable)
+    );
+    assert!(
+        runner
+            .supervisor
+            .calls
+            .lock()
+            .unwrap()
+            .dispatches
+            .is_empty()
+    );
 }

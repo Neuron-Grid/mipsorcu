@@ -54,6 +54,58 @@ pub struct CodexQuotaWindow {
     pub resets_at: Option<u64>,
 }
 
+/// Conservative classification of a subscription allowance observation. No
+/// variant grants execution permission or proves a provider can enforce a
+/// token ceiling. Percentage windows are not an absolute token budget.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodexQuotaAssessment {
+    Unknown,
+    Insufficient,
+    PotentialCreditCharge,
+    AvailableButNotAuthorized,
+}
+
+impl CodexAccountObservation {
+    /// Assess one freshly obtained account observation at the time it was
+    /// received. A missing or expired window cannot be inferred to have reset;
+    /// the caller must obtain a new observation before checking again.
+    pub fn assess_subscription_quota(&self, now_unix_seconds: u64) -> CodexQuotaAssessment {
+        use CodexQuotaAssessment::*;
+
+        if self.ordinary_usage_allowed == Some(false) {
+            return Insufficient;
+        }
+        if self.workspace_credits_available == Some(true) {
+            return PotentialCreditCharge;
+        }
+        let (Some(primary), Some(secondary)) = (&self.primary, &self.secondary) else {
+            return Unknown;
+        };
+        let current = |window: &CodexQuotaWindow| {
+            window.used_percent <= 100
+                && window
+                    .window_duration_mins
+                    .is_some_and(|minutes| minutes > 0)
+                && window
+                    .resets_at
+                    .is_some_and(|reset| reset > now_unix_seconds)
+        };
+        if !current(primary) || !current(secondary) {
+            return Unknown;
+        }
+        if primary.used_percent == 100 || secondary.used_percent == 100 {
+            return Insufficient;
+        }
+        if self.ordinary_usage_allowed != Some(true)
+            || self.workspace_credits_available != Some(false)
+        {
+            return Unknown;
+        }
+        AvailableButNotAuthorized
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AccountResponse {
@@ -310,6 +362,54 @@ mod tests {
             requests[2],
             json!({"id": 2, "method": "account/read", "params": {"refreshToken": false}})
         );
+    }
+
+    #[test]
+    fn quota_assessment_rejects_stale_missing_exhausted_or_credit_backed_allowance() {
+        use CodexQuotaAssessment::*;
+        let mut observation = CodexAccountObservation {
+            plan: CodexPlan::Plus,
+            ordinary_usage_allowed: Some(true),
+            primary: Some(CodexQuotaWindow {
+                used_percent: 1,
+                window_duration_mins: Some(300),
+                resets_at: Some(1_100),
+            }),
+            secondary: Some(CodexQuotaWindow {
+                used_percent: 20,
+                window_duration_mins: Some(10_080),
+                resets_at: Some(2_000),
+            }),
+            workspace_credits_available: Some(false),
+        };
+        assert_eq!(
+            observation.assess_subscription_quota(1_000),
+            AvailableButNotAuthorized
+        );
+        assert_eq!(observation.assess_subscription_quota(1_100), Unknown);
+        observation.primary.as_mut().unwrap().used_percent = 100;
+        assert_eq!(observation.assess_subscription_quota(1_000), Insufficient);
+        observation.primary.as_mut().unwrap().used_percent = 1;
+        observation.secondary.as_mut().unwrap().used_percent = 100;
+        assert_eq!(observation.assess_subscription_quota(1_000), Insufficient);
+        observation.secondary.as_mut().unwrap().used_percent = 20;
+        observation.workspace_credits_available = Some(true);
+        assert_eq!(
+            observation.assess_subscription_quota(1_000),
+            PotentialCreditCharge
+        );
+        observation.workspace_credits_available = None;
+        assert_eq!(observation.assess_subscription_quota(1_000), Unknown);
+        observation.workspace_credits_available = Some(false);
+        observation.ordinary_usage_allowed = Some(false);
+        assert_eq!(observation.assess_subscription_quota(1_000), Insufficient);
+        observation.ordinary_usage_allowed = None;
+        assert_eq!(observation.assess_subscription_quota(1_000), Unknown);
+        observation.ordinary_usage_allowed = Some(true);
+        observation.primary.as_mut().unwrap().window_duration_mins = None;
+        assert_eq!(observation.assess_subscription_quota(1_000), Unknown);
+        observation.primary = None;
+        assert_eq!(observation.assess_subscription_quota(1_000), Unknown);
     }
 
     #[tokio::test]

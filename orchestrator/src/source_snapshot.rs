@@ -892,6 +892,20 @@ fn git(
     git_with_optional_dir(repo, None, args, input, limit)
 }
 
+/// Run one fixed, non-interactive Git plumbing command in a trusted local
+/// repository with the same hardened environment, bounds and timeout as
+/// snapshot creation. Callers must pass only fixed subcommands and validated
+/// object IDs; output is returned only within `limit`.
+#[cfg(target_os = "linux")]
+pub(crate) fn trusted_git(
+    repo: &Path,
+    args: &[&str],
+    input: Option<Vec<u8>>,
+    limit: usize,
+) -> Result<Vec<u8>, SnapshotError> {
+    git(repo, args, input, limit)
+}
+
 #[cfg(unix)]
 fn git_with_dir(
     repo: &Path,

@@ -9,7 +9,7 @@ use std::{
     io::{self, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
-    process::{Command, Stdio},
+    process::Command,
 };
 
 use uuid::Uuid;
@@ -17,10 +17,13 @@ use uuid::Uuid;
 use crate::{
     agent::{AgentStage, Failure},
     codex_adapter::{
-        CODEX_RUN_DIRECTORY, MAX_LINE_BYTES, MAX_STREAM_BYTES, SCHEMA_PATH, command_arguments,
-        final_message_path, output_schema,
+        CODEX_RUN_DIRECTORY, MAX_LINE_BYTES, MAX_STREAM_BYTES, PATCH_OUTPUT_SCHEMA, SCHEMA_PATH,
+        command_arguments, final_message_path, output_schema, patch_cli_arguments,
     },
-    offline_worker::{O_NOFOLLOW, O_NONBLOCK, capture_stdout, verify_offline_environment},
+    offline_worker::{
+        O_NOFOLLOW, O_NONBLOCK, capture_stdout, verify_live_environment,
+        verify_offline_environment, verify_tool_free_inference_environment,
+    },
     provider_protocol::ProviderOutput,
 };
 
@@ -35,12 +38,56 @@ const FIXED_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 /// `invocation` must be a canonical UUID. Prompt bytes arrive through inherited
 /// stdin, which is deliberately not copied into arguments or environment.
 pub fn run(invocation: &str) -> Result<(), &'static str> {
-    run_stage(invocation, AgentStage::Plan, PLAN_DIRECTORY, false)
+    run_stage(
+        invocation,
+        AgentStage::Plan,
+        PLAN_DIRECTORY,
+        false,
+        Route::Offline,
+    )
+}
+
+/// Run one Plan command on a live route. No credential, profile or token is
+/// placed in this container; provider access must come from a trusted
+/// boundary outside it, reached only over the operator's network.
+pub fn run_live(invocation: &str) -> Result<(), &'static str> {
+    run_stage(
+        invocation,
+        AgentStage::Plan,
+        PLAN_DIRECTORY,
+        false,
+        Route::Live,
+    )
+}
+
+/// Run one Implement or repair command on a live route, in the exclusive
+/// workspace seeded from the bound source revision. As with [`run_live`],
+/// the container holds no credential.
+pub fn run_live_implement(invocation: &str) -> Result<(), &'static str> {
+    run_stage(
+        invocation,
+        AgentStage::Implement,
+        IMPLEMENT_DIRECTORY,
+        false,
+        Route::Live,
+    )
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Route {
+    Offline,
+    Live,
 }
 
 /// Run the offline Implement probe in its dedicated, initially empty workspace.
 pub fn run_implement(invocation: &str) -> Result<(), &'static str> {
-    run_stage(invocation, AgentStage::Implement, IMPLEMENT_DIRECTORY, true)
+    run_stage(
+        invocation,
+        AgentStage::Implement,
+        IMPLEMENT_DIRECTORY,
+        true,
+        Route::Offline,
+    )
 }
 
 /// Run an offline Implement artifact probe in a workspace seeded from source.
@@ -51,6 +98,7 @@ pub fn run_implement_artifact(invocation: &str) -> Result<(), &'static str> {
         AgentStage::Implement,
         IMPLEMENT_DIRECTORY,
         false,
+        Route::Offline,
     )
 }
 
@@ -59,13 +107,17 @@ fn run_stage(
     stage: AgentStage,
     directory: &str,
     require_empty_implementation_workspace: bool,
+    route: Route,
 ) -> Result<(), &'static str> {
     let invocation_id = Uuid::parse_str(invocation).map_err(|_| "invalid invocation")?;
     if invocation_id.is_nil() || invocation_id.to_string() != invocation {
         return Err("invalid invocation");
     }
 
-    let run_directory = verify_offline_environment(Path::new(CODEX_RUN_DIRECTORY))?;
+    let run_directory = match route {
+        Route::Offline => verify_offline_environment(Path::new(CODEX_RUN_DIRECTORY))?,
+        Route::Live => verify_live_environment(Path::new(CODEX_RUN_DIRECTORY))?,
+    };
     if stage == AgentStage::Implement {
         let metadata =
             fs::symlink_metadata(directory).map_err(|_| "probe workspace unavailable")?;
@@ -84,21 +136,81 @@ fn run_stage(
     write_schema(&run_directory, output_schema(stage))?;
 
     let arguments = command_arguments(stage, &final_path, true);
-    let child = Command::new(CODEX_BINARY)
+    let mut command = Command::new(CODEX_BINARY);
+    command
         .args(arguments)
         .current_dir(directory)
         .env_clear()
         .env("HOME", CODEX_RUN_DIRECTORY)
         .env("CODEX_HOME", CODEX_RUN_DIRECTORY)
         .env("PATH", FIXED_PATH)
-        .env("TMPDIR", CODEX_RUN_DIRECTORY)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| "provider launch failed")?;
+        .env("TMPDIR", CODEX_RUN_DIRECTORY);
 
-    let stdout = capture_stdout(child, MAX_STREAM_BYTES)?;
+    let stdout = crate::provider_process::run_isolated_worker(command, MAX_STREAM_BYTES)?;
+    let final_message = read_final_message(Path::new(&final_path), CODEX_RUN_DIRECTORY)?;
+    let frame = encode_frame(&stdout, &final_message).map_err(|_| "provider output invalid")?;
+    io::stdout()
+        .lock()
+        .write_all(&frame)
+        .map_err(|_| "result write failed")
+}
+
+pub(crate) const INFERENCE_PROFILE_DIRECTORY: &str = "/run/mipsorcu/inference-profile";
+
+/// Fixed tool-free transport in a dedicated credentialed inference container.
+/// The candidate workspace and source are not mounted here, and no shell or
+/// filesystem tools are enabled. Only the trusted parent may qualify and
+/// launch this route; no auth profile is passed to the patch worker.
+pub fn run_tool_free_inference(invocation: &str) -> Result<(), &'static str> {
+    run_tool_free_stage(invocation, AgentStage::Implement)
+}
+
+/// Same fixed credentialed process boundary and zero tools, but a Plan
+/// payload, never a patch or candidate artifact.
+pub fn run_tool_free_plan(invocation: &str) -> Result<(), &'static str> {
+    run_tool_free_stage(invocation, AgentStage::Plan)
+}
+
+fn run_tool_free_stage(invocation: &str, stage: AgentStage) -> Result<(), &'static str> {
+    let id = Uuid::parse_str(invocation).map_err(|_| "invalid invocation")?;
+    if id.is_nil() || id.to_string() != invocation {
+        return Err("invalid invocation");
+    }
+    let runtime = verify_tool_free_inference_environment(
+        Path::new(CODEX_RUN_DIRECTORY),
+        Path::new(INFERENCE_PROFILE_DIRECTORY),
+    )?;
+    let version = Command::new(CODEX_BINARY)
+        .arg("--version")
+        .env_clear()
+        .env("PATH", FIXED_PATH)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|_| "Codex version unavailable")?;
+    let version = capture_stdout(version, 128)?;
+    if version != b"codex-cli 0.177.3\n" {
+        return Err("unqualified Codex version");
+    }
+    let final_path = final_message_path(id);
+    let schema = match stage {
+        AgentStage::Plan => output_schema(AgentStage::Plan),
+        AgentStage::Implement => PATCH_OUTPUT_SCHEMA,
+        _ => return Err("invalid inference stage"),
+    };
+    // Both schema types share the fixed runtime schema path and tool-free args.
+    write_schema(&runtime, schema)?;
+    let mut command = Command::new(CODEX_BINARY);
+    command
+        .args(patch_cli_arguments(&final_path))
+        .current_dir(CODEX_RUN_DIRECTORY)
+        .env_clear()
+        .env("HOME", CODEX_RUN_DIRECTORY)
+        .env("CODEX_HOME", INFERENCE_PROFILE_DIRECTORY)
+        .env("PATH", FIXED_PATH)
+        .env("TMPDIR", CODEX_RUN_DIRECTORY);
+    let stdout = crate::provider_process::run_isolated_worker(command, MAX_STREAM_BYTES)?;
     let final_message = read_final_message(Path::new(&final_path), CODEX_RUN_DIRECTORY)?;
     let frame = encode_frame(&stdout, &final_message).map_err(|_| "provider output invalid")?;
     io::stdout()

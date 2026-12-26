@@ -46,18 +46,30 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         [arg] if arg == "demo" => mock::run_demo().await,
         #[cfg(target_os = "linux")]
         [mode, identifier]
-            if matches!(mode.as_str(), "offline-codex-plan-worker" | "offline-codex-implement-worker" | "offline-codex-implement-artifact-worker" | "offline-claude-review-worker") =>
+            if matches!(mode.as_str(), "offline-codex-plan-worker" | "offline-codex-implement-worker" | "offline-codex-implement-artifact-worker" | "offline-claude-review-worker" | "live-codex-plan-worker" | "live-codex-implement-worker" | "live-claude-review-worker" | "live-tool-free-codex-inference-worker" | "live-tool-free-codex-plan-worker" | "live-tool-free-claude-review-worker") =>
         {
             let run = match mode.as_str() {
                 "offline-codex-plan-worker" => mipsorcu_orchestrator::codex_plan_worker::run,
                 "offline-codex-implement-worker" => mipsorcu_orchestrator::codex_plan_worker::run_implement,
                 "offline-codex-implement-artifact-worker" => mipsorcu_orchestrator::codex_plan_worker::run_implement_artifact,
+                "live-tool-free-codex-inference-worker" => mipsorcu_orchestrator::codex_plan_worker::run_tool_free_inference,
+                "live-tool-free-codex-plan-worker" => mipsorcu_orchestrator::codex_plan_worker::run_tool_free_plan,
+                "live-tool-free-claude-review-worker" => mipsorcu_orchestrator::claude_review_worker::run_tool_free_review,
+                "live-codex-plan-worker" => mipsorcu_orchestrator::codex_plan_worker::run_live,
+                "live-codex-implement-worker" => mipsorcu_orchestrator::codex_plan_worker::run_live_implement,
+                "live-claude-review-worker" => mipsorcu_orchestrator::claude_review_worker::run_live,
                 _ => mipsorcu_orchestrator::claude_review_worker::run,
             };
             let identifier = identifier.clone();
             tokio::task::spawn_blocking(move || run(&identifier))
                 .await
                 .map_err(|_| "offline provider worker stopped unexpectedly".to_owned())?
+                .map_err(str::to_owned)
+        }
+        #[cfg(target_os = "linux")]
+        [mode, task_id, operation_id, expected_digest] if mode == "offline-apply-patch-worker" => {
+            mipsorcu_orchestrator::patch_apply_worker::run(task_id, operation_id, expected_digest)
+                .await
                 .map_err(str::to_owned)
         }
         #[cfg(target_os = "linux")]
@@ -103,8 +115,12 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         }
         #[cfg(unix)]
         [command, executable, profile]
-            if matches!(command.as_str(), "observe-codex-account" | "observe-claude-account") =>
+            if matches!(command.as_str(), "observe-codex-account" | "assess-codex-quota" | "observe-claude-account") =>
         {
+            observe_cli_account(command, executable.as_ref(), profile.as_ref()).await
+        }
+        #[cfg(target_os = "macos")]
+        [command, executable, profile] if command == "observe-claude-default-account" => {
             observe_cli_account(command, executable.as_ref(), profile.as_ref()).await
         }
         [command, expected_model] if command == "observe-experiential-account" => {
@@ -123,8 +139,12 @@ async fn run(args: Vec<String>) -> Result<(), String> {
             "usage: observe-merge-boundary <policy-file> <ruleset-id> <merge-app-id>".into(),
         ),
         #[cfg(unix)]
-        [command, ..] if matches!(command.as_str(), "observe-codex-account" | "observe-claude-account") => Err(
+        [command, ..] if matches!(command.as_str(), "observe-codex-account" | "assess-codex-quota" | "observe-claude-account") => Err(
             format!("usage: {command} <absolute-native-cli> <absolute-private-profile>"),
+        ),
+        #[cfg(target_os = "macos")]
+        [command, ..] if command == "observe-claude-default-account" => Err(
+            "usage: observe-claude-default-account <absolute-native-cli> <absolute-private-profile>".into(),
         ),
         [command, ..] if command == "observe-experiential-account" => Err(
             "usage: observe-experiential-account <expected-model-slug>".into(),
@@ -132,9 +152,20 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         [command, ..] if command == "observe-experiential-route" => Err(
             "usage: observe-experiential-route <expected-model-slug> <route-id>".into(),
         ),
-        [command, ..] if matches!(command.as_str(), "run" | "resume") => Err(format!(
-            "{command} is unavailable: trusted policy and fresh GitHub verification are not wired to a production worker"
-        )),
+        #[cfg(target_os = "linux")]
+        [command, policy_path, registry_path, digest] if command == "check-disclosure-registry" => {
+            check_disclosure_registry(policy_path, registry_path, digest).await
+        }
+        #[cfg(target_os = "linux")]
+        [command, ..] if command == "check-disclosure-registry" => Err(
+            "usage: check-disclosure-registry <policy-file> <absolute-private-registry-file> <sha3-256>".into(),
+        ),
+        [command, policy_path, task_id] if matches!(command.as_str(), "run" | "resume") => {
+            run_or_resume(command, policy_path, task_id).await
+        }
+        [command, ..] if matches!(command.as_str(), "run" | "resume") => {
+            Err(format!("usage: {command} <policy-file> <task-uuid>"))
+        }
         _ => Err("unsupported command; run `mipsorcu-orchestrator --help`".into()),
     }
 }
@@ -143,11 +174,19 @@ const CANDIDATE_CHECK_ARGS: &str = "<policy-file> <supervisor-state-dir> <docker
 
 fn print_help() {
     println!(
-        "mipsorcu-orchestrator\n\nUsage:\n  mipsorcu-orchestrator --help\n  mipsorcu-orchestrator demo\n  mipsorcu-orchestrator status <task-uuid>\n  mipsorcu-orchestrator enqueue <policy-file> <issue-number> <task-uuid>\n  mipsorcu-orchestrator observe-candidate <policy-file> <issue-number> <operation-uuid> <expected-branch> <expected-head-sha>\n  mipsorcu-orchestrator observe-merge-boundary <policy-file> <ruleset-id> <merge-app-id>\n  mipsorcu-orchestrator compile-candidate {CANDIDATE_CHECK_ARGS}\n  mipsorcu-orchestrator check-candidate-rust {CANDIDATE_CHECK_ARGS}\n\nCommands:\n  demo          Run the mock-only crash/replay/resume flow through simulated merge to COMPLETED.\n  status <id>   Show an explicitly unverified PostgreSQL task snapshot.\n  enqueue       Register an open Issue after comparing develop to the operator policy. Use the same task UUID on retries. Requires ORCHESTRATOR_GITHUB_TOKEN and ORCHESTRATOR_DATABASE_URL.\n  observe-candidate  Read-only candidate lookup using an operator-controlled policy file and ORCHESTRATOR_GITHUB_TOKEN. Protect the policy file and choose its path as the operator; the loader does not verify ownership or access permissions. This reports an observation only, not verified CI or approvals and not authorization for operation completion, retry, or merge.\n  observe-merge-boundary  Read ruleset configuration from GitHub using ORCHESTRATOR_GITHUB_TOKEN. Requires visibility to the ruleset bypass actors. Reports configuration only.\n  compile-candidate  Run the fixed offline Cargo compile check for a registered candidate on Linux. Requires operator policy and ORCHESTRATOR_DATABASE_URL.\n  check-candidate-rust  Run the fixed offline format, Clippy, and tests for the root and orchestrator packages for a registered candidate on Linux. Requires the same policy and database settings and a pinned image with Rust 1.95.0, rustfmt, Clippy, and Git with --no-lazy-fetch.\n  run/resume are unavailable until a production worker is connected.\n\nCandidate checks report local evidence only. The demo uses in-memory state and does not call PostgreSQL, GitHub, Git, the filesystem, or a model. Its merge is simulated and does not change a repository. status reads ORCHESTRATOR_DATABASE_URL from the environment."
+        "mipsorcu-orchestrator\n\nUsage:\n  mipsorcu-orchestrator --help\n  mipsorcu-orchestrator demo\n  mipsorcu-orchestrator status <task-uuid>\n  mipsorcu-orchestrator enqueue <policy-file> <issue-number> <task-uuid>\n  mipsorcu-orchestrator observe-candidate <policy-file> <issue-number> <operation-uuid> <expected-branch> <expected-head-sha>\n  mipsorcu-orchestrator observe-merge-boundary <policy-file> <ruleset-id> <merge-app-id>\n  mipsorcu-orchestrator compile-candidate {CANDIDATE_CHECK_ARGS}\n  mipsorcu-orchestrator check-candidate-rust {CANDIDATE_CHECK_ARGS}\n\nCommands:\n  demo          Run the mock-only crash/replay/resume flow through simulated merge to COMPLETED.\n  status <id>   Show an explicitly unverified PostgreSQL task snapshot.\n  enqueue       Register an open Issue after comparing develop to the operator policy. Use the same task UUID on retries. Requires ORCHESTRATOR_GITHUB_TOKEN and ORCHESTRATOR_DATABASE_URL.\n  observe-candidate  Read-only candidate lookup using an operator-controlled policy file and ORCHESTRATOR_GITHUB_TOKEN. Protect the policy file and choose its path as the operator; the loader does not verify ownership or access permissions. This reports an observation only, not verified CI or approvals and not authorization for operation completion, retry, or merge.\n  observe-merge-boundary  Read ruleset configuration from GitHub using ORCHESTRATOR_GITHUB_TOKEN. Requires visibility to the ruleset bypass actors. Reports configuration only.\n  compile-candidate  Run the fixed offline Cargo compile check for a registered candidate on Linux. Requires operator policy and ORCHESTRATOR_DATABASE_URL.\n  check-candidate-rust  Run the fixed offline format, Clippy, and tests for the root and orchestrator packages for a registered candidate on Linux. Requires the same policy and database settings and a pinned image with Rust 1.95.0, rustfmt, Clippy, and Git with --no-lazy-fetch.\n  run/resume <policy-file> <task-uuid>  Fail-closed preflight only: checks the task UUID, the operator policy and every provider route before any credential, database, GitHub or provider access. No route is authorized in this build, so both commands stop before setup.\n\nCandidate checks report local evidence only. The demo uses in-memory state and does not call PostgreSQL, GitHub, Git, the filesystem, or a model. Its merge is simulated and does not change a repository. status reads ORCHESTRATOR_DATABASE_URL from the environment."
+    );
+    #[cfg(target_os = "linux")]
+    println!(
+        "\n  check-disclosure-registry <policy-file> <absolute-private-registry-file> <sha3-256>  Validate a locally pinned operator disclosure registry without accessing the database, GitHub, credentials or a provider. This is not an execution permit."
     );
     #[cfg(unix)]
     println!(
-        "\nAccount observations (no inference)\n  mipsorcu-orchestrator observe-codex-account <absolute-native-cli> <absolute-private-profile>\n  mipsorcu-orchestrator observe-claude-account <absolute-native-cli> <absolute-private-profile>"
+        "\nAccount observations (no inference)\n  mipsorcu-orchestrator observe-codex-account <absolute-native-cli> <absolute-private-profile>\n  mipsorcu-orchestrator assess-codex-quota <absolute-native-cli> <absolute-private-profile>\n  mipsorcu-orchestrator observe-claude-account <absolute-native-cli> <absolute-private-profile>"
+    );
+    #[cfg(target_os = "macos")]
+    println!(
+        "  mipsorcu-orchestrator observe-claude-default-account <absolute-native-cli> <absolute-private-profile> (read-only existing macOS default profile)"
     );
     println!(
         "  mipsorcu-orchestrator observe-experiential-account <expected-model-slug>\n  mipsorcu-orchestrator observe-experiential-route <expected-model-slug> <route-id>\n  Experiential Labs observations use ORCHESTRATOR_EXPERIENTIAL_TOKEN. The account command reads balance and allowance. The route command also reads the key's spend cap and the specified deployment."
@@ -163,16 +202,40 @@ async fn observe_cli_account(
     use mipsorcu_orchestrator::provider_account;
 
     match command {
-        "observe-codex-account" => {
+        "observe-codex-account" | "assess-codex-quota" => {
             let observation = provider_account::observe_codex_account(executable, profile)
                 .await
                 .map_err(|error| format!("Codex account observation failed ({error:?})"))?;
-            print_account_observation(&observation)
+            if command == "assess-codex-quota" {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|_| "system clock unavailable".to_owned())?
+                    .as_secs();
+                print_account_observation(&serde_json::json!({
+                    "observation": observation,
+                    "assessment": observation.assess_subscription_quota(now),
+                    "execution_authorized": false,
+                }))
+            } else {
+                print_account_observation(&observation)
+            }
         }
         "observe-claude-account" => {
             provider_account::observe_claude_account(executable, profile)
                 .await
                 .map_err(|error| format!("Claude account observation failed ({error:?})"))?;
+            print_account_observation(&serde_json::json!({
+                "auth_method": "claude.ai",
+                "remaining_quota": null,
+            }))
+        }
+        #[cfg(target_os = "macos")]
+        "observe-claude-default-account" => {
+            provider_account::observe_claude_default_account(executable, profile)
+                .await
+                .map_err(|error| {
+                    format!("Claude default account observation failed ({error:?})")
+                })?;
             print_account_observation(&serde_json::json!({
                 "auth_method": "claude.ai",
                 "remaining_quota": null,
@@ -442,6 +505,55 @@ async fn load_github_observation_context(
     Ok((token, policy))
 }
 
+/// Read-only diagnostic of the operator-supplied disclosure scope. This uses
+/// a fixed policy/registry pair and an independently supplied expected hash.
+#[cfg(target_os = "linux")]
+async fn check_disclosure_registry(
+    policy_path: &str,
+    registry_path: &str,
+    digest: &str,
+) -> Result<(), String> {
+    use mipsorcu_orchestrator::provider_task_input::{
+        PinnedIssueDisclosures, decode_disclosure_hash,
+    };
+
+    let expected = decode_disclosure_hash(digest)
+        .map_err(|_| "registry digest must be canonical lowercase SHA3-256 hex".to_owned())?;
+    let policy_path = PathBuf::from(policy_path);
+    let registry_path = PathBuf::from(registry_path);
+    let result = tokio::task::spawn_blocking(move || {
+        let bundle = PolicyBundle::load(&policy_path)
+            .map_err(|_| "could not load the operator policy file".to_owned())?;
+        PinnedIssueDisclosures::load_operator_file(&registry_path, expected, &bundle)
+            .map_err(|_| "operator disclosure registry was refused".to_owned())
+    })
+    .await
+    .map_err(|_| "registry loader task failed".to_owned())??;
+    print_account_observation(
+        &serde_json::json!({"entries": result.entry_count(), "execution_authorized": false}),
+    )
+}
+
+/// `run` and `resume` stop at the preflight until a production provider
+/// supervisor exists. Arguments and the operator policy are checked first; no
+/// environment variable, database, GitHub, or provider is touched.
+async fn run_or_resume(command: &str, policy_path: &str, task_id: &str) -> Result<(), String> {
+    use mipsorcu_orchestrator::run_preflight::production_run_preflight;
+
+    Uuid::parse_str(task_id)
+        .ok()
+        .filter(|id| !id.is_nil() && id.to_string() == task_id)
+        .ok_or("task id must be a canonical non-nil UUID")?;
+    let policy_path = PathBuf::from(policy_path);
+    let policy = tokio::task::spawn_blocking(move || PolicyBundle::load(&policy_path))
+        .await
+        .map_err(|_| "policy loader task failed".to_owned())?
+        .map_err(|_| "could not load the operator policy file".to_owned())?;
+    production_run_preflight(&policy).map_err(|error| {
+        format!("{command} refused before credential, database, GitHub or provider access: {error}")
+    })
+}
+
 async fn enqueue(policy_path: &str, issue_number: &str, task_id: &str) -> Result<(), String> {
     let issue_number = issue_number
         .parse::<u64>()
@@ -559,6 +671,116 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn disclosure_registry_cli_rejects_invalid_digest_before_file_access() {
+        let bad = super::run(vec![
+            "check-disclosure-registry".into(),
+            "/missing/policy".into(),
+            "/missing/registry".into(),
+            "invalid".into(),
+        ])
+        .await;
+        assert_eq!(
+            bad.unwrap_err(),
+            "registry digest must be canonical lowercase SHA3-256 hex"
+        );
+        let missing = super::run(vec![
+            "check-disclosure-registry".into(),
+            "/missing/policy".into(),
+            "/missing/registry".into(),
+            "a".repeat(64),
+        ])
+        .await;
+        assert_eq!(
+            missing.unwrap_err(),
+            "could not load the operator policy file"
+        );
+        let usage = super::run(vec!["check-disclosure-registry".into()]).await;
+        assert!(
+            usage
+                .unwrap_err()
+                .starts_with("usage: check-disclosure-registry")
+        );
+    }
+
+    #[tokio::test]
+    async fn run_and_resume_reject_bad_arguments_before_policy_and_environment() {
+        for command in ["run", "resume"] {
+            for args in [
+                vec![command.to_owned()],
+                vec![command.to_owned(), "/unread/policy".to_owned()],
+                vec![
+                    command.to_owned(),
+                    "/unread/policy".to_owned(),
+                    "00000000-0000-0000-0000-000000000001".to_owned(),
+                    "extra".to_owned(),
+                ],
+            ] {
+                assert_eq!(
+                    super::run(args).await.unwrap_err(),
+                    format!("usage: {command} <policy-file> <task-uuid>")
+                );
+            }
+            for task in [
+                "00000000-0000-0000-0000-000000000000",
+                "00000000000000000000000000000001",
+                "not-a-uuid",
+            ] {
+                let result =
+                    super::run(vec![command.into(), "/unread/policy".into(), task.into()]).await;
+                assert_eq!(
+                    result.unwrap_err(),
+                    "task id must be a canonical non-nil UUID"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn run_and_resume_stop_at_policy_or_route_preflight() {
+        const POLICY: &str = r#"{
+            "version": 1,
+            "repository": "org/repo",
+            "base_branch": "develop",
+            "base_sha": "0123456789012345678901234567890123456789",
+            "head_repository": "org/repo",
+            "head_ref_prefix": "orchestrator",
+            "pull_author": "orchestrator-bot",
+            "allowed_assignee": "codex-worker",
+            "required_checks": [{"name":"ci", "app_id": 42}],
+            "minimum_approvals": 1,
+            "validation_check": "ci",
+            "limits": {"max_attempts": 3, "max_runtime_seconds": 600, "max_model_tokens": 10000}
+        }"#;
+        let directory = std::env::temp_dir().join(format!("mipsorcu-run-{}", Uuid::new_v4()));
+        std::fs::create_dir(&directory).expect("create private test directory");
+        let policy = directory.join("policy.json");
+        std::fs::write(&policy, POLICY).expect("write test policy");
+        let policy = policy.to_str().expect("UTF-8 test path").to_owned();
+        let task = "00000000-0000-0000-0000-000000000001".to_owned();
+        for command in ["run", "resume"] {
+            let missing = super::run(vec![
+                command.into(),
+                directory.join("missing.json").to_str().unwrap().into(),
+                task.clone(),
+            ])
+            .await;
+            assert_eq!(
+                missing.unwrap_err(),
+                "could not load the operator policy file"
+            );
+            let refused = super::run(vec![command.into(), policy.clone(), task.clone()]).await;
+            assert_eq!(
+                refused.unwrap_err(),
+                format!(
+                    "{command} refused before credential, database, GitHub or provider access: no authorized provider route is available; the production provider supervisor is not connected"
+                )
+            );
+        }
+        std::fs::remove_dir_all(&directory).expect("remove test directory");
+    }
+
     #[tokio::test]
     async fn account_observations_require_explicit_arguments_before_setup() {
         let result = super::run(vec!["observe-experiential-account".into()]).await;
@@ -572,13 +794,31 @@ mod tests {
             "usage: observe-experiential-route <expected-model-slug> <route-id>"
         );
         #[cfg(unix)]
-        for command in ["observe-codex-account", "observe-claude-account"] {
+        for command in [
+            "observe-codex-account",
+            "assess-codex-quota",
+            "observe-claude-account",
+        ] {
             let result = super::run(vec![command.into(), "/unopened/executable".into()]).await;
             assert_eq!(
                 result.unwrap_err(),
                 format!("usage: {command} <absolute-native-cli> <absolute-private-profile>")
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn claude_default_account_requires_explicit_arguments_before_setup() {
+        let result = super::run(vec![
+            "observe-claude-default-account".into(),
+            "/unopened/executable".into(),
+        ])
+        .await;
+        assert_eq!(
+            result.unwrap_err(),
+            "usage: observe-claude-default-account <absolute-native-cli> <absolute-private-profile>"
+        );
     }
 
     #[tokio::test]

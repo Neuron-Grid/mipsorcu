@@ -88,8 +88,78 @@ pub async fn observe_claude_account(
     profile: &Path,
 ) -> Result<(), ProviderAccountError> {
     let (mut command, profile) = observation_command(executable, profile).await?;
+    command.env("CLAUDE_CONFIG_DIR", &profile);
+    run_claude_observation(command, profile).await
+}
+
+/// Observe an existing macOS default subscription profile without selecting a
+/// different keychain namespace. This is read-only account evidence, not a
+/// production-worker authorization or a quota/billing guarantee.
+///
+/// The explicit profile must be the owner's private `.claude` directory.
+/// Preserve no ambient environment variables: the minimal HOME/USER pair is
+/// derived from the checked profile and the current OS identity.
+#[cfg(target_os = "macos")]
+pub async fn observe_claude_default_account(
+    executable: &Path,
+    profile: &Path,
+) -> Result<(), ProviderAccountError> {
+    if fs::symlink_metadata(profile)
+        .map_err(|_| ProviderAccountError::InvalidPaths)?
+        .file_type()
+        .is_symlink()
+    {
+        return Err(ProviderAccountError::InvalidPaths);
+    }
+    let (mut command, canonical_profile) = observation_command(executable, profile).await?;
+    if canonical_profile.file_name().and_then(|name| name.to_str()) != Some(".claude") {
+        return Err(ProviderAccountError::InvalidPaths);
+    }
+    let home = canonical_profile
+        .parent()
+        .ok_or(ProviderAccountError::InvalidPaths)?;
+    let metadata = fs::metadata(home).map_err(|_| ProviderAccountError::InvalidPaths)?;
+    let uid =
+        crate::supervisor_lock::current_uid().map_err(|_| ProviderAccountError::InvalidPaths)?;
+    if !metadata.is_dir() || metadata.uid() != uid || metadata.permissions().mode() & 0o022 != 0 {
+        return Err(ProviderAccountError::InvalidPaths);
+    }
+    let user = timeout(
+        OBSERVATION_TIMEOUT,
+        Command::new("/usr/bin/id")
+            .arg("-un")
+            .env_clear()
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| ProviderAccountError::TimedOut)?
+    .map_err(|_| ProviderAccountError::ProcessFailed)?;
+    if !user.status.success() || user.stdout.len() > 257 {
+        return Err(ProviderAccountError::ProcessFailed);
+    }
+    let user = std::str::from_utf8(&user.stdout)
+        .ok()
+        .and_then(|name| name.strip_suffix('\n'))
+        .filter(|name| {
+            !name.is_empty()
+                && name.len() <= 256
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+        })
+        .ok_or(ProviderAccountError::InvalidPaths)?;
+    command.env("HOME", home).env("USER", user);
+    run_claude_observation(command, canonical_profile).await
+}
+
+async fn run_claude_observation(
+    mut command: Command,
+    profile: PathBuf,
+) -> Result<(), ProviderAccountError> {
     let mut child = command
-        .env("CLAUDE_CONFIG_DIR", &profile)
         .args(["auth", "status", "--json"])
         .spawn()
         .map_err(|_| ProviderAccountError::SpawnFailed)?;
@@ -268,6 +338,48 @@ printf '{"authMethod":"claude.ai","configDirectory":"%s"}\n' "$CLAUDE_CONFIG_DIR
         assert_eq!(
             observe_claude_account(&executable, &profile.0).await,
             Ok(())
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn claude_default_profile_uses_only_os_identity_and_no_profile_override() {
+        use std::os::unix::fs::DirBuilderExt;
+        let home = Profile::new();
+        let profile = home.0.join(".claude");
+        fs::DirBuilder::new().mode(0o700).create(&profile).unwrap();
+        let executable = home.fake_cli(
+            r##"#!/bin/sh
+set -eu
+test "$PWD" = "$HOME/.claude"
+test "$USER" = "$(/usr/bin/id -un)"
+test "${CLAUDE_CONFIG_DIR+x}" != x
+test "${ANTHROPIC_API_KEY+x}" != x
+test "${ANTHROPIC_AUTH_TOKEN+x}" != x
+test "$*" = 'auth status --json'
+if IFS= read -r frame; then exit 35; fi
+printf '{"authMethod":"claude.ai","configDirectory":"%s"}\n' "$HOME/.claude"
+"##,
+        );
+        assert_eq!(
+            observe_claude_default_account(&executable, &profile).await,
+            Ok(())
+        );
+        assert_eq!(
+            observe_claude_default_account(&executable, &home.0).await,
+            Err(ProviderAccountError::InvalidPaths)
+        );
+        fs::set_permissions(&profile, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            observe_claude_default_account(&executable, &profile).await,
+            Err(ProviderAccountError::InvalidPaths)
+        );
+        fs::set_permissions(&profile, fs::Permissions::from_mode(0o700)).unwrap();
+        let alias = home.0.join("profile-link");
+        std::os::unix::fs::symlink(&profile, &alias).unwrap();
+        assert_eq!(
+            observe_claude_default_account(&executable, &alias).await,
+            Err(ProviderAccountError::InvalidPaths)
         );
     }
 

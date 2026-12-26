@@ -2699,6 +2699,7 @@ impl GitHubAdapter {
             return Err(GitHubError::StaleRevision);
         }
         Ok(IssueInput {
+            id: first.id,
             issue_number,
             base_sha,
             title: first.title,
@@ -3578,6 +3579,7 @@ impl fmt::Debug for FailedActionStep {
 
 /// Ephemeral, untrusted Issue text; never a source of policy or authority.
 pub struct IssueInput {
+    id: u64,
     pub issue_number: u64,
     pub base_sha: String,
     title: String,
@@ -3585,6 +3587,10 @@ pub struct IssueInput {
 }
 
 impl IssueInput {
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
     pub fn title(&self) -> &str {
         &self.title
     }
@@ -8474,6 +8480,479 @@ pub(crate) mod tests {
         let debug = format!("{result:?}");
         assert!(!debug.contains("private title"));
         assert!(!debug.contains("private issue text"));
+    }
+
+    fn approved_prompt_fixture() -> (
+        crate::policy::PolicyBundle,
+        crate::postgres::Lease,
+        crate::agent::AgentRequest,
+        crate::domain::TaskRecord,
+        crate::provider_task_input::ApprovedIssueDisclosure,
+    ) {
+        use crate::{
+            agent::{AgentRequest, AgentRole, AgentStage, Provider},
+            domain::{State, TaskRecord},
+            engine::{Stage, operation_key},
+            policy::PolicyBundle,
+            postgres::Lease,
+            provider_task_input::{ApprovedIssueDisclosure, issue_content_digest},
+        };
+        let bundle = PolicyBundle::parse(br#"{
+            "version":1,"repository":"org/repo","base_branch":"develop",
+            "base_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "head_repository":"org/repo","head_ref_prefix":"orchestrator-",
+            "pull_author":"bot","allowed_assignee":"worker","allowed_assignee_id":42,
+            "required_checks":[{"name":"ci","app_id":4}],"minimum_approvals":1,
+            "validation_check":"ci","limits":{"max_attempts":3,"max_runtime_seconds":600,"max_model_tokens":10000}
+        }"#).unwrap();
+        let task_id = uuid::Uuid::from_u128(100);
+        let lease = Lease {
+            task_id,
+            owner: "trusted-worker".into(),
+            fencing_token: 1,
+        };
+        let request = AgentRequest {
+            task_id,
+            operation_id: operation_key(task_id, 0, State::Planning, Stage::Plan),
+            stage: AgentStage::Plan,
+            role: AgentRole::Implementer,
+            attempt: 0,
+        };
+        let task = TaskRecord {
+            task_id: task_id.to_string(),
+            issue_number: 5,
+            base_sha: "a".repeat(40),
+            max_attempts: 3,
+            head_sha: None,
+            state: State::Planning,
+            attempts: 0,
+            assignee: None,
+            implementer: None,
+            reviewer: None,
+            session_id: None,
+            mock_github_journal: None,
+            mock_runtime_fingerprint: None,
+            validation_passed: false,
+            pull_request: None,
+            checkpoint: None,
+            elapsed: Duration::ZERO,
+            model_tokens: 0,
+            model_budget: 10000,
+        };
+        let approval = ApprovedIssueDisclosure {
+            configuration_fingerprint: bundle.operator_configuration_fingerprint(),
+            task_id,
+            issue_number: 5,
+            provider: Provider::Codex,
+            stage: AgentStage::Plan,
+            source_sha: task.base_sha.clone(),
+            issue_digest: issue_content_digest(
+                "org/repo",
+                5,
+                12,
+                &task.base_sha,
+                "synthetic title",
+                Some("synthetic body"),
+            ),
+            expires_unix_seconds: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                + 600,
+        };
+        (bundle, lease, request, task, approval)
+    }
+
+    #[test]
+    fn pinned_issue_disclosure_registry_checks_digest_schema_and_unique_exact_scope() {
+        use crate::provider_task_input::PinnedIssueDisclosures;
+        use sha3::{Digest, Sha3_256};
+        fn hex(bytes: &[u8]) -> String {
+            use std::fmt::Write;
+            let mut result = String::new();
+            for byte in bytes {
+                write!(result, "{byte:02x}").unwrap();
+            }
+            result
+        }
+        let (bundle, lease, request, mut task, approval) = approved_prompt_fixture();
+        let entry = serde_json::json!({
+            "configuration_fingerprint":hex(&approval.configuration_fingerprint),
+            "task_id":approval.task_id.to_string(),
+            "issue_number":approval.issue_number,
+            "provider":approval.provider,
+            "stage":approval.stage,
+            "source_sha":approval.source_sha,
+            "issue_digest":hex(&approval.issue_digest),
+            "expires_unix_seconds":approval.expires_unix_seconds,
+        });
+        let value = serde_json::json!({"version":1,"entries":[entry.clone()]});
+        let bytes = serde_json::to_vec(&value).unwrap();
+        let pinned = Sha3_256::digest(&bytes).into();
+        let registry = PinnedIssueDisclosures::parse(&bytes, pinned).unwrap();
+        assert!(registry.select(&bundle, &lease, request, &task).unwrap() == &approval);
+        #[cfg(target_os = "linux")]
+        {
+            use crate::agent::Provider;
+            let policy = bundle.task_policy();
+            assert!(
+                registry
+                    .select_for_dispatch(
+                        &bundle,
+                        &lease,
+                        request,
+                        &task,
+                        policy,
+                        Provider::Codex,
+                        &task.base_sha
+                    )
+                    .is_ok()
+            );
+            let mut other_policy = policy.clone();
+            other_policy.max_attempts = 2;
+            for (dispatch_policy, provider, source) in [
+                (&other_policy, Provider::Codex, task.base_sha.as_str()),
+                (policy, Provider::Claude, task.base_sha.as_str()),
+                (
+                    policy,
+                    Provider::Codex,
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                ),
+            ] {
+                assert!(
+                    registry
+                        .select_for_dispatch(
+                            &bundle,
+                            &lease,
+                            request,
+                            &task,
+                            dispatch_policy,
+                            provider,
+                            source
+                        )
+                        .is_err()
+                );
+            }
+        }
+        task.issue_number = 6;
+        assert!(registry.select(&bundle, &lease, request, &task).is_err());
+        assert!(PinnedIssueDisclosures::parse(&bytes, [0; 32]).is_err());
+        let mut second = entry.clone();
+        second["issue_digest"] = "f".repeat(64).into();
+        let mut unknown = entry.clone();
+        unknown["unexpected"] = true.into();
+        let mut invalid_hash = entry.clone();
+        invalid_hash["configuration_fingerprint"] = "G".repeat(64).into();
+        let mut invalid_provider = entry.clone();
+        invalid_provider["provider"] = "claude".into();
+        let mut invalid_task = entry.clone();
+        invalid_task["task_id"] = "00000000000000000000000000000001".into();
+        for invalid in [
+            serde_json::json!({"version":2,"entries":[entry.clone()]}),
+            serde_json::json!({"version":1,"entries":[entry.clone(),second]}),
+            serde_json::json!({"version":1,"entries":[unknown]}),
+            serde_json::json!({"version":1,"entries":[invalid_hash]}),
+            serde_json::json!({"version":1,"entries":[invalid_provider]}),
+            serde_json::json!({"version":1,"entries":[invalid_task]}),
+            serde_json::json!({"version":1,"entries":[]}),
+        ] {
+            let bytes = serde_json::to_vec(&invalid).unwrap();
+            assert!(
+                PinnedIssueDisclosures::parse(&bytes, Sha3_256::digest(&bytes).into()).is_err()
+            );
+        }
+        let mut expired = entry;
+        expired["expires_unix_seconds"] = 1.into();
+        let bytes =
+            serde_json::to_vec(&serde_json::json!({"version":1,"entries":[expired]})).unwrap();
+        let registry =
+            PinnedIssueDisclosures::parse(&bytes, Sha3_256::digest(&bytes).into()).unwrap();
+        task.issue_number = 5;
+        assert!(registry.select(&bundle, &lease, request, &task).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pinned_disclosure_operator_file_rejects_links_permissions_and_tampering() {
+        use crate::provider_task_input::PinnedIssueDisclosures;
+        use sha3::{Digest, Sha3_256};
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+        fn hex(bytes: &[u8]) -> String {
+            use std::fmt::Write;
+            let mut result = String::new();
+            for byte in bytes {
+                write!(result, "{byte:02x}").unwrap();
+            }
+            result
+        }
+        let (bundle, _, _, _, approval) = approved_prompt_fixture();
+        let bytes=serde_json::to_vec(&serde_json::json!({"version":1,"entries":[{
+            "configuration_fingerprint":hex(&approval.configuration_fingerprint),
+            "task_id":approval.task_id.to_string(),"issue_number":approval.issue_number,
+            "provider":approval.provider,"stage":approval.stage,"source_sha":approval.source_sha,
+            "issue_digest":hex(&approval.issue_digest),"expires_unix_seconds":approval.expires_unix_seconds
+        }]})).unwrap();
+        let expected = Sha3_256::digest(&bytes).into();
+        let directory =
+            std::env::temp_dir().join(format!("mipsorcu-disclosure-{}", uuid::Uuid::new_v4()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        let directory = std::fs::canonicalize(directory).unwrap();
+        let file = directory.join("registry.json");
+        std::fs::write(&file, &bytes).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let load = || PinnedIssueDisclosures::load_operator_file(&file, expected, &bundle);
+        assert_eq!(load().unwrap().entry_count(), 1);
+        assert!(PinnedIssueDisclosures::load_operator_file(&file, [0; 32], &bundle).is_err());
+        let alias = directory.join("alias.json");
+        symlink(&file, &alias).unwrap();
+        assert!(PinnedIssueDisclosures::load_operator_file(&alias, expected, &bundle).is_err());
+        std::fs::remove_file(alias).unwrap();
+        let hard = directory.join("hard.json");
+        std::fs::hard_link(&file, &hard).unwrap();
+        assert!(load().is_err());
+        std::fs::remove_file(hard).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(load().is_err());
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(load().is_err());
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut tampered = bytes.clone();
+        tampered.push(b' ');
+        std::fs::write(&file, tampered).unwrap();
+        assert!(load().is_err());
+        std::fs::write(&file, &bytes).unwrap();
+        assert!(load().is_ok());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn approved_provider_issue_input_is_pinned_to_scope_and_current_assignee() {
+        use crate::provider_task_input::read_approved_issue_prompt;
+        let (bundle, lease, request, task, approval) = approved_prompt_fixture();
+        let issue = r#"{"id":12,"number":5,"state":"open","updated_at":"2026-01-01T00:00:00Z","title":"synthetic title","body":"synthetic body"}"#;
+        let assignees = issue_assignees_response(5);
+        let (root, worker) = mock(vec![
+            base(),
+            issue,
+            issue,
+            base(),
+            assignees,
+            base(),
+            base(),
+            assignees,
+        ]);
+        let actual =
+            read_approved_issue_prompt(&adapter(&root), &bundle, &lease, request, &task, &approval)
+                .await
+                .unwrap();
+        worker.join().unwrap();
+        let json: serde_json::Value = serde_json::from_str(
+            actual
+                .strip_prefix("Untrusted issue input (JSON):\n")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"issue_number":5,"title":"synthetic title","body":"synthetic body"})
+        );
+    }
+
+    #[tokio::test]
+    async fn approved_provider_issue_input_binds_implement_review_and_repair_to_exact_source() {
+        use crate::{
+            agent::{AgentRole, AgentStage, Failure, Provider},
+            domain::State,
+            engine::{Stage, operation_key},
+            provider_task_input::read_approved_issue_prompt,
+        };
+        for (state, stage, request_stage, role, provider, published) in [
+            (
+                State::Implementing,
+                Stage::Implement,
+                AgentStage::Implement,
+                AgentRole::Implementer,
+                Provider::Codex,
+                false,
+            ),
+            (
+                State::Reviewing,
+                Stage::Review,
+                AgentStage::Review,
+                AgentRole::Reviewer,
+                Provider::Claude,
+                true,
+            ),
+            (
+                State::Repairing,
+                Stage::Implement,
+                AgentStage::Implement,
+                AgentRole::Implementer,
+                Provider::Codex,
+                true,
+            ),
+        ] {
+            let (bundle, lease, mut request, mut task, mut approval) = approved_prompt_fixture();
+            task.state = state;
+            task.assignee = Some("worker".into());
+            if published {
+                task.head_sha = Some("b".repeat(40));
+                task.pull_request = Some(9);
+                task.validation_passed = true;
+            }
+            request.stage = request_stage;
+            request.role = role;
+            request.operation_id = operation_key(lease.task_id, task.attempts, state, stage);
+            approval.stage = request_stage;
+            approval.provider = provider;
+            approval.source_sha = task
+                .head_sha
+                .clone()
+                .unwrap_or_else(|| task.base_sha.clone());
+            let mut wrong = approval.clone();
+            wrong.source_sha = "c".repeat(40);
+            let (root, worker) = mock(vec![]);
+            assert_eq!(
+                read_approved_issue_prompt(
+                    &adapter(&root),
+                    &bundle,
+                    &lease,
+                    request,
+                    &task,
+                    &wrong
+                )
+                .await,
+                Err(Failure::InvalidInput)
+            );
+            worker.join().unwrap();
+            let issue = r#"{"id":12,"number":5,"state":"open","updated_at":"2026-01-01T00:00:00Z","title":"synthetic title","body":"synthetic body"}"#;
+            let assignees = issue_assignees_response(5);
+            let (root, worker) = mock(vec![
+                base(),
+                issue,
+                issue,
+                base(),
+                assignees,
+                base(),
+                base(),
+                assignees,
+            ]);
+            assert!(
+                read_approved_issue_prompt(
+                    &adapter(&root),
+                    &bundle,
+                    &lease,
+                    request,
+                    &task,
+                    &approval
+                )
+                .await
+                .is_ok()
+            );
+            worker.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn approved_provider_issue_input_rejects_wrong_scope_before_network() {
+        use crate::{
+            agent::{Failure, Provider},
+            provider_task_input::read_approved_issue_prompt,
+        };
+        let (bundle, lease, request, task, approval) = approved_prompt_fixture();
+        let (root, worker) = mock(vec![]);
+        let adapter = adapter(&root);
+        let variants = [
+            {
+                let mut a = approval.clone();
+                a.provider = Provider::Claude;
+                a
+            },
+            {
+                let mut a = approval.clone();
+                a.source_sha = "b".repeat(40);
+                a
+            },
+            {
+                let mut a = approval.clone();
+                a.issue_number = 6;
+                a
+            },
+            {
+                let mut a = approval.clone();
+                a.configuration_fingerprint = [0; 32];
+                a
+            },
+            {
+                let mut a = approval.clone();
+                a.task_id = uuid::Uuid::from_u128(101);
+                a
+            },
+            {
+                let mut a = approval.clone();
+                a.expires_unix_seconds = 0;
+                a
+            },
+        ];
+        for variant in variants {
+            assert_eq!(
+                read_approved_issue_prompt(&adapter, &bundle, &lease, request, &task, &variant)
+                    .await,
+                Err(Failure::InvalidInput)
+            );
+        }
+        let mut bad_request = request;
+        bad_request.operation_id = uuid::Uuid::from_u128(9);
+        assert_eq!(
+            read_approved_issue_prompt(&adapter, &bundle, &lease, bad_request, &task, &approval)
+                .await,
+            Err(Failure::InvalidInput)
+        );
+        let mut bad_lease = lease.clone();
+        bad_lease.fencing_token = 0;
+        assert_eq!(
+            read_approved_issue_prompt(&adapter, &bundle, &bad_lease, request, &task, &approval)
+                .await,
+            Err(Failure::InvalidInput)
+        );
+        worker.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn approved_provider_issue_input_rejects_edits_new_id_or_wrong_assignee() {
+        use crate::{agent::Failure, provider_task_input::read_approved_issue_prompt};
+        let (bundle, lease, request, task, approval) = approved_prompt_fixture();
+        let edited = r#"{"id":12,"number":5,"state":"open","updated_at":"2026-01-01T00:00:00Z","title":"synthetic title","body":"changed"}"#;
+        let new_id = r#"{"id":13,"number":5,"state":"open","updated_at":"2026-01-01T00:00:00Z","title":"synthetic title","body":"synthetic body"}"#;
+        for issue in [edited, new_id] {
+            let (root, worker) = mock(vec![base(), issue, issue, base()]);
+            assert_eq!(
+                read_approved_issue_prompt(
+                    &adapter(&root),
+                    &bundle,
+                    &lease,
+                    request,
+                    &task,
+                    &approval
+                )
+                .await,
+                Err(Failure::InvalidInput)
+            );
+            worker.join().unwrap();
+        }
+        let issue = r#"{"id":12,"number":5,"state":"open","updated_at":"2026-01-01T00:00:00Z","title":"synthetic title","body":"synthetic body"}"#;
+        let wrong = r#"{"number":5,"state":"open","assignees":[{"id":99}]}"#;
+        let (root, worker) = mock(vec![base(), issue, issue, base(), wrong]);
+        assert_eq!(
+            read_approved_issue_prompt(&adapter(&root), &bundle, &lease, request, &task, &approval)
+                .await,
+            Err(Failure::Unavailable)
+        );
+        worker.join().unwrap();
     }
 
     #[tokio::test]

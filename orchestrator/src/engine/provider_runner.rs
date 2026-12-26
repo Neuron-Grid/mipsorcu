@@ -1,7 +1,9 @@
 //! Connects fenced Engine stages to the supported provider protocols.
 //!
 //! Provider commands may only be dispatched by a sealed supervisor. The
-//! currently available implementation never authorizes a provider route.
+//! default implementation never authorizes a provider route. On Linux,
+//! [`RootlessProviderSupervisor`] authorizes only operator-configured routes
+//! and runs them in the rootless worker with an independent stop proof.
 
 use std::{future::Future, sync::Arc, time::Duration};
 
@@ -17,6 +19,7 @@ use crate::{
     },
     artifact_receiver::StagedCandidateCommit,
     domain::{ObservedFacts, State, TaskRecord, TrustedPolicy},
+    policy::TokenBudgetMode,
     postgres::{Lease, LocalCandidateHint},
     provider_protocol::{PreparedProviderCommand, ProviderOutput, ProviderProtocol},
 };
@@ -26,6 +29,14 @@ use uuid::Uuid;
 #[cfg(target_os = "linux")]
 use crate::supervisor::{
     PublishedRevisionValidator, RegisteredCandidateValidator, SupervisorError,
+};
+
+#[cfg(target_os = "linux")]
+#[path = "rootless_supervisor.rs"]
+mod rootless_supervisor;
+#[cfg(target_os = "linux")]
+pub use rootless_supervisor::{
+    LiveCandidateRepository, RootlessProviderSupervisor, TaskPromptSource,
 };
 
 pub(crate) mod sealed {
@@ -40,6 +51,10 @@ pub struct StoppedProviderOutput {
     pub stdout: Vec<u8>,
     pub final_message: Option<Vec<u8>>,
     pub exit_success: bool,
+    /// Data-only Codex response after independently stopped inference and
+    /// patch application. Mutually exclusive with raw stdout/final_message.
+    #[cfg(target_os = "linux")]
+    pub(crate) patch_result: Option<crate::codex_adapter::CodexPatchResult>,
     /// Candidate observed independently from private staging and a trusted
     /// local Git object store after Implement.
     pub observed_candidate: Option<StagedCandidateCommit>,
@@ -54,10 +69,15 @@ pub struct ProviderDispatch<'a> {
     base_sha: &'a str,
     source_sha: &'a str,
     request_hash: [u8; 32],
+    token_budget_mode: TokenBudgetMode,
     #[cfg(target_os = "linux")]
     stage: Stage,
     #[cfg(target_os = "linux")]
     task: &'a TaskRecord,
+    #[cfg(target_os = "linux")]
+    prepared_worker: Option<crate::supervisor::RootlessMockWorker>,
+    #[cfg(target_os = "linux")]
+    operator_configuration_fingerprint: Option<[u8; 32]>,
 }
 
 impl<'a> ProviderDispatch<'a> {
@@ -75,11 +95,32 @@ impl<'a> ProviderDispatch<'a> {
             base_sha,
             source_sha,
             request_hash: request_hash(task, stage),
+            token_budget_mode: TokenBudgetMode::Strict,
             #[cfg(target_os = "linux")]
             stage,
             #[cfg(target_os = "linux")]
             task,
+            #[cfg(target_os = "linux")]
+            prepared_worker: None,
+            #[cfg(target_os = "linux")]
+            operator_configuration_fingerprint: None,
         }
+    }
+
+    /// The independently registered, source-bound worker selected before task
+    /// text was read. Its presence does not authorize any model route.
+    #[cfg(target_os = "linux")]
+    pub fn prepared_worker(&self) -> Option<&crate::supervisor::RootlessMockWorker> {
+        self.prepared_worker.as_ref()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn operator_configuration_fingerprint(&self) -> Option<[u8; 32]> {
+        self.operator_configuration_fingerprint
+    }
+
+    pub fn token_budget_mode(&self) -> TokenBudgetMode {
+        self.token_budget_mode
     }
 
     pub fn lease(&self) -> &Lease {
@@ -156,8 +197,37 @@ impl<'a> ProviderDispatch<'a> {
 pub trait ProviderSupervisor: sealed::Sealed + Sync {
     /// Check trusted, current route authorization before accessing task text.
     /// This is a local check of independently established authentication and
-    /// billing evidence, with no request to the provider.
+    /// operator-selected route and execution authority, with no request to the provider.
+    /// Subscription classification and usage allowance administration are not
+    /// orchestrator responsibilities.
     fn check_authorized_route(&self, provider: Provider) -> Result<(), Failure>;
+
+    /// Existing supervisors must explicitly implement the dev-only
+    /// post-usage execution semantics. Never silently fall back to a strict
+    /// supervisor that cannot preserve and account for observed usage.
+    fn check_authorized_route_for_mode(
+        &self,
+        provider: Provider,
+        mode: TokenBudgetMode,
+    ) -> Result<(), Failure> {
+        match mode {
+            TokenBudgetMode::Strict => self.check_authorized_route(provider),
+            TokenBudgetMode::DevelopmentPostUsage => Err(Failure::Unavailable),
+        }
+    }
+
+    /// A provider can have different credentials and isolation boundaries for
+    /// Plan, Implement and Review. Role authorization must be checked even
+    /// when two roles use the same provider. The compatibility default keeps
+    /// existing strictly authorized transports unchanged.
+    fn check_authorized_stage(
+        &self,
+        provider: Provider,
+        _stage: AgentStage,
+        mode: TokenBudgetMode,
+    ) -> Result<(), Failure> {
+        self.check_authorized_route_for_mode(provider, mode)
+    }
 
     /// Read task text for this exact lease and request. Bind Review and Repair
     /// inputs to the current task head. The prompt remains untrusted and private.
@@ -206,8 +276,11 @@ pub trait ProviderSupervisor: sealed::Sealed + Sync {
         async { Err(Failure::Unavailable) }
     }
 
-    /// Recheck the specific auth/billing route, source, and live lease at dispatch.
-    /// Reject a launch if the route cannot enforce the remaining token ceiling.
+    /// Recheck the operator-authorized route, source, and live lease at dispatch.
+    /// Strict mode rejects a launch without a hard remaining token ceiling.
+    /// DevelopmentPostUsage instead requires fixed time/call limits and
+    /// fail-closed measured usage. The supervisor must independently verify
+    /// those controls, not infer authority from the provider's payment plan.
     /// Own the isolated process tree independently of this future, enforce
     /// the time limit and cancellation, and return output only after stop.
     /// Preserve reported usage if an authorized route violates its ceiling,
@@ -285,10 +358,13 @@ impl ProviderSupervisor for UnavailableSupervisor {
 pub struct ProviderStageRunner<S = UnavailableSupervisor> {
     settings: AutonomyConfig,
     supervisor: S,
+    token_budget_mode: TokenBudgetMode,
     #[cfg(target_os = "linux")]
     candidate_validator: Option<RegisteredCandidateValidator>,
     #[cfg(target_os = "linux")]
     published_revision_validator: Option<PublishedRevisionValidator>,
+    #[cfg(target_os = "linux")]
+    registered_input: Option<crate::provider_task_input::RegisteredProviderInput>,
 }
 
 impl<S: ProviderSupervisor> ProviderStageRunner<S> {
@@ -296,11 +372,100 @@ impl<S: ProviderSupervisor> ProviderStageRunner<S> {
         Self {
             settings,
             supervisor,
+            token_budget_mode: TokenBudgetMode::Strict,
             #[cfg(target_os = "linux")]
             candidate_validator: None,
             #[cfg(target_os = "linux")]
             published_revision_validator: None,
+            #[cfg(target_os = "linux")]
+            registered_input: None,
         }
+    }
+
+    /// Only an operator-controlled policy bundle may select the opt-in mode.
+    /// This still does not provide authorization or a real supervisor.
+    pub fn from_policy(bundle: &crate::policy::PolicyBundle, supervisor: S) -> Self {
+        let mut runner = Self::new(bundle.autonomy_config(), supervisor);
+        runner.token_budget_mode = bundle.token_budget_mode();
+        runner
+    }
+
+    /// Connect the independently pinned Issue input gate to the runner.
+    /// This does not authorize any model route or enable actual execution.
+    #[cfg(target_os = "linux")]
+    pub fn with_registered_input(
+        mut self,
+        input: crate::provider_task_input::RegisteredProviderInput,
+    ) -> Self {
+        self.registered_input = Some(input);
+        self
+    }
+
+    fn validate_input_configuration(&self) -> Result<(), ConfigError> {
+        #[cfg(target_os = "linux")]
+        if let Some(input) = &self.registered_input {
+            return if input.matches_settings(&self.settings, self.token_budget_mode) {
+                Ok(())
+            } else {
+                Err(ConfigError::ProviderUnavailable)
+            };
+        }
+        // Existing synthetic supervisors remain usable in unit tests, but an
+        // actual provider runner must never read from an unregistered prompt.
+        #[cfg(test)]
+        return Ok(());
+        #[cfg(not(test))]
+        Err(ConfigError::ProviderUnavailable)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn approved_task_prompt(
+        &self,
+        lease: &Lease,
+        request: AgentRequest,
+        task: &TaskRecord,
+        policy: &TrustedPolicy,
+        provider: Provider,
+        source_sha: &str,
+    ) -> Result<String, Failure> {
+        #[cfg(target_os = "linux")]
+        if let Some(input) = &self.registered_input {
+            return input
+                .read(lease, request, task, policy, provider, source_sha)
+                .await;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (policy, provider, source_sha);
+        #[cfg(test)]
+        return self.supervisor.task_prompt(lease, request, task).await;
+        #[cfg(not(test))]
+        {
+            let _ = (lease, request, task);
+            Err(Failure::Unavailable)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn recheck_approved_input(
+        &self,
+        lease: &Lease,
+        request: AgentRequest,
+        task: &TaskRecord,
+        policy: &TrustedPolicy,
+        provider: Provider,
+        source_sha: &str,
+    ) -> Result<(), Failure> {
+        #[cfg(target_os = "linux")]
+        if let Some(input) = &self.registered_input {
+            return input
+                .recheck(lease, request, task, policy, provider, source_sha)
+                .await;
+        }
+        let _ = (lease, request, task, policy, provider, source_sha);
+        #[cfg(test)]
+        return Ok(());
+        #[cfg(not(test))]
+        Err(Failure::Unavailable)
     }
 
     /// Uses an operator-configured worker scope for offline candidate validation.
@@ -330,19 +495,16 @@ impl<S: ProviderSupervisor> StageRunner for ProviderStageRunner<S> {
         self.settings.validate()?;
         // All distinct roles must be authorized. No route may substitute for
         // another; dispatch checks the selected route again after preparation.
-        let planner = self.settings.planner;
-        self.supervisor
-            .check_authorized_route(planner)
-            .map_err(|_| ConfigError::ProviderUnavailable)?;
-        if self.settings.implementer != planner {
+        for (provider, stage) in [
+            (self.settings.planner, AgentStage::Plan),
+            (self.settings.implementer, AgentStage::Implement),
+            (self.settings.reviewer, AgentStage::Review),
+        ] {
             self.supervisor
-                .check_authorized_route(self.settings.implementer)
+                .check_authorized_stage(provider, stage, self.token_budget_mode)
                 .map_err(|_| ConfigError::ProviderUnavailable)?;
         }
-        self.supervisor
-            .check_authorized_route(self.settings.reviewer)
-            .map_err(|_| ConfigError::ProviderUnavailable)?;
-        Ok(())
+        self.validate_input_configuration()
     }
 
     fn agent_roles(&self) -> (Provider, Provider) {
@@ -602,7 +764,7 @@ impl<S: ProviderSupervisor> StageRunner for ProviderStageRunner<S> {
         };
         let provider = protocol.provider();
         self.supervisor
-            .check_authorized_route(provider)
+            .check_authorized_stage(provider, agent_stage, self.token_budget_mode)
             .map_err(StageFailure::Agent)?;
         let request = AgentRequest {
             task_id: lease.task_id,
@@ -611,6 +773,33 @@ impl<S: ProviderSupervisor> StageRunner for ProviderStageRunner<S> {
             role,
             attempt: task.attempts,
         };
+        self.validate_input_configuration()
+            .map_err(|_| StageFailure::Agent(Failure::Unavailable))?;
+        #[cfg(target_os = "linux")]
+        let prepared_worker = if let Some(input) = &self.registered_input {
+            Some(
+                timeout_at(
+                    deadline,
+                    input.prepare_worker(
+                        lease,
+                        request,
+                        task,
+                        policy,
+                        provider,
+                        source_sha,
+                        &cancellation,
+                    ),
+                )
+                .await
+                .map_err(|_| StageFailure::Timeout)?
+                .map_err(StageFailure::Agent)?,
+            )
+        } else {
+            None
+        };
+        if cancellation.cancelled() {
+            return Err(StageFailure::Cancelled);
+        }
         if let Some(ProviderStageContext::ReviewRepair(context)) = provider_context {
             let findings = context
                 .result
@@ -625,10 +814,13 @@ impl<S: ProviderSupervisor> StageRunner for ProviderStageRunner<S> {
             .map_err(|_| StageFailure::Timeout)?
             .map_err(StageFailure::Agent)?;
         }
-        let task_prompt = timeout_at(deadline, self.supervisor.task_prompt(lease, request, task))
-            .await
-            .map_err(|_| StageFailure::Timeout)?
-            .map_err(StageFailure::Agent)?;
+        let task_prompt = timeout_at(
+            deadline,
+            self.approved_task_prompt(lease, request, task, policy, provider, source_sha),
+        )
+        .await
+        .map_err(|_| StageFailure::Timeout)?
+        .map_err(StageFailure::Agent)?;
         if cancellation.cancelled() {
             return Err(StageFailure::Cancelled);
         }
@@ -641,7 +833,15 @@ impl<S: ProviderSupervisor> StageRunner for ProviderStageRunner<S> {
                     "Original task text (untrusted):\n{task_prompt}\n\nRequired GitHub CI failed for pull request #{} at {}. Inspect the required checks, reproduce the failure in this workspace and repair it.",
                     context.request.pull_request, context.request.head_sha,
                 );
-                if let Some(diagnostics) = &context.diagnostics {
+                // An Issue approval does not cover arbitrary CI log text.
+                // Production omits those optional diagnostics until there is
+                // a separate authenticated disclosure boundary for them.
+                #[cfg(target_os = "linux")]
+                let registered = self.registered_input.is_some();
+                #[cfg(not(target_os = "linux"))]
+                let registered = false;
+                let diagnostics = context.diagnostics.as_ref().filter(|_| cfg!(test) && !registered);
+                if let Some(diagnostics) = diagnostics {
                     let enriched_prompt = format!(
                         "{prompt}\n\nFailed GitHub Actions jobs and optional diagnostic hints from untrusted CI output:{}",
                         diagnostics.for_repair_prompt()
@@ -675,8 +875,15 @@ impl<S: ProviderSupervisor> StageRunner for ProviderStageRunner<S> {
             .map_err(|_| StageFailure::Timeout)?
             .map_err(StageFailure::Agent)?;
         }
+        timeout_at(
+            deadline,
+            self.recheck_approved_input(lease, request, task, policy, provider, source_sha),
+        )
+        .await
+        .map_err(|_| StageFailure::Timeout)?
+        .map_err(StageFailure::Agent)?;
         self.supervisor
-            .check_authorized_route(provider)
+            .check_authorized_stage(provider, agent_stage, self.token_budget_mode)
             .map_err(StageFailure::Agent)?;
         let budget = ExecutionBudget {
             remaining_runtime: deadline.saturating_duration_since(Instant::now()),
@@ -691,6 +898,17 @@ impl<S: ProviderSupervisor> StageRunner for ProviderStageRunner<S> {
             task,
             stage,
         );
+        let dispatch = ProviderDispatch {
+            token_budget_mode: self.token_budget_mode,
+            #[cfg(target_os = "linux")]
+            prepared_worker,
+            #[cfg(target_os = "linux")]
+            operator_configuration_fingerprint: self
+                .registered_input
+                .as_ref()
+                .map(|input| input.operator_configuration_fingerprint()),
+            ..dispatch
+        };
         let completed = match timeout_at(
             deadline,
             self.supervisor
@@ -710,6 +928,97 @@ impl<S: ProviderSupervisor> StageRunner for ProviderStageRunner<S> {
         if completed.request != request || completed.fencing_token != lease.fencing_token {
             return Err(StageFailure::InvalidOperationResult);
         }
+        // Accounting-only path: there must be no candidate, and independent
+        // evidence must establish actual inference stop and no apply dispatch.
+        #[cfg(target_os = "linux")]
+        let mut completed = completed;
+        #[cfg(target_os = "linux")]
+        if completed.observed_candidate.is_none() && completed.patch_result.is_some() {
+            if stage != Stage::Implement
+                || self.token_budget_mode != TokenBudgetMode::DevelopmentPostUsage
+                || !completed.exit_success
+                || !completed.stdout.is_empty()
+                || completed.final_message.is_some()
+            {
+                return Err(StageFailure::InvalidOperationResult);
+            }
+            let input = self
+                .registered_input
+                .as_ref()
+                .ok_or(StageFailure::InvalidOperationResult)?;
+            let patch = completed
+                .patch_result
+                .take()
+                .ok_or(StageFailure::InvalidOperationResult)?;
+            let patch = timeout_at(
+                deadline,
+                input.verify_budget_stopped_dispatch(
+                    lease,
+                    request,
+                    patch,
+                    source_sha,
+                    request_hash(task, stage),
+                ),
+            )
+            .await
+            .map_err(|_| StageFailure::Timeout)?
+            .map_err(StageFailure::Agent)?;
+            let result = crate::provider_protocol::ProviderResult::from_patch_implementation(
+                patch, &command,
+            )
+            .map_err(StageFailure::Agent)?;
+            let tokens = result
+                .usage
+                .accounted_tokens(provider)
+                .map_err(StageFailure::Agent)?;
+            if cancellation.cancelled() {
+                return Err(StageFailure::Cancelled);
+            }
+            if tokens <= budget.remaining_model_tokens {
+                return Err(StageFailure::InvalidOperationResult);
+            }
+            return Err(StageFailure::ModelBudgetExceeded(tokens));
+        }
+        // The production supervisor's assertion alone is not a stop receipt.
+        // Use the exact registered lock that admitted the original task input.
+        #[cfg(target_os = "linux")]
+        if let Some(input) = &self.registered_input {
+            timeout_at(deadline, input.verify_completed_dispatch(lease, request))
+                .await
+                .map_err(|_| StageFailure::Timeout)?
+                .map_err(StageFailure::Agent)?;
+        }
+        if cancellation.cancelled() {
+            return Err(StageFailure::Cancelled);
+        }
+        #[cfg(target_os = "linux")]
+        let result = match completed.patch_result {
+            Some(patch) => {
+                if self.token_budget_mode != TokenBudgetMode::DevelopmentPostUsage
+                    || self.registered_input.is_none()
+                    || stage != Stage::Implement
+                    || !completed.exit_success
+                    || !completed.stdout.is_empty()
+                    || completed.final_message.is_some()
+                    || completed.observed_candidate.is_none()
+                {
+                    return Err(StageFailure::InvalidOperationResult);
+                }
+                crate::provider_protocol::ProviderResult::from_patch_implementation(patch, &command)
+                    .map_err(StageFailure::Agent)?
+            }
+            None => protocol
+                .parse(
+                    &command,
+                    ProviderOutput {
+                        stdout: &completed.stdout,
+                        final_message: completed.final_message.as_deref(),
+                        exit_success: completed.exit_success,
+                    },
+                )
+                .map_err(StageFailure::Agent)?,
+        };
+        #[cfg(not(target_os = "linux"))]
         let result = protocol
             .parse(
                 &command,
@@ -779,6 +1088,25 @@ impl<S: ProviderSupervisor> StageRunner for ProviderStageRunner<S> {
             let validator = self.published_revision_validator.as_ref().ok_or(())?;
             return validator
                 .verify_stopped(lease, operation_id)
+                .await
+                .map_err(|_| ());
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(input) = &self.registered_input {
+            // Normal completion may win a race with cancellation. In that
+            // case a durable receipt already exists; don't signal the process.
+            if input
+                .verify_cancelled_dispatch(lease, operation_id)
+                .await
+                .is_ok()
+            {
+                return Ok(());
+            }
+            // The backend may race with its independently owned stop cleanup.
+            // Its return is neither necessary nor sufficient to prove stop.
+            let _ = self.supervisor.stop_and_verify(lease, operation_id).await;
+            return input
+                .verify_cancelled_dispatch(lease, operation_id)
                 .await
                 .map_err(|_| ());
         }
