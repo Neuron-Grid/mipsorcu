@@ -15,6 +15,8 @@ LIMIT = 128 * 1024 * 1024
 RUNNER_SOURCE = RUNNER.read_text()
 RECEIVE_FUNCTION = RUNNER_SOURCE[RUNNER_SOURCE.index("receive_artifacts() {"):]
 RECEIVE_FUNCTION = RECEIVE_FUNCTION[:RECEIVE_FUNCTION.index("\n}") + 2]
+DEADLINE_FUNCTION = RUNNER_SOURCE[RUNNER_SOURCE.index("build_deadline_for_mode() {"):]
+DEADLINE_FUNCTION = DEADLINE_FUNCTION[:DEADLINE_FUNCTION.index("\n}") + 2]
 
 
 def archive(entries):
@@ -39,6 +41,25 @@ def oversized_header(name):
 
 
 class ArtifactReceiverTest(unittest.TestCase):
+    def test_build_deadline_is_fixed_by_mode_and_keeps_demo_bound(self):
+        for mode, expected_status, expected_value in (
+            ("demo", 0, "600"),
+            ("postgres-tests", 0, "1200"),
+            ("invalid", 125, ""),
+        ):
+            with self.subTest(mode=mode):
+                result = subprocess.run(
+                    ["bash", "-c", DEADLINE_FUNCTION + '\nbuild_deadline_for_mode "$1"', "fixture", mode],
+                    env={**os.environ, "builder_timeout_seconds": "999999"},
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, expected_status)
+                self.assertEqual(result.stdout.strip(), expected_value)
+        self.assertIn('builder_timeout_seconds="$(build_deadline_for_mode "$mode")"', RUNNER_SOURCE)
+        self.assertIn('"$builder_timeout_seconds" docker --host "$task_docker_endpoint" kill "$builder_id"', RUNNER_SOURCE)
+
     def run_receiver(self, mode, data, *, existing=()):
         with tempfile.TemporaryDirectory(prefix="orchestrator-artifacts-") as temp:
             output_dir = pathlib.Path(temp) / "artifacts"

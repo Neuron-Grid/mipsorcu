@@ -206,7 +206,11 @@ impl PinnedIssueDisclosures {
 /// the exact bytes even if the file changes while being read.
 #[cfg(target_os = "linux")]
 pub(crate) fn read_private_operator_file(path: &std::path::Path) -> Result<Vec<u8>, Failure> {
-    use std::{fs, io::Read, os::unix::fs::MetadataExt};
+    use std::{
+        fs,
+        io::Read,
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
+    };
 
     if !path.is_absolute() || fs::canonicalize(path).map_err(|_| Failure::Unavailable)? != path {
         return Err(Failure::InvalidInput);
@@ -240,7 +244,13 @@ pub(crate) fn read_private_operator_file(path: &std::path::Path) -> Result<Vec<u
     if !private_directory(&directory) || !private_file(&before) {
         return Err(Failure::InvalidInput);
     }
-    let mut file = fs::File::open(path).map_err(|_| Failure::Unavailable)?;
+    // Do not follow a swapped symlink or wait on a substituted FIFO. The
+    // independently pinned digest and metadata checks remain mandatory.
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(crate::offline_worker::O_NOFOLLOW | crate::offline_worker::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| Failure::Unavailable)?;
     let opened = file.metadata().map_err(|_| Failure::Unavailable)?;
     if !private_file(&opened) || !same_version(&before, &opened) {
         return Err(Failure::InvalidInput);

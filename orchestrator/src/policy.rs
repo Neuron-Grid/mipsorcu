@@ -155,6 +155,16 @@ impl PolicyBundle {
         Self::parse(&bytes)
     }
 
+    /// Production execution requires an absolute canonical operator-owned
+    /// policy in a private directory, with a nonlinked 0400 or 0600 file.
+    /// This is only the policy loader, not permission to execute a route.
+    #[cfg(target_os = "linux")]
+    pub fn load_private_for_execution(path: &Path) -> Result<Self, PolicyError> {
+        let bytes = crate::provider_task_input::read_private_operator_file(path)
+            .map_err(|_| PolicyError::InvalidValue)?;
+        Self::parse(&bytes)
+    }
+
     pub fn task_policy(&self) -> &TrustedPolicy {
         &self.task
     }

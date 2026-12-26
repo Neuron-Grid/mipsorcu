@@ -121,6 +121,13 @@ impl PinnedSourceContext {
         })
     }
 
+    /// Reject a scope prepared for a different task before a connected run
+    /// claims a lease. The exact lease, operation, revision and file digests
+    /// are still checked independently at each disclosure.
+    pub(crate) fn matches_task(&self, task_id: Uuid) -> bool {
+        !task_id.is_nil() && self.task_id == task_id
+    }
+
     /// Configuration-time check before any role is authorized. Exact task,
     /// source, lease and every file digest remain mandatory at dispatch.
     pub(crate) fn matches_role(
@@ -182,7 +189,7 @@ impl PinnedSourceContext {
         if self.configuration_fingerprint != fingerprint
             || request.role != expected_role
             || request.attempt > 3
-            || self.task_id != lease.task_id
+            || !self.matches_task(lease.task_id)
             || self.task_id != request.task_id
             || self.task_id != snapshot.task_id()
             || lease.fencing_token <= 0
@@ -362,6 +369,18 @@ mod tests {
         let bytes = value.to_string().into_bytes();
         PinnedSourceContext::parse(&bytes, Sha3_256::digest(&bytes).into())
     }
+    #[test]
+    fn source_scope_preflight_is_bound_to_the_exact_task() {
+        let task = Uuid::new_v4();
+        let mut value = approval(task, &"a".repeat(40));
+        value["provider"] = serde_json::to_value(Provider::Codex).unwrap();
+        value["stage"] = serde_json::to_value(AgentStage::Implement).unwrap();
+        let scope = parse(&value).unwrap();
+        assert!(scope.matches_task(task));
+        assert!(!scope.matches_task(Uuid::nil()));
+        assert!(!scope.matches_task(Uuid::new_v4()));
+    }
+
     #[test]
     fn exact_scope_returns_only_pinned_source_and_rejects_changed_bytes() {
         let fixture = Fixture::new();

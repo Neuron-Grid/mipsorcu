@@ -569,15 +569,15 @@ mod tests {
             "/proc",
             "/dev",
             "/sys",
+            "/workspace",
             "/sbin/tini",
             "/dev/pts",
             "/dev/shm",
             "/dev/mqueue",
             "/sys/fs/cgroup",
-            "/run/mipsorcu/start-gate",
-            "/workspace",
-            NATIVE_PATCH_INPUT,
             PATCH_RUNTIME,
+            "/run/mipsorcu/start-gate",
+            NATIVE_PATCH_INPUT,
             "/etc/resolv.conf",
             "/etc/hosts",
             "/etc/hostname",
@@ -629,14 +629,14 @@ mod tests {
             ),
             ("/process/args/4", json!("unapproved task")),
             ("/process/env/1", json!("HOSTNAME=mipsorcu-inference")),
-            ("/mounts/10/options", json!(["bind", "rw", "rprivate"])),
-            ("/mounts/9/options", json!(["bind", "ro", "rprivate"])),
+            ("/mounts/11/options", json!(["bind", "rw", "rprivate"])),
+            ("/mounts/3/options", json!(["bind", "ro", "rprivate"])),
             (
-                "/mounts/10/destination",
+                "/mounts/11/destination",
                 json!(crate::codex_plan_worker::INFERENCE_PROFILE_DIRECTORY),
             ),
             (
-                "/mounts/11/options",
+                "/mounts/9/options",
                 json!(["rw", "exec", "nosuid", "nodev", "size=64m", "mode=0700"]),
             ),
             ("/linux/namespaces/2/type", json!("user")),
@@ -646,6 +646,12 @@ mod tests {
             *changed.pointer_mut(pointer).unwrap() = value;
             assert!(render(&changed).is_err(), "{pointer}");
         }
+        let mut reordered = template.clone();
+        reordered["mounts"].as_array_mut().unwrap().swap(0, 1);
+        assert!(
+            render(&reordered).is_err(),
+            "same mount set, different order"
+        );
         let before = plan.fingerprint(&runtime).unwrap();
         fs::write(&patch, b"wrong patch bytes").unwrap();
         assert!(plan.fingerprint(&runtime).is_err());

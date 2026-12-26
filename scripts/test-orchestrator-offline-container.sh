@@ -9,6 +9,18 @@ if [[ "$#" -gt 1 || ( "$mode" != demo && "$mode" != postgres-tests ) ]]; then
     exit 1
 fi
 
+# Keep each offline build/transfer bounded. The PostgreSQL mode performs
+# three release compilation/test phases on one CPU; unlike the demo it
+# needs headroom for cold runners (1,019 seconds measured for these phases).
+build_deadline_for_mode() {
+    case "$1" in
+        demo) printf '%s\n' 600 ;;
+        postgres-tests) printf '%s\n' 1200 ;;
+        *) return 125 ;;
+    esac
+}
+builder_timeout_seconds="$(build_deadline_for_mode "$mode")"
+
 image='rust@sha256:d7482085ff5b415f84dba5647ae71606650bdef00db7aeb69f4b3d170c3e4082'
 postgres_image='postgres@sha256:a77aa70e641402a21411b92b721c58d10f23b50ae5fdd2333efd22d166e1e5f7'
 builder_memory_bytes=$((3 * 1024 * 1024 * 1024))
@@ -737,7 +749,7 @@ mkfifo -m 600 "$task_dir/build-stderr"
 capture_bounded < "$task_dir/build-stderr" > "$task_dir/build.log" &
 capture_pid=$!
 perl -e 'my ($seconds, @command) = @ARGV; sleep $seconds; exec @command' \
-    600 docker --host "$task_docker_endpoint" kill "$builder_id" >/dev/null 2>&1 &
+    "$builder_timeout_seconds" docker --host "$task_docker_endpoint" kill "$builder_id" >/dev/null 2>&1 &
 watchdog_pid=$!
 set +e
 docker start --attach "$builder_id" 2> "$task_dir/build-stderr" | \

@@ -633,8 +633,8 @@ mod tests {
         use serde_json::json;
         let marker = "@MIPSORCU_QUALIFIED_DYNAMIC@";
         let mounts = [
-            "/proc","/dev","/sys","/sbin/tini","/dev/pts","/dev/shm","/dev/mqueue",
-            "/sys/fs/cgroup","/source","/run/mipsorcu/start-gate","/tmp",
+            "/proc","/dev","/sys","/tmp","/source","/sbin/tini","/dev/pts","/dev/shm",
+            "/dev/mqueue","/sys/fs/cgroup","/run/mipsorcu/start-gate",
             "/etc/resolv.conf","/etc/hosts","/etc/hostname",
         ].map(|destination| match destination {
             "/source" | "/run/mipsorcu/start-gate" => json!({"destination":destination,"source":marker,"type":"bind","options":["bind","ro","rprivate","noatime"]}),
@@ -686,22 +686,28 @@ mod tests {
             ("/process/rlimits/1/soft", json!(8192)),
             ("/linux/namespaces/5/type", json!("user")),
             ("/linux/resources/memory/swap", json!(0)),
-            ("/mounts/8/options", json!(["bind", "rw", "rprivate"])),
+            ("/mounts/4/options", json!(["bind", "rw", "rprivate"])),
             (
-                "/mounts/10/options",
+                "/mounts/3/options",
                 json!(["nosuid", "nodev", "mode=0777", "size=3221225472"]),
             ),
             (
-                "/mounts/10/options",
+                "/mounts/3/options",
                 json!(["nosuid", "nodev", "mode=0700", "size=1g"]),
             ),
-            ("/mounts/9/source", json!("/unapproved")),
-            ("/mounts/8/destination", json!("/workspace")),
+            ("/mounts/10/source", json!("/unapproved")),
+            ("/mounts/4/destination", json!("/workspace")),
         ] {
             let mut changed = template.clone();
             *changed.pointer_mut(ptr).unwrap() = replacement;
             assert!(render(&changed).is_err(), "{ptr}");
         }
+        let mut reordered = template.clone();
+        reordered["mounts"].as_array_mut().unwrap().swap(0, 1);
+        assert!(
+            render(&reordered).is_err(),
+            "same mount set, different order"
+        );
         source.cleanup().unwrap();
     }
 }

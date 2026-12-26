@@ -569,10 +569,19 @@ async fn run_or_resume(command: &str, policy_path: &str, task_id: &str) -> Resul
         .filter(|id| !id.is_nil() && id.to_string() == task_id)
         .ok_or("task id must be a canonical non-nil UUID")?;
     let policy_path = PathBuf::from(policy_path);
-    let policy = tokio::task::spawn_blocking(move || PolicyBundle::load(&policy_path))
-        .await
-        .map_err(|_| "policy loader task failed".to_owned())?
-        .map_err(|_| "could not load the operator policy file".to_owned())?;
+    let policy = tokio::task::spawn_blocking(move || {
+        #[cfg(target_os = "linux")]
+        {
+            PolicyBundle::load_private_for_execution(&policy_path)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            PolicyBundle::load(&policy_path)
+        }
+    })
+    .await
+    .map_err(|_| "policy loader task failed".to_owned())?
+    .map_err(|_| "could not load the operator policy file".to_owned())?;
     production_run_preflight(&policy).map_err(|error| {
         format!("{command} refused before credential, database, GitHub or provider access: {error}")
     })
@@ -781,6 +790,12 @@ mod tests {
         std::fs::create_dir(&directory).expect("create private test directory");
         let policy = directory.join("policy.json");
         std::fs::write(&policy, POLICY).expect("write test policy");
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::set_permissions(&policy, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         let policy = policy.to_str().expect("UTF-8 test path").to_owned();
         let task = "00000000-0000-0000-0000-000000000001".to_owned();
         for command in ["run", "resume"] {
@@ -801,6 +816,31 @@ mod tests {
                     "{command} refused before credential, database, GitHub or provider access: no authorized provider route is available; the production provider supervisor is not connected"
                 )
             );
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for command in ["run", "resume"] {
+                // A valid policy with permissive mode is not an execution input.
+                std::fs::set_permissions(&policy, std::fs::Permissions::from_mode(0o644)).unwrap();
+                let result = super::run(vec![command.into(), policy.clone(), task.clone()]).await;
+                assert_eq!(
+                    result.unwrap_err(),
+                    "could not load the operator policy file"
+                );
+                std::fs::set_permissions(&policy, std::fs::Permissions::from_mode(0o400)).unwrap();
+                let result = super::run(vec![command.into(), policy.clone(), task.clone()]).await;
+                assert!(result.unwrap_err().contains("no authorized provider route"));
+                std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+                let result = super::run(vec![command.into(), policy.clone(), task.clone()]).await;
+                assert_eq!(
+                    result.unwrap_err(),
+                    "could not load the operator policy file"
+                );
+                std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+            }
         }
         std::fs::remove_dir_all(&directory).expect("remove test directory");
     }

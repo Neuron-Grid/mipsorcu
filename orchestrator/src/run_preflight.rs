@@ -360,7 +360,16 @@ async fn run_connected_rootless_patch_backend(
     native_plan: Option<std::sync::Arc<crate::containerd_cli_transport::NativeReviewRuntime>>,
     native_apply_validation: Option<NativeApplyAndValidation>,
 ) -> Result<crate::engine::StepResult, crate::engine::EngineError> {
-    if candidates.repository != config.repository_root {
+    // A deployment scope for a different task is not a route to this one.
+    // Reject it before constructing the runner or claiming a database lease.
+    // The provider scope continues to recheck the operation and source SHA.
+    if candidates.repository != config.repository_root
+        || !source_scopes_match_task(
+            task_id,
+            &source_scope,
+            read_roles.iter().map(|role| &role.source_scope),
+        )
+    {
         return Err(crate::engine::EngineError::InvalidConfiguration);
     }
     let mut supervisor =
@@ -394,6 +403,15 @@ async fn run_connected_rootless_patch_backend(
         native_apply_validation,
     )
     .await
+}
+
+#[cfg(target_os = "linux")]
+fn source_scopes_match_task<'a>(
+    task_id: uuid::Uuid,
+    implement: &crate::source_context::PinnedSourceContext,
+    mut reads: impl Iterator<Item = &'a crate::source_context::PinnedSourceContext>,
+) -> bool {
+    implement.matches_task(task_id) && reads.all(|scope| scope.matches_task(task_id))
 }
 
 /// Actual Engine composition for a connected, independently authorized
@@ -586,6 +604,52 @@ mod tests {
 
     fn bundle(policy: &str) -> PolicyBundle {
         PolicyBundle::parse(policy.as_bytes()).expect("fixture policy parses")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn connected_preflight_rejects_another_tasks_scope_in_each_role() {
+        use crate::{agent::AgentStage, source_context::PinnedSourceContext};
+        use sha3::{Digest, Sha3_256};
+        let task = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let make_scope = |task_id, provider, stage| {
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "version": 1, "configuration_fingerprint": "04".repeat(32),
+                "task_id": task_id, "provider": provider, "stage": stage,
+                "source_sha": "a".repeat(40), "expires_unix_seconds": u64::MAX,
+                "files": [{"path": "lib.rs", "sha3_256": "01".repeat(32)}]
+            }))
+            .unwrap();
+            PinnedSourceContext::parse(&bytes, Sha3_256::digest(&bytes).into()).unwrap()
+        };
+        let implement = make_scope(task, Provider::Codex, AgentStage::Implement);
+        let plan = make_scope(task, Provider::Codex, AgentStage::Plan);
+        let review = make_scope(task, Provider::Claude, AgentStage::Review);
+        assert!(source_scopes_match_task(
+            task,
+            &implement,
+            [&plan, &review].into_iter()
+        ));
+        assert!(!source_scopes_match_task(
+            Uuid::nil(),
+            &implement,
+            [&plan, &review].into_iter()
+        ));
+        for (stage, provider) in [
+            (AgentStage::Implement, Provider::Codex),
+            (AgentStage::Plan, Provider::Codex),
+            (AgentStage::Review, Provider::Claude),
+        ] {
+            let wrong = make_scope(other, provider, stage);
+            let (i, p, r) = match stage {
+                AgentStage::Implement => (&wrong, &plan, &review),
+                AgentStage::Plan => (&implement, &wrong, &review),
+                AgentStage::Review => (&implement, &plan, &wrong),
+                AgentStage::Validate => unreachable!(),
+            };
+            assert!(!source_scopes_match_task(task, i, [p, r].into_iter()));
+        }
     }
 
     #[test]

@@ -482,40 +482,26 @@ impl PinnedValidationOciTemplate {
 
         verify_fixed_native_static(&expected)?;
 
-        // The exact set of expected destinations is fixed by the validation
-        // recipe. The static reviewed template supplies their order; no mount
-        // destination can be replaced or added at runtime.
-        let allowed = [
+        // nerdctl v2.3.5 fixed role: default mounts, tini prepend, tmpfs
+        // before ordered binds, Go 1.26 sort.Slice by slash depth, then
+        // resolver/hosts/hostname. Preserve exact order, not a set.
+        let ordered = [
             "/proc",
             "/dev",
             "/sys",
+            "/tmp",
+            "/source",
             "/sbin/tini",
             "/dev/pts",
             "/dev/shm",
             "/dev/mqueue",
             "/sys/fs/cgroup",
-            "/source",
             "/run/mipsorcu/start-gate",
-            "/tmp",
             "/etc/resolv.conf",
             "/etc/hosts",
             "/etc/hostname",
         ];
-        let mounts = expected
-            .get("mounts")
-            .and_then(Value::as_array)
-            .ok_or(invalid)?;
-        if mounts.len() != allowed.len()
-            || !allowed.iter().all(|target| {
-                mounts
-                    .iter()
-                    .filter(|m| m.get("destination").and_then(Value::as_str) == Some(*target))
-                    .count()
-                    == 1
-            })
-        {
-            return Err(invalid);
-        }
+        let mounts = exact_native_mount_order(&expected, &ordered)?;
         for target in ["/source", "/run/mipsorcu/start-gate"] {
             let mount = mounts
                 .iter()
@@ -720,39 +706,30 @@ impl PinnedReviewOciTemplate {
         {
             return Err(invalid);
         }
-        let allowed = [
+        // nerdctl v2.3.5 fixed role: default mounts, tini prepend, tmpfs
+        // before ordered binds, Go 1.26 sort.Slice by slash depth, then
+        // resolver/hosts/hostname. Preserve exact order, not a set.
+        // Thirteen pre-network mounts cross pdqsort's insertion threshold
+        // (12), so the equal-depth order differs from Validation and Apply.
+        let ordered = [
+            "/sys",
             "/proc",
             "/dev",
-            "/sys",
-            "/sbin/tini",
             "/dev/pts",
             "/dev/shm",
             "/dev/mqueue",
+            "/sbin/tini",
             "/sys/fs/cgroup",
+            plan.run_directory(),
             "/run/mipsorcu/start-gate",
             INFERENCE_PROFILE_DIRECTORY,
             WORKER_GATEWAY_SOCKET,
             WORKER_CHANNEL_SOCKET,
-            plan.run_directory(),
             "/etc/resolv.conf",
             "/etc/hosts",
             "/etc/hostname",
         ];
-        let mounts = expected
-            .get("mounts")
-            .and_then(Value::as_array)
-            .ok_or(invalid)?;
-        if mounts.len() != allowed.len()
-            || !allowed.iter().all(|d| {
-                mounts
-                    .iter()
-                    .filter(|m| m.get("destination").and_then(Value::as_str) == Some(*d))
-                    .count()
-                    == 1
-            })
-        {
-            return Err(invalid);
-        }
+        let mounts = exact_native_mount_order(&expected, &ordered)?;
         for (_, destination, readonly) in plan.mounts() {
             let mount = mounts
                 .iter()
@@ -821,6 +798,28 @@ impl PinnedReviewOciTemplate {
             policy,
         )
     }
+}
+
+/// Require the fixed, source-derived mount order before a role template can
+/// render. In particular, same-set reordering cannot become an OCI oracle.
+/// The complete rendered spec must still match live metadata exactly.
+fn exact_native_mount_order<'a>(
+    expected: &'a Value,
+    ordered: &[&str],
+) -> Result<&'a [Value], OciContractError> {
+    let invalid = OciContractError::InvalidExpectedSpec;
+    let mounts = expected
+        .get("mounts")
+        .and_then(Value::as_array)
+        .ok_or(invalid)?;
+    if mounts.len() != ordered.len()
+        || !mounts.iter().zip(ordered).all(|(mount, destination)| {
+            mount.get("destination").and_then(Value::as_str) == Some(*destination)
+        })
+    {
+        return Err(invalid);
+    }
+    Ok(mounts)
 }
 
 /// Shared mandatory hook, namespace and rlimit invariants. The complete
@@ -905,38 +904,27 @@ impl PinnedPatchApplyOciTemplate {
         {
             return Err(invalid);
         }
-        let allowed = [
+        // nerdctl v2.3.5 fixed role: default mounts, tini prepend, tmpfs
+        // before ordered binds, Go 1.26 sort.Slice by slash depth, then
+        // resolver/hosts/hostname. Preserve exact order, not a set.
+        let ordered = [
             "/proc",
             "/dev",
             "/sys",
+            "/workspace",
             "/sbin/tini",
             "/dev/pts",
             "/dev/shm",
             "/dev/mqueue",
             "/sys/fs/cgroup",
-            "/run/mipsorcu/start-gate",
-            "/workspace",
-            NATIVE_PATCH_INPUT,
             PATCH_RUNTIME,
+            "/run/mipsorcu/start-gate",
+            NATIVE_PATCH_INPUT,
             "/etc/resolv.conf",
             "/etc/hosts",
             "/etc/hostname",
         ];
-        let mounts = expected
-            .get("mounts")
-            .and_then(Value::as_array)
-            .ok_or(invalid)?;
-        if mounts.len() != allowed.len()
-            || !allowed.iter().all(|target| {
-                mounts
-                    .iter()
-                    .filter(|m| m.get("destination").and_then(Value::as_str) == Some(*target))
-                    .count()
-                    == 1
-            })
-        {
-            return Err(invalid);
-        }
+        let mounts = exact_native_mount_order(&expected, &ordered)?;
         for (_, target, readonly) in plan.mounts() {
             let mount = mounts
                 .iter()

@@ -645,19 +645,19 @@ mod tests {
         let mut args = plan.expected_process_args();
         args[4] = marker.into();
         let destinations = [
+            "/sys",
             "/proc",
             "/dev",
-            "/sys",
-            "/sbin/tini",
             "/dev/pts",
             "/dev/shm",
             "/dev/mqueue",
+            "/sbin/tini",
             "/sys/fs/cgroup",
+            REVIEW_RUN_DIRECTORY,
             "/run/mipsorcu/start-gate",
             INFERENCE_PROFILE_DIRECTORY,
             WORKER_GATEWAY_SOCKET,
             WORKER_CHANNEL_SOCKET,
-            REVIEW_RUN_DIRECTORY,
             "/etc/resolv.conf",
             "/etc/hosts",
             "/etc/hostname",
@@ -696,8 +696,8 @@ mod tests {
             &runtime,
             intent,
             Uuid::from_u128(5),
-            img,
-            endpoints,
+            img.clone(),
+            endpoints.clone(),
             Path::new("/private/state"),
             &[
                 Path::new("/private/source"),
@@ -731,7 +731,7 @@ mod tests {
         let mut plan_template = template.clone();
         plan_template["process"]["args"][3] = json!("native-tool-free-codex-plan-channel");
         plan_template["process"]["env"][1] = json!("HOSTNAME=mipsorcu-plan");
-        plan_template["mounts"][12]["destination"] =
+        plan_template["mounts"][8]["destination"] =
             json!(crate::codex_adapter::CODEX_RUN_DIRECTORY);
         let plan_bytes = serde_json::to_vec(&plan_template).unwrap();
         let pinned_plan = PinnedReviewOciTemplate::parse_plan(
@@ -750,6 +750,48 @@ mod tests {
                 .render(&runtime, &plan, &id, 1000, "192.0.2.1".parse().unwrap())
                 .is_err()
         );
+        let inference = NativeReviewRecipe::from_binding(
+            NativeReadRole::CodexPatchInference,
+            &runtime,
+            intent,
+            Uuid::from_u128(5),
+            img,
+            endpoints,
+            Path::new("/private/state"),
+            &[
+                Path::new("/private/source"),
+                Path::new("/private/workspace"),
+            ],
+            limits,
+        )
+        .unwrap();
+        let mut inference_template = plan_template.clone();
+        inference_template["process"]["args"][3] =
+            json!("native-tool-free-codex-inference-channel");
+        inference_template["process"]["env"][1] = json!("HOSTNAME=mipsorcu-patch-inference");
+        let render_inference = |value: &serde_json::Value| {
+            let bytes = serde_json::to_vec(value).unwrap();
+            PinnedReviewOciTemplate::parse_patch_inference(
+                &bytes,
+                Sha3_256::digest(&bytes).into(),
+                &image,
+            )
+            .unwrap()
+            .render(
+                &runtime,
+                &inference,
+                &id,
+                1000,
+                "192.0.2.1".parse().unwrap(),
+            )
+        };
+        assert!(render_inference(&inference_template).is_ok());
+        let mut reordered_inference = inference_template.clone();
+        reordered_inference["mounts"]
+            .as_array_mut()
+            .unwrap()
+            .swap(0, 1);
+        assert!(render_inference(&reordered_inference).is_err());
         let wrong_typed = PinnedReviewOciTemplate::parse_plan(
             &review_bytes,
             Sha3_256::digest(&review_bytes).into(),
@@ -764,11 +806,11 @@ mod tests {
         for (pointer, value) in [
             ("/process/args/4", json!("unapproved session")),
             ("/process/env/0", json!("UNAUTHORIZED=1")),
-            ("/mounts/10/options", json!(["bind", "rw", "rprivate"])),
-            ("/mounts/11/destination", json!("/source")),
-            ("/mounts/9/options", json!(["bind", "ro", "rprivate"])),
+            ("/mounts/11/options", json!(["bind", "rw", "rprivate"])),
+            ("/mounts/12/destination", json!("/source")),
+            ("/mounts/10/options", json!(["bind", "ro", "rprivate"])),
             (
-                "/mounts/12/options",
+                "/mounts/8/options",
                 json!(["rw", "exec", "nosuid", "nodev", "size=64m", "mode=0700"]),
             ),
             ("/linux/namespaces/2/type", json!("user")),
@@ -778,6 +820,12 @@ mod tests {
             *changed.pointer_mut(pointer).unwrap() = value;
             assert!(render(&changed).is_err(), "{pointer}");
         }
+        let mut reordered = template.clone();
+        reordered["mounts"].as_array_mut().unwrap().swap(0, 1);
+        assert!(
+            render(&reordered).is_err(),
+            "same mount set, different order"
+        );
         let mut changed = template.clone();
         changed["annotations"]["nerdctl/mounts.5"] = json!("unknown");
         assert!(render(&changed).is_err());
