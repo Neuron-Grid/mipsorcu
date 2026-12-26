@@ -651,6 +651,20 @@ impl NativePreparedRead {
             return Err(SupervisorError::TimedOut);
         }
         self.verify_dispatch(dispatch).await?;
+        let path = self.config.workspace.clone();
+        let task_id = request.task_id;
+        tokio::task::spawn_blocking(move || {
+            let (registry, path) = acquire_workspace_registry(&path)?;
+            let binding = registry.bind_task_workspace(task_id, &path)?;
+            registry.verify_task_workspace(&binding)?;
+            if !workspace_is_empty(binding.path())? {
+                return Err(SupervisorError::UnsafeWorkspace);
+            }
+            Ok::<_, SupervisorError>(())
+        })
+        .await
+        .map_err(|_| SupervisorError::Lock)??;
+        self.verify_dispatch(dispatch).await?;
         route.verify_profile(&[
             self.config.source.path(),
             &self.config.workspace,
@@ -884,6 +898,17 @@ impl NativePreparedImplement {
             .require_native_inference_stop(dispatch, &job, proof)
             .await?;
         let remaining = proof.apply_budget(budget, job.reported_model_tokens())?;
+        // Refuse unsupported/ambiguous patch semantics before seeding or
+        // launching the credential-free worker. This uses only the snapshot.
+        let source = Arc::clone(&self.inference.config.source);
+        let patch = job.stdin().to_vec();
+        tokio::task::spawn_blocking(move || {
+            crate::artifact_receiver::predict_patch_effect(&source, &patch).map(|_| ())
+        })
+        .await
+        .map_err(|_| SupervisorError::Io)?
+        .map_err(|_| SupervisorError::OutputInvalid)?;
+
         let timeout = self
             .inference
             .config
@@ -952,17 +977,30 @@ impl NativePreparedImplement {
             let source = Arc::clone(&inference.config.source);
             let state = inference.config.state_directory.clone();
             let worker_job = Arc::clone(&job);
+            let staged_binding = binding.clone();
             let staged = tokio::task::spawn_blocking(move || {
-                let (registry, _) = acquire_workspace_registry(binding.path())?;
-                registry.verify_task_workspace(&binding)?;
+                let (registry, _) = acquire_workspace_registry(staged_binding.path())?;
+                registry.verify_task_workspace(&staged_binding)?;
                 collect_applied_patch(
                     &worker_job,
                     &bytes,
                     &source,
                     intent.operation_id,
                     &state,
-                    binding.path(),
+                    staged_binding.path(),
                 )
+            })
+            .await
+            .map_err(|_| SupervisorError::Io)??;
+            if let Err(error) = scope.verify_live(intent).await {
+                staged.cleanup().map_err(|_| SupervisorError::Io)?;
+                return Err(error);
+            }
+            let lock = Arc::clone(&inference.lock);
+            let lease = inference.lease.clone();
+            let staged = tokio::task::spawn_blocking(move || {
+                cleanup_stopped_patch_workspace(&lock, &lease, intent, &binding, &staged)?;
+                Ok::<_, SupervisorError>(staged)
             })
             .await
             .map_err(|_| SupervisorError::Io)??;
@@ -3063,6 +3101,15 @@ impl RootlessMockWorker {
         // Unknown or over-budget usage must not start another worker. The
         // Engine still needs an accounting-only path for this case.
         let remaining = inference_stop.apply_budget(budget, job.reported_model_tokens())?;
+        let source = Arc::clone(&self.config.source);
+        let patch = job.stdin().to_vec();
+        tokio::task::spawn_blocking(move || {
+            crate::artifact_receiver::predict_patch_effect(&source, &patch).map(|_| ())
+        })
+        .await
+        .map_err(|_| SupervisorError::Io)?
+        .map_err(|_| SupervisorError::OutputInvalid)?;
+
         let timeout = self
             .config
             .operation_timeout
@@ -3116,7 +3163,25 @@ impl RootlessMockWorker {
                 current?;
                 return Err(SupervisorError::Cancelled);
             }
-            Ok(*staged)
+            let lease = dispatch.lease().clone();
+            let lock = Arc::clone(&worker.lock);
+            let binding = worker.bind_workspace(request.task_id).await?;
+            let staged = tokio::task::spawn_blocking(move || {
+                cleanup_stopped_patch_workspace(&lock, &lease, intent, &binding, &staged)?;
+                Ok::<_, SupervisorError>(*staged)
+            })
+            .await
+            .map_err(|_| SupervisorError::Io)??;
+            let current = worker
+                .verify_execution_lease()
+                .await
+                .and_then(|window| window.require_current());
+            if current.is_err() || cancellation.cancelled() {
+                staged.cleanup().map_err(|_| SupervisorError::Io)?;
+                current?;
+                return Err(SupervisorError::Cancelled);
+            }
+            Ok(staged)
         };
         match tokio::time::timeout(timeout, run).await {
             Ok(result) => result,
@@ -6079,6 +6144,34 @@ fn verify_offline_probe_protocol(
     })
 }
 
+/// Only the exact stopped operation may empty its bound worktree, using the
+/// already independently verified staging as the deletion allowlist.
+fn cleanup_stopped_patch_workspace(
+    lock: &SupervisorLock,
+    lease: &Lease,
+    intent: SupervisorIntent,
+    binding: &WorkspaceBinding,
+    staged: &StagedArtifacts,
+) -> Result<(), SupervisorError> {
+    if binding.task_id() != intent.task_id
+        || staged.manifest().task_id != intent.task_id.to_string()
+        || staged.manifest().operation_id != intent.operation_id.to_string()
+    {
+        return Err(SupervisorError::InvalidConfiguration);
+    }
+    lock.verify_stopped_worker_operation(lease, intent)?;
+    let (registry, _) = acquire_workspace_registry(binding.path())?;
+    registry.verify_task_workspace(binding)?;
+    crate::artifact_receiver::clear_exact_staged_workspace(binding.path(), staged)
+        .map_err(|_| SupervisorError::UnsafeWorkspace)?;
+    registry.verify_task_workspace(binding)?;
+    if !workspace_is_empty(binding.path())? {
+        return Err(SupervisorError::UnsafeWorkspace);
+    }
+    lock.verify_stopped_worker_operation(lease, intent)?;
+    Ok(())
+}
+
 fn collect_applied_patch(
     job: &crate::patch_apply_worker::PatchApplyJob,
     bytes: &[u8],
@@ -6093,17 +6186,10 @@ fn collect_applied_patch(
     let changed = job
         .verify_receipt(bytes)
         .map_err(|_| SupervisorError::OutputInvalid)?;
+    let predicted = crate::artifact_receiver::predict_patch_effect(source, job.stdin())
+        .map_err(|_| SupervisorError::OutputInvalid)?;
     stage_stopped_worktree(source, operation_id, staging, workspace, |manifest| {
-        let actual = manifest
-            .entries
-            .iter()
-            .filter(|entry| !entry.directory && entry.change != ArtifactChange::Unchanged)
-            .count();
-        if actual == changed && actual > 0 {
-            Ok(())
-        } else {
-            Err(ArtifactError::InvalidTree)
-        }
+        predicted.verify_manifest(manifest, changed)
     })
     .map_err(|_| SupervisorError::OutputInvalid)
 }
@@ -8172,6 +8258,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stopped_patch_workspace_cleanup_requires_exact_dispatched_stop() {
+        use super::{
+            Lease, cleanup_stopped_patch_workspace, seed_worktree_from_snapshot,
+            stage_stopped_worktree, workspace_is_empty,
+        };
+        let task_id = Uuid::new_v4();
+        let (root, worker) = workspace_test_without_daemon(task_id);
+        let lease = Lease {
+            task_id,
+            owner: "cleanup-test".into(),
+            fencing_token: 4,
+        };
+        worker.lock.bind_worker_lease(&lease).unwrap();
+        let intent = SupervisorIntent {
+            task_id,
+            operation_id: Uuid::new_v4(),
+            attempt: 0,
+            fencing_token: 4,
+        };
+        fs::write(worker.config.source.path().join("baseline"), b"before\n").unwrap();
+        let binding = worker.bind_workspace(task_id).await.unwrap();
+        seed_worktree_from_snapshot(&worker.config.source, binding.path()).unwrap();
+        fs::write(binding.path().join("baseline"), b"after\n").unwrap();
+        let staged = stage_stopped_worktree(
+            &worker.config.source,
+            intent.operation_id,
+            &worker.config.state_directory,
+            binding.path(),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert!(
+            cleanup_stopped_patch_workspace(&worker.lock, &lease, intent, &binding, &staged)
+                .is_err()
+        );
+        assert_eq!(
+            fs::read(binding.path().join("baseline")).unwrap(),
+            b"after\n"
+        );
+        let cgroup_root = root.0.join("cgroups");
+        fs::create_dir(&cgroup_root).unwrap();
+        crate::supervisor_lock::tests::resolve_started_compile_intent(
+            &worker.lock,
+            intent,
+            &cgroup_root,
+        );
+        let wrong = SupervisorIntent {
+            operation_id: Uuid::new_v4(),
+            ..intent
+        };
+        assert!(
+            cleanup_stopped_patch_workspace(&worker.lock, &lease, wrong, &binding, &staged)
+                .is_err()
+        );
+        assert_eq!(
+            fs::read(binding.path().join("baseline")).unwrap(),
+            b"after\n"
+        );
+        cleanup_stopped_patch_workspace(&worker.lock, &lease, intent, &binding, &staged).unwrap();
+        assert!(workspace_is_empty(binding.path()).unwrap());
+        assert_eq!(staged.read_file("baseline").unwrap(), b"after\n");
+        staged.cleanup().unwrap();
+    }
+
+    #[tokio::test]
     async fn patch_apply_worker_command_is_network_none_and_stages_only_correlated_output() {
         use crate::{codex_adapter::parse_patch_jsonl, patch_apply_worker::PatchApplyJob};
         let task_id = Uuid::new_v4();
@@ -8257,6 +8408,55 @@ mod tests {
         .unwrap();
         assert_eq!(result.read_file("baseline").unwrap(), b"after\n");
         result.cleanup().unwrap();
+        // S4: an equally sized changed set is not enough. Reject wrong
+        // content at the intended path and a different changed path.
+        fs::write(
+            binding.path().join("baseline"),
+            b"wrong
+",
+        )
+        .unwrap();
+        assert!(matches!(
+            super::collect_applied_patch(
+                &job,
+                receipt.as_bytes(),
+                &worker.config.source,
+                request.operation_id,
+                &worker.config.state_directory,
+                binding.path()
+            ),
+            Err(SupervisorError::OutputInvalid)
+        ));
+        fs::write(
+            binding.path().join("baseline"),
+            b"before
+",
+        )
+        .unwrap();
+        fs::write(
+            binding.path().join("other.txt"),
+            b"after
+",
+        )
+        .unwrap();
+        assert!(matches!(
+            super::collect_applied_patch(
+                &job,
+                receipt.as_bytes(),
+                &worker.config.source,
+                request.operation_id,
+                &worker.config.state_directory,
+                binding.path()
+            ),
+            Err(SupervisorError::OutputInvalid)
+        ));
+        fs::remove_file(binding.path().join("other.txt")).unwrap();
+        fs::write(
+            binding.path().join("baseline"),
+            b"after
+",
+        )
+        .unwrap();
         let wrong = json!({
             "task_id":task_id, "operation_id":request.operation_id,
             "patch_sha3_256":job.digest(),"changed_files":2,

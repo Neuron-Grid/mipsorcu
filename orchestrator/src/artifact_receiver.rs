@@ -758,6 +758,243 @@ fn same_tree_content(
         })
 }
 
+/// A deterministic, independently predicted change set. The manifest must
+/// reflect this exact baseline and every changed file's path, content hash,
+/// size, executable bit and change kind. Directory effects may only be the
+/// ancestors needed for a predicted addition/deletion, never arbitrary extras.
+#[cfg(target_os = "linux")]
+pub(crate) struct ExpectedPatchEffect {
+    baseline: Vec<SnapshotEntry>,
+    files: BTreeMap<String, crate::patch_effect::FileEffect>,
+}
+#[cfg(target_os = "linux")]
+impl ExpectedPatchEffect {
+    pub(crate) fn verify_manifest(
+        &self,
+        manifest: &ArtifactManifest,
+        changed_files: usize,
+    ) -> Result<(), ArtifactError> {
+        use crate::patch_effect::EffectKind;
+        if manifest.base_entries != self.baseline || self.files.len() != changed_files {
+            return Err(ArtifactError::InvalidTree);
+        }
+        let mut observed = BTreeSet::new();
+        for entry in &manifest.entries {
+            if entry.change == ArtifactChange::Unchanged {
+                continue;
+            }
+            if entry.directory {
+                let prefix = format!("{}/", entry.path);
+                let expected = match entry.change {
+                    ArtifactChange::Added => self.files.iter().any(|(path, file)| {
+                        path.starts_with(&prefix) && file.kind == EffectKind::Added
+                    }),
+                    ArtifactChange::Deleted => {
+                        self.files.iter().any(|(path, file)| {
+                            path.starts_with(&prefix) && file.kind == EffectKind::Deleted
+                        }) && !manifest.entries.iter().any(|other| {
+                            !other.directory
+                                && other.path.starts_with(&prefix)
+                                && other.change != ArtifactChange::Deleted
+                        })
+                    }
+                    _ => false,
+                };
+                if !expected {
+                    return Err(ArtifactError::InvalidTree);
+                }
+            } else {
+                let effect = self
+                    .files
+                    .get(&entry.path)
+                    .ok_or(ArtifactError::InvalidTree)?;
+                let kind = match effect.kind {
+                    EffectKind::Added => ArtifactChange::Added,
+                    EffectKind::Modified => ArtifactChange::Modified,
+                    EffectKind::Deleted => ArtifactChange::Deleted,
+                };
+                if entry.change != kind
+                    || entry.sha3_256.as_deref() != Some(effect.digest.as_str())
+                    || entry.size != effect.size
+                    || entry.executable != effect.executable
+                    || !observed.insert(entry.path.as_str())
+                {
+                    return Err(ArtifactError::InvalidTree);
+                }
+            }
+        }
+        if observed.len() != self.files.len() {
+            return Err(ArtifactError::InvalidTree);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn predict_patch_effect(
+    snapshot: &SourceSnapshot,
+    patch: &[u8],
+) -> Result<ExpectedPatchEffect, ArtifactError> {
+    snapshot.verify_identity()?;
+    let (baseline, dirs) = read_tree(snapshot.path())?;
+    let files = crate::patch_effect::predict(patch, |path| {
+        baseline
+            .get(path)
+            .map(|file| (file.bytes.as_slice(), file.executable))
+    })
+    .map_err(|_| ArtifactError::InvalidTree)?;
+    snapshot.verify_identity()?;
+    let mut entries = baseline
+        .iter()
+        .map(|(path, file)| SnapshotEntry {
+            path: path.clone(),
+            sha3_256: Some(file.hash.clone()),
+            size: file.bytes.len() as u64,
+            executable: file.executable,
+            directory: false,
+        })
+        .collect::<Vec<_>>();
+    for dir in dirs {
+        entries.push(SnapshotEntry {
+            path: dir.to_str().ok_or(ArtifactError::InvalidPath)?.to_owned(),
+            sha3_256: None,
+            size: 0,
+            executable: false,
+            directory: true,
+        });
+    }
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(ExpectedPatchEffect {
+        baseline: entries,
+        files,
+    })
+}
+
+/// Clear only files and directories in an independently captured stopped
+/// worktree. The caller must hold the exact workspace registry and supervisor
+/// stop authority for the corresponding task/operation. Never remove the
+/// bound workspace root itself, and never delete a mismatched tree.
+#[cfg(target_os = "linux")]
+pub(crate) fn clear_exact_staged_workspace(
+    workspace: &Path,
+    staged: &StagedArtifacts,
+) -> Result<(), ArtifactError> {
+    use std::os::unix::fs::MetadataExt;
+    staged.verify_roots()?;
+    let root = canonical_directory(workspace)?;
+    ensure_disjoint_paths(&[&root, &staged.root])?;
+    let uid = effective_uid()?;
+    let root_id = directory_meta(&root)?;
+    verify_private_directory(&root, root_id, uid)?;
+    let (files, dirs) = read_tree(&root)?;
+    let expected = staged
+        .manifest
+        .entries
+        .iter()
+        .filter(|entry| entry.change != ArtifactChange::Deleted)
+        .collect::<Vec<_>>();
+    if files.len() + dirs.len() != expected.len() {
+        return Err(ArtifactError::Changed);
+    }
+    let mut file_identities = BTreeMap::new();
+    let mut dir_identities = BTreeMap::new();
+    for entry in expected {
+        if entry.directory {
+            if !dirs.iter().any(|path| path == Path::new(&entry.path)) {
+                return Err(ArtifactError::Changed);
+            }
+            let path = root.join(&entry.path);
+            let meta = fs::symlink_metadata(&path).map_err(|_| ArtifactError::Changed)?;
+            if !meta.is_dir()
+                || meta.uid() != uid
+                || path.canonicalize().ok().as_ref() != Some(&path)
+            {
+                return Err(ArtifactError::Changed);
+            }
+            dir_identities.insert(entry.path.as_str(), (meta.dev(), meta.ino()));
+        } else {
+            let file = files.get(&entry.path).ok_or(ArtifactError::Changed)?;
+            if entry.sha3_256.as_deref() != Some(&file.hash)
+                || entry.size != file.bytes.len() as u64
+                || entry.executable != file.executable
+                || staged.read_file(&entry.path)? != file.bytes
+            {
+                return Err(ArtifactError::Changed);
+            }
+            let path = root.join(&entry.path);
+            let meta = fs::symlink_metadata(&path).map_err(|_| ArtifactError::Changed)?;
+            if !meta.is_file()
+                || meta.uid() != uid
+                || meta.nlink() != 1
+                || path.canonicalize().ok().as_ref() != Some(&path)
+            {
+                return Err(ArtifactError::Changed);
+            }
+            file_identities.insert(entry.path.as_str(), meta);
+        }
+    }
+    verify_private_directory(&root, root_id, uid)?;
+    staged.verify_roots()?;
+    for (relative, before) in file_identities {
+        let path = root.join(relative);
+        verify_private_directory(&root, root_id, uid)?;
+        let file = open_nofollow(&path)?;
+        let opened = file.metadata().map_err(|_| ArtifactError::Changed)?;
+        if !same_file_state(&before, &opened)
+            || opened.uid() != uid
+            || path.canonicalize().ok().as_ref() != Some(&path)
+        {
+            return Err(ArtifactError::Changed);
+        }
+        let mut bytes = Vec::new();
+        file.take((MAX_FILE_BYTES as u64) + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| ArtifactError::Io)?;
+        if bytes != files.get(relative).ok_or(ArtifactError::Changed)?.bytes
+            || !same_file_state(
+                &opened,
+                &fs::symlink_metadata(&path).map_err(|_| ArtifactError::Changed)?,
+            )
+        {
+            return Err(ArtifactError::Changed);
+        }
+        fs::remove_file(&path).map_err(|_| ArtifactError::CleanupFailed)?;
+        File::open(path.parent().ok_or(ArtifactError::InvalidPath)?)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|_| ArtifactError::CleanupFailed)?;
+    }
+    let mut directories = dir_identities.into_iter().collect::<Vec<_>>();
+    directories.sort_by_key(|(path, _)| std::cmp::Reverse(path.split('/').count()));
+    for (relative, expected_id) in directories {
+        verify_private_directory(&root, root_id, uid)?;
+        let path = root.join(relative);
+        let meta = fs::symlink_metadata(&path).map_err(|_| ArtifactError::Changed)?;
+        if !meta.is_dir()
+            || meta.uid() != uid
+            || (meta.dev(), meta.ino()) != expected_id
+            || path.canonicalize().ok().as_ref() != Some(&path)
+        {
+            return Err(ArtifactError::Changed);
+        }
+        fs::remove_dir(&path).map_err(|_| ArtifactError::CleanupFailed)?;
+        File::open(path.parent().ok_or(ArtifactError::InvalidPath)?)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|_| ArtifactError::CleanupFailed)?;
+    }
+    verify_private_directory(&root, root_id, uid)?;
+    if fs::read_dir(&root)
+        .map_err(|_| ArtifactError::Io)?
+        .next()
+        .is_some()
+    {
+        return Err(ArtifactError::Changed);
+    }
+    File::open(&root)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|_| ArtifactError::CleanupFailed)?;
+    staged.verify_roots()
+}
+
 /// Receive a complete stream into an operation-specific private directory.
 /// All stream framing and limits are checked before the staging path is created.
 /// The caller-supplied identity must match both the frame and the trusted snapshot.
@@ -2052,6 +2289,79 @@ mod tests {
         staged.cleanup().unwrap();
         fixture.snapshot.cleanup().unwrap();
         fs::remove_dir_all(fixture.parent).unwrap();
+    }
+
+    #[test]
+    fn exact_staged_workspace_cleanup_refuses_changed_tree_and_preserves_root() {
+        let fixture = Fixture::new();
+        let workspace = fixture.worktree();
+        change_worktree(&workspace);
+        let staging = fixture.staging_parent();
+        let staged = stage_stopped_worktree(
+            &fixture.snapshot,
+            Uuid::new_v4(),
+            &staging,
+            &workspace,
+            |_| Ok(()),
+        )
+        .unwrap();
+        let before = directory_meta(&workspace).unwrap();
+        fs::write(workspace.join("existing.txt"), b"wrong\n").unwrap();
+        assert_eq!(
+            clear_exact_staged_workspace(&workspace, &staged),
+            Err(ArtifactError::Changed)
+        );
+        assert!(workspace.join("new.txt").is_file());
+        fs::write(workspace.join("existing.txt"), b"after\n").unwrap();
+        fs::create_dir(workspace.join("unlisted")).unwrap();
+        assert_eq!(
+            clear_exact_staged_workspace(&workspace, &staged),
+            Err(ArtifactError::Changed)
+        );
+        assert!(workspace.join("new.txt").is_file());
+        fs::remove_dir(workspace.join("unlisted")).unwrap();
+        clear_exact_staged_workspace(&workspace, &staged).unwrap();
+        assert_eq!(directory_meta(&workspace).unwrap(), before);
+        assert_eq!(fs::read_dir(&workspace).unwrap().count(), 0);
+        assert_eq!(staged.read_file("existing.txt").unwrap(), b"after\n");
+        seed_worktree_from_snapshot(&fixture.snapshot, &workspace).unwrap();
+        assert_eq!(
+            fs::read(workspace.join("existing.txt")).unwrap(),
+            b"before\n"
+        );
+        staged.cleanup().unwrap();
+        fixture.finish();
+    }
+
+    #[test]
+    fn independent_patch_manifest_refuses_wrong_path_same_count_and_extra_empty_directory() {
+        let fixture = Fixture::new();
+        let workspace = fixture.worktree();
+        let staging = fixture.staging_parent();
+        let patch=b"diff --git a/existing.txt b/existing.txt\n--- a/existing.txt\n+++ b/existing.txt\n@@ -1 +1 @@\n-before\n+after\n";
+        let predicted = predict_patch_effect(&fixture.snapshot, patch).unwrap();
+        fs::write(workspace.join("deleted.txt"), b"wrong path\n").unwrap();
+        let stage = |workspace: &Path| {
+            stage_stopped_worktree(
+                &fixture.snapshot,
+                Uuid::new_v4(),
+                &staging,
+                workspace,
+                |manifest| predicted.verify_manifest(manifest, 1),
+            )
+        };
+        assert!(matches!(stage(&workspace), Err(ArtifactError::InvalidTree)));
+        fs::write(workspace.join("deleted.txt"), b"delete me\n").unwrap();
+        fs::write(workspace.join("existing.txt"), b"wrong\n").unwrap();
+        assert!(matches!(stage(&workspace), Err(ArtifactError::InvalidTree)));
+        fs::write(workspace.join("existing.txt"), b"after\n").unwrap();
+        fs::create_dir(workspace.join("extra")).unwrap();
+        assert!(matches!(stage(&workspace), Err(ArtifactError::InvalidTree)));
+        fs::remove_dir(workspace.join("extra")).unwrap();
+        let positive = stage(&workspace).unwrap();
+        assert_eq!(positive.read_file("existing.txt").unwrap(), b"after\n");
+        positive.cleanup().unwrap();
+        fixture.finish();
     }
 
     #[test]

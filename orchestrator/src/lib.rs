@@ -75,6 +75,8 @@ pub mod native_claude_channel_worker;
 mod offline_worker;
 #[cfg(target_os = "linux")]
 pub mod patch_apply_worker;
+#[cfg(target_os = "linux")]
+mod patch_effect;
 pub mod policy;
 pub mod postgres;
 mod pr_effect;
