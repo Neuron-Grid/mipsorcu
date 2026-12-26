@@ -210,7 +210,8 @@ fn run_tool_free_stage(invocation: &str, stage: AgentStage) -> Result<(), &'stat
         .env("CODEX_HOME", INFERENCE_PROFILE_DIRECTORY)
         .env("PATH", FIXED_PATH)
         .env("TMPDIR", CODEX_RUN_DIRECTORY);
-    let stdout = crate::provider_process::run_isolated_worker(command, MAX_STREAM_BYTES)?;
+    let stdout =
+        crate::provider_process::run_isolated_worker_with_proxy(command, MAX_STREAM_BYTES)?;
     let final_message = read_final_message(Path::new(&final_path), CODEX_RUN_DIRECTORY)?;
     let frame = encode_frame(&stdout, &final_message).map_err(|_| "provider output invalid")?;
     io::stdout()

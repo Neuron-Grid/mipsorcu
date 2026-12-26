@@ -454,6 +454,53 @@ pub struct RegisteredProviderInput {
     bundle: PolicyBundle,
     registry: PinnedIssueDisclosures,
     worker_config: ProviderWorkerConfig,
+    native_review: Option<std::sync::Arc<crate::containerd_cli_transport::NativeReviewRuntime>>,
+    native_plan: Option<std::sync::Arc<crate::containerd_cli_transport::NativeReviewRuntime>>,
+    native_implement: Option<(
+        std::sync::Arc<crate::containerd_cli_transport::NativeReviewRuntime>,
+        std::sync::Arc<crate::containerd_cli_transport::NativePatchApplyRuntime>,
+    )>,
+}
+
+#[cfg(target_os = "linux")]
+fn coherent_native_composition(
+    roles: [Option<crate::containerd_local_target::ContainerdTargetFingerprint>; 4],
+    candidate: Option<(
+        crate::containerd_local_target::ContainerdTargetFingerprint,
+        [u8; 32],
+    )>,
+    published: Option<(
+        crate::containerd_local_target::ContainerdTargetFingerprint,
+        [u8; 32],
+    )>,
+) -> bool {
+    let Some((target, digest)) = candidate else {
+        return false;
+    };
+    digest != [0; 32]
+        && published == Some((target, digest))
+        && roles.iter().all(|role| *role == Some(target))
+}
+
+/// Explicit selection is made before source materialization. A native
+/// Review configuration may not silently fall through on provider mismatch.
+#[cfg(target_os = "linux")]
+fn select_native_read(
+    review_configured: bool,
+    plan_configured: bool,
+    stage: crate::agent::AgentStage,
+    provider: Provider,
+) -> Result<Option<crate::native_claude_channel_worker::NativeReadRole>, Failure> {
+    use crate::{agent::AgentStage, native_claude_channel_worker::NativeReadRole};
+    let role = match stage {
+        AgentStage::Review if review_configured => Some(NativeReadRole::ClaudeReview),
+        AgentStage::Plan if plan_configured => Some(NativeReadRole::CodexPlan),
+        _ => None,
+    };
+    if role.is_some_and(|role| role.provider() != provider) {
+        return Err(Failure::InvalidInput);
+    }
+    Ok(role)
 }
 
 #[cfg(target_os = "linux")]
@@ -481,6 +528,9 @@ impl RegisteredProviderInput {
             bundle,
             registry,
             worker_config,
+            native_review: None,
+            native_plan: None,
+            native_implement: None,
         })
     }
 
@@ -495,6 +545,127 @@ impl RegisteredProviderInput {
     ) -> bool {
         self.bundle.autonomy_config() == *settings
             && self.bundle.token_budget_mode() == token_budget_mode
+    }
+
+    pub fn with_native_review_runtime(
+        mut self,
+        runtime: std::sync::Arc<crate::containerd_cli_transport::NativeReviewRuntime>,
+    ) -> Result<Self, Failure> {
+        if self.native_review.is_some()
+            || self
+                .native_implement
+                .as_ref()
+                .is_some_and(|(inference, _)| {
+                    inference.target().fingerprint() != runtime.target().fingerprint()
+                })
+            || self
+                .native_plan
+                .as_ref()
+                .is_some_and(|plan| plan.target().fingerprint() != runtime.target().fingerprint())
+            || runtime.role() != crate::native_claude_channel_worker::NativeReadRole::ClaudeReview
+            || self.bundle.autonomy_config().reviewer != Provider::Claude
+            || self.bundle.token_budget_mode()
+                != crate::policy::TokenBudgetMode::DevelopmentPostUsage
+        {
+            return Err(Failure::InvalidInput);
+        }
+        self.native_review = Some(runtime);
+        Ok(self)
+    }
+
+    pub fn with_native_plan_runtime(
+        mut self,
+        runtime: std::sync::Arc<crate::containerd_cli_transport::NativeReviewRuntime>,
+    ) -> Result<Self, Failure> {
+        if self.native_plan.is_some()
+            || self
+                .native_implement
+                .as_ref()
+                .is_some_and(|(inference, _)| {
+                    inference.target().fingerprint() != runtime.target().fingerprint()
+                })
+            || self.native_review.as_ref().is_some_and(|review| {
+                review.target().fingerprint() != runtime.target().fingerprint()
+            })
+            || runtime.role() != crate::native_claude_channel_worker::NativeReadRole::CodexPlan
+            || self.bundle.autonomy_config().planner != Provider::Codex
+            || self.bundle.token_budget_mode()
+                != crate::policy::TokenBudgetMode::DevelopmentPostUsage
+        {
+            return Err(Failure::InvalidInput);
+        }
+        self.native_plan = Some(runtime);
+        Ok(self)
+    }
+
+    /// Both credentialed inference and credential-free apply must be
+    /// operator-pinned for the same native target, with no Docker fallback.
+    pub fn with_native_implement_runtime(
+        mut self,
+        inference: std::sync::Arc<crate::containerd_cli_transport::NativeReviewRuntime>,
+        apply: std::sync::Arc<crate::containerd_cli_transport::NativePatchApplyRuntime>,
+    ) -> Result<Self, Failure> {
+        let target = inference.target().fingerprint();
+        if self.native_implement.is_some()
+            || inference.role()
+                != crate::native_claude_channel_worker::NativeReadRole::CodexPatchInference
+            || apply.target().fingerprint() != target
+            || self
+                .native_review
+                .as_ref()
+                .is_some_and(|v| v.target().fingerprint() != target)
+            || self
+                .native_plan
+                .as_ref()
+                .is_some_and(|v| v.target().fingerprint() != target)
+            || self.bundle.autonomy_config().implementer != Provider::Codex
+            || self.bundle.token_budget_mode()
+                != crate::policy::TokenBudgetMode::DevelopmentPostUsage
+        {
+            return Err(Failure::InvalidInput);
+        }
+        self.native_implement = Some((inference, apply));
+        Ok(self)
+    }
+
+    /// Full-run composition is still gated until both validation paths
+    /// have been matched against this same pinned native target.
+    pub(crate) fn has_native_read_runtime(&self) -> bool {
+        self.native_plan.is_some()
+            || self.native_review.is_some()
+            || self.native_implement.is_some()
+    }
+
+    /// A full worker lease never mixes Docker with containerd. Both Rust
+    /// validators must use the exact same lock, store, target and profile pin.
+    pub(crate) fn matches_native_composition(
+        &self,
+        candidate: Option<&crate::supervisor::RegisteredCandidateValidator>,
+        published: Option<&crate::supervisor::PublishedRevisionValidator>,
+    ) -> bool {
+        let any_native = self.has_native_read_runtime()
+            || candidate.is_some_and(|v| v.has_native_runtime())
+            || published.is_some_and(|v| v.has_native_runtime());
+        if !any_native {
+            return true;
+        }
+        let targets = [
+            self.native_plan.as_ref().map(|v| v.target().fingerprint()),
+            self.native_review
+                .as_ref()
+                .map(|v| v.target().fingerprint()),
+            self.native_implement
+                .as_ref()
+                .map(|(v, _)| v.target().fingerprint()),
+            self.native_implement
+                .as_ref()
+                .map(|(_, v)| v.target().fingerprint()),
+        ];
+        coherent_native_composition(
+            targets,
+            candidate.and_then(|v| v.native_composition(&self.store, &self.lock)),
+            published.and_then(|v| v.native_composition(&self.store, &self.lock)),
+        )
     }
 
     async fn current_fingerprint(&self, lease: &Lease) -> Result<[u8; 32], Failure> {
@@ -519,7 +690,107 @@ impl RegisteredProviderInput {
         provider: Provider,
         source_sha: &str,
         cancellation: &crate::agent::Cancellation,
-    ) -> Result<crate::supervisor::RootlessMockWorker, Failure> {
+    ) -> Result<crate::supervisor::PreparedProviderBackend, Failure> {
+        let native = select_native_read(
+            self.native_review.is_some(),
+            self.native_plan.is_some(),
+            request.stage,
+            provider,
+        )?;
+        let native_implement = if request.stage == AgentStage::Implement {
+            if self.native_implement.is_some() && provider != Provider::Codex {
+                return Err(Failure::InvalidInput);
+            }
+            self.native_implement.as_ref()
+        } else {
+            None
+        };
+        let config = self
+            .prepare_worker_source(
+                lease,
+                request,
+                task,
+                policy,
+                provider,
+                source_sha,
+                cancellation,
+            )
+            .await?;
+        use crate::supervisor::PreparedProviderBackend;
+        let worker = if let Some((inference, apply)) = native_implement {
+            let inference = crate::supervisor::NativePreparedRead::new(
+                config,
+                std::sync::Arc::clone(&self.lock),
+                self.store.clone(),
+                lease.clone(),
+                std::sync::Arc::clone(inference),
+                crate::native_claude_channel_worker::NativeReadRole::CodexPatchInference,
+            )
+            .await
+            .map_err(|_| Failure::Unavailable)?;
+            PreparedProviderBackend::NativeImplement(
+                crate::supervisor::NativePreparedImplement::new(
+                    inference,
+                    std::sync::Arc::clone(apply),
+                )
+                .map_err(|_| Failure::Unavailable)?,
+            )
+        } else if let Some(role) = native {
+            let runtime = match role {
+                crate::native_claude_channel_worker::NativeReadRole::ClaudeReview => {
+                    self.native_review.as_ref()
+                }
+                crate::native_claude_channel_worker::NativeReadRole::CodexPlan => {
+                    self.native_plan.as_ref()
+                }
+                crate::native_claude_channel_worker::NativeReadRole::CodexPatchInference => None,
+            }
+            .ok_or(Failure::Unavailable)?;
+            PreparedProviderBackend::NativeRead(
+                crate::supervisor::NativePreparedRead::new(
+                    config,
+                    std::sync::Arc::clone(&self.lock),
+                    self.store.clone(),
+                    lease.clone(),
+                    std::sync::Arc::clone(runtime),
+                    role,
+                )
+                .await
+                .map_err(|_| Failure::Unavailable)?,
+            )
+        } else {
+            PreparedProviderBackend::Docker(
+                crate::supervisor::RootlessMockWorker::new(
+                    config,
+                    std::sync::Arc::clone(&self.lock),
+                    self.store.clone(),
+                    lease.clone(),
+                )
+                .await
+                .map_err(|_| Failure::Unavailable)?,
+            )
+        };
+        self.recheck(lease, request, task, policy, provider, source_sha)
+            .await?;
+        if cancellation.cancelled() {
+            return Err(Failure::Unavailable);
+        }
+        Ok(worker)
+    }
+
+    /// Register and materialize the immutable approved source independently
+    /// of acquiring any container daemon. No worker launch or credential use.
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_worker_source(
+        &self,
+        lease: &Lease,
+        request: AgentRequest,
+        task: &TaskRecord,
+        policy: &crate::domain::TrustedPolicy,
+        provider: Provider,
+        source_sha: &str,
+        cancellation: &crate::agent::Cancellation,
+    ) -> Result<crate::supervisor::MockContainerConfig, Failure> {
         let approval = self.registry.select_for_dispatch(
             &self.bundle,
             lease,
@@ -564,20 +835,7 @@ impl RegisteredProviderInput {
         }
         verify_prompt_reservation(&self.store, &fingerprint, lease, request, task, stage).await?;
         verify_expiry(approval, unix_seconds()?)?;
-        let worker = crate::supervisor::RootlessMockWorker::new(
-            config,
-            std::sync::Arc::clone(&self.lock),
-            self.store.clone(),
-            lease.clone(),
-        )
-        .await
-        .map_err(|_| Failure::Unavailable)?;
-        self.recheck(lease, request, task, policy, provider, source_sha)
-            .await?;
-        if cancellation.cancelled() {
-            return Err(Failure::Unavailable);
-        }
-        Ok(worker)
+        Ok(config)
     }
 
     /// The runner checks the provider route before invoking this method.
@@ -1018,6 +1276,77 @@ fn approved_prompt(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn full_native_composition_rejects_missing_roles_and_mismatched_validation() {
+        use crate::containerd_local_target::ContainerdTargetFingerprint;
+        let t = ContainerdTargetFingerprint::fixture([1; 32]);
+        let other = ContainerdTargetFingerprint::fixture([2; 32]);
+        let validation = Some((t, [3; 32]));
+        let roles = [Some(t); 4];
+        assert!(coherent_native_composition(roles, validation, validation));
+        for index in 0..4 {
+            let mut missing = roles;
+            missing[index] = None;
+            assert!(!coherent_native_composition(
+                missing, validation, validation
+            ));
+            missing[index] = Some(other);
+            assert!(!coherent_native_composition(
+                missing, validation, validation
+            ));
+        }
+        assert!(!coherent_native_composition(roles, None, validation));
+        assert!(!coherent_native_composition(roles, validation, None));
+        assert!(!coherent_native_composition(
+            roles,
+            validation,
+            Some((other, [3; 32]))
+        ));
+        assert!(!coherent_native_composition(
+            roles,
+            validation,
+            Some((t, [4; 32]))
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_review_selection_is_explicit_and_never_falls_back() {
+        use crate::{agent::AgentStage, native_claude_channel_worker::NativeReadRole};
+        assert_eq!(
+            select_native_read(true, true, AgentStage::Review, Provider::Claude),
+            Ok(Some(NativeReadRole::ClaudeReview))
+        );
+        assert_eq!(
+            select_native_read(true, true, AgentStage::Plan, Provider::Codex),
+            Ok(Some(NativeReadRole::CodexPlan))
+        );
+        assert_eq!(
+            select_native_read(true, true, AgentStage::Review, Provider::Codex),
+            Err(Failure::InvalidInput)
+        );
+        assert_eq!(
+            select_native_read(true, true, AgentStage::Plan, Provider::Claude),
+            Err(Failure::InvalidInput)
+        );
+        assert_eq!(
+            select_native_read(true, false, AgentStage::Plan, Provider::Codex),
+            Ok(None)
+        );
+        assert_eq!(
+            select_native_read(false, true, AgentStage::Review, Provider::Claude),
+            Ok(None)
+        );
+        assert_eq!(
+            select_native_read(true, true, AgentStage::Implement, Provider::Codex),
+            Ok(None)
+        );
+        assert_eq!(
+            select_native_read(false, false, AgentStage::Review, Provider::Claude),
+            Ok(None)
+        );
+    }
+
     use super::*;
 
     #[cfg(target_os = "linux")]

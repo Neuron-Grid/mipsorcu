@@ -154,6 +154,25 @@ pub struct ToolFreeReadRole {
     pub route: crate::supervisor::ToolFreeInferenceRoute,
 }
 
+/// Complete, operator-selected native composition. Construction grants no
+/// model or host authorization: each runtime's image, OCI and local daemon
+/// qualification remains an independent deployment prerequisite.
+#[cfg(target_os = "linux")]
+pub struct NativeToolFreeRuntimeSet {
+    pub plan: std::sync::Arc<crate::containerd_cli_transport::NativeReviewRuntime>,
+    pub review: std::sync::Arc<crate::containerd_cli_transport::NativeReviewRuntime>,
+    pub inference: std::sync::Arc<crate::containerd_cli_transport::NativeReviewRuntime>,
+    pub apply: std::sync::Arc<crate::containerd_cli_transport::NativePatchApplyRuntime>,
+    pub validation: std::sync::Arc<crate::containerd_cli_transport::NativeValidationRuntime>,
+}
+
+#[cfg(target_os = "linux")]
+struct NativeApplyAndValidation {
+    inference: std::sync::Arc<crate::containerd_cli_transport::NativeReviewRuntime>,
+    apply: std::sync::Arc<crate::containerd_cli_transport::NativePatchApplyRuntime>,
+    validation: std::sync::Arc<crate::containerd_cli_transport::NativeValidationRuntime>,
+}
+
 /// Compose the explicitly isolated patch-only Implement transport with the
 /// same registered Engine and operator policy. Plan and Review must still
 /// independently pass their own stage route checks before any task starts.
@@ -169,6 +188,177 @@ pub async fn run_connected_rootless_with_patch_route(
     source_scope: crate::source_context::PinnedSourceContext,
     inference_route: crate::supervisor::ToolFreeInferenceRoute,
     read_roles: Vec<ToolFreeReadRole>,
+) -> Result<crate::engine::StepResult, crate::engine::EngineError> {
+    run_connected_rootless_patch_backend(
+        mode,
+        task_id,
+        owner,
+        config,
+        routes,
+        candidates,
+        source_scope,
+        inference_route,
+        read_roles,
+        None,
+        None,
+        None,
+    )
+    .await
+}
+
+/// Explicit native Review selection for the registered tool-free composition.
+/// No other role is implicitly migrated and no Docker fallback is permitted
+/// for Review. The CLI still requires independently qualified operator wiring.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub async fn run_connected_rootless_with_native_review(
+    mode: RunMode,
+    task_id: uuid::Uuid,
+    owner: &str,
+    config: ConnectedExecutionConfig,
+    routes: Vec<crate::supervisor::LiveProviderRoute>,
+    candidates: crate::engine::provider_runner::LiveCandidateRepository,
+    source_scope: crate::source_context::PinnedSourceContext,
+    inference_route: crate::supervisor::ToolFreeInferenceRoute,
+    read_roles: Vec<ToolFreeReadRole>,
+    review_runtime: std::sync::Arc<crate::containerd_cli_transport::NativeReviewRuntime>,
+) -> Result<crate::engine::StepResult, crate::engine::EngineError> {
+    if !read_roles
+        .iter()
+        .any(|role| role.stage == crate::agent::AgentStage::Review)
+    {
+        return Err(crate::engine::EngineError::InvalidConfiguration);
+    }
+    run_connected_rootless_patch_backend(
+        mode,
+        task_id,
+        owner,
+        config,
+        routes,
+        candidates,
+        source_scope,
+        inference_route,
+        read_roles,
+        Some(review_runtime),
+        None,
+        None,
+    )
+    .await
+}
+
+/// Explicit native Plan and Review routes. Implement remains separately
+/// configured; absence or mismatch of either read route blocks this composition.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub async fn run_connected_rootless_with_native_reads(
+    mode: RunMode,
+    task_id: uuid::Uuid,
+    owner: &str,
+    config: ConnectedExecutionConfig,
+    routes: Vec<crate::supervisor::LiveProviderRoute>,
+    candidates: crate::engine::provider_runner::LiveCandidateRepository,
+    source_scope: crate::source_context::PinnedSourceContext,
+    inference_route: crate::supervisor::ToolFreeInferenceRoute,
+    read_roles: Vec<ToolFreeReadRole>,
+    review_runtime: std::sync::Arc<crate::containerd_cli_transport::NativeReviewRuntime>,
+    plan_runtime: std::sync::Arc<crate::containerd_cli_transport::NativeReviewRuntime>,
+) -> Result<crate::engine::StepResult, crate::engine::EngineError> {
+    if ![
+        crate::agent::AgentStage::Review,
+        crate::agent::AgentStage::Plan,
+    ]
+    .iter()
+    .all(|stage| read_roles.iter().any(|role| role.stage == *stage))
+    {
+        return Err(crate::engine::EngineError::InvalidConfiguration);
+    }
+    run_connected_rootless_patch_backend(
+        mode,
+        task_id,
+        owner,
+        config,
+        routes,
+        candidates,
+        source_scope,
+        inference_route,
+        read_roles,
+        Some(review_runtime),
+        Some(plan_runtime),
+        None,
+    )
+    .await
+}
+
+/// Connect all native stages to the Engine through one target and one
+/// durable worker lease. No fallback to a Docker worker is admitted. This
+/// does not enable the public CLI's still-closed production route loader.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub async fn run_connected_rootless_with_full_native(
+    mode: RunMode,
+    task_id: uuid::Uuid,
+    owner: &str,
+    config: ConnectedExecutionConfig,
+    candidates: crate::engine::provider_runner::LiveCandidateRepository,
+    source_scope: crate::source_context::PinnedSourceContext,
+    inference_route: crate::supervisor::ToolFreeInferenceRoute,
+    read_roles: Vec<ToolFreeReadRole>,
+    native: NativeToolFreeRuntimeSet,
+) -> Result<crate::engine::StepResult, crate::engine::EngineError> {
+    use crate::{
+        agent::AgentStage, engine::EngineError, native_claude_channel_worker::NativeReadRole,
+    };
+    let target = native.plan.target().fingerprint();
+    if native.plan.role() != NativeReadRole::CodexPlan
+        || native.review.role() != NativeReadRole::ClaudeReview
+        || native.inference.role() != NativeReadRole::CodexPatchInference
+        || native.review.target().fingerprint() != target
+        || native.inference.target().fingerprint() != target
+        || native.apply.target().fingerprint() != target
+        || native.validation.target().fingerprint() != target
+        || read_roles.len() != 2
+        || ![AgentStage::Plan, AgentStage::Review]
+            .iter()
+            .all(|stage| read_roles.iter().any(|role| role.stage == *stage))
+    {
+        return Err(EngineError::InvalidConfiguration);
+    }
+    run_connected_rootless_patch_backend(
+        mode,
+        task_id,
+        owner,
+        config,
+        Vec::new(),
+        candidates,
+        source_scope,
+        inference_route,
+        read_roles,
+        Some(native.review),
+        Some(native.plan),
+        Some(NativeApplyAndValidation {
+            inference: native.inference,
+            apply: native.apply,
+            validation: native.validation,
+        }),
+    )
+    .await
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+async fn run_connected_rootless_patch_backend(
+    mode: RunMode,
+    task_id: uuid::Uuid,
+    owner: &str,
+    config: ConnectedExecutionConfig,
+    routes: Vec<crate::supervisor::LiveProviderRoute>,
+    candidates: crate::engine::provider_runner::LiveCandidateRepository,
+    source_scope: crate::source_context::PinnedSourceContext,
+    inference_route: crate::supervisor::ToolFreeInferenceRoute,
+    read_roles: Vec<ToolFreeReadRole>,
+    native_review: Option<std::sync::Arc<crate::containerd_cli_transport::NativeReviewRuntime>>,
+    native_plan: Option<std::sync::Arc<crate::containerd_cli_transport::NativeReviewRuntime>>,
+    native_apply_validation: Option<NativeApplyAndValidation>,
 ) -> Result<crate::engine::StepResult, crate::engine::EngineError> {
     if candidates.repository != config.repository_root {
         return Err(crate::engine::EngineError::InvalidConfiguration);
@@ -193,7 +383,17 @@ pub async fn run_connected_rootless_with_patch_route(
             )
             .map_err(|_| crate::engine::EngineError::InvalidConfiguration)?;
     }
-    run_connected(mode, task_id, owner, config, supervisor).await
+    run_connected_backend(
+        mode,
+        task_id,
+        owner,
+        config,
+        supervisor,
+        native_review,
+        native_plan,
+        native_apply_validation,
+    )
+    .await
 }
 
 /// Actual Engine composition for a connected, independently authorized
@@ -207,6 +407,21 @@ pub async fn run_connected<S: crate::engine::provider_runner::ProviderSupervisor
     owner: &str,
     config: ConnectedExecutionConfig,
     supervisor: S,
+) -> Result<crate::engine::StepResult, crate::engine::EngineError> {
+    run_connected_backend(mode, task_id, owner, config, supervisor, None, None, None).await
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+async fn run_connected_backend<S: crate::engine::provider_runner::ProviderSupervisor>(
+    mode: RunMode,
+    task_id: uuid::Uuid,
+    owner: &str,
+    config: ConnectedExecutionConfig,
+    supervisor: S,
+    native_review: Option<std::sync::Arc<crate::containerd_cli_transport::NativeReviewRuntime>>,
+    native_plan: Option<std::sync::Arc<crate::containerd_cli_transport::NativeReviewRuntime>>,
+    native_apply_validation: Option<NativeApplyAndValidation>,
 ) -> Result<crate::engine::StepResult, crate::engine::EngineError> {
     use crate::{
         engine::{Engine, EngineError},
@@ -222,8 +437,9 @@ pub async fn run_connected<S: crate::engine::provider_runner::ProviderSupervisor
         || config.repository_root != config.published_validator.repository
         || config.worker.state_directory != config.candidate_validator.state_directory
         || config.worker.state_directory != config.published_validator.state_directory
-        || config.worker.daemon_socket != config.candidate_validator.daemon_socket
-        || config.worker.daemon_socket != config.published_validator.daemon_socket
+        || (native_apply_validation.is_none()
+            && (config.worker.daemon_socket != config.candidate_validator.daemon_socket
+                || config.worker.daemon_socket != config.published_validator.daemon_socket))
     {
         return Err(EngineError::InvalidConfiguration);
     }
@@ -236,17 +452,17 @@ pub async fn run_connected<S: crate::engine::provider_runner::ProviderSupervisor
         &config.evidence_workspace_root,
     )
     .map_err(|_| EngineError::InvalidConfiguration)?;
-    let candidate_validator = crate::supervisor::RegisteredCandidateValidator::new(
+    let mut candidate_validator = crate::supervisor::RegisteredCandidateValidator::new(
         config.candidate_validator,
         config.store.clone(),
     )
     .with_shared_lock(std::sync::Arc::clone(&config.lock));
-    let published_validator = crate::supervisor::PublishedRevisionValidator::new(
+    let mut published_validator = crate::supervisor::PublishedRevisionValidator::new(
         config.published_validator,
         config.store.clone(),
         std::sync::Arc::clone(&config.lock),
     );
-    let input = RegisteredProviderInput::new(
+    let mut input = RegisteredProviderInput::new(
         config.store.clone(),
         config.lock,
         adapter,
@@ -255,6 +471,27 @@ pub async fn run_connected<S: crate::engine::provider_runner::ProviderSupervisor
         config.worker,
     )
     .map_err(|_| EngineError::InvalidConfiguration)?;
+    if let Some(runtime) = native_review {
+        input = input
+            .with_native_review_runtime(runtime)
+            .map_err(|_| EngineError::InvalidConfiguration)?;
+    }
+    if let Some(runtime) = native_plan {
+        input = input
+            .with_native_plan_runtime(runtime)
+            .map_err(|_| EngineError::InvalidConfiguration)?;
+    }
+    if let Some(native) = native_apply_validation {
+        input = input
+            .with_native_implement_runtime(native.inference, native.apply)
+            .map_err(|_| EngineError::InvalidConfiguration)?;
+        candidate_validator = candidate_validator
+            .with_native_runtime(std::sync::Arc::clone(&native.validation))
+            .map_err(|_| EngineError::InvalidConfiguration)?;
+        published_validator = published_validator
+            .with_native_runtime(native.validation)
+            .map_err(|_| EngineError::InvalidConfiguration)?;
+    }
     let runner = ProviderStageRunner::from_policy(&config.bundle, supervisor)
         .with_registered_input(input)
         .with_registered_candidate_validator(candidate_validator)

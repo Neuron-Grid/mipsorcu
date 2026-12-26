@@ -75,7 +75,7 @@ pub struct ProviderDispatch<'a> {
     #[cfg(target_os = "linux")]
     task: &'a TaskRecord,
     #[cfg(target_os = "linux")]
-    prepared_worker: Option<crate::supervisor::RootlessMockWorker>,
+    prepared_worker: Option<crate::supervisor::PreparedProviderBackend>,
     #[cfg(target_os = "linux")]
     operator_configuration_fingerprint: Option<[u8; 32]>,
 }
@@ -111,9 +111,31 @@ impl<'a> ProviderDispatch<'a> {
     /// text was read. Its presence does not authorize any model route.
     #[cfg(target_os = "linux")]
     pub fn prepared_worker(&self) -> Option<&crate::supervisor::RootlessMockWorker> {
-        self.prepared_worker.as_ref()
+        match self.prepared_worker.as_ref()? {
+            crate::supervisor::PreparedProviderBackend::Docker(worker) => Some(worker),
+            crate::supervisor::PreparedProviderBackend::NativeRead(_)
+            | crate::supervisor::PreparedProviderBackend::NativeImplement(_) => None,
+        }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn prepared_native_read(&self) -> Option<&crate::supervisor::NativePreparedRead> {
+        match self.prepared_worker.as_ref()? {
+            crate::supervisor::PreparedProviderBackend::NativeRead(worker) => Some(worker),
+            crate::supervisor::PreparedProviderBackend::Docker(_)
+            | crate::supervisor::PreparedProviderBackend::NativeImplement(_) => None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn prepared_native_implement(
+        &self,
+    ) -> Option<&crate::supervisor::NativePreparedImplement> {
+        match self.prepared_worker.as_ref()? {
+            crate::supervisor::PreparedProviderBackend::NativeImplement(worker) => Some(worker),
+            _ => None,
+        }
+    }
     #[cfg(target_os = "linux")]
     pub(crate) fn operator_configuration_fingerprint(&self) -> Option<[u8; 32]> {
         self.operator_configuration_fingerprint
@@ -404,6 +426,14 @@ impl<S: ProviderSupervisor> ProviderStageRunner<S> {
     fn validate_input_configuration(&self) -> Result<(), ConfigError> {
         #[cfg(target_os = "linux")]
         if let Some(input) = &self.registered_input {
+            // Reject incomplete or mixed backend composition before any
+            // provider call; both native validators share this exact scope.
+            if !input.matches_native_composition(
+                self.candidate_validator.as_ref(),
+                self.published_revision_validator.as_ref(),
+            ) {
+                return Err(ConfigError::ProviderUnavailable);
+            }
             return if input.matches_settings(&self.settings, self.token_budget_mode) {
                 Ok(())
             } else {
@@ -650,6 +680,12 @@ impl<S: ProviderSupervisor> StageRunner for ProviderStageRunner<S> {
             .map_err(|_| StageFailure::InvalidConfiguration)?;
         if stage == Stage::Validate && task.state == State::Validating && provider_context.is_none()
         {
+            #[cfg(target_os = "linux")]
+            if self.registered_input.is_some() {
+                self.validate_input_configuration()
+                    .map_err(|_| StageFailure::InvalidConfiguration)?;
+            }
+
             #[cfg(target_os = "linux")]
             {
                 return self

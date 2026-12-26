@@ -1,0 +1,58 @@
+# Build from the repository root. This image is only an offline validation
+# environment, not an authorized provider worker. Pin the resulting direct
+# platform manifest digest and independently qualify its complete OCI spec.
+# The build receives only the public, fixed manifests and lockfiles; no
+# repository checkout, profile, key, candidate source, or credentials.
+FROM rust:1.95.0-slim-bookworm@sha256:d7482085ff5b415f84dba5647ae71606650bdef00db7aeb69f4b3d170c3e4082 AS cache
+ARG TARGETARCH
+WORKDIR /validation
+COPY Cargo.toml Cargo.lock ./
+COPY orchestrator/Cargo.toml orchestrator/Cargo.lock ./orchestrator/
+RUN set -eu; \
+    case "$TARGETARCH" in \
+      amd64) target=x86_64-unknown-linux-gnu ;; \
+      arm64) target=aarch64-unknown-linux-gnu ;; \
+      *) echo 'Unsupported validation architecture' >&2; exit 1 ;; \
+    esac; \
+    rustup component add --toolchain 1.95.0 rustfmt clippy; \
+    mkdir -p src orchestrator/src; \
+    printf 'fn main() {}\n' > src/main.rs; \
+    printf 'fn main() {}\n' > orchestrator/src/main.rs; \
+    cargo +1.95.0 fetch --locked --target "$target" --manifest-path Cargo.toml; \
+    cargo +1.95.0 fetch --locked --target "$target" --manifest-path orchestrator/Cargo.toml; \
+    rm -rf src orchestrator/src
+
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends build-essential ca-certificates cmake git pkg-config \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /source /run/mipsorcu /opt/mipsorcu \
+    && groupadd --system --gid 10001 validator \
+    && useradd --system --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin validator
+COPY --from=cache /usr/local/rustup /usr/local/rustup
+COPY --from=cache /usr/local/cargo/bin /usr/local/cargo/bin
+# Only the fetched archives and index are needed. Do not carry forward
+# root-owned unpacked crate files: some published archives have 0600 entries.
+COPY --from=cache /usr/local/cargo/registry/cache /opt/mipsorcu/registry/cache
+COPY --from=cache /usr/local/cargo/registry/index /opt/mipsorcu/registry/index
+RUN chmod -R a+rX /opt/mipsorcu/registry
+ENV PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    RUST_VERSION=1.95.0 \
+    RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo
+# Check the fixed toolchain as the final image user, never only as root.
+# These do not establish the native OCI isolation boundary.
+USER 10001:10001
+RUN --network=none set -eu; \
+    rustc +1.95.0 --version; \
+    cargo +1.95.0 --version; \
+    cargo +1.95.0 fmt --version; \
+    cargo +1.95.0 clippy --version; \
+    git --no-lazy-fetch --version >/dev/null; \
+    test -d /opt/mipsorcu/registry/cache; \
+    test -d /opt/mipsorcu/registry/index; \
+    test -z "$(find /opt/mipsorcu/registry -type f ! -readable -print -quit)"
+WORKDIR /
+# The supervisor supplies the fixed Validate command and closed start gate.
+# Starting the image directly cannot perform a validation.
+ENTRYPOINT ["/bin/false"]

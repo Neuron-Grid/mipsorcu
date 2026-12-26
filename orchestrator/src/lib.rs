@@ -11,6 +11,44 @@ pub mod codex_account;
 pub mod codex_adapter;
 #[cfg(target_os = "linux")]
 pub mod codex_plan_worker;
+#[cfg(target_os = "linux")]
+pub mod containerd_cgroup;
+#[cfg(target_os = "linux")]
+pub mod containerd_channel;
+#[cfg(all(test, target_os = "linux"))]
+mod containerd_channel_guest_fixture;
+#[cfg(target_os = "linux")]
+pub mod containerd_cli;
+#[cfg(target_os = "linux")]
+pub mod containerd_cli_transport;
+#[cfg(target_os = "linux")]
+pub mod containerd_host_identity;
+#[cfg(target_os = "linux")]
+pub mod containerd_image;
+#[cfg(target_os = "linux")]
+pub mod containerd_local_target;
+#[cfg(target_os = "linux")]
+pub mod containerd_oci_contract;
+#[cfg(target_os = "linux")]
+pub mod containerd_patch_apply_recipe;
+#[cfg(target_os = "linux")]
+pub mod containerd_preflight;
+#[cfg(target_os = "linux")]
+pub mod containerd_reconcile;
+#[cfg(target_os = "linux")]
+pub mod containerd_review_recipe;
+#[cfg(target_os = "linux")]
+pub mod containerd_rootless_state;
+#[cfg(target_os = "linux")]
+pub mod containerd_stream;
+#[cfg(target_os = "linux")]
+pub mod containerd_synthetic_recipe;
+#[cfg(target_os = "linux")]
+pub mod containerd_validation_recipe;
+#[cfg(target_os = "linux")]
+pub mod containerd_worker_peer;
+#[cfg(target_os = "linux")]
+pub mod containerd_worker_socket;
 pub mod deepseek_adapter;
 #[cfg(target_os = "linux")]
 pub mod deepseek_plan_worker;
@@ -31,6 +69,8 @@ pub mod github_evidence;
 pub mod inference_egress;
 pub mod mock;
 pub mod mock_github;
+#[cfg(target_os = "linux")]
+pub mod native_claude_channel_worker;
 #[cfg(target_os = "linux")]
 mod offline_worker;
 #[cfg(target_os = "linux")]

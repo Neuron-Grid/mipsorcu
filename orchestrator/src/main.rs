@@ -45,6 +45,24 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         }
         [arg] if arg == "demo" => mock::run_demo().await,
         #[cfg(target_os = "linux")]
+        [mode, identifier] if mode == "native-tool-free-claude-review-channel" => {
+            mipsorcu_orchestrator::native_claude_channel_worker::run(identifier)
+                .await
+                .map_err(str::to_owned)
+        }
+        #[cfg(target_os = "linux")]
+        [mode, identifier] if mode == "native-tool-free-codex-plan-channel" => {
+            mipsorcu_orchestrator::native_claude_channel_worker::run_plan(identifier)
+                .await
+                .map_err(str::to_owned)
+        }
+        #[cfg(target_os = "linux")]
+        [mode, identifier] if mode == "native-tool-free-codex-inference-channel" => {
+            mipsorcu_orchestrator::native_claude_channel_worker::run_patch_inference(identifier)
+                .await
+                .map_err(str::to_owned)
+        }
+        #[cfg(target_os = "linux")]
         [mode, identifier]
             if matches!(mode.as_str(), "offline-codex-plan-worker" | "offline-codex-implement-worker" | "offline-codex-implement-artifact-worker" | "offline-claude-review-worker" | "live-codex-plan-worker" | "live-codex-implement-worker" | "live-claude-review-worker" | "live-tool-free-codex-inference-worker" | "live-tool-free-codex-plan-worker" | "live-tool-free-claude-review-worker") =>
         {
@@ -64,6 +82,12 @@ async fn run(args: Vec<String>) -> Result<(), String> {
             tokio::task::spawn_blocking(move || run(&identifier))
                 .await
                 .map_err(|_| "offline provider worker stopped unexpectedly".to_owned())?
+                .map_err(str::to_owned)
+        }
+        #[cfg(target_os = "linux")]
+        [mode, task_id, operation_id, expected_digest] if mode == "native-offline-apply-patch-file-worker" => {
+            mipsorcu_orchestrator::patch_apply_worker::run_native_file(task_id, operation_id, expected_digest)
+                .await
                 .map_err(str::to_owned)
         }
         #[cfg(target_os = "linux")]

@@ -82,7 +82,8 @@ struct ConfiguredToolFreeRead {
 struct ActiveDispatch {
     lease: Lease,
     operation_id: Uuid,
-    worker: RootlessMockWorker,
+    worker: crate::supervisor::PreparedProviderBackend,
+    native_cancellation: Option<Cancellation>,
 }
 
 impl<P> RootlessProviderSupervisor<P> {
@@ -136,6 +137,7 @@ impl<P> RootlessProviderSupervisor<P> {
         if self.tool_free_patch.is_some()
             || self.candidates.is_none()
             || route.provider() != Provider::Codex
+            || route.gateway().is_none()
             || bundle.token_budget_mode() != TokenBudgetMode::DevelopmentPostUsage
             || bundle.autonomy_config().implementer != Provider::Codex
             || !scope.matches_role(Provider::Codex, AgentStage::Implement, &bundle)
@@ -173,6 +175,7 @@ impl<P> RootlessProviderSupervisor<P> {
             _ => return Err(SupervisorError::InvalidConfiguration),
         };
         if route.provider() != provider
+            || route.gateway().is_none()
             || bundle.token_budget_mode() != TokenBudgetMode::DevelopmentPostUsage
             || !scope.matches_role(provider, stage, &bundle)
             || self.tool_free_read.iter().any(|existing| {
@@ -212,7 +215,48 @@ impl<P> RootlessProviderSupervisor<P> {
         *active = Some(ActiveDispatch {
             lease: lease.clone(),
             operation_id,
-            worker: worker.clone(),
+            worker: crate::supervisor::PreparedProviderBackend::Docker(worker.clone()),
+            native_cancellation: None,
+        });
+        Ok(())
+    }
+
+    fn remember_native_read(
+        &self,
+        lease: &Lease,
+        operation_id: Uuid,
+        worker: &crate::supervisor::NativePreparedRead,
+        cancellation: Cancellation,
+    ) -> Result<(), Failure> {
+        let mut active = self.active.lock().map_err(|_| Failure::Unavailable)?;
+        if active.is_some() {
+            return Err(Failure::Unavailable);
+        }
+        *active = Some(ActiveDispatch {
+            lease: lease.clone(),
+            operation_id,
+            worker: crate::supervisor::PreparedProviderBackend::NativeRead(worker.clone()),
+            native_cancellation: Some(cancellation),
+        });
+        Ok(())
+    }
+
+    fn remember_native_implement(
+        &self,
+        lease: &Lease,
+        operation_id: Uuid,
+        worker: &crate::supervisor::NativePreparedImplement,
+        cancellation: Cancellation,
+    ) -> Result<(), Failure> {
+        let mut active = self.active.lock().map_err(|_| Failure::Unavailable)?;
+        if active.is_some() {
+            return Err(Failure::Unavailable);
+        }
+        *active = Some(ActiveDispatch {
+            lease: lease.clone(),
+            operation_id,
+            worker: crate::supervisor::PreparedProviderBackend::NativeImplement(worker.clone()),
+            native_cancellation: Some(cancellation),
         });
         Ok(())
     }
@@ -245,27 +289,48 @@ impl<P> RootlessProviderSupervisor<P> {
     ) -> Result<StoppedProviderOutput, Failure> {
         self.check_route_for_completed_patch(&dispatch)?;
         let request = dispatch.command().request();
-        let worker = dispatch.prepared_worker().ok_or(Failure::Unavailable)?;
-        self.remember_worker(dispatch.lease(), request.operation_id, worker)?;
-        let (job, proof) = worker
-            .run_tool_free_inference_dispatch(
-                &dispatch,
-                scope,
-                bundle,
-                route,
-                budget,
+        let (job, proof) = if let Some(worker) = dispatch.prepared_native_implement() {
+            self.remember_native_implement(
+                dispatch.lease(),
+                request.operation_id,
+                worker,
                 cancellation.clone(),
-            )
-            .await
-            .map_err(failure)?;
+            )?;
+            worker
+                .inference()
+                .run_native_patch_inference(
+                    &dispatch,
+                    scope,
+                    bundle,
+                    route,
+                    budget,
+                    cancellation.clone(),
+                )
+                .await
+                .map_err(failure)?
+        } else {
+            let worker = dispatch.prepared_worker().ok_or(Failure::Unavailable)?;
+            self.remember_worker(dispatch.lease(), request.operation_id, worker)?;
+            worker
+                .run_tool_free_inference_dispatch(
+                    &dispatch,
+                    scope,
+                    bundle,
+                    route,
+                    budget,
+                    cancellation.clone(),
+                )
+                .await
+                .map_err(failure)?
+        };
         self.complete_patch_remembered(dispatch, job, &proof, budget, cancellation)
             .await
     }
 
     /// Complete one independently stopped data-only Implement invocation
     /// through the registered credential-free worker and same-tree candidate
-    /// observation. A live issuer for VerifiedInferenceStop is deliberately
-    /// absent in this revision.
+    /// observation. This compatibility entrypoint accepts only the existing
+    /// Docker dispatch; native Implement owns both phases in execute_bound.
     pub async fn execute_completed_patch(
         &self,
         dispatch: ProviderDispatch<'_>,
@@ -293,15 +358,25 @@ impl<P> RootlessProviderSupervisor<P> {
     ) -> Result<StoppedProviderOutput, Failure> {
         let request = dispatch.command().request();
         let candidates = self.candidates.clone().ok_or(Failure::Unavailable)?;
-        let worker = dispatch.prepared_worker().ok_or(Failure::Unavailable)?;
+
         if job
             .reported_model_tokens()
             .is_some_and(|tokens| tokens > budget.remaining_model_tokens)
         {
-            worker
-                .retire_over_budget_patch(&dispatch, &job, inference_stop, budget)
-                .await
-                .map_err(failure)?;
+            if let Some(worker) = dispatch.prepared_native_implement() {
+                worker
+                    .inference()
+                    .retire_native_over_budget_patch(&dispatch, &job, inference_stop, budget)
+                    .await
+                    .map_err(failure)?;
+            } else {
+                dispatch
+                    .prepared_worker()
+                    .ok_or(Failure::Unavailable)?
+                    .retire_over_budget_patch(&dispatch, &job, inference_stop, budget)
+                    .await
+                    .map_err(failure)?;
+            }
             let result = std::sync::Arc::try_unwrap(job)
                 .map_err(|_| Failure::Unavailable)?
                 .into_provider_result();
@@ -317,16 +392,31 @@ impl<P> RootlessProviderSupervisor<P> {
                 observed_candidate: None,
             });
         }
-        let staged = worker
-            .run_patch_apply_dispatch(
-                &dispatch,
-                std::sync::Arc::clone(&job),
-                inference_stop,
-                budget,
-                cancellation.clone(),
-            )
-            .await
-            .map_err(failure)?;
+        let staged = if let Some(worker) = dispatch.prepared_native_implement() {
+            worker
+                .run_patch_apply_dispatch(
+                    &dispatch,
+                    std::sync::Arc::clone(&job),
+                    inference_stop,
+                    budget,
+                    cancellation.clone(),
+                )
+                .await
+                .map_err(failure)?
+        } else {
+            dispatch
+                .prepared_worker()
+                .ok_or(Failure::Unavailable)?
+                .run_patch_apply_dispatch(
+                    &dispatch,
+                    std::sync::Arc::clone(&job),
+                    inference_stop,
+                    budget,
+                    cancellation.clone(),
+                )
+                .await
+                .map_err(failure)?
+        };
         let candidate = tokio::task::spawn_blocking(move || {
             let result = commit_staged_candidate(
                 &candidates.repository,
@@ -392,7 +482,7 @@ fn matching_role_configuration(
 ) -> bool {
     a_bundle.operator_configuration_fingerprint() == b_bundle.operator_configuration_fingerprint()
         && (a.provider() == b.provider()
-            || (a.network() != b.network()
+            || ((a.network() != b.network() || (a.gateway().is_some() && b.gateway().is_some()))
                 && !a.profile().starts_with(b.profile())
                 && !b.profile().starts_with(a.profile())))
 }
@@ -500,6 +590,67 @@ impl<P: TaskPromptSource> ProviderSupervisor for RootlessProviderSupervisor<P> {
             request.stage,
             dispatch.token_budget_mode(),
         )?;
+        // An explicitly selected native Review never enters the Docker
+        // route, even on missing configuration or a failed native preflight.
+        if let Some(worker) = dispatch.prepared_native_read() {
+            if request.stage != worker.role().agent_stage()
+                || dispatch.command().provider() != worker.role().provider()
+            {
+                return Err(Failure::InvalidInput);
+            }
+            let config = self
+                .tool_free_read
+                .iter()
+                .find(|config| config.stage == request.stage)
+                .ok_or(Failure::Unavailable)?;
+            self.remember_native_read(
+                dispatch.lease(),
+                request.operation_id,
+                worker,
+                cancellation.clone(),
+            )?;
+            let result = worker
+                .run_native_tool_free_read(
+                    &dispatch,
+                    &config.scope,
+                    &config.bundle,
+                    &config.route,
+                    budget,
+                    cancellation.clone(),
+                )
+                .await;
+            let output = match result {
+                Ok(output) => output,
+                Err(error) => {
+                    // A proven stopped lifecycle need not hold the active
+                    // entry after output validation fails. Unresolved work
+                    // stays remembered and cannot be replaced.
+                    if worker.has_durable_stop(dispatch.lease(), request.operation_id) {
+                        self.release_worker(dispatch.lease(), request.operation_id)
+                            .map_err(|_| Failure::Unavailable)?;
+                    }
+                    return Err(failure(error));
+                }
+            };
+            if cancellation.cancelled() || output.staged.is_some() {
+                if worker.has_durable_stop(dispatch.lease(), request.operation_id) {
+                    self.release_worker(dispatch.lease(), request.operation_id)
+                        .map_err(|_| Failure::Unavailable)?;
+                }
+                return Err(Failure::Unavailable);
+            }
+            self.release_worker(dispatch.lease(), request.operation_id)
+                .map_err(|_| Failure::Unavailable)?;
+            return Ok(StoppedProviderOutput {
+                request,
+                fencing_token: dispatch.lease().fencing_token,
+                stdout: output.stdout,
+                final_message: output.final_message,
+                exit_success: true,
+                patch_result: None,
+                observed_candidate: None,
+            });
+        }
         if request.stage == AgentStage::Implement
             && dispatch.command().provider() == Provider::Codex
             && let Some(config) = &self.tool_free_patch
@@ -625,17 +776,35 @@ impl<P: TaskPromptSource> ProviderSupervisor for RootlessProviderSupervisor<P> {
             let active = self.active.lock().map_err(|_| ())?;
             match active.as_ref() {
                 Some(value) if &value.lease == lease && value.operation_id == operation_id => {
-                    Some(value.worker.clone())
+                    Some((value.worker.clone(), value.native_cancellation.clone()))
                 }
                 Some(_) => return Err(()),
                 None => None,
             }
         };
-        if let Some(worker) = remembered {
-            worker
-                .stop_operation(lease, operation_id)
-                .await
-                .map_err(|_| ())?;
+        if let Some((worker, cancellation)) = remembered {
+            match worker {
+                crate::supervisor::PreparedProviderBackend::Docker(worker) => {
+                    worker
+                        .stop_operation(lease, operation_id)
+                        .await
+                        .map_err(|_| ())?;
+                }
+                crate::supervisor::PreparedProviderBackend::NativeImplement(worker) => {
+                    cancellation.ok_or(())?.cancel();
+                    worker
+                        .wait_for_stopped(lease, operation_id)
+                        .await
+                        .map_err(|_| ())?;
+                }
+                crate::supervisor::PreparedProviderBackend::NativeRead(worker) => {
+                    cancellation.ok_or(())?.cancel();
+                    worker
+                        .wait_for_stopped(lease, operation_id)
+                        .await
+                        .map_err(|_| ())?;
+                }
+            }
             self.release_worker(lease, operation_id)
         } else if let Some(worker) = &self.worker {
             worker
@@ -704,6 +873,21 @@ mod tests {
         let profile = root.0.join("profile");
         fs::create_dir(&profile).unwrap();
         fs::set_permissions(&profile, fs::Permissions::from_mode(0o700)).unwrap();
+        let gateway_parent = root.0.join("gateways");
+        fs::create_dir(&gateway_parent).unwrap();
+        fs::set_permissions(&gateway_parent, fs::Permissions::from_mode(0o700)).unwrap();
+        let policy = |provider| {
+            crate::inference_egress::ProviderEgressPolicy::new(
+                provider,
+                &[if provider == Provider::Codex {
+                    "chatgpt.com".to_owned()
+                } else {
+                    "api.anthropic.com".to_owned()
+                }],
+            )
+            .unwrap()
+        };
+
         let bundle = crate::policy::PolicyBundle::parse(br#"{
             "version":3,"planner":"codex","token_budget_mode":"development_post_usage",
             "repository":"org/repo","base_branch":"develop","base_sha":"0123456789012345678901234567890123456789",
@@ -742,10 +926,10 @@ mod tests {
             )
             .unwrap()
         };
-        let wrong = crate::supervisor::ToolFreeInferenceRoute::synthetic_fixture(
-            Provider::Claude,
-            "review-fixture",
+        let wrong = crate::supervisor::ToolFreeInferenceRoute::new_gateway(
             &profile,
+            &gateway_parent,
+            policy(Provider::Claude),
         )
         .unwrap();
         assert!(
@@ -753,10 +937,10 @@ mod tests {
                 .with_tool_free_patch(scope.clone(), bundle.clone(), wrong)
                 .is_err()
         );
-        let route = crate::supervisor::ToolFreeInferenceRoute::synthetic_fixture(
-            Provider::Codex,
-            "codex-fixture",
+        let route = crate::supervisor::ToolFreeInferenceRoute::new_gateway(
             &profile,
+            &gateway_parent,
+            policy(Provider::Codex),
         )
         .unwrap();
         let supervisor = new_supervisor()
@@ -813,10 +997,10 @@ mod tests {
         let review_profile = root.0.join("review-profile");
         fs::create_dir(&review_profile).unwrap();
         fs::set_permissions(&review_profile, fs::Permissions::from_mode(0o700)).unwrap();
-        let bad = crate::supervisor::ToolFreeInferenceRoute::synthetic_fixture(
-            Provider::Claude,
-            "codex-fixture",
+        let bad = crate::supervisor::ToolFreeInferenceRoute::new_gateway(
             &profile,
+            &gateway_parent,
+            policy(Provider::Claude),
         )
         .unwrap();
         assert!(!super::matching_role_configuration(
@@ -825,10 +1009,10 @@ mod tests {
             &bundle,
             &bad
         ));
-        let review = crate::supervisor::ToolFreeInferenceRoute::synthetic_fixture(
-            Provider::Claude,
-            "review-fixture",
+        let review = crate::supervisor::ToolFreeInferenceRoute::new_gateway(
             &review_profile,
+            &gateway_parent,
+            policy(Provider::Claude),
         )
         .unwrap();
         let supervisor = supervisor

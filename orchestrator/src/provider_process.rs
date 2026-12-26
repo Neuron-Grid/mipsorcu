@@ -217,11 +217,93 @@ pub(crate) fn run_isolated_worker(
             MAX_RUNTIME,
             Cancellation::default(),
         ))
-        .map_err(|_| "provider process failed")?;
-    if !result.exit_success || result.stdout.is_empty() {
-        return Err("provider output failed");
+        .map_err(worker_process_error)?;
+    worker_stdout(result)
+}
+
+// Preserve the fixed, non-sensitive launcher error contract while keeping
+// bounded output and child-reaping requirements independent of exit status.
+fn worker_process_error(error: ProcessError) -> &'static str {
+    match error {
+        ProcessError::Input => "provider input invalid",
+        ProcessError::Start => "provider start failed",
+        ProcessError::Transport => "provider transport failed",
+        ProcessError::OutputLimit => "provider output failed",
+        ProcessError::Cancelled => "provider cancelled",
+        ProcessError::Deadline => "provider deadline exceeded",
+        ProcessError::StopUnconfirmed => "provider stop unconfirmed",
+    }
+}
+
+fn worker_stdout(result: ProcessResult) -> Result<Vec<u8>, &'static str> {
+    if !result.exit_success {
+        return Err("provider exited unsuccessfully");
+    }
+    if result.stdout.is_empty() {
+        return Err("provider output empty");
     }
     Ok(result.stdout)
+}
+
+/// Fixed tool-free worker transport with no direct network; only the
+/// loopback relay can reach the verified host Unix socket. Both the direct
+/// provider child and relay are joined before the result is returned. The
+/// outer worker independently proves container and host gateway stop.
+pub(crate) fn run_isolated_worker_with_proxy(
+    mut command: std::process::Command,
+    output_limit: usize,
+) -> Result<Vec<u8>, &'static str> {
+    use crate::inference_egress::{
+        EgressError, bind_worker_loopback, loopback_proxy_url, serve_worker_loopback,
+    };
+    let input = read_worker_input().map_err(|_| "provider input invalid")?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| "provider runtime unavailable")?;
+    runtime.block_on(async {
+        let listener = bind_worker_loopback()
+            .await
+            .map_err(|_| "provider gateway unavailable")?;
+        let proxy = loopback_proxy_url(&listener).map_err(|_| "provider gateway unavailable")?;
+        // No inherited proxy or detour settings. The official CLI either
+        // uses this fixed relay or fails closed in the isolated namespace.
+        command
+            .env("HTTPS_PROXY", &proxy)
+            .env("HTTP_PROXY", &proxy)
+            .env("https_proxy", &proxy)
+            .env("http_proxy", &proxy)
+            .env("NO_PROXY", "")
+            .env("no_proxy", "");
+        let child_cancel = Cancellation::default();
+        let relay_cancel = Cancellation::default();
+        let max_runtime = MAX_RUNTIME.min(Duration::from_secs(20 * 60));
+        let child = run_bounded(
+            Command::from(command),
+            input,
+            output_limit,
+            max_runtime,
+            child_cancel.clone(),
+        );
+        let relay = serve_worker_loopback(listener, max_runtime, relay_cancel.clone());
+        tokio::pin!(child);
+        tokio::pin!(relay);
+        let completed = tokio::select! {
+            result = &mut child => {
+                relay_cancel.cancel();
+                if relay.await != Err(EgressError::Cancelled) {
+                    return Err("provider gateway failed");
+                }
+                result.map_err(worker_process_error)?
+            }
+            _ = &mut relay => {
+                child_cancel.cancel();
+                let _ = child.await;
+                return Err("provider gateway failed");
+            }
+        };
+        worker_stdout(completed)
+    })
 }
 
 #[cfg(test)]
@@ -231,6 +313,32 @@ mod tests {
         let mut c = Command::new(program);
         c.env_clear();
         c
+    }
+
+    #[test]
+    fn launcher_errors_keep_exit_output_and_transport_distinct() {
+        assert_eq!(
+            worker_stdout(ProcessResult {
+                stdout: b"synthetic partial output".to_vec(),
+                exit_success: false,
+            }),
+            Err("provider exited unsuccessfully")
+        );
+        assert_eq!(
+            worker_stdout(ProcessResult {
+                stdout: Vec::new(),
+                exit_success: true,
+            }),
+            Err("provider output empty")
+        );
+        assert_eq!(
+            worker_process_error(ProcessError::OutputLimit),
+            "provider output failed"
+        );
+        assert_eq!(
+            worker_process_error(ProcessError::StopUnconfirmed),
+            "provider stop unconfirmed"
+        );
     }
 
     #[tokio::test]

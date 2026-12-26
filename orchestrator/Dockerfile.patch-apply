@@ -1,0 +1,26 @@
+# Credential-free native patch apply image. Build from the public source tree;
+# no model CLI, provider profile, source snapshot, candidate, or secret is an
+# input. Pin the resulting direct platform manifest and qualify the native
+# OCI / kernel boundary independently before any use.
+FROM rust:1.95.0-slim-bookworm@sha256:d7482085ff5b415f84dba5647ae71606650bdef00db7aeb69f4b3d170c3e4082 AS builder
+WORKDIR /work
+COPY orchestrator/Cargo.toml orchestrator/Cargo.lock ./
+COPY orchestrator/src ./src
+RUN cargo build --release --locked --bin mipsorcu-orchestrator
+
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git \
+    && git --no-lazy-fetch --version >/dev/null \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /workspace /run/mipsorcu \
+    && groupadd --system --gid 10001 patchapply \
+    && useradd --system --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin patchapply
+COPY --from=builder --chmod=0555 /work/target/release/mipsorcu-orchestrator /usr/local/bin/mipsorcu-orchestrator
+ENV PATH=/usr/local/bin:/usr/bin:/bin
+USER 10001:10001
+WORKDIR /
+RUN --network=none git --no-lazy-fetch --version >/dev/null \
+    && test ! -e /usr/local/bin/codex \
+    && test ! -e /usr/local/bin/claude
+ENTRYPOINT ["/bin/false"]

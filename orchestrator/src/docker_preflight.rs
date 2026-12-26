@@ -443,7 +443,9 @@ fn contains_intent_labels(
 }
 
 #[cfg(target_os = "linux")]
-fn deserialize_unique_labels<'de, D>(deserializer: D) -> Result<BTreeMap<String, String>, D::Error>
+pub(crate) fn deserialize_unique_labels<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<String, String>, D::Error>
 where
     D: Deserializer<'de>,
 {

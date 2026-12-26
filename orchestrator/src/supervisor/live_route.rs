@@ -21,7 +21,6 @@
 //! is missing fails instead of completing a stage.
 
 use std::{
-    fs,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
@@ -78,16 +77,35 @@ pub struct VerifiedInferenceEgress {
     provider: Provider,
 }
 
+/// Dedicated gateway configuration. A private path and an allowlist are
+/// only a configuration; the per-operation gateway must actually be started,
+/// bound, and stopped, and the container must independently establish none.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ConfiguredGateway {
+    pub(crate) policy: crate::inference_egress::ProviderEgressPolicy,
+    pub(crate) parent: PathBuf,
+    device: u64,
+    inode: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum InferenceRouteKind {
+    Gateway(ConfiguredGateway),
+    // The old named-network certificate still has no production issuer.
+    Named(VerifiedInferenceEgress),
+}
+
 /// The dedicated credentialed process boundary, separate from every
-/// candidate workspace. The profile must be provisioned by the operator;
-/// no authentication data is read here or copied to a worker.
+/// candidate workspace. The profile is provisioned by the operator. No
+/// authentication bytes are inspected here.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ToolFreeInferenceRoute {
     network: String,
+    provider: Provider,
     profile: PathBuf,
     profile_device: u64,
     profile_inode: u64,
-    egress: VerifiedInferenceEgress,
+    kind: InferenceRouteKind,
 }
 
 impl ToolFreeInferenceRoute {
@@ -99,65 +117,119 @@ impl ToolFreeInferenceRoute {
         if !valid_network_name(network)
             || egress.network != network
             || !matches!(egress.provider, Provider::Codex | Provider::Claude)
-            || !profile.is_absolute()
-            || fs::canonicalize(profile).map_err(|_| SupervisorError::UnsafeWorkspace)? != profile
         {
             return Err(SupervisorError::InvalidConfiguration);
         }
-        let metadata =
-            fs::symlink_metadata(profile).map_err(|_| SupervisorError::UnsafeWorkspace)?;
-        let uid =
-            crate::supervisor_lock::current_uid().map_err(|_| SupervisorError::UnsafeWorkspace)?;
-        if !metadata.is_dir()
-            || metadata.file_type().is_symlink()
-            || metadata.mode() & 0o7777 != 0o700
-            || metadata.uid() != uid
-        {
+        Self::from_kind(
+            network,
+            egress.provider,
+            profile,
+            InferenceRouteKind::Named(egress),
+        )
+    }
+
+    /// Operator-approved endpoint set, with no direct container network.
+    /// This does not start a listener, access a credential, or issue evidence.
+    pub fn new_gateway(
+        profile: &Path,
+        gateway_parent: &Path,
+        policy: crate::inference_egress::ProviderEgressPolicy,
+    ) -> Result<Self, SupervisorError> {
+        let parent = crate::inference_egress::private_parent(gateway_parent)
+            .map_err(|_| SupervisorError::UnsafeWorkspace)?;
+        if profile.starts_with(gateway_parent) || gateway_parent.starts_with(profile) {
             return Err(SupervisorError::UnsafeWorkspace);
         }
+        let provider = policy.provider();
+        Self::from_kind(
+            "none",
+            provider,
+            profile,
+            InferenceRouteKind::Gateway(ConfiguredGateway {
+                policy,
+                parent: gateway_parent.to_path_buf(),
+                device: parent.dev(),
+                inode: parent.ino(),
+            }),
+        )
+    }
+
+    fn from_kind(
+        network: &str,
+        provider: Provider,
+        profile: &Path,
+        kind: InferenceRouteKind,
+    ) -> Result<Self, SupervisorError> {
+        let metadata = crate::inference_egress::private_parent(profile)
+            .map_err(|_| SupervisorError::UnsafeWorkspace)?;
         Ok(Self {
             network: network.to_owned(),
+            provider,
             profile: profile.to_path_buf(),
             profile_device: metadata.dev(),
             profile_inode: metadata.ino(),
-            egress,
+            kind,
         })
     }
 
     pub fn provider(&self) -> Provider {
-        self.egress.provider
+        self.provider
     }
-
     pub(crate) fn network(&self) -> &str {
         &self.network
     }
     pub(crate) fn profile(&self) -> &Path {
         &self.profile
     }
+    pub(crate) fn profile_identity(&self) -> (u64, u64) {
+        (self.profile_device, self.profile_inode)
+    }
+
+    pub(crate) fn gateway(&self) -> Option<&ConfiguredGateway> {
+        match &self.kind {
+            InferenceRouteKind::Gateway(config) => Some(config),
+            _ => None,
+        }
+    }
 
     pub(crate) fn verify_profile(&self, forbidden: &[&Path]) -> Result<(), SupervisorError> {
-        if self.egress.network != self.network
-            || forbidden
+        let overlap = |candidate: &Path| {
+            forbidden
                 .iter()
-                .any(|path| self.profile.starts_with(path) || path.starts_with(&self.profile))
-            || fs::canonicalize(&self.profile).map_err(|_| SupervisorError::UnsafeWorkspace)?
-                != self.profile
-        {
+                .any(|path| candidate.starts_with(path) || path.starts_with(candidate))
+        };
+        if overlap(&self.profile) {
             return Err(SupervisorError::UnsafeWorkspace);
         }
-        let metadata =
-            fs::symlink_metadata(&self.profile).map_err(|_| SupervisorError::UnsafeWorkspace)?;
-        let uid =
-            crate::supervisor_lock::current_uid().map_err(|_| SupervisorError::UnsafeWorkspace)?;
-        if !metadata.is_dir()
-            || metadata.file_type().is_symlink()
-            || metadata.mode() & 0o7777 != 0o700
-            || metadata.uid() != uid
-            || (metadata.dev(), metadata.ino()) != (self.profile_device, self.profile_inode)
-        {
+        let metadata = crate::inference_egress::private_parent(&self.profile)
+            .map_err(|_| SupervisorError::UnsafeWorkspace)?;
+        if (metadata.dev(), metadata.ino()) != (self.profile_device, self.profile_inode) {
             return Err(SupervisorError::UnsafeWorkspace);
         }
-        Ok(())
+        match &self.kind {
+            InferenceRouteKind::Named(egress)
+                if egress.network == self.network && egress.provider == self.provider =>
+            {
+                Ok(())
+            }
+            InferenceRouteKind::Gateway(config)
+                if self.network == "none" && config.policy.provider() == self.provider =>
+            {
+                if overlap(&config.parent)
+                    || self.profile.starts_with(&config.parent)
+                    || config.parent.starts_with(&self.profile)
+                {
+                    return Err(SupervisorError::UnsafeWorkspace);
+                }
+                let parent = crate::inference_egress::private_parent(&config.parent)
+                    .map_err(|_| SupervisorError::UnsafeWorkspace)?;
+                if (parent.dev(), parent.ino()) != (config.device, config.inode) {
+                    return Err(SupervisorError::UnsafeWorkspace);
+                }
+                Ok(())
+            }
+            _ => Err(SupervisorError::InvalidConfiguration),
+        }
     }
 
     #[cfg(test)]

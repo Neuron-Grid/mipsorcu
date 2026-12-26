@@ -3,7 +3,14 @@
 //! run in the operator's credential-free, network-none, bounded worker with
 //! a fixed source-seeded workspace. Its receipt is not a stop proof or a
 //! candidate SHA; the supervisor must independently stage the stopped tree.
-use std::{collections::BTreeSet, fs, io::ErrorKind, path::Path, time::Duration};
+use std::{
+    collections::BTreeSet,
+    fs,
+    io::{ErrorKind, Read},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::Path,
+    time::Duration,
+};
 
 use tokio::process::Command;
 use uuid::Uuid;
@@ -18,7 +25,9 @@ use crate::{
 
 const WORKSPACE: &str = "/workspace";
 const RUNTIME: &str = "/run/mipsorcu/codex";
-const MAX_PATCH_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_PATCH_BYTES: usize = 64 * 1024;
+pub(crate) const NATIVE_PATCH_INPUT: &str = "/run/mipsorcu/patch-input";
+const NATIVE_GATE_DEADLINE: Duration = Duration::from_secs(120);
 const MAX_PATCH_FILES: usize = 128;
 const MAX_GIT_OUTPUT_BYTES: usize = 512 * 1024;
 const GIT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -142,7 +151,180 @@ pub async fn run(
         .await
         .map_err(|_| "patch input unavailable")?
         .map_err(|_| "patch input unavailable")?;
-    let changed_files = apply_data_patch(Path::new(WORKSPACE), &input, expected_digest).await?;
+    apply_and_receipt(task_id, operation_id, expected_digest, &input).await
+}
+
+/// Native credential-free apply entrypoint. Patch bytes are a fixed, bounded,
+/// read-only mount, never argv/env or an attached CLI's unreliable stdin.
+/// Nothing is read or executed before the supervisor's closed gate opens.
+pub async fn run_native_file(
+    task_id: &str,
+    operation_id: &str,
+    expected_digest: &str,
+) -> Result<(), &'static str> {
+    let task_id = canonical_id(task_id)?;
+    let operation_id = canonical_id(operation_id)?;
+    if expected_digest.len() != 64
+        || !expected_digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err("patch data invalid");
+    }
+    crate::offline_worker::verify_network_interfaces()?;
+    tokio::time::timeout(NATIVE_GATE_DEADLINE, async {
+        loop {
+            match crate::offline_worker::verify_released_gate() {
+                Ok(()) => return Ok(()),
+                Err("start gate not released") => {
+                    tokio::time::sleep(Duration::from_millis(20)).await
+                }
+                Err(_) => return Err("invalid native start gate"),
+            }
+        }
+    })
+    .await
+    .map_err(|_| "native gate deadline")??;
+    verify_offline_environment(Path::new(RUNTIME))?;
+    let mut mounts = String::new();
+    fs::File::open("/proc/self/mountinfo")
+        .map_err(|_| "native mount layout unavailable")?
+        .take(128 * 1024 + 1)
+        .read_to_string(&mut mounts)
+        .map_err(|_| "native mount layout unavailable")?;
+    verify_native_patch_mountinfo(&mounts)?;
+    let input = read_native_patch_file(Path::new(NATIVE_PATCH_INPUT))?;
+    // Digest is independently bound to the stopped, authorized inference job.
+    validate_patch_bytes(&input, expected_digest)?;
+    apply_and_receipt(task_id, operation_id, expected_digest, &input).await
+}
+
+pub(crate) fn read_native_patch_file(path: &Path) -> Result<Vec<u8>, &'static str> {
+    let invalid = "native patch file invalid";
+    let uid = rustix::process::getuid().as_raw();
+    let check = |metadata: &fs::Metadata| {
+        metadata.is_file()
+            && metadata.uid() == uid
+            && metadata.nlink() == 1
+            && metadata.mode() & 0o7777 == 0o600
+            && metadata.len() > 0
+            && metadata.len() <= MAX_PATCH_BYTES as u64
+    };
+    let identity = |m: &fs::Metadata| {
+        (
+            m.dev(),
+            m.ino(),
+            m.len(),
+            m.mode(),
+            m.nlink(),
+            m.uid(),
+            m.gid(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+        )
+    };
+    let before = fs::symlink_metadata(path).map_err(|_| invalid)?;
+    if !check(&before) {
+        return Err(invalid);
+    }
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(crate::offline_worker::O_NOFOLLOW | crate::offline_worker::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| invalid)?;
+    let opened = file.metadata().map_err(|_| invalid)?;
+    if !check(&opened) || identity(&before) != identity(&opened) {
+        return Err(invalid);
+    }
+    let mut data = Vec::new();
+    (&mut file)
+        .take((MAX_PATCH_BYTES + 1) as u64)
+        .read_to_end(&mut data)
+        .map_err(|_| invalid)?;
+    if data.len() != before.len() as usize
+        || identity(&file.metadata().map_err(|_| invalid)?) != identity(&before)
+        || identity(&fs::symlink_metadata(path).map_err(|_| invalid)?) != identity(&before)
+    {
+        return Err(invalid);
+    }
+    Ok(data)
+}
+
+/// Guest-side defense in depth. Independent host OCI and kernel checks are
+/// still required; the guest cannot issue a launch or stop receipt.
+pub(crate) fn verify_native_patch_mountinfo(raw: &str) -> Result<(), &'static str> {
+    let invalid = "native patch mount layout invalid";
+    if raw.is_empty() || raw.len() > 128 * 1024 {
+        return Err(invalid);
+    }
+    let required_ro = ["/", "/run/mipsorcu/start-gate", NATIVE_PATCH_INPUT];
+    let required_rw = [WORKSPACE, RUNTIME];
+    let mut seen = BTreeSet::new();
+    for line in raw.lines() {
+        let (left, right) = line.split_once(" - ").ok_or(invalid)?;
+        let mut fields = left.split_ascii_whitespace();
+        let target = fields.nth(4).ok_or(invalid)?;
+        let options = fields.next().ok_or(invalid)?.split(',').collect::<Vec<_>>();
+        let allowed_rw = [
+            "/proc",
+            "/dev",
+            "/dev/pts",
+            "/dev/shm",
+            "/dev/mqueue",
+            "/etc/resolv.conf",
+            "/etc/hosts",
+            "/etc/hostname",
+            WORKSPACE,
+            RUNTIME,
+        ];
+        if options.contains(&"rw") == options.contains(&"ro")
+            || (options.contains(&"rw") && !allowed_rw.contains(&target))
+            || target.starts_with("/workspace/")
+            || target == "/source"
+            || target.starts_with("/source/")
+            || target == crate::codex_plan_worker::INFERENCE_PROFILE_DIRECTORY
+            || target.starts_with(&format!(
+                "{}/",
+                crate::codex_plan_worker::INFERENCE_PROFILE_DIRECTORY
+            ))
+            || target == crate::inference_egress::WORKER_GATEWAY_SOCKET
+            || target == crate::native_claude_channel_worker::WORKER_CHANNEL_SOCKET
+        {
+            return Err(invalid);
+        }
+        if required_ro.contains(&target) {
+            if !seen.insert(target) || !options.contains(&"ro") || options.contains(&"rw") {
+                return Err(invalid);
+            }
+        } else if required_rw.contains(&target) {
+            if !seen.insert(target) || !options.contains(&"rw") || options.contains(&"ro") {
+                return Err(invalid);
+            }
+            if target == RUNTIME
+                && (right.split_ascii_whitespace().next() != Some("tmpfs")
+                    || !["nodev", "nosuid", "noexec"]
+                        .iter()
+                        .all(|v| options.contains(v)))
+            {
+                return Err(invalid);
+            }
+        }
+    }
+    if seen.len() != required_ro.len() + required_rw.len() {
+        return Err(invalid);
+    }
+    Ok(())
+}
+
+async fn apply_and_receipt(
+    task_id: Uuid,
+    operation_id: Uuid,
+    expected_digest: &str,
+    input: &[u8],
+) -> Result<(), &'static str> {
+    let changed_files = apply_data_patch(Path::new(WORKSPACE), input, expected_digest).await?;
     let receipt = serde_json::json!({
         "task_id": task_id,
         "operation_id": operation_id,
@@ -340,6 +522,70 @@ mod tests {
     }
 
     const PATCH: &[u8] = b"diff --git a/fixture.txt b/fixture.txt\n--- a/fixture.txt\n+++ b/fixture.txt\n@@ -1 +1 @@\n-before\n+after\n";
+
+    #[test]
+    fn native_patch_input_file_rejects_aliases_permissions_and_oversize() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let fixture = Fixture::new();
+        let file = fixture.0.join("patch");
+        fs::write(&file, PATCH).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_native_patch_file(&file).unwrap(), PATCH);
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_native_patch_file(&file).is_err());
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        let alias = fixture.0.join("alias");
+        symlink(&file, &alias).unwrap();
+        assert!(read_native_patch_file(&alias).is_err());
+        fs::remove_file(&alias).unwrap();
+        fs::hard_link(&file, &alias).unwrap();
+        assert!(read_native_patch_file(&file).is_err());
+        fs::remove_file(&alias).unwrap();
+        fs::write(&file, vec![b'a'; MAX_PATCH_BYTES + 1]).unwrap();
+        assert!(read_native_patch_file(&file).is_err());
+    }
+
+    #[test]
+    fn native_patch_mount_layout_refuses_credentials_and_extra_writable_mounts() {
+        let good = format!(
+            "1 0 0:1 / / ro - overlay overlay ro
+2 1 0:2 / /run/mipsorcu/start-gate ro - ext4 /dev/fixture rw
+3 1 0:2 / {NATIVE_PATCH_INPUT} ro - ext4 /dev/fixture rw
+4 1 0:2 / /workspace rw - ext4 /dev/fixture rw
+5 1 0:3 / {RUNTIME} rw,noexec,nosuid,nodev - tmpfs tmpfs rw
+"
+        );
+        assert!(verify_native_patch_mountinfo(&good).is_ok());
+        for extra in [
+            "/workspace/nested",
+            "/source",
+            crate::codex_plan_worker::INFERENCE_PROFILE_DIRECTORY,
+            crate::inference_egress::WORKER_GATEWAY_SOCKET,
+            crate::native_claude_channel_worker::WORKER_CHANNEL_SOCKET,
+            "/arbitrary",
+        ] {
+            assert!(
+                verify_native_patch_mountinfo(&format!(
+                    "{good}6 1 0:2 / {extra} rw - ext4 /dev/fixture rw
+"
+                ))
+                .is_err()
+            );
+        }
+        assert!(
+            verify_native_patch_mountinfo(
+                &good.replace("rw,noexec,nosuid,nodev", "rw,nosuid,nodev")
+            )
+            .is_err()
+        );
+        assert!(
+            verify_native_patch_mountinfo(&good.replace(
+                &format!("{NATIVE_PATCH_INPUT} ro"),
+                &format!("{NATIVE_PATCH_INPUT} rw")
+            ))
+            .is_err()
+        );
+    }
 
     #[tokio::test]
     async fn exact_digest_applies_text_patch_without_repository_metadata() {

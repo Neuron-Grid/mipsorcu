@@ -178,6 +178,9 @@ pub(crate) fn patch_cli_arguments(output_path: &str) -> Vec<&str> {
         "mcp_servers={}",
         "--config",
         "analytics.enabled=false",
+        // The worker image pins this CLI; updates are qualified separately.
+        "--config",
+        "check_for_update_on_startup=false",
         "--config",
         "suppress_unstable_features_warning=true",
         "exec",
@@ -932,6 +935,7 @@ mod tests {
         let args = command.args_for_v0_177_3();
         assert!(args.windows(2).any(|w| w == ["--sandbox", "read-only"]));
         assert!(args.contains(&"features.shell_tool=false"));
+        assert!(args.contains(&"check_for_update_on_startup=false"));
         assert!(!args.contains(&"workspace-write"));
         assert!(!format!("{command:?}").contains("synthetic task"));
         assert!(

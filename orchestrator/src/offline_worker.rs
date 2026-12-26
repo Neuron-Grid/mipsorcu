@@ -3,7 +3,7 @@
 use std::{
     fs::{self, OpenOptions},
     io::Read,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
     path::Path,
     process::Child,
 };
@@ -28,11 +28,18 @@ pub(crate) fn verify_live_environment(_runtime: &Path) -> Result<fs::Metadata, &
 
 /// The dedicated authenticated inference container has no candidate paths.
 /// Outer trusted inspection and egress qualification are still mandatory.
+#[cfg(target_os = "linux")]
 pub(crate) fn verify_tool_free_inference_environment(
     runtime: &Path,
     profile: &Path,
 ) -> Result<fs::Metadata, &'static str> {
+    verify_network_interfaces()?;
     let metadata = verify_private_runtime(runtime)?;
+    let socket = fs::symlink_metadata(crate::inference_egress::WORKER_GATEWAY_SOCKET)
+        .map_err(|_| "inference gateway socket unavailable")?;
+    if !socket.file_type().is_socket() || socket.mode() & 0o7777 != 0o600 {
+        return Err("inference gateway socket invalid");
+    }
     let profile_meta =
         fs::symlink_metadata(profile).map_err(|_| "inference profile unavailable")?;
     if !profile_meta.is_dir()
@@ -52,6 +59,7 @@ pub(crate) fn verify_tool_free_inference_environment(
     Ok(metadata)
 }
 
+#[cfg(target_os = "linux")]
 fn verify_inference_mount_layout(
     raw: &str,
     runtime: &Path,
@@ -62,6 +70,7 @@ fn verify_inference_mount_layout(
     }
     let mut runtime_seen = false;
     let mut profile_seen = false;
+    let mut gateway_seen = false;
     for line in raw.lines() {
         let (left, right) = line.split_once(" - ").ok_or("inference mount invalid")?;
         let target = left
@@ -87,8 +96,18 @@ fn verify_inference_mount_layout(
             }
             profile_seen = true;
         }
+        if target == crate::inference_egress::WORKER_GATEWAY_SOCKET {
+            let options = left
+                .split_ascii_whitespace()
+                .nth(5)
+                .ok_or("inference mount invalid")?;
+            if gateway_seen || !options.split(',').any(|option| option == "ro") {
+                return Err("inference gateway mount invalid");
+            }
+            gateway_seen = true;
+        }
     }
-    if runtime_seen && profile_seen {
+    if runtime_seen && profile_seen && gateway_seen {
         Ok(())
     } else {
         Err("inference mount missing")
@@ -108,7 +127,7 @@ fn verify_private_runtime(runtime: &Path) -> Result<fs::Metadata, &'static str> 
     Ok(metadata)
 }
 
-fn verify_network_interfaces() -> Result<(), &'static str> {
+pub(crate) fn verify_network_interfaces() -> Result<(), &'static str> {
     let entries = fs::read_dir("/sys/class/net").map_err(|_| "network state unavailable")?;
     let mut saw_loopback = false;
     for entry in entries {
@@ -130,7 +149,7 @@ fn verify_network_interfaces() -> Result<(), &'static str> {
     Ok(())
 }
 
-fn verify_released_gate() -> Result<(), &'static str> {
+pub(crate) fn verify_released_gate() -> Result<(), &'static str> {
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(O_NOFOLLOW | O_NONBLOCK)
@@ -178,16 +197,22 @@ pub(crate) fn capture_stdout(mut child: Child, limit: usize) -> Result<Vec<u8>, 
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
     #[test]
     fn tool_free_inference_mounts_reject_candidate_mounts_and_missing_profile() {
         let runtime = std::path::Path::new("/run/mipsorcu/codex");
         let profile = std::path::Path::new("/run/mipsorcu/inference-profile");
-        let fixture = "1 0 0:1 / /run/mipsorcu/codex rw - tmpfs tmpfs rw\n2 0 0:2 /x /run/mipsorcu/inference-profile rw - ext4 /dev/fixture rw\n";
+        let fixture = "1 0 0:1 / /run/mipsorcu/codex rw - tmpfs tmpfs rw\n2 0 0:2 /x /run/mipsorcu/inference-profile rw - ext4 /dev/fixture rw\n3 0 0:3 /socket /run/mipsorcu/provider-egress.sock ro - ext4 /dev/fixture rw\n";
         assert!(super::verify_inference_mount_layout(fixture, runtime, profile).is_ok());
         for path in ["/source", "/workspace", "/source/a", "/workspace/a"] {
             let input = format!("{fixture}3 0 0:3 / {path} rw - ext4 /dev/fixture rw\n");
             assert!(super::verify_inference_mount_layout(&input, runtime, profile).is_err());
         }
+        let no_gateway = fixture.lines().take(2).collect::<Vec<_>>().join("\n");
+        assert!(super::verify_inference_mount_layout(&no_gateway, runtime, profile).is_err());
+        let writable_gateway =
+            fixture.replace("provider-egress.sock ro", "provider-egress.sock rw");
+        assert!(super::verify_inference_mount_layout(&writable_gateway, runtime, profile).is_err());
         assert!(super::verify_inference_mount_layout("", runtime, profile).is_err());
         assert!(
             super::verify_inference_mount_layout(fixture.lines().next().unwrap(), runtime, profile)

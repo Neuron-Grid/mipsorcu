@@ -1,7 +1,8 @@
 use super::{
     COMPILE_ENV, CandidateCheckProfile, CandidateCompileStatus, DOCKER_TIMEOUT,
     MAX_CANDIDATE_CHECK_RUNTIME, MockContainerConfig, RootlessMockWorker, SupervisorError,
-    WorkerOutput, cleanup_compile_snapshot, run_owned_lifecycle,
+    VALIDATION_CPU_NANOS, VALIDATION_CPU_PERIOD_MICROS, VALIDATION_PIDS_LIMIT, WorkerOutput,
+    cleanup_compile_snapshot, run_owned_lifecycle,
 };
 use crate::{
     agent::{AgentStage, Cancellation},
@@ -15,10 +16,6 @@ use serde::Serialize;
 use sha3::{Digest, Sha3_256};
 use std::{path::PathBuf, sync::Arc};
 use uuid::Uuid;
-
-const CPU_NANOS: u64 = 1_000_000_000;
-const CPU_PERIOD_MICROS: u64 = 100_000;
-const PIDS_LIMIT: u64 = 128;
 
 /// Operator-owned paths for validating the exact published commit offline.
 /// The repository and snapshot parent must be outside the worker's control.
@@ -38,6 +35,7 @@ pub struct PublishedRevisionValidator {
     config: Arc<PublishedRevisionConfig>,
     store: PostgresEngineStore,
     lock: Arc<SupervisorLock>,
+    native: Option<Arc<crate::containerd_cli_transport::NativeValidationRuntime>>,
 }
 
 #[derive(PartialEq, Eq, Serialize)]
@@ -104,6 +102,67 @@ impl PublishedRevision<'_> {
     }
 }
 
+fn published_receipt_digest(
+    revision: &PublishedRevision<'_>,
+    profile: CandidateCheckProfile,
+    image: &str,
+    native: Option<([u8; 32], [u8; 32])>,
+) -> Result<[u8; 32], SupervisorError> {
+    let mut identity = serde_json::json!({
+        "binding": "published-rust-checks-v1",
+        "revision": revision,
+        "profile": profile.identifier(),
+        "image": image,
+        "script": profile.bootstrap(),
+        "env": COMPILE_ENV,
+        "tmpfs": profile.tmpfs(),
+        "memory_bytes": profile.memory_bytes(),
+        "cpu_nanos": VALIDATION_CPU_NANOS,
+        "cpu_period_micros": VALIDATION_CPU_PERIOD_MICROS,
+        "pids_limit": VALIDATION_PIDS_LIMIT,
+        "timeout": MAX_CANDIDATE_CHECK_RUNTIME,
+    });
+    if let Some((template_digest, runtime_config_digest)) = native {
+        identity["binding"] = serde_json::json!("published-rust-checks-v2");
+        identity["runtime"] = serde_json::json!("containerd-native-v1");
+        identity["oci_template_digest"] = serde_json::json!(template_digest);
+        identity["runtime_config_digest"] = serde_json::json!(runtime_config_digest);
+    }
+    let bytes = serde_json::to_vec(&identity).map_err(|_| SupervisorError::InvalidConfiguration)?;
+    Ok(Sha3_256::digest(bytes).into())
+}
+
+#[cfg(test)]
+#[test]
+fn published_receipt_runtime_and_template_are_separate_from_docker() {
+    let revision = PublishedRevision {
+        intent: SupervisorIntent {
+            task_id: Uuid::new_v4(),
+            operation_id: Uuid::new_v4(),
+            attempt: 0,
+            fencing_token: 1,
+        },
+        base_sha: "a",
+        head_sha: "b",
+        issue_number: 1,
+        pull_request: 2,
+    };
+    let digest = |native| {
+        published_receipt_digest(
+            &revision,
+            CandidateCheckProfile::RustChecks,
+            "image",
+            native,
+        )
+        .unwrap()
+    };
+    let native = Some(([1; 32], [2; 32]));
+    assert_eq!(digest(native), digest(native));
+    assert_ne!(digest(None), digest(native));
+    assert_ne!(digest(native), digest(Some(([3; 32], [2; 32]))));
+    assert_ne!(digest(native), digest(Some(([1; 32], [3; 32]))));
+}
+
 impl PublishedRevisionValidator {
     pub fn new(
         config: PublishedRevisionConfig,
@@ -114,7 +173,43 @@ impl PublishedRevisionValidator {
             config: Arc::new(config),
             store,
             lock,
+            native: None,
         }
+    }
+
+    /// Explicit opt-in only. The caller must independently qualify the
+    /// native image/template/daemon and isolated operator UID. Docker remains
+    /// the existing default; no switching an already pinned worker scope.
+    pub fn with_native_runtime(
+        mut self,
+        runtime: Arc<crate::containerd_cli_transport::NativeValidationRuntime>,
+    ) -> Result<Self, SupervisorError> {
+        if self.native.is_some() || runtime.image() != self.config.image {
+            return Err(SupervisorError::InvalidConfiguration);
+        }
+        self.native = Some(runtime);
+        Ok(self)
+    }
+
+    pub(crate) fn has_native_runtime(&self) -> bool {
+        self.native.is_some()
+    }
+    pub(crate) fn native_composition(
+        &self,
+        store: &PostgresEngineStore,
+        lock: &Arc<SupervisorLock>,
+    ) -> Option<(
+        crate::containerd_local_target::ContainerdTargetFingerprint,
+        [u8; 32],
+    )> {
+        if !self.store.same_instance(store) || !Arc::ptr_eq(&self.lock, lock) {
+            return None;
+        }
+        let runtime = self.native.as_ref()?;
+        Some((
+            runtime.target().fingerprint(),
+            runtime.receipt_configuration_digest(),
+        ))
     }
 
     pub(crate) async fn validate(
@@ -187,6 +282,13 @@ impl PublishedRevisionValidator {
             return Err(SupervisorError::Cancelled);
         }
         let profile = CandidateCheckProfile::RustChecks;
+        if let Some(native) = &self.native {
+            native
+                .target()
+                .recheck()
+                .await
+                .map_err(|_| SupervisorError::ContainerMismatch)?;
+        }
         let digest = self.receipt_digest(revision, profile)?;
         let lock = Arc::clone(&self.lock);
         let directory = self.config.state_directory.clone();
@@ -241,47 +343,113 @@ impl PublishedRevisionValidator {
             .map_err(|_| SupervisorError::Io)?
             .map_err(|_| SupervisorError::UnsafeWorkspace)?,
         );
-        let spec = MockContainerConfig {
-            daemon_socket: self.config.daemon_socket.clone(),
-            image: self.config.image.clone(),
-            source: Arc::clone(&snapshot),
-            workspace: self.config.workspace.clone(),
-            state_directory: self.config.state_directory.clone(),
-            memory_bytes: profile.memory_bytes(),
-            nano_cpus: CPU_NANOS,
-            pids_limit: PIDS_LIMIT,
-            cpu_period_micros: CPU_PERIOD_MICROS,
-            operation_timeout: MAX_CANDIDATE_CHECK_RUNTIME,
-        };
-        let prepared = RootlessMockWorker::new(
-            spec,
-            Arc::clone(&self.lock),
-            self.store.clone(),
-            lease.clone(),
-        )
-        .await;
-        let mut worker = match prepared {
-            Ok(worker) => worker,
-            Err(error) => {
-                Self::cleanup(snapshot).await?;
-                return Err(error);
-            }
-        };
-        worker.candidate_profile = profile;
-        if cancellation.cancelled() {
-            drop(worker);
-            Self::cleanup(snapshot).await?;
-            return Err(SupervisorError::Cancelled);
-        }
-        let output = worker
-            .run_fixed_worker(intent, AgentStage::Validate, cancellation)
+        let (output, authorization) = if let Some(native) = &self.native {
+            // The existing owned validator lifecycle owns this backend too.
+            let registered = self
+                .store
+                .register_worker_supervisor_scope(lease, &self.lock)
+                .await;
+            let fingerprint = match registered {
+                Ok(value) => value,
+                Err(_) => {
+                    Self::cleanup(snapshot).await?;
+                    return Err(SupervisorError::LeaseUnavailable);
+                }
+            };
+            let authorization = super::WorkerAuthorization::Registered {
+                store: self.store.clone(),
+                lease: lease.clone(),
+                fingerprint,
+            };
+            let pending = crate::postgres::PendingWorkerOperation {
+                operation_id: intent.operation_id,
+                stage: Stage::Validate,
+                request_hash: crate::engine::request_hash(task, Stage::Validate),
+                task_state: task.state,
+                attempt: task.attempts,
+                issue_number: task.issue_number,
+                base_sha: task.base_sha.clone(),
+                head_sha: task.head_sha.clone(),
+            };
+            let context = crate::containerd_cli_transport::NativeValidationDispatchContext {
+                target: native.target(),
+                lock: &self.lock,
+                lease,
+                store: &self.store,
+                fingerprint: &fingerprint,
+                subject: crate::containerd_cli_transport::NativeValidationSubject::Published(
+                    &pending,
+                ),
+                cancellation: &cancellation,
+                deadline: tokio::time::Instant::now() + MAX_CANDIDATE_CHECK_RUNTIME,
+                receipt_digest: digest,
+            };
+            let output = native
+                .run(&snapshot, &self.config.state_directory, intent, &context)
+                .await
+                .map(WorkerOutput::Compile);
+            (output, authorization)
+        } else {
+            let spec = MockContainerConfig {
+                daemon_socket: self.config.daemon_socket.clone(),
+                image: self.config.image.clone(),
+                source: Arc::clone(&snapshot),
+                workspace: self.config.workspace.clone(),
+                state_directory: self.config.state_directory.clone(),
+                memory_bytes: profile.memory_bytes(),
+                nano_cpus: VALIDATION_CPU_NANOS,
+                pids_limit: VALIDATION_PIDS_LIMIT,
+                cpu_period_micros: VALIDATION_CPU_PERIOD_MICROS,
+                operation_timeout: MAX_CANDIDATE_CHECK_RUNTIME,
+            };
+            let prepared = RootlessMockWorker::new(
+                spec,
+                Arc::clone(&self.lock),
+                self.store.clone(),
+                lease.clone(),
+            )
             .await;
-        let authorization = worker.authorization.clone();
-        drop(worker);
+            let mut worker = match prepared {
+                Ok(worker) => worker,
+                Err(error) => {
+                    Self::cleanup(snapshot).await?;
+                    return Err(error);
+                }
+            };
+            worker.candidate_profile = profile;
+            if cancellation.cancelled() {
+                drop(worker);
+                Self::cleanup(snapshot).await?;
+                return Err(SupervisorError::Cancelled);
+            }
+            let output = worker
+                .run_fixed_worker(intent, AgentStage::Validate, cancellation)
+                .await;
+            let authorization = worker.authorization.clone();
+            drop(worker);
+            (output, authorization)
+        };
         let status = self
             .finish_worker_output(lease, intent.operation_id, snapshot, output)
             .await?;
-        authorization.verify_live().await?.require_current()?;
+        if self.native.is_some() {
+            let pending = crate::postgres::PendingWorkerOperation {
+                operation_id: intent.operation_id,
+                stage: Stage::Validate,
+                request_hash: crate::engine::request_hash(task, Stage::Validate),
+                task_state: task.state,
+                attempt: task.attempts,
+                issue_number: task.issue_number,
+                base_sha: task.base_sha.clone(),
+                head_sha: task.head_sha.clone(),
+            };
+            authorization
+                .verify_live_with_operation(Some(&pending))
+                .await?
+                .require_current()?;
+        } else {
+            authorization.verify_live().await?.require_current()?;
+        }
 
         let lock = Arc::clone(&self.lock);
         let scope_lease = lease.clone();
@@ -327,22 +495,17 @@ impl PublishedRevisionValidator {
         revision: &PublishedRevision<'_>,
         profile: CandidateCheckProfile,
     ) -> Result<[u8; 32], SupervisorError> {
-        let bytes = serde_json::to_vec(&serde_json::json!({
-            "binding": "published-rust-checks-v1",
-            "revision": revision,
-            "profile": profile.identifier(),
-            "image": self.config.image,
-            "script": profile.bootstrap(),
-            "env": COMPILE_ENV,
-            "tmpfs": profile.tmpfs(),
-            "memory_bytes": profile.memory_bytes(),
-            "cpu_nanos": CPU_NANOS,
-            "cpu_period_micros": CPU_PERIOD_MICROS,
-            "pids_limit": PIDS_LIMIT,
-            "timeout": MAX_CANDIDATE_CHECK_RUNTIME,
-        }))
-        .map_err(|_| SupervisorError::InvalidConfiguration)?;
-        Ok(Sha3_256::digest(bytes).into())
+        published_receipt_digest(
+            revision,
+            profile,
+            &self.config.image,
+            self.native.as_ref().map(|runtime| {
+                (
+                    *runtime.template_digest(),
+                    runtime.receipt_configuration_digest(),
+                )
+            }),
+        )
     }
 
     pub(crate) fn is_validation_operation(lease: &Lease, key: Uuid) -> bool {

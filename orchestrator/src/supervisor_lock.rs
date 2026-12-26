@@ -33,6 +33,22 @@ const SEALED_LEASE_FILE: &str = ".mipsorcu-supervisor.sealed-lease";
 #[cfg(target_os = "linux")]
 const WORKER_DOCKER_SOCKET_FILE: &str = ".mipsorcu-supervisor.docker-socket";
 #[cfg(target_os = "linux")]
+const WORKER_CONTAINERD_TARGET_FILE: &str = ".mipsorcu-supervisor.containerd-target";
+#[cfg(target_os = "linux")]
+const CONTAINERD_START_PREFIX: &str = ".mipsorcu-supervisor.containerd-start-";
+#[cfg(target_os = "linux")]
+const CONTAINERD_DISCARD_PREFIX: &str = ".mipsorcu-supervisor.containerd-discard-";
+#[cfg(target_os = "linux")]
+const CONTAINERD_VALIDATION_SPEC_PREFIX: &str = ".mipsorcu-supervisor.containerd-validation-spec-";
+#[cfg(target_os = "linux")]
+const CONTAINERD_REVIEW_SPEC_PREFIX: &str = ".mipsorcu-supervisor.containerd-review-spec-";
+#[cfg(target_os = "linux")]
+const MAX_NATIVE_REVIEW_SPEC_BYTES: u64 = 2048;
+#[cfg(target_os = "linux")]
+const CONTAINERD_HELD_STOP_PREFIX: &str = ".mipsorcu-supervisor.containerd-held-stop-";
+#[cfg(target_os = "linux")]
+const MAX_NATIVE_HELD_STOP_BYTES: u64 = 2048;
+#[cfg(target_os = "linux")]
 const MAX_WORKER_LEASE_BYTES: u64 = 2048;
 #[cfg(target_os = "linux")]
 const MAX_WORKER_DOCKER_SOCKET_BYTES: u64 = 1024;
@@ -58,6 +74,15 @@ const RESOLVED_PREFIX: &str = ".mipsorcu-supervisor.resolved-";
 const INFERENCE_PAIR_PREFIX: &str = ".mipsorcu-supervisor.inference-pair-";
 #[cfg(target_os = "linux")]
 const MAX_INFERENCE_PAIR_BYTES: u64 = 1024;
+#[cfg(target_os = "linux")]
+const GATEWAY_INTENT_PREFIX: &str = ".mipsorcu-supervisor.gateway-intent-";
+#[cfg(target_os = "linux")]
+const GATEWAY_STARTED_PREFIX: &str = ".mipsorcu-supervisor.gateway-started-";
+#[cfg(target_os = "linux")]
+const GATEWAY_STOPPED_PREFIX: &str = ".mipsorcu-supervisor.gateway-stopped-";
+#[cfg(target_os = "linux")]
+const MAX_GATEWAY_RECORD_BYTES: u64 = 1024;
+
 #[cfg(target_os = "linux")]
 const COMPILE_PREFIX: &str = ".mipsorcu-supervisor.compile-";
 #[cfg(target_os = "linux")]
@@ -108,6 +133,9 @@ pub(crate) struct WorkspaceBinding {
 
 #[cfg(target_os = "linux")]
 impl WorkspaceBinding {
+    pub(crate) fn task_id(&self) -> Uuid {
+        self.task_id
+    }
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
@@ -159,6 +187,59 @@ impl InferenceIntentPair {
             && identity.includes(self.parent)
             && identity.includes(self.child)
     }
+}
+
+/// A one-time, lease-bound gateway reservation. Only the locked
+/// supervisor may create one; a task or result cannot choose it.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GatewayRegistration {
+    intent: SupervisorIntent,
+    provider: crate::agent::Provider,
+    nonce: Uuid,
+    policy_digest: [u8; 32],
+}
+
+#[cfg(target_os = "linux")]
+impl GatewayRegistration {
+    pub(crate) fn intent(&self) -> SupervisorIntent {
+        self.intent
+    }
+    pub(crate) fn provider(&self) -> crate::agent::Provider {
+        self.provider
+    }
+    pub(crate) fn policy_digest(&self) -> [u8; 32] {
+        self.policy_digest
+    }
+    fn valid_for(&self, identity: &WorkerLeaseIdentity, operation_id: Uuid) -> bool {
+        self.intent.operation_id == operation_id
+            && !operation_id.is_nil()
+            && !self.nonce.is_nil()
+            && identity.includes(self.intent)
+            && matches!(
+                self.provider,
+                crate::agent::Provider::Codex | crate::agent::Provider::Claude
+            )
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct GatewaySocketRecord {
+    registration: GatewayRegistration,
+    socket_digest: [u8; 32],
+}
+
+/// Gateway termination proves the network path is closed even if its
+/// outcome was abnormal. A verdict requires the stronger normal flag.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct GatewayStoppedRecord {
+    socket: GatewaySocketRecord,
+    normal_shutdown: bool,
 }
 
 /// Opaque evidence of a durable observation of the stopped container and its empty cgroup.
@@ -251,6 +332,142 @@ struct WorkerDockerSocketPin {
     version: u32,
     identity: WorkerLeaseIdentity,
     socket_fingerprint: [u8; 32],
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerContainerdTargetPin {
+    version: u32,
+    identity: WorkerLeaseIdentity,
+    target_fingerprint: [u8; 32],
+}
+
+/// Unlike create, a native containerd start may create a task and execute
+/// code. A persisted marker is never permission to retransmit start.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ContainerdStartPhase {
+    NotRecorded,
+    MayHaveBeenSent,
+    DiscardMayHaveBeenSent,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ContainerdStartRecord {
+    version: u32,
+    intent: SupervisorIntent,
+    container_id: String,
+    target_fingerprint: [u8; 32],
+}
+
+/// A normalized template pin can key a deterministic receipt before create;
+/// the rendered OCI and recipe include per-operation paths and the actual CID
+/// and are recorded separately as immutable evidence, not a lookup key.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum NativeDataPurpose {
+    Validate,
+    PatchApply,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NativeValidationSpecBinding {
+    pub(crate) purpose: NativeDataPurpose,
+    pub(crate) template_digest: [u8; 32],
+    pub(crate) rendered_spec_digest: [u8; 32],
+    pub(crate) recipe_fingerprint: [u8; 32],
+    pub(crate) receipt_digest: [u8; 32],
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ContainerdValidationSpecRecord {
+    start_identity: ContainerdStartRecord,
+    spec: NativeValidationSpecBinding,
+}
+
+/// Native Review identity is not a Cargo receipt. It separately binds the
+/// disclosed request, exact gateway registration and the worker channel.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NativeReviewSpecBinding {
+    // Explicitly role-bound; older unqualified records without a role
+    // cannot be reinterpreted as authorization for another provider.
+    pub(crate) role: crate::native_claude_channel_worker::NativeReadRole,
+    pub(crate) template_digest: [u8; 32],
+    pub(crate) rendered_spec_digest: [u8; 32],
+    pub(crate) recipe_fingerprint: [u8; 32],
+    pub(crate) request_binding_digest: [u8; 32],
+    pub(crate) gateway_policy_digest: [u8; 32],
+    pub(crate) gateway_socket_digest: [u8; 32],
+    pub(crate) channel_socket_digest: [u8; 32],
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ContainerdReviewSpecRecord {
+    start_identity: ContainerdStartRecord,
+    spec: NativeReviewSpecBinding,
+}
+
+/// Native validation proof includes the exact pinned OCI, immutable receipt
+/// key, independent exit and memory counters. Absence is never success.
+#[cfg(target_os = "linux")]
+fn native_validation_diagnostic_matches(
+    diagnostic: &serde_json::Value,
+    spec: &ContainerdValidationSpecRecord,
+    status: CandidateCompileStatus,
+) -> bool {
+    let expected_exit = match status {
+        CandidateCompileStatus::Passed => 0,
+        CandidateCompileStatus::CargoFailed => 101,
+    };
+    let baseline = diagnostic.pointer("/held/validation_memory/baseline");
+    let final_counters = diagnostic.pointer("/held/validation_memory/final_counters");
+    let clean_counters = baseline.is_some_and(|baseline| {
+        Some(baseline) == final_counters
+            && ["oom", "kills", "groups"].iter().all(|key| {
+                baseline
+                    .get(key)
+                    .and_then(serde_json::Value::as_u64)
+                    .is_some()
+            })
+    });
+    spec.spec.purpose == NativeDataPurpose::Validate
+        && clean_counters
+        && diagnostic
+            .get("version")
+            .and_then(serde_json::Value::as_u64)
+            == Some(2)
+        && diagnostic.get("intent") == Some(&serde_json::json!(spec.start_identity.intent))
+        && diagnostic
+            .get("container_id")
+            .and_then(serde_json::Value::as_str)
+            == Some(&spec.start_identity.container_id)
+        && diagnostic.get("target_fingerprint")
+            == Some(&serde_json::json!(spec.start_identity.target_fingerprint))
+        && diagnostic
+            .get("pidfd_reaped")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        && diagnostic
+            .get("exit_status")
+            .and_then(serde_json::Value::as_u64)
+            == Some(expected_exit)
+        && diagnostic.get("validation_spec") == Some(&serde_json::json!(spec.spec))
+        && diagnostic
+            .pointer("/held/validation_memory/outcome")
+            .and_then(serde_json::Value::as_str)
+            == Some("clean")
 }
 
 #[cfg(target_os = "linux")]
@@ -988,6 +1205,7 @@ impl SupervisorLock {
             .lock()
             .map_err(|_| SupervisorLockError::Io)?;
         let identity = self.require_worker_scope_identity(lease)?;
+        self.reject_containerd_target_pin()?;
         if self
             .read_worker_lease(&self.directory_path.join(SEALED_LEASE_FILE))?
             .is_some()
@@ -1048,6 +1266,7 @@ impl SupervisorLock {
             .lock()
             .map_err(|_| SupervisorLockError::Io)?;
         let identity = self.require_worker_scope_identity(lease)?;
+        self.reject_containerd_target_pin()?;
         let path = self.directory_path.join(WORKER_DOCKER_SOCKET_FILE);
         let pin = self
             .read_worker_docker_socket_pin(&path)?
@@ -1056,6 +1275,661 @@ impl SupervisorLock {
             || pin.identity != identity
             || pin.socket_fingerprint != self.docker_socket_fingerprint(daemon_socket)?
         {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        Ok(())
+    }
+
+    /// Durably bind one active lease to a native containerd target
+    /// observation. A pin is not execution or recovery authority. A caller
+    /// must independently recheck the target and fully qualify the runtime.
+    #[cfg(target_os = "linux")]
+    pub fn pin_worker_containerd_target(
+        &self,
+        lease: &Lease,
+        target: crate::containerd_local_target::ContainerdTargetFingerprint,
+    ) -> Result<(), SupervisorLockError> {
+        let _operation = self
+            .operation_state
+            .lock()
+            .map_err(|_| SupervisorLockError::Io)?;
+        let identity = self.require_worker_scope_identity(lease)?;
+        if self
+            .read_worker_lease(&self.directory_path.join(SEALED_LEASE_FILE))?
+            .is_some()
+        {
+            return Err(SupervisorLockError::IntentAlreadyExists);
+        }
+        self.reject_docker_socket_pin()?;
+        let path = self.directory_path.join(WORKER_CONTAINERD_TARGET_FILE);
+        let pin = WorkerContainerdTargetPin {
+            version: 1,
+            identity,
+            target_fingerprint: *target.bytes(),
+        };
+        if let Some((existing, bytes)) = self.read_containerd_target_pin()? {
+            if existing != pin {
+                return Err(SupervisorLockError::InvalidIntentRecord);
+            }
+            return self.sync_existing_record(&path, &bytes, MAX_WORKER_DOCKER_SOCKET_BYTES);
+        }
+        if self.read_intent_record()?.is_some() {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+
+        let bytes =
+            serde_json::to_vec(&pin).map_err(|_| SupervisorLockError::InvalidIntentRecord)?;
+        if bytes.len() as u64 > MAX_WORKER_DOCKER_SOCKET_BYTES {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|_| SupervisorLockError::Io)?;
+        let opened = file.metadata().map_err(|_| SupervisorLockError::Io)?;
+        self.validate_owned_file(&path, &opened)?;
+        file.write_all(&bytes)
+            .map_err(|_| SupervisorLockError::Io)?;
+        self.sync_owned_record(
+            &path,
+            &file,
+            &opened,
+            &mut File::sync_all,
+            &mut File::sync_all,
+        )?;
+        if self
+            .read_containerd_target_pin()?
+            .map(|(record, _)| record)
+            .as_ref()
+            != Some(&pin)
+        {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        Ok(())
+    }
+
+    /// Reconcile a new native observation against the immutable lease pin.
+    /// This can reject changed/restarted daemons, but is not stop evidence.
+    #[cfg(target_os = "linux")]
+    pub fn verify_worker_containerd_target(
+        &self,
+        lease: &Lease,
+        target: crate::containerd_local_target::ContainerdTargetFingerprint,
+    ) -> Result<(), SupervisorLockError> {
+        let _operation = self
+            .operation_state
+            .lock()
+            .map_err(|_| SupervisorLockError::Io)?;
+        let identity = self.require_worker_scope_identity(lease)?;
+        self.reject_docker_socket_pin()?;
+        let (pin, bytes) = self
+            .read_containerd_target_pin()?
+            .ok_or(SupervisorLockError::InvalidIntentRecord)?;
+        if pin.identity != identity || pin.target_fingerprint != *target.bytes() {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        self.sync_existing_record(
+            &self.directory_path.join(WORKER_CONTAINERD_TARGET_FILE),
+            &bytes,
+            MAX_WORKER_DOCKER_SOCKET_BYTES,
+        )
+    }
+
+    /// Persist the irreversible start-attempt transition before the first
+    /// native start call. An existing record (including a matching one) is
+    /// deliberately rejected: start can delete an older task and must never
+    /// be used for reconciliation. This does not authorize dispatch by itself.
+    #[cfg(target_os = "linux")]
+    pub fn mark_containerd_start_may_have_been_sent(
+        &self,
+        lease: &Lease,
+        intent: SupervisorIntent,
+        container_id: &str,
+        target: crate::containerd_local_target::ContainerdTargetFingerprint,
+    ) -> Result<(), SupervisorLockError> {
+        self.mark_containerd_start_with_spec(lease, intent, container_id, target, None, None)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn mark_containerd_validation_start_may_have_been_sent(
+        &self,
+        lease: &Lease,
+        intent: SupervisorIntent,
+        container_id: &str,
+        target: crate::containerd_local_target::ContainerdTargetFingerprint,
+        spec: NativeValidationSpecBinding,
+    ) -> Result<(), SupervisorLockError> {
+        self.mark_containerd_start_with_spec(lease, intent, container_id, target, Some(spec), None)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn mark_containerd_review_start_may_have_been_sent(
+        &self,
+        lease: &Lease,
+        intent: SupervisorIntent,
+        container_id: &str,
+        target: crate::containerd_local_target::ContainerdTargetFingerprint,
+        spec: NativeReviewSpecBinding,
+    ) -> Result<(), SupervisorLockError> {
+        self.mark_containerd_start_with_spec(lease, intent, container_id, target, None, Some(spec))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn mark_containerd_start_with_spec(
+        &self,
+        lease: &Lease,
+        intent: SupervisorIntent,
+        container_id: &str,
+        target: crate::containerd_local_target::ContainerdTargetFingerprint,
+        spec: Option<NativeValidationSpecBinding>,
+        review: Option<NativeReviewSpecBinding>,
+    ) -> Result<(), SupervisorLockError> {
+        let _operation = self
+            .operation_state
+            .lock()
+            .map_err(|_| SupervisorLockError::Io)?;
+        if self
+            .read_worker_lease(&self.directory_path.join(SEALED_LEASE_FILE))?
+            .is_some()
+        {
+            return Err(SupervisorLockError::IntentAlreadyExists);
+        }
+        let record = self.containerd_start_identity(lease, intent, container_id, target)?;
+        match (spec, review) {
+            (None, Some(review)) => {
+                self.check_containerd_review_spec_locked(&record, review)?;
+                if self
+                    .read_gateway_record::<GatewayStoppedRecord>(
+                        GATEWAY_STOPPED_PREFIX,
+                        intent.operation_id,
+                    )?
+                    .is_some()
+                {
+                    return Err(SupervisorLockError::InvalidIntentRecord);
+                }
+            }
+            (validation, None) => {
+                self.check_containerd_validation_spec_locked(&record, validation)?
+            }
+            _ => return Err(SupervisorLockError::InvalidIntentRecord),
+        }
+        let discard = self.directory_path.join(format!(
+            "{CONTAINERD_DISCARD_PREFIX}{}",
+            intent.operation_id
+        ));
+        if self
+            .read_owned_record(&discard, MAX_GATEWAY_RECORD_BYTES)?
+            .is_some()
+        {
+            return Err(SupervisorLockError::IntentAlreadyExists);
+        }
+
+        let path = self
+            .directory_path
+            .join(format!("{CONTAINERD_START_PREFIX}{}", intent.operation_id));
+        if self
+            .read_owned_record(&path, MAX_GATEWAY_RECORD_BYTES)?
+            .is_some()
+        {
+            return Err(SupervisorLockError::IntentAlreadyExists);
+        }
+        self.write_gateway_record(&path, &record)?;
+        let (observed, _) = self
+            .read_containerd_start_record(&path)?
+            .ok_or(SupervisorLockError::InvalidIntentRecord)?;
+        if observed != record {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        Ok(())
+    }
+
+    /// Record the independently checked OCI identity after exact create
+    /// reconciliation and before any start or discard may have been sent.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn pin_containerd_validation_spec(
+        &self,
+        lease: &Lease,
+        intent: SupervisorIntent,
+        container_id: &str,
+        target: crate::containerd_local_target::ContainerdTargetFingerprint,
+        spec: NativeValidationSpecBinding,
+    ) -> Result<(), SupervisorLockError> {
+        let _operation = self
+            .operation_state
+            .lock()
+            .map_err(|_| SupervisorLockError::Io)?;
+        let start_identity = self.containerd_start_identity(lease, intent, container_id, target)?;
+        for prefix in [
+            CONTAINERD_START_PREFIX,
+            CONTAINERD_DISCARD_PREFIX,
+            CONTAINERD_VALIDATION_SPEC_PREFIX,
+            CONTAINERD_REVIEW_SPEC_PREFIX,
+        ] {
+            if self
+                .read_owned_record(
+                    &self.gateway_record_path(prefix, intent.operation_id),
+                    MAX_GATEWAY_RECORD_BYTES,
+                )?
+                .is_some()
+            {
+                return Err(SupervisorLockError::IntentAlreadyExists);
+            }
+        }
+        let record = ContainerdValidationSpecRecord {
+            start_identity,
+            spec,
+        };
+        self.write_gateway_record(
+            &self.gateway_record_path(CONTAINERD_VALIDATION_SPEC_PREFIX, intent.operation_id),
+            &record,
+        )?;
+        self.check_containerd_validation_spec_locked(&record.start_identity, Some(spec))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn verify_containerd_validation_spec(
+        &self,
+        lease: &Lease,
+        intent: SupervisorIntent,
+        container_id: &str,
+        target: crate::containerd_local_target::ContainerdTargetFingerprint,
+        spec: Option<NativeValidationSpecBinding>,
+    ) -> Result<(), SupervisorLockError> {
+        let _operation = self
+            .operation_state
+            .lock()
+            .map_err(|_| SupervisorLockError::Io)?;
+        let identity = self.containerd_start_identity(lease, intent, container_id, target)?;
+        self.check_containerd_validation_spec_locked(&identity, spec)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_containerd_validation_spec_locked(
+        &self,
+        identity: &ContainerdStartRecord,
+        spec: Option<NativeValidationSpecBinding>,
+    ) -> Result<(), SupervisorLockError> {
+        if self
+            .read_owned_record(
+                &self.gateway_record_path(
+                    CONTAINERD_REVIEW_SPEC_PREFIX,
+                    identity.intent.operation_id,
+                ),
+                MAX_GATEWAY_RECORD_BYTES,
+            )?
+            .is_some()
+        {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        let observed: Option<ContainerdValidationSpecRecord> = self.read_gateway_record(
+            CONTAINERD_VALIDATION_SPEC_PREFIX,
+            identity.intent.operation_id,
+        )?;
+        match (spec, observed) {
+            (None, None) => Ok(()),
+            (Some(spec), Some(record))
+                if record.start_identity == *identity && record.spec == spec =>
+            {
+                Ok(())
+            }
+            _ => Err(SupervisorLockError::InvalidIntentRecord),
+        }
+    }
+
+    /// Immutable native Review metadata pin. Requires an exact already
+    /// registered, started Claude gateway and no prior native spec/start.
+    /// This is not a start permit, provider result or stop receipt.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn pin_containerd_review_spec(
+        &self,
+        lease: &Lease,
+        intent: SupervisorIntent,
+        container_id: &str,
+        target: crate::containerd_local_target::ContainerdTargetFingerprint,
+        spec: NativeReviewSpecBinding,
+    ) -> Result<(), SupervisorLockError> {
+        let _operation = self
+            .operation_state
+            .lock()
+            .map_err(|_| SupervisorLockError::Io)?;
+        let start_identity = self.containerd_start_identity(lease, intent, container_id, target)?;
+        let lease_identity = self.read_matching_worker_lease(lease)?;
+        let id = intent.operation_id;
+        let registration = self
+            .read_gateway_record::<GatewayRegistration>(GATEWAY_INTENT_PREFIX, id)?
+            .ok_or(SupervisorLockError::InvalidIntentRecord)?;
+        let gateway = self
+            .read_gateway_record::<GatewaySocketRecord>(GATEWAY_STARTED_PREFIX, id)?
+            .ok_or(SupervisorLockError::InvalidIntentRecord)?;
+        if !registration.valid_for(&lease_identity, id)
+            || registration.intent != intent
+            || registration.provider != spec.role.provider()
+            || registration.policy_digest != spec.gateway_policy_digest
+            || gateway.registration != registration
+            || gateway.socket_digest != spec.gateway_socket_digest
+            || [
+                spec.template_digest,
+                spec.rendered_spec_digest,
+                spec.recipe_fingerprint,
+                spec.request_binding_digest,
+                spec.gateway_policy_digest,
+                spec.gateway_socket_digest,
+                spec.channel_socket_digest,
+            ]
+            .contains(&[0; 32])
+            || self
+                .read_gateway_record::<GatewayStoppedRecord>(GATEWAY_STOPPED_PREFIX, id)?
+                .is_some()
+        {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        for prefix in [
+            CONTAINERD_START_PREFIX,
+            CONTAINERD_DISCARD_PREFIX,
+            CONTAINERD_VALIDATION_SPEC_PREFIX,
+            CONTAINERD_REVIEW_SPEC_PREFIX,
+        ] {
+            if self
+                .read_owned_record(
+                    &self.gateway_record_path(prefix, id),
+                    MAX_GATEWAY_RECORD_BYTES,
+                )?
+                .is_some()
+            {
+                return Err(SupervisorLockError::IntentAlreadyExists);
+            }
+        }
+        let record = ContainerdReviewSpecRecord {
+            start_identity,
+            spec,
+        };
+        self.write_bounded_record(
+            &self.gateway_record_path(CONTAINERD_REVIEW_SPEC_PREFIX, id),
+            &record,
+            MAX_NATIVE_REVIEW_SPEC_BYTES,
+        )?;
+        if self.read_containerd_review_spec_record(id)? != Some(record) {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn verify_containerd_review_spec(
+        &self,
+        lease: &Lease,
+        intent: SupervisorIntent,
+        container_id: &str,
+        target: crate::containerd_local_target::ContainerdTargetFingerprint,
+        spec: NativeReviewSpecBinding,
+    ) -> Result<(), SupervisorLockError> {
+        let _operation = self
+            .operation_state
+            .lock()
+            .map_err(|_| SupervisorLockError::Io)?;
+        let identity = self.containerd_start_identity(lease, intent, container_id, target)?;
+        self.check_containerd_review_spec_locked(&identity, spec)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_containerd_review_spec_locked(
+        &self,
+        identity: &ContainerdStartRecord,
+        spec: NativeReviewSpecBinding,
+    ) -> Result<(), SupervisorLockError> {
+        let id = identity.intent.operation_id;
+        if self
+            .read_owned_record(
+                &self.gateway_record_path(CONTAINERD_VALIDATION_SPEC_PREFIX, id),
+                MAX_GATEWAY_RECORD_BYTES,
+            )?
+            .is_some()
+        {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        let record = self
+            .read_containerd_review_spec_record(id)?
+            .ok_or(SupervisorLockError::InvalidIntentRecord)?;
+        let registered = self
+            .read_gateway_record::<GatewayRegistration>(GATEWAY_INTENT_PREFIX, id)?
+            .ok_or(SupervisorLockError::InvalidIntentRecord)?;
+        let started = self
+            .read_gateway_record::<GatewaySocketRecord>(GATEWAY_STARTED_PREFIX, id)?
+            .ok_or(SupervisorLockError::InvalidIntentRecord)?;
+        if record.start_identity != *identity
+            || record.spec != spec
+            || registered.intent != identity.intent
+            || registered.provider != spec.role.provider()
+            || registered.policy_digest != spec.gateway_policy_digest
+            || started.registration != registered
+            || started.socket_digest != spec.gateway_socket_digest
+        {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_containerd_review_spec_record(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<ContainerdReviewSpecRecord>, SupervisorLockError> {
+        let path = self.gateway_record_path(CONTAINERD_REVIEW_SPEC_PREFIX, id);
+        let Some(bytes) = self.read_owned_record(&path, MAX_NATIVE_REVIEW_SPEC_BYTES)? else {
+            return Ok(None);
+        };
+        let record =
+            serde_json::from_slice(&bytes).map_err(|_| SupervisorLockError::InvalidIntentRecord)?;
+        self.sync_existing_record(&path, &bytes, MAX_NATIVE_REVIEW_SPEC_BYTES)?;
+        Ok(Some(record))
+    }
+
+    /// Read start-attempt history for this exact unresolved lease, target,
+    /// intent and container. A missing record is only a journal observation;
+    /// it does not prove that no task exists or authorize deletion.
+    #[cfg(target_os = "linux")]
+    pub fn observe_containerd_start_phase(
+        &self,
+        lease: &Lease,
+        intent: SupervisorIntent,
+        container_id: &str,
+        target: crate::containerd_local_target::ContainerdTargetFingerprint,
+    ) -> Result<ContainerdStartPhase, SupervisorLockError> {
+        let _operation = self
+            .operation_state
+            .lock()
+            .map_err(|_| SupervisorLockError::Io)?;
+        let expected = self.containerd_start_identity(lease, intent, container_id, target)?;
+        let discard = self.directory_path.join(format!(
+            "{CONTAINERD_DISCARD_PREFIX}{}",
+            intent.operation_id
+        ));
+        if let Some((record, bytes)) = self.read_containerd_start_record(&discard)? {
+            if record != expected
+                || self
+                    .read_owned_record(
+                        &self
+                            .directory_path
+                            .join(format!("{CONTAINERD_START_PREFIX}{}", intent.operation_id)),
+                        MAX_GATEWAY_RECORD_BYTES,
+                    )?
+                    .is_some()
+            {
+                return Err(SupervisorLockError::InvalidIntentRecord);
+            }
+            self.sync_existing_record(&discard, &bytes, MAX_GATEWAY_RECORD_BYTES)?;
+            return Ok(ContainerdStartPhase::DiscardMayHaveBeenSent);
+        }
+
+        let path = self
+            .directory_path
+            .join(format!("{CONTAINERD_START_PREFIX}{}", intent.operation_id));
+        let Some((observed, bytes)) = self.read_containerd_start_record(&path)? else {
+            return Ok(ContainerdStartPhase::NotRecorded);
+        };
+        if observed != expected {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        self.sync_existing_record(&path, &bytes, MAX_GATEWAY_RECORD_BYTES)?;
+        Ok(ContainerdStartPhase::MayHaveBeenSent)
+    }
+
+    /// Reserve one non-replayable metadata-only discard. Mutually exclusive
+    /// with the start send marker under the same durable operation mutex.
+    /// This is not a worker stop or proof of container deletion.
+    #[cfg(target_os = "linux")]
+    pub fn mark_containerd_discard_unstarted(
+        &self,
+        lease: &Lease,
+        intent: SupervisorIntent,
+        container_id: &str,
+        target: crate::containerd_local_target::ContainerdTargetFingerprint,
+    ) -> Result<(), SupervisorLockError> {
+        let _operation = self
+            .operation_state
+            .lock()
+            .map_err(|_| SupervisorLockError::Io)?;
+        if self
+            .read_worker_lease(&self.directory_path.join(SEALED_LEASE_FILE))?
+            .is_some()
+        {
+            return Err(SupervisorLockError::IntentAlreadyExists);
+        }
+        let record = self.containerd_start_identity(lease, intent, container_id, target)?;
+        if self
+            .read_owned_record(
+                &self.gateway_record_path(CONTAINERD_REVIEW_SPEC_PREFIX, intent.operation_id),
+                MAX_GATEWAY_RECORD_BYTES,
+            )?
+            .is_some()
+        {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        let start = self
+            .directory_path
+            .join(format!("{CONTAINERD_START_PREFIX}{}", intent.operation_id));
+        let discard = self.directory_path.join(format!(
+            "{CONTAINERD_DISCARD_PREFIX}{}",
+            intent.operation_id
+        ));
+        if self
+            .read_owned_record(&start, MAX_GATEWAY_RECORD_BYTES)?
+            .is_some()
+            || self
+                .read_owned_record(&discard, MAX_GATEWAY_RECORD_BYTES)?
+                .is_some()
+        {
+            return Err(SupervisorLockError::IntentAlreadyExists);
+        }
+        self.write_gateway_record(&discard, &record)?;
+        if self
+            .read_containerd_start_record(&discard)?
+            .map(|(record, _)| record)
+            .as_ref()
+            != Some(&record)
+        {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn containerd_start_identity(
+        &self,
+        lease: &Lease,
+        intent: SupervisorIntent,
+        container_id: &str,
+        target: crate::containerd_local_target::ContainerdTargetFingerprint,
+    ) -> Result<ContainerdStartRecord, SupervisorLockError> {
+        let identity = self.require_worker_scope_identity(lease)?;
+        self.reject_docker_socket_pin()?;
+        let (pin, _) = self
+            .read_containerd_target_pin()?
+            .ok_or(SupervisorLockError::InvalidIntentRecord)?;
+        if pin.identity != identity
+            || pin.target_fingerprint != *target.bytes()
+            || !identity.includes(intent)
+        {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        self.reject_resolved_intent(intent.operation_id)?;
+        if self.read_intent_record()?
+            != Some(IntentRecord {
+                intent,
+                phase: IntentPhase::CreateMayHaveBeenSent,
+            })
+        {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        let binding = SupervisorContainerBinding {
+            intent,
+            container_id: container_id.to_owned(),
+        };
+        validate_container_binding(&binding)?;
+        if self.read_container_binding(intent.operation_id)?.as_ref() != Some(&binding) {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        Ok(ContainerdStartRecord {
+            version: 1,
+            intent,
+            container_id: container_id.to_owned(),
+            target_fingerprint: *target.bytes(),
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_containerd_start_record(
+        &self,
+        path: &Path,
+    ) -> Result<Option<(ContainerdStartRecord, Vec<u8>)>, SupervisorLockError> {
+        let Some(bytes) = self.read_owned_record(path, MAX_GATEWAY_RECORD_BYTES)? else {
+            return Ok(None);
+        };
+        let record: ContainerdStartRecord =
+            serde_json::from_slice(&bytes).map_err(|_| SupervisorLockError::InvalidIntentRecord)?;
+        if record.version != 1 {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        validate_container_binding(&SupervisorContainerBinding {
+            intent: record.intent,
+            container_id: record.container_id.clone(),
+        })?;
+        Ok(Some((record, bytes)))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_containerd_target_pin(
+        &self,
+    ) -> Result<Option<(WorkerContainerdTargetPin, Vec<u8>)>, SupervisorLockError> {
+        let path = self.directory_path.join(WORKER_CONTAINERD_TARGET_FILE);
+        let Some(bytes) = self.read_owned_record(&path, MAX_WORKER_DOCKER_SOCKET_BYTES)? else {
+            return Ok(None);
+        };
+        let pin: WorkerContainerdTargetPin =
+            serde_json::from_slice(&bytes).map_err(|_| SupervisorLockError::InvalidIntentRecord)?;
+        pin.identity.validate()?;
+        if pin.version != 1 {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        Ok(Some((pin, bytes)))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn reject_docker_socket_pin(&self) -> Result<(), SupervisorLockError> {
+        if self
+            .read_worker_docker_socket_pin(&self.directory_path.join(WORKER_DOCKER_SOCKET_FILE))?
+            .is_some()
+        {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn reject_containerd_target_pin(&self) -> Result<(), SupervisorLockError> {
+        if self.read_containerd_target_pin()?.is_some() {
             return Err(SupervisorLockError::InvalidIntentRecord);
         }
         Ok(())
@@ -1424,6 +2298,331 @@ impl SupervisorLock {
         Ok(Some(pair))
     }
 
+    /// Read/write immutable gateway records under the same operation mutex.
+    /// A failed or torn write blocks recovery, never authorizes a retry.
+    #[cfg(target_os = "linux")]
+    fn write_gateway_record<T: Serialize>(
+        &self,
+        path: &Path,
+        record: &T,
+    ) -> Result<(), SupervisorLockError> {
+        self.write_bounded_record(path, record, MAX_GATEWAY_RECORD_BYTES)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write_bounded_record<T: Serialize>(
+        &self,
+        path: &Path,
+        record: &T,
+        max_bytes: u64,
+    ) -> Result<(), SupervisorLockError> {
+        let bytes =
+            serde_json::to_vec(record).map_err(|_| SupervisorLockError::InvalidIntentRecord)?;
+        if bytes.len() as u64 > max_bytes {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|_| SupervisorLockError::Io)?;
+        let opened = file.metadata().map_err(|_| SupervisorLockError::Io)?;
+        self.validate_owned_file(path, &opened)?;
+        file.write_all(&bytes)
+            .map_err(|_| SupervisorLockError::Io)?;
+        self.sync_owned_record(
+            path,
+            &file,
+            &opened,
+            &mut File::sync_all,
+            &mut File::sync_all,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_gateway_record<T: serde::de::DeserializeOwned>(
+        &self,
+        prefix: &str,
+        id: Uuid,
+    ) -> Result<Option<T>, SupervisorLockError> {
+        let path = self.gateway_record_path(prefix, id);
+        let Some(bytes) = self.read_owned_record(&path, MAX_GATEWAY_RECORD_BYTES)? else {
+            return Ok(None);
+        };
+        let parsed =
+            serde_json::from_slice(&bytes).map_err(|_| SupervisorLockError::InvalidIntentRecord)?;
+        self.sync_existing_record(&path, &bytes, MAX_GATEWAY_RECORD_BYTES)?;
+        Ok(Some(parsed))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn gateway_record_path(&self, prefix: &str, id: Uuid) -> PathBuf {
+        self.directory_path.join(format!("{prefix}{id}"))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn register_gateway(
+        &self,
+        lease: &Lease,
+        intent: SupervisorIntent,
+        policy: &crate::inference_egress::ProviderEgressPolicy,
+    ) -> Result<GatewayRegistration, SupervisorLockError> {
+        let _operation = self
+            .operation_state
+            .lock()
+            .map_err(|_| SupervisorLockError::Io)?;
+        let identity = self.read_matching_worker_lease(lease)?;
+        let registration = GatewayRegistration {
+            intent,
+            provider: policy.provider(),
+            nonce: Uuid::new_v4(),
+            policy_digest: policy.digest(),
+        };
+        let id = intent.operation_id;
+        if !registration.valid_for(&identity, id)
+            || self.read_intent_record()?.is_some()
+            || self
+                .read_worker_lease(&self.directory_path.join(SEALED_LEASE_FILE))?
+                .is_some()
+        {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        self.reject_resolved_intent(id)?;
+        self.reject_existing_gate(id)?;
+        if self.read_binding(id)?.is_some()
+            || self.read_container_binding(id)?.is_some()
+            || self
+                .read_binding_record(&self.stopped_path(id), id)?
+                .is_some()
+            || self
+                .read_gateway_record::<GatewaySocketRecord>(GATEWAY_STARTED_PREFIX, id)?
+                .is_some()
+            || self
+                .read_gateway_record::<GatewayStoppedRecord>(GATEWAY_STOPPED_PREFIX, id)?
+                .is_some()
+        {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        self.write_gateway_record(
+            &self.gateway_record_path(GATEWAY_INTENT_PREFIX, id),
+            &registration,
+        )?;
+        Ok(registration)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn record_gateway_started(
+        &self,
+        lease: &Lease,
+        proof: &crate::inference_egress::GatewayStartedProof,
+    ) -> Result<(), SupervisorLockError> {
+        let _operation = self
+            .operation_state
+            .lock()
+            .map_err(|_| SupervisorLockError::Io)?;
+        let identity = self.read_matching_worker_lease(lease)?;
+        let registration = proof.registration();
+        let id = registration.intent.operation_id;
+        if !registration.valid_for(&identity, id)
+            || self.read_gateway_record::<GatewayRegistration>(GATEWAY_INTENT_PREFIX, id)?
+                != Some(registration)
+            || self.read_intent_record()?.is_some()
+            || self
+                .read_gateway_record::<GatewayStoppedRecord>(GATEWAY_STOPPED_PREFIX, id)?
+                .is_some()
+        {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        self.reject_resolved_intent(id)?;
+        proof
+            .verify_identity()
+            .map_err(|_| SupervisorLockError::InvalidIntentRecord)?;
+        self.write_gateway_record(
+            &self.gateway_record_path(GATEWAY_STARTED_PREFIX, id),
+            &GatewaySocketRecord {
+                registration,
+                socket_digest: proof.socket_digest(),
+            },
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn record_gateway_stopped(
+        &self,
+        lease: &Lease,
+        proof: &crate::inference_egress::GatewayStoppedProof,
+    ) -> Result<(), SupervisorLockError> {
+        let _operation = self
+            .operation_state
+            .lock()
+            .map_err(|_| SupervisorLockError::Io)?;
+        let identity = self.read_matching_worker_lease(lease)?;
+        let registration = proof.registration();
+        let id = registration.intent.operation_id;
+        let record = GatewaySocketRecord {
+            registration,
+            socket_digest: proof.socket_digest(),
+        };
+        if !registration.valid_for(&identity, id)
+            || self.read_gateway_record::<GatewayRegistration>(GATEWAY_INTENT_PREFIX, id)?
+                != Some(registration)
+            || self.read_gateway_record::<GatewaySocketRecord>(GATEWAY_STARTED_PREFIX, id)?
+                != Some(record)
+        {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        proof
+            .verify_removed()
+            .map_err(|_| SupervisorLockError::InvalidIntentRecord)?;
+        self.write_gateway_record(
+            &self.gateway_record_path(GATEWAY_STOPPED_PREFIX, id),
+            &GatewayStoppedRecord {
+                socket: record,
+                normal_shutdown: proof.normal_shutdown(),
+            },
+        )
+    }
+
+    /// With no gateway records this preserves the old worker contract.
+    /// With a reservation, exact start and joined-stop receipts are mandatory.
+    #[cfg(target_os = "linux")]
+    fn gateway_stopped_locked(
+        &self,
+        identity: &WorkerLeaseIdentity,
+        intent: SupervisorIntent,
+    ) -> Result<bool, SupervisorLockError> {
+        let id = intent.operation_id;
+        let registration =
+            self.read_gateway_record::<GatewayRegistration>(GATEWAY_INTENT_PREFIX, id)?;
+        let started =
+            self.read_gateway_record::<GatewaySocketRecord>(GATEWAY_STARTED_PREFIX, id)?;
+        let stopped =
+            self.read_gateway_record::<GatewayStoppedRecord>(GATEWAY_STOPPED_PREFIX, id)?;
+        match (registration, started, stopped) {
+            (None, None, None) => Ok(false),
+            (Some(reg), Some(start), Some(stop))
+                if reg.valid_for(identity, id)
+                    && reg.intent == intent
+                    && start.registration == reg
+                    && start == stop.socket =>
+            {
+                Ok(true)
+            }
+            _ => Err(SupervisorLockError::InvalidIntentRecord),
+        }
+    }
+
+    /// A result is usable only when the same registered endpoint policy and
+    /// socket were stopped normally. Abnormal shutdown still proves stop.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn verify_gateway_normal_shutdown(
+        &self,
+        lease: &Lease,
+        intent: SupervisorIntent,
+    ) -> Result<(), SupervisorLockError> {
+        let _operation = self
+            .operation_state
+            .lock()
+            .map_err(|_| SupervisorLockError::Io)?;
+        let identity = self.read_matching_worker_lease(lease)?;
+        if !self.gateway_stopped_locked(&identity, intent)?
+            || !self
+                .read_gateway_record::<GatewayStoppedRecord>(
+                    GATEWAY_STOPPED_PREFIX,
+                    intent.operation_id,
+                )?
+                .is_some_and(|record| record.normal_shutdown)
+        {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn verify_gateway_stopped(
+        &self,
+        lease: &Lease,
+        intent: SupervisorIntent,
+    ) -> Result<(), SupervisorLockError> {
+        let _operation = self
+            .operation_state
+            .lock()
+            .map_err(|_| SupervisorLockError::Io)?;
+        let identity = self.read_matching_worker_lease(lease)?;
+        if !self.gateway_stopped_locked(&identity, intent)? {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        Ok(())
+    }
+
+    /// Verify the stopped inference child while the exact registered apply
+    /// parent is active. The general resolved check intentionally rejects
+    /// any active intent, so it cannot be used at the apply start boundary.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn verify_native_inference_for_apply(
+        &self,
+        lease: &Lease,
+        pair: InferenceIntentPair,
+    ) -> Result<(), SupervisorLockError> {
+        let _operation = self
+            .operation_state
+            .lock()
+            .map_err(|_| SupervisorLockError::Io)?;
+        let invalid = SupervisorLockError::InvalidIntentRecord;
+        let identity = self.read_matching_worker_lease(lease)?;
+        if self.read_inference_pair_locked(&identity, pair.parent.operation_id)? != Some(pair)
+            || self
+                .read_intent_record()?
+                .is_some_and(|record| record.intent != pair.parent)
+        {
+            return Err(invalid);
+        }
+        let child =
+            self.verify_resolved_single_intent_locked(&identity, pair.child.operation_id)?;
+        if child.intent != pair.child
+            || child.phase != IntentPhase::CreateMayHaveBeenSent
+            || !self.gateway_stopped_locked(&identity, pair.child)?
+            || !self
+                .read_gateway_record::<GatewayStoppedRecord>(
+                    GATEWAY_STOPPED_PREFIX,
+                    pair.child.operation_id,
+                )?
+                .is_some_and(|record| record.normal_shutdown)
+        {
+            return Err(invalid);
+        }
+        let binding = self
+            .read_containerd_review_spec_record(pair.child.operation_id)?
+            .ok_or(invalid)?;
+        if binding.start_identity.intent != pair.child
+            || binding.spec.role
+                != crate::native_claude_channel_worker::NativeReadRole::CodexPatchInference
+        {
+            return Err(invalid);
+        }
+        let (pin, _) = self.read_containerd_target_pin()?.ok_or(invalid)?;
+        let stopped = self.read_binding(pair.child.operation_id)?.ok_or(invalid)?;
+        let start_path = self.directory_path.join(format!(
+            "{CONTAINERD_START_PREFIX}{}",
+            pair.child.operation_id
+        ));
+        let (started, bytes) = self
+            .read_containerd_start_record(&start_path)?
+            .ok_or(invalid)?;
+        if pin.identity != identity
+            || pin.target_fingerprint != binding.start_identity.target_fingerprint
+            || stopped.container_id != binding.start_identity.container_id
+            || started != binding.start_identity
+        {
+            return Err(invalid);
+        }
+        self.reject_docker_socket_pin()?;
+        self.sync_existing_record(&start_path, &bytes, MAX_GATEWAY_RECORD_BYTES)?;
+        self.check_containerd_review_spec_locked(&binding.start_identity, binding.spec)?;
+        Ok(())
+    }
+
     /// Verifies durable stop or no-dispatch evidence for one operation in this
     /// exact worker lease scope. The operation must already be resolved.
     #[cfg(target_os = "linux")]
@@ -1563,8 +2762,57 @@ impl SupervisorLock {
             Some([101]) => CandidateCompileStatus::CargoFailed,
             _ => return Err(SupervisorLockError::InvalidIntentRecord),
         };
+        self.verify_native_compile_receipt_locked(intent, binding_digest, status)?;
         self.sync_existing_record(&path, &bytes, COMPILE_BYTES as u64)?;
         Ok(Some(status))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn verify_native_compile_receipt_locked(
+        &self,
+        intent: SupervisorIntent,
+        binding_digest: [u8; 32],
+        status: CandidateCompileStatus,
+    ) -> Result<(), SupervisorLockError> {
+        if self
+            .read_owned_record(
+                &self.gateway_record_path(CONTAINERD_REVIEW_SPEC_PREFIX, intent.operation_id),
+                MAX_GATEWAY_RECORD_BYTES,
+            )?
+            .is_some()
+        {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        let pin = self.read_containerd_target_pin()?;
+        let spec: Option<ContainerdValidationSpecRecord> =
+            self.read_gateway_record(CONTAINERD_VALIDATION_SPEC_PREFIX, intent.operation_id)?;
+        let (pin, spec) = match (pin, spec) {
+            (None, None) => return Ok(()), // existing Docker contract
+            (Some((pin, _)), Some(spec)) => (pin, spec),
+            _ => return Err(SupervisorLockError::InvalidIntentRecord),
+        };
+        if spec.start_identity.intent != intent
+            || spec.start_identity.target_fingerprint != pin.target_fingerprint
+            || spec.spec.purpose != NativeDataPurpose::Validate
+            || spec.spec.receipt_digest != binding_digest
+            || self.read_container_binding(intent.operation_id)?.as_ref()
+                != Some(&SupervisorContainerBinding {
+                    intent,
+                    container_id: spec.start_identity.container_id.clone(),
+                })
+        {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        let path = self.gateway_record_path(CONTAINERD_HELD_STOP_PREFIX, intent.operation_id);
+        let bytes = self
+            .read_owned_record(&path, MAX_NATIVE_HELD_STOP_BYTES)?
+            .ok_or(SupervisorLockError::InvalidIntentRecord)?;
+        let diagnostic: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|_| SupervisorLockError::InvalidIntentRecord)?;
+        if !native_validation_diagnostic_matches(&diagnostic, &spec, status) {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        self.sync_existing_record(&path, &bytes, MAX_NATIVE_HELD_STOP_BYTES)
     }
 
     /// Records the runtime's observed exit status after stop and deletion.
@@ -1582,6 +2830,7 @@ impl SupervisorLock {
             .map_err(|_| SupervisorLockError::Io)?;
         let identity = self.read_matching_worker_lease(lease)?;
         self.verify_stopped_worker_operation_locked(&identity, intent)?;
+        self.verify_native_compile_receipt_locked(intent, binding_digest, status)?;
         let mut bytes = Vec::with_capacity(COMPILE_BYTES);
         bytes.extend_from_slice(COMPILE_MAGIC);
         bytes.extend_from_slice(&binding_digest);
@@ -1695,6 +2944,7 @@ impl SupervisorLock {
             }
         }
 
+        self.gateway_stopped_locked(identity, record.intent)?;
         self.sync_resolved_record(operation_id, &bytes)?;
         Ok(record)
     }
@@ -1940,6 +3190,24 @@ impl SupervisorLock {
             {
                 return Err(SupervisorLockError::InvalidIntentRecord);
             }
+        }
+        let id = intent.operation_id;
+        let gateway = self.read_gateway_record::<GatewayRegistration>(GATEWAY_INTENT_PREFIX, id)?;
+        let started =
+            self.read_gateway_record::<GatewaySocketRecord>(GATEWAY_STARTED_PREFIX, id)?;
+        let stopped =
+            self.read_gateway_record::<GatewayStoppedRecord>(GATEWAY_STOPPED_PREFIX, id)?;
+        match (gateway, started, stopped) {
+            (None, None, None) => {}
+            (Some(reg), Some(start), None)
+                if reg.intent == intent
+                    && !reg.nonce.is_nil()
+                    && matches!(
+                        reg.provider,
+                        crate::agent::Provider::Codex | crate::agent::Provider::Claude
+                    )
+                    && start.registration == reg => {}
+            _ => return Err(SupervisorLockError::InvalidIntentRecord),
         }
         let path = self.directory_path.join(INTENT_FILE);
         let metadata = fs::symlink_metadata(&path).map_err(|_| SupervisorLockError::Io)?;
@@ -2416,6 +3684,7 @@ impl SupervisorLock {
         binding: &SupervisorBinding,
         docker_state: &crate::docker_preflight::DockerContainerState,
     ) -> Result<VerifiedContainerStop, SupervisorLockError> {
+        self.reject_containerd_target_pin()?;
         if docker_state.id() != binding.container_id
             || docker_state.running()
             || !matches!(
@@ -2429,6 +3698,288 @@ impl SupervisorLock {
         self.record_container_stop(intent, binding, Path::new("/sys/fs/cgroup"))
     }
 
+    /// A native stopped-task report is accepted only for the exact
+    /// containerd lease target and one recorded start attempt. The same
+    /// independent Linux cgroup-empty check as Docker is required. Never
+    /// interpret the exit status as evidence that the candidate succeeded.
+    #[cfg(target_os = "linux")]
+    pub fn verify_containerd_container_stopped(
+        &self,
+        lease: &Lease,
+        binding: &SupervisorBinding,
+        observation: &crate::containerd_cli_transport::NativeStoppedTaskObservation,
+    ) -> Result<VerifiedContainerStop, SupervisorLockError> {
+        self.verify_containerd_stopped_at(lease, binding, observation, Path::new("/sys/fs/cgroup"))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn verify_containerd_stopped_at(
+        &self,
+        lease: &Lease,
+        binding: &SupervisorBinding,
+        observation: &crate::containerd_cli_transport::NativeStoppedTaskObservation,
+        cgroup_root: &Path,
+    ) -> Result<VerifiedContainerStop, SupervisorLockError> {
+        let _operation = self
+            .operation_state
+            .lock()
+            .map_err(|_| SupervisorLockError::Io)?;
+        self.check_containerd_stopped_identity_locked(lease, binding, observation)?;
+        let identity = self.containerd_start_identity(
+            lease,
+            binding.intent,
+            &binding.container_id,
+            observation.target(),
+        )?;
+        self.check_containerd_validation_spec_locked(&identity, None)?;
+        self.record_container_stop_locked(binding.intent, binding, cgroup_root)
+    }
+
+    /// Live-handle-only alternative for a systemd scope which can be
+    /// deactivated before the stopped task is removed. A missing pathname
+    /// cannot satisfy it; the held events fd and reaped pidfd are required.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn verify_containerd_held_stopped(
+        &self,
+        lease: &Lease,
+        binding: &SupervisorBinding,
+        observation: &crate::containerd_cli_transport::NativeStoppedTaskObservation,
+        held: &crate::containerd_cgroup::NativeHeldCgroup,
+        spec: Option<NativeValidationSpecBinding>,
+    ) -> Result<
+        (
+            VerifiedContainerStop,
+            crate::containerd_cgroup::NativeHeldStopEvidence,
+        ),
+        SupervisorLockError,
+    > {
+        self.verify_containerd_held_stopped_with_spec(lease, binding, observation, held, spec, None)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn verify_containerd_review_held_stopped(
+        &self,
+        lease: &Lease,
+        binding: &SupervisorBinding,
+        observation: &crate::containerd_cli_transport::NativeStoppedTaskObservation,
+        held: &crate::containerd_cgroup::NativeHeldCgroup,
+        spec: NativeReviewSpecBinding,
+    ) -> Result<
+        (
+            VerifiedContainerStop,
+            crate::containerd_cgroup::NativeHeldStopEvidence,
+        ),
+        SupervisorLockError,
+    > {
+        self.verify_containerd_held_stopped_with_spec(
+            lease,
+            binding,
+            observation,
+            held,
+            None,
+            Some(spec),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn verify_containerd_held_stopped_with_spec(
+        &self,
+        lease: &Lease,
+        binding: &SupervisorBinding,
+        observation: &crate::containerd_cli_transport::NativeStoppedTaskObservation,
+        held: &crate::containerd_cgroup::NativeHeldCgroup,
+        spec: Option<NativeValidationSpecBinding>,
+        review: Option<NativeReviewSpecBinding>,
+    ) -> Result<
+        (
+            VerifiedContainerStop,
+            crate::containerd_cgroup::NativeHeldStopEvidence,
+        ),
+        SupervisorLockError,
+    > {
+        let _operation = self
+            .operation_state
+            .lock()
+            .map_err(|_| SupervisorLockError::Io)?;
+        if held.binding() != binding {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        self.check_containerd_stopped_identity_locked(lease, binding, observation)?;
+        self.verify_active_container_binding(binding.intent, binding)?;
+        let identity = self.containerd_start_identity(
+            lease,
+            binding.intent,
+            &binding.container_id,
+            observation.target(),
+        )?;
+        match (spec, review) {
+            (None, Some(review)) => self.check_containerd_review_spec_locked(&identity, review)?,
+            (validation, None) => {
+                self.check_containerd_validation_spec_locked(&identity, validation)?
+            }
+            _ => return Err(SupervisorLockError::InvalidIntentRecord),
+        }
+        let evidence = held
+            .verified_stop_evidence()
+            .map_err(|_| SupervisorLockError::InvalidIntentRecord)?;
+        // The diagnostic record is durable and write-once. It does not
+        // authorize recovery or substitute for the handles if the process
+        // dies before the stopped binding can be committed.
+        let mut diagnostic = serde_json::json!({
+            "version": if review.is_some() { 3 } else if spec.is_some() { 2 } else { 1 },
+            "intent": binding.intent,
+            "container_id": binding.container_id,
+            "target_fingerprint": observation.target().bytes(),
+            "exit_status": observation.exit_status(),
+            "pidfd_reaped": true,
+            "held": evidence,
+        });
+        if let Some(spec) = spec {
+            diagnostic["validation_spec"] =
+                serde_json::to_value(spec).map_err(|_| SupervisorLockError::InvalidIntentRecord)?;
+        }
+        if let Some(review) = review {
+            diagnostic["review_spec"] = serde_json::to_value(review)
+                .map_err(|_| SupervisorLockError::InvalidIntentRecord)?;
+        }
+        self.write_bounded_record(
+            &self.directory_path.join(format!(
+                "{CONTAINERD_HELD_STOP_PREFIX}{}",
+                binding.intent.operation_id
+            )),
+            &diagnostic,
+            if review.is_some() {
+                4096
+            } else {
+                MAX_NATIVE_HELD_STOP_BYTES
+            },
+        )?;
+        let proof = self.persist_verified_stop_locked(binding.intent, binding)?;
+        Ok((proof, evidence))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_containerd_stopped_identity_locked(
+        &self,
+        lease: &Lease,
+        binding: &SupervisorBinding,
+        observation: &crate::containerd_cli_transport::NativeStoppedTaskObservation,
+    ) -> Result<(), SupervisorLockError> {
+        if observation.intent() != binding.intent
+            || observation.container_id() != binding.container_id
+        {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        self.check_containerd_started_identity_locked(lease, binding, observation.target())
+    }
+
+    /// Reuse the durable send and exact target binding checks for either
+    /// a stop observation or an explicitly interrupted live validation.
+    #[cfg(target_os = "linux")]
+    fn check_containerd_started_identity_locked(
+        &self,
+        lease: &Lease,
+        binding: &SupervisorBinding,
+        target: crate::containerd_local_target::ContainerdTargetFingerprint,
+    ) -> Result<(), SupervisorLockError> {
+        let id = crate::containerd_reconcile::NativeContainerId::from_cidfile_bytes(
+            binding.container_id.as_bytes(),
+        )
+        .map_err(|_| SupervisorLockError::InvalidIntentRecord)?;
+        let uid = current_uid().map_err(|_| SupervisorLockError::Io)?;
+        crate::containerd_cgroup::parse_native_cgroup_path(
+            &format!("0::{}\n", binding.cgroup_path),
+            uid,
+            &id,
+        )
+        .map_err(|_| SupervisorLockError::InvalidIntentRecord)?;
+        let expected =
+            self.containerd_start_identity(lease, binding.intent, &binding.container_id, target)?;
+        if self
+            .read_owned_record(
+                &self.directory_path.join(format!(
+                    "{CONTAINERD_DISCARD_PREFIX}{}",
+                    binding.intent.operation_id
+                )),
+                MAX_GATEWAY_RECORD_BYTES,
+            )?
+            .is_some()
+        {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        let path = self.directory_path.join(format!(
+            "{CONTAINERD_START_PREFIX}{}",
+            binding.intent.operation_id
+        ));
+        let (observed, bytes) = self
+            .read_containerd_start_record(&path)?
+            .ok_or(SupervisorLockError::InvalidIntentRecord)?;
+        if observed != expected {
+            return Err(SupervisorLockError::InvalidIntentRecord);
+        }
+        self.sync_existing_record(&path, &bytes, MAX_GATEWAY_RECORD_BYTES)?;
+        Ok(())
+    }
+
+    /// Signal only the original held init, under the active operation
+    /// mutex and exact validation spec/start binding. Signal success does
+    /// not produce a stop receipt or permit output acceptance.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn request_containerd_validation_stop(
+        &self,
+        lease: &Lease,
+        held: &crate::containerd_cgroup::NativeHeldCgroup,
+        target: crate::containerd_local_target::ContainerdTargetFingerprint,
+        spec: NativeValidationSpecBinding,
+    ) -> Result<(), SupervisorLockError> {
+        self.request_containerd_spec_stop(lease, held, target, Some(spec), None)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn request_containerd_review_stop(
+        &self,
+        lease: &Lease,
+        held: &crate::containerd_cgroup::NativeHeldCgroup,
+        target: crate::containerd_local_target::ContainerdTargetFingerprint,
+        spec: NativeReviewSpecBinding,
+    ) -> Result<(), SupervisorLockError> {
+        self.request_containerd_spec_stop(lease, held, target, None, Some(spec))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn request_containerd_spec_stop(
+        &self,
+        lease: &Lease,
+        held: &crate::containerd_cgroup::NativeHeldCgroup,
+        target: crate::containerd_local_target::ContainerdTargetFingerprint,
+        spec: Option<NativeValidationSpecBinding>,
+        review: Option<NativeReviewSpecBinding>,
+    ) -> Result<(), SupervisorLockError> {
+        let _operation = self
+            .operation_state
+            .lock()
+            .map_err(|_| SupervisorLockError::Io)?;
+        let binding = held.binding();
+        self.check_containerd_started_identity_locked(lease, binding, target)?;
+        self.verify_active_container_binding(binding.intent, binding)?;
+        let identity =
+            self.containerd_start_identity(lease, binding.intent, &binding.container_id, target)?;
+        match (spec, review) {
+            (None, Some(review)) => self.check_containerd_review_spec_locked(&identity, review)?,
+            (Some(validation), None) => {
+                self.check_containerd_validation_spec_locked(&identity, Some(validation))?
+            }
+            _ => return Err(SupervisorLockError::InvalidIntentRecord),
+        }
+        let id = crate::containerd_reconcile::NativeContainerId::from_cidfile_bytes(
+            binding.container_id.as_bytes(),
+        )
+        .map_err(|_| SupervisorLockError::InvalidIntentRecord)?;
+        let uid = current_uid().map_err(|_| SupervisorLockError::Io)?;
+        held.request_validation_stop(uid, &id, binding.intent)
+            .map_err(|_| SupervisorLockError::InvalidIntentRecord)
+    }
+
     #[cfg(target_os = "linux")]
     fn record_container_stop(
         &self,
@@ -2440,8 +3991,27 @@ impl SupervisorLock {
             .operation_state
             .lock()
             .map_err(|_| SupervisorLockError::Io)?;
+        self.record_container_stop_locked(intent, binding, cgroup_root)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn record_container_stop_locked(
+        &self,
+        intent: SupervisorIntent,
+        binding: &SupervisorBinding,
+        cgroup_root: &Path,
+    ) -> Result<VerifiedContainerStop, SupervisorLockError> {
         self.verify_active_container_binding(intent, binding)?;
         verify_cgroup_empty(cgroup_root, binding)?;
+        self.persist_verified_stop_locked(intent, binding)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn persist_verified_stop_locked(
+        &self,
+        intent: SupervisorIntent,
+        binding: &SupervisorBinding,
+    ) -> Result<VerifiedContainerStop, SupervisorLockError> {
         self.persist_binding_record(
             &self.stopped_path(intent.operation_id),
             binding,
@@ -3912,6 +5482,158 @@ pub(crate) mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn gateway_reservation_requires_both_exact_start_and_stop_records() {
+        let directory = TempDir::new();
+        let lease = Lease {
+            task_id: Uuid::from_u128(10),
+            owner: "worker".into(),
+            fencing_token: 4,
+        };
+        let intent = SupervisorIntent {
+            task_id: lease.task_id,
+            operation_id: Uuid::from_u128(11),
+            attempt: 0,
+            fencing_token: 4,
+        };
+        let lock = acquire(directory.path()).unwrap();
+        lock.bind_worker_lease(&lease).unwrap();
+        let registration = lock
+            .register_gateway(
+                &lease,
+                intent,
+                &crate::inference_egress::ProviderEgressPolicy::new(
+                    crate::agent::Provider::Codex,
+                    &["chatgpt.com".into()],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        assert!(
+            lock.register_gateway(
+                &lease,
+                intent,
+                &crate::inference_egress::ProviderEgressPolicy::new(
+                    crate::agent::Provider::Codex,
+                    &["chatgpt.com".into()]
+                )
+                .unwrap()
+            )
+            .is_err()
+        );
+        lock.persist_intent(intent).unwrap();
+        assert!(lock.mark_create_may_have_been_sent(intent).is_err());
+        let proof = lock.verify_never_dispatched(intent).unwrap();
+        lock.resolve_never_dispatched(proof).unwrap();
+        assert!(lock.verify_resolved_worker_intent(&lease, intent).is_err());
+        let started = GatewaySocketRecord {
+            registration,
+            socket_digest: [9; 32],
+        };
+        // Pure durable-record fixture, not an actual socket or gateway proof.
+        lock.write_gateway_record(
+            &lock.gateway_record_path(GATEWAY_STARTED_PREFIX, intent.operation_id),
+            &started,
+        )
+        .unwrap();
+        assert!(lock.verify_resolved_worker_intent(&lease, intent).is_err());
+        let wrong = GatewaySocketRecord {
+            socket_digest: [8; 32],
+            ..started
+        };
+        lock.write_gateway_record(
+            &lock.gateway_record_path(GATEWAY_STOPPED_PREFIX, intent.operation_id),
+            &GatewayStoppedRecord {
+                socket: wrong,
+                normal_shutdown: true,
+            },
+        )
+        .unwrap();
+        assert!(lock.verify_gateway_stopped(&lease, intent).is_err());
+        assert!(lock.verify_resolved_worker_intent(&lease, intent).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exact_gateway_and_container_records_are_jointly_required_after_reopen() {
+        let directory = TempDir::new();
+        let lease = Lease {
+            task_id: Uuid::from_u128(10),
+            owner: "worker".into(),
+            fencing_token: 4,
+        };
+        let intent = SupervisorIntent {
+            task_id: lease.task_id,
+            operation_id: Uuid::from_u128(31),
+            attempt: 0,
+            fencing_token: 4,
+        };
+        let lock = acquire(directory.path()).unwrap();
+        lock.bind_worker_lease(&lease).unwrap();
+        let registration = lock
+            .register_gateway(
+                &lease,
+                intent,
+                &crate::inference_egress::ProviderEgressPolicy::new(
+                    crate::agent::Provider::Codex,
+                    &["chatgpt.com".into()],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let socket = GatewaySocketRecord {
+            registration,
+            socket_digest: [7; 32],
+        };
+        lock.write_gateway_record(
+            &lock.gateway_record_path(GATEWAY_STARTED_PREFIX, intent.operation_id),
+            &socket,
+        )
+        .unwrap();
+        lock.persist_intent(intent).unwrap();
+        let proof = lock.verify_never_dispatched(intent).unwrap();
+        lock.resolve_never_dispatched(proof).unwrap();
+        assert!(lock.verify_resolved_worker_intent(&lease, intent).is_err());
+        // Pure fixture: identical durable start/stop records exercise
+        // recovery's correlation, not actual gateway join or network isolation.
+        lock.write_gateway_record(
+            &lock.gateway_record_path(GATEWAY_STOPPED_PREFIX, intent.operation_id),
+            &GatewayStoppedRecord {
+                socket,
+                normal_shutdown: false,
+            },
+        )
+        .unwrap();
+        drop(lock);
+        let lock = acquire(directory.path()).unwrap();
+        lock.verify_gateway_stopped(&lease, intent).unwrap();
+        // Abnormal stop is valid cancellation evidence but never a verdict.
+        assert!(lock.verify_gateway_normal_shutdown(&lease, intent).is_err());
+        lock.verify_resolved_worker_intent(&lease, intent).unwrap();
+        assert!(
+            lock.verify_stopped_worker_operation(&lease, intent)
+                .is_err()
+        );
+        let wrong = SupervisorIntent {
+            attempt: 1,
+            ..intent
+        };
+        assert!(lock.verify_gateway_stopped(&lease, wrong).is_err());
+        assert!(
+            lock.register_gateway(
+                &lease,
+                intent,
+                &crate::inference_egress::ProviderEgressPolicy::new(
+                    crate::agent::Provider::Codex,
+                    &["chatgpt.com".into()]
+                )
+                .unwrap()
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn inference_pair_survives_reopen_and_parent_never_dispatched_requires_child_resolution() {
         let directory = TempDir::new();
         let lease = Lease {
@@ -3971,6 +5693,148 @@ pub(crate) mod tests {
             lock.verify_stopped_worker_operation(&lease, parent)
                 .is_err()
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_apply_preserves_exact_clean_child_proof_while_parent_active() {
+        use crate::{
+            agent::Provider, containerd_local_target::ContainerdTargetFingerprint,
+            inference_egress::ProviderEgressPolicy, native_claude_channel_worker::NativeReadRole,
+        };
+        for (role, normal) in [
+            (NativeReadRole::CodexPatchInference, true),
+            (NativeReadRole::CodexPatchInference, false),
+            (NativeReadRole::CodexPlan, true),
+        ] {
+            let directory = TempDir::new();
+            let cgroup_root = TempDir::new();
+            let lease = Lease {
+                task_id: Uuid::new_v4(),
+                owner: "worker".into(),
+                fencing_token: 4,
+            };
+            let parent = SupervisorIntent {
+                task_id: lease.task_id,
+                operation_id: Uuid::new_v4(),
+                attempt: 0,
+                fencing_token: 4,
+            };
+            let child = SupervisorIntent {
+                operation_id: Uuid::new_v4(),
+                ..parent
+            };
+            let pair = InferenceIntentPair { parent, child };
+            let lock = acquire(directory.path()).unwrap();
+            let target = ContainerdTargetFingerprint::fixture([8; 32]);
+            lock.bind_worker_lease(&lease).unwrap();
+            lock.pin_worker_containerd_target(&lease, target).unwrap();
+            lock.register_inference_pair(&lease, pair).unwrap();
+            assert!(
+                lock.verify_native_inference_for_apply(&lease, pair)
+                    .is_err()
+            );
+            let policy =
+                ProviderEgressPolicy::new(Provider::Codex, &["chatgpt.com".into()]).unwrap();
+            let reg = lock.register_gateway(&lease, child, &policy).unwrap();
+            let socket = GatewaySocketRecord {
+                registration: reg,
+                socket_digest: [5; 32],
+            };
+            lock.write_gateway_record(
+                &lock.gateway_record_path(GATEWAY_STARTED_PREFIX, child.operation_id),
+                &socket,
+            )
+            .unwrap();
+            lock.persist_intent(child).unwrap();
+            lock.mark_create_may_have_been_sent(child).unwrap();
+            let id = "a".repeat(64);
+            lock.persist_container_binding(&SupervisorContainerBinding {
+                intent: child,
+                container_id: id.clone(),
+            })
+            .unwrap();
+            let spec = NativeReviewSpecBinding {
+                role,
+                template_digest: [1; 32],
+                rendered_spec_digest: [2; 32],
+                recipe_fingerprint: [3; 32],
+                request_binding_digest: [4; 32],
+                gateway_policy_digest: policy.digest(),
+                gateway_socket_digest: [5; 32],
+                channel_socket_digest: [6; 32],
+            };
+            lock.pin_containerd_review_spec(&lease, child, &id, target, spec)
+                .unwrap();
+            lock.mark_containerd_review_start_may_have_been_sent(&lease, child, &id, target, spec)
+                .unwrap();
+            let cgroup = cgroup_root.path().join(&id);
+            fs::create_dir(&cgroup).unwrap();
+            let meta = fs::metadata(&cgroup).unwrap();
+            let binding = SupervisorBinding {
+                intent: child,
+                container_id: id.clone(),
+                cgroup_path: format!("/{id}"),
+                cgroup_device: meta.dev(),
+                cgroup_inode: meta.ino(),
+                memory_bytes: 1,
+                cpu_quota_micros: 1,
+                cpu_period_micros: 1,
+                pids_limit: 1,
+            };
+            lock.persist_cgroup_binding(&binding).unwrap();
+            fs::write(cgroup.join("cgroup.procs"), b"").unwrap();
+            fs::write(
+                cgroup.join("cgroup.events"),
+                b"populated 0
+",
+            )
+            .unwrap();
+            let proof = lock
+                .record_container_stop_fixture(child, &binding, cgroup_root.path())
+                .unwrap();
+            lock.write_gateway_record(
+                &lock.gateway_record_path(GATEWAY_STOPPED_PREFIX, child.operation_id),
+                &GatewayStoppedRecord {
+                    socket,
+                    normal_shutdown: normal,
+                },
+            )
+            .unwrap();
+            lock.resolve_intent(proof).unwrap();
+            let valid = role == NativeReadRole::CodexPatchInference && normal;
+            assert_eq!(
+                lock.verify_native_inference_for_apply(&lease, pair).is_ok(),
+                valid
+            );
+            lock.persist_intent(parent).unwrap();
+            assert!(lock.verify_stopped_worker_operation(&lease, child).is_err());
+            assert_eq!(
+                lock.verify_native_inference_for_apply(&lease, pair).is_ok(),
+                valid
+            );
+            let wrong = InferenceIntentPair {
+                parent: SupervisorIntent {
+                    operation_id: Uuid::new_v4(),
+                    ..parent
+                },
+                child,
+            };
+            assert!(
+                lock.verify_native_inference_for_apply(&lease, wrong)
+                    .is_err()
+            );
+            assert!(
+                lock.verify_native_inference_for_apply(
+                    &Lease {
+                        fencing_token: 5,
+                        ..lease
+                    },
+                    pair
+                )
+                .is_err()
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -4853,6 +6717,697 @@ pub(crate) mod tests {
             lock.bound_worker_lease().err(),
             Some(SupervisorLockError::IntentAlreadyExists),
             "a sealed lease is reserved for recovery and cannot be adopted as active"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn containerd_stop_requires_durable_start_and_independent_empty_native_cgroup() {
+        use crate::{
+            containerd_cli_transport::NativeStoppedTaskObservation,
+            containerd_local_target::ContainerdTargetFingerprint,
+            containerd_reconcile::NativeContainerId,
+        };
+        let state = TempDir::new();
+        let lock = acquire(state.path()).unwrap();
+        let lease = Lease {
+            task_id: Uuid::from_u128(0xb01),
+            owner: "worker".into(),
+            fencing_token: 32,
+        };
+        let intent = SupervisorIntent {
+            task_id: lease.task_id,
+            operation_id: Uuid::from_u128(0xb02),
+            attempt: 0,
+            fencing_token: 32,
+        };
+        let pin = ContainerdTargetFingerprint::fixture([10; 32]);
+        let id = NativeContainerId::from_cidfile_bytes("c".repeat(64).as_bytes()).unwrap();
+        let uid = current_uid().unwrap();
+        let cgroup_root = TempDir::new();
+        let scope = format!(
+            "/user.slice/user-{uid}.slice/user@{uid}.service/user.slice/nerdctl-{}.scope",
+            id.as_str()
+        );
+        let cgroup = cgroup_root.path().join(scope.trim_start_matches('/'));
+        fs::create_dir_all(&cgroup).unwrap();
+        let meta = fs::metadata(&cgroup).unwrap();
+        let binding = SupervisorBinding {
+            intent,
+            container_id: id.as_str().to_owned(),
+            cgroup_path: scope,
+            cgroup_device: meta.dev(),
+            cgroup_inode: meta.ino(),
+            memory_bytes: 134217728,
+            cpu_quota_micros: 50000,
+            cpu_period_micros: 100000,
+            pids_limit: 32,
+        };
+        lock.bind_worker_lease(&lease).unwrap();
+        lock.pin_worker_containerd_target(&lease, pin).unwrap();
+        lock.persist_intent(intent).unwrap();
+        lock.mark_create_may_have_been_sent(intent).unwrap();
+        lock.persist_container_binding(&SupervisorContainerBinding {
+            intent,
+            container_id: id.as_str().to_owned(),
+        })
+        .unwrap();
+        let stopped = NativeStoppedTaskObservation::fixture(intent, id.clone(), pin);
+        assert!(
+            lock.verify_containerd_stopped_at(&lease, &binding, &stopped, cgroup_root.path())
+                .is_err()
+        );
+        lock.mark_containerd_start_may_have_been_sent(&lease, intent, id.as_str(), pin)
+            .unwrap();
+        lock.persist_cgroup_binding(&binding).unwrap();
+        fs::write(cgroup.join("cgroup.procs"), b"123\n").unwrap();
+        fs::write(cgroup.join("cgroup.events"), b"populated 1\n").unwrap();
+        assert!(
+            lock.verify_containerd_stopped_at(&lease, &binding, &stopped, cgroup_root.path())
+                .is_err()
+        );
+        let wrong = NativeStoppedTaskObservation::fixture(
+            intent,
+            id,
+            ContainerdTargetFingerprint::fixture([11; 32]),
+        );
+        fs::write(cgroup.join("cgroup.procs"), b"").unwrap();
+        fs::write(cgroup.join("cgroup.events"), b"populated 0\n").unwrap();
+        assert!(
+            lock.verify_containerd_stopped_at(&lease, &binding, &wrong, cgroup_root.path())
+                .is_err()
+        );
+        assert!(
+            lock.verify_containerd_stopped_at(&lease, &binding, &stopped, cgroup_root.path())
+                .is_ok()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn containerd_discard_and_start_are_durable_mutually_exclusive() {
+        use crate::containerd_local_target::ContainerdTargetFingerprint;
+        for discard_first in [true, false] {
+            let state = TempDir::new();
+            let lock = acquire(state.path()).unwrap();
+            let lease = Lease {
+                task_id: Uuid::new_v4(),
+                owner: "worker".into(),
+                fencing_token: 33,
+            };
+            let intent = SupervisorIntent {
+                task_id: lease.task_id,
+                operation_id: Uuid::new_v4(),
+                attempt: 0,
+                fencing_token: 33,
+            };
+            let target = ContainerdTargetFingerprint::fixture([12; 32]);
+            let id = "a".repeat(64);
+            lock.bind_worker_lease(&lease).unwrap();
+            lock.pin_worker_containerd_target(&lease, target).unwrap();
+            lock.persist_intent(intent).unwrap();
+            lock.mark_create_may_have_been_sent(intent).unwrap();
+            lock.persist_container_binding(&SupervisorContainerBinding {
+                intent,
+                container_id: id.clone(),
+            })
+            .unwrap();
+            if discard_first {
+                lock.mark_containerd_discard_unstarted(&lease, intent, &id, target)
+                    .unwrap();
+                assert_eq!(
+                    lock.observe_containerd_start_phase(&lease, intent, &id, target),
+                    Ok(ContainerdStartPhase::DiscardMayHaveBeenSent)
+                );
+                assert_eq!(
+                    lock.mark_containerd_start_may_have_been_sent(&lease, intent, &id, target),
+                    Err(SupervisorLockError::IntentAlreadyExists)
+                );
+                assert_eq!(
+                    lock.mark_containerd_discard_unstarted(&lease, intent, &id, target),
+                    Err(SupervisorLockError::IntentAlreadyExists)
+                );
+            } else {
+                lock.mark_containerd_start_may_have_been_sent(&lease, intent, &id, target)
+                    .unwrap();
+                assert_eq!(
+                    lock.mark_containerd_discard_unstarted(&lease, intent, &id, target),
+                    Err(SupervisorLockError::IntentAlreadyExists)
+                );
+            }
+            drop(lock);
+            let lock = acquire(state.path()).unwrap();
+            assert_eq!(
+                lock.observe_containerd_start_phase(&lease, intent, &id, target),
+                Ok(if discard_first {
+                    ContainerdStartPhase::DiscardMayHaveBeenSent
+                } else {
+                    ContainerdStartPhase::MayHaveBeenSent
+                })
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn containerd_start_marker_cannot_be_replayed_or_applied_to_other_identity() {
+        use crate::containerd_local_target::ContainerdTargetFingerprint;
+        let state = TempDir::new();
+        let lock = acquire(state.path()).unwrap();
+        let lease = Lease {
+            task_id: Uuid::from_u128(0xa01),
+            owner: "worker".into(),
+            fencing_token: 31,
+        };
+        let intent = SupervisorIntent {
+            task_id: lease.task_id,
+            operation_id: Uuid::from_u128(0xa02),
+            attempt: 0,
+            fencing_token: 31,
+        };
+        let target = ContainerdTargetFingerprint::fixture([8; 32]);
+        let id = "a".repeat(64);
+        lock.bind_worker_lease(&lease).unwrap();
+        lock.pin_worker_containerd_target(&lease, target).unwrap();
+        lock.persist_intent(intent).unwrap();
+        assert_eq!(
+            lock.mark_containerd_start_may_have_been_sent(&lease, intent, &id, target),
+            Err(SupervisorLockError::InvalidIntentRecord)
+        );
+        lock.mark_create_may_have_been_sent(intent).unwrap();
+        assert_eq!(
+            lock.mark_containerd_start_may_have_been_sent(&lease, intent, &id, target),
+            Err(SupervisorLockError::InvalidIntentRecord)
+        );
+        lock.persist_container_binding(&SupervisorContainerBinding {
+            intent,
+            container_id: id.clone(),
+        })
+        .unwrap();
+        assert_eq!(
+            lock.observe_containerd_start_phase(&lease, intent, &id, target),
+            Ok(ContainerdStartPhase::NotRecorded)
+        );
+        assert_eq!(
+            lock.mark_containerd_start_may_have_been_sent(&lease, intent, &"b".repeat(64), target),
+            Err(SupervisorLockError::InvalidIntentRecord)
+        );
+        lock.mark_containerd_start_may_have_been_sent(&lease, intent, &id, target)
+            .unwrap();
+        assert_eq!(
+            lock.mark_containerd_start_may_have_been_sent(&lease, intent, &id, target),
+            Err(SupervisorLockError::IntentAlreadyExists)
+        );
+        assert_eq!(
+            lock.observe_containerd_start_phase(&lease, intent, &id, target),
+            Ok(ContainerdStartPhase::MayHaveBeenSent)
+        );
+        drop(lock);
+        let lock = acquire(state.path()).unwrap();
+        assert_eq!(
+            lock.observe_containerd_start_phase(&lease, intent, &id, target),
+            Ok(ContainerdStartPhase::MayHaveBeenSent)
+        );
+        assert_eq!(
+            lock.mark_containerd_start_may_have_been_sent(&lease, intent, &id, target),
+            Err(SupervisorLockError::IntentAlreadyExists)
+        );
+        assert_eq!(
+            lock.observe_containerd_start_phase(
+                &lease,
+                intent,
+                &id,
+                ContainerdTargetFingerprint::fixture([9; 32])
+            ),
+            Err(SupervisorLockError::InvalidIntentRecord)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn containerd_native_compile_diagnostic_rejects_unknown_oom_and_wrong_receipt() {
+        let intent = SupervisorIntent {
+            task_id: Uuid::new_v4(),
+            operation_id: Uuid::new_v4(),
+            attempt: 0,
+            fencing_token: 1,
+        };
+        let spec = ContainerdValidationSpecRecord {
+            start_identity: ContainerdStartRecord {
+                version: 1,
+                intent,
+                container_id: "a".repeat(64),
+                target_fingerprint: [1; 32],
+            },
+            spec: NativeValidationSpecBinding {
+                purpose: NativeDataPurpose::Validate,
+                template_digest: [1; 32],
+                rendered_spec_digest: [2; 32],
+                recipe_fingerprint: [3; 32],
+                receipt_digest: [4; 32],
+            },
+        };
+        let mut evidence = serde_json::json!({
+            "version":2,"intent":intent,"container_id":spec.start_identity.container_id,
+            "target_fingerprint":spec.start_identity.target_fingerprint,"pidfd_reaped":true,
+            "exit_status":0,"validation_spec":spec.spec,"held":{"validation_memory":{"outcome":"clean",
+                "baseline":{"oom":0,"kills":0,"groups":0},
+                "final_counters":{"oom":0,"kills":0,"groups":0}}}
+        });
+        assert!(native_validation_diagnostic_matches(
+            &evidence,
+            &spec,
+            CandidateCompileStatus::Passed
+        ));
+        assert!(!native_validation_diagnostic_matches(
+            &evidence,
+            &spec,
+            CandidateCompileStatus::CargoFailed
+        ));
+        let apply = ContainerdValidationSpecRecord {
+            spec: NativeValidationSpecBinding {
+                purpose: NativeDataPurpose::PatchApply,
+                ..spec.spec
+            },
+            start_identity: ContainerdStartRecord {
+                version: 1,
+                intent,
+                container_id: spec.start_identity.container_id.clone(),
+                target_fingerprint: spec.start_identity.target_fingerprint,
+            },
+        };
+        let mut apply_evidence = evidence.clone();
+        apply_evidence["validation_spec"] = serde_json::json!(apply.spec);
+        assert!(!native_validation_diagnostic_matches(
+            &apply_evidence,
+            &apply,
+            CandidateCompileStatus::Passed
+        ));
+        evidence["held"]["validation_memory"]["outcome"] = serde_json::json!("unknown");
+        assert!(!native_validation_diagnostic_matches(
+            &evidence,
+            &spec,
+            CandidateCompileStatus::Passed
+        ));
+        evidence["held"]["validation_memory"]["outcome"] = serde_json::json!("clean");
+        evidence["validation_spec"]["receipt_digest"] = serde_json::json!([0u8; 32].to_vec());
+        assert!(!native_validation_diagnostic_matches(
+            &evidence,
+            &spec,
+            CandidateCompileStatus::Passed
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn containerd_validation_spec_pin_is_immutable_and_required_at_start() {
+        use crate::containerd_local_target::ContainerdTargetFingerprint;
+        let state = TempDir::new();
+        let lock = acquire(state.path()).unwrap();
+        let lease = Lease {
+            task_id: Uuid::new_v4(),
+            owner: "worker".into(),
+            fencing_token: 31,
+        };
+        let intent = SupervisorIntent {
+            task_id: lease.task_id,
+            operation_id: Uuid::new_v4(),
+            attempt: 0,
+            fencing_token: 31,
+        };
+        let target = ContainerdTargetFingerprint::fixture([8; 32]);
+        let id = "a".repeat(64);
+        let spec = NativeValidationSpecBinding {
+            purpose: NativeDataPurpose::Validate,
+            template_digest: [1; 32],
+            rendered_spec_digest: [2; 32],
+            recipe_fingerprint: [3; 32],
+            receipt_digest: [5; 32],
+        };
+        let changed = NativeValidationSpecBinding {
+            purpose: NativeDataPurpose::Validate,
+            rendered_spec_digest: [4; 32],
+            ..spec
+        };
+        lock.bind_worker_lease(&lease).unwrap();
+        lock.pin_worker_containerd_target(&lease, target).unwrap();
+        lock.persist_intent(intent).unwrap();
+        lock.mark_create_may_have_been_sent(intent).unwrap();
+        lock.persist_container_binding(&SupervisorContainerBinding {
+            intent,
+            container_id: id.clone(),
+        })
+        .unwrap();
+        assert!(
+            lock.mark_containerd_validation_start_may_have_been_sent(
+                &lease, intent, &id, target, spec
+            )
+            .is_err()
+        );
+        lock.pin_containerd_validation_spec(&lease, intent, &id, target, spec)
+            .unwrap();
+        assert!(
+            lock.pin_containerd_validation_spec(&lease, intent, &id, target, changed)
+                .is_err()
+        );
+        assert!(
+            lock.verify_containerd_validation_spec(&lease, intent, &id, target, Some(changed))
+                .is_err()
+        );
+        assert!(
+            lock.mark_containerd_start_may_have_been_sent(&lease, intent, &id, target)
+                .is_err()
+        );
+        assert!(
+            lock.mark_containerd_validation_start_may_have_been_sent(
+                &lease, intent, &id, target, changed
+            )
+            .is_err()
+        );
+        lock.mark_containerd_validation_start_may_have_been_sent(&lease, intent, &id, target, spec)
+            .unwrap();
+        drop(lock);
+        let lock = acquire(state.path()).unwrap();
+        lock.verify_containerd_validation_spec(&lease, intent, &id, target, Some(spec))
+            .unwrap();
+        assert!(
+            lock.mark_containerd_validation_start_may_have_been_sent(
+                &lease, intent, &id, target, spec
+            )
+            .is_err()
+        );
+        assert!(
+            lock.verify_containerd_validation_spec(&lease, intent, &id, target, None)
+                .is_err()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn containerd_review_pin_requires_exact_started_gateway_and_excludes_other_start_routes() {
+        use crate::native_claude_channel_worker::NativeReadRole;
+        use crate::{
+            agent::Provider, containerd_local_target::ContainerdTargetFingerprint,
+            inference_egress::ProviderEgressPolicy,
+        };
+        for (role, provider, host) in [
+            (
+                NativeReadRole::ClaudeReview,
+                Provider::Claude,
+                "api.anthropic.com",
+            ),
+            (NativeReadRole::CodexPlan, Provider::Codex, "chatgpt.com"),
+            (
+                NativeReadRole::CodexPatchInference,
+                Provider::Codex,
+                "chatgpt.com",
+            ),
+        ] {
+            let wrong_role = match role {
+                NativeReadRole::ClaudeReview => NativeReadRole::CodexPlan,
+                NativeReadRole::CodexPlan | NativeReadRole::CodexPatchInference => {
+                    NativeReadRole::ClaudeReview
+                }
+            };
+            let state = TempDir::new();
+            let lock = acquire(state.path()).unwrap();
+            let lease = Lease {
+                task_id: Uuid::new_v4(),
+                owner: "worker".into(),
+                fencing_token: 31,
+            };
+            let intent = SupervisorIntent {
+                task_id: lease.task_id,
+                operation_id: Uuid::new_v4(),
+                attempt: 0,
+                fencing_token: 31,
+            };
+            let target = ContainerdTargetFingerprint::fixture([8; 32]);
+            let id = "a".repeat(64);
+            let policy = ProviderEgressPolicy::new(provider, &[host.into()]).unwrap();
+            let spec = NativeReviewSpecBinding {
+                role,
+                template_digest: [1; 32],
+                rendered_spec_digest: [2; 32],
+                recipe_fingerprint: [3; 32],
+                request_binding_digest: [4; 32],
+                gateway_policy_digest: policy.digest(),
+                gateway_socket_digest: [5; 32],
+                channel_socket_digest: [6; 32],
+            };
+            lock.bind_worker_lease(&lease).unwrap();
+            lock.pin_worker_containerd_target(&lease, target).unwrap();
+            let registration = lock.register_gateway(&lease, intent, &policy).unwrap();
+            lock.persist_intent(intent).unwrap();
+            assert!(
+                lock.pin_containerd_review_spec(&lease, intent, &id, target, spec)
+                    .is_err()
+            );
+            // Synthetic durable fixture, not a real gateway or model invocation.
+            lock.write_gateway_record(
+                &lock.gateway_record_path(GATEWAY_STARTED_PREFIX, intent.operation_id),
+                &GatewaySocketRecord {
+                    registration,
+                    socket_digest: spec.gateway_socket_digest,
+                },
+            )
+            .unwrap();
+            lock.mark_create_may_have_been_sent(intent).unwrap();
+            lock.persist_container_binding(&SupervisorContainerBinding {
+                intent,
+                container_id: id.clone(),
+            })
+            .unwrap();
+            assert!(
+                lock.pin_containerd_review_spec(
+                    &lease,
+                    intent,
+                    &id,
+                    target,
+                    NativeReviewSpecBinding {
+                        gateway_socket_digest: [9; 32],
+                        ..spec
+                    }
+                )
+                .is_err()
+            );
+            assert!(
+                lock.pin_containerd_review_spec(
+                    &lease,
+                    intent,
+                    &id,
+                    target,
+                    NativeReviewSpecBinding {
+                        gateway_policy_digest: [9; 32],
+                        ..spec
+                    }
+                )
+                .is_err()
+            );
+            assert!(
+                lock.pin_containerd_review_spec(
+                    &lease,
+                    intent,
+                    &id,
+                    target,
+                    NativeReviewSpecBinding {
+                        role: wrong_role,
+                        ..spec
+                    }
+                )
+                .is_err()
+            );
+            lock.pin_containerd_review_spec(&lease, intent, &id, target, spec)
+                .unwrap();
+            assert!(
+                lock.verify_containerd_review_spec(
+                    &lease,
+                    intent,
+                    &id,
+                    target,
+                    NativeReviewSpecBinding {
+                        role: wrong_role,
+                        ..spec
+                    }
+                )
+                .is_err()
+            );
+
+            assert!(
+                lock.pin_containerd_review_spec(&lease, intent, &id, target, spec)
+                    .is_err()
+            );
+            let compile = NativeValidationSpecBinding {
+                purpose: NativeDataPurpose::Validate,
+                template_digest: [1; 32],
+                rendered_spec_digest: [2; 32],
+                recipe_fingerprint: [3; 32],
+                receipt_digest: [4; 32],
+            };
+            assert!(
+                lock.pin_containerd_validation_spec(&lease, intent, &id, target, compile)
+                    .is_err()
+            );
+            assert!(
+                lock.mark_containerd_validation_start_may_have_been_sent(
+                    &lease, intent, &id, target, compile
+                )
+                .is_err()
+            );
+            assert!(
+                lock.mark_containerd_start_may_have_been_sent(&lease, intent, &id, target)
+                    .is_err()
+            );
+            assert!(
+                lock.mark_containerd_discard_unstarted(&lease, intent, &id, target)
+                    .is_err()
+            );
+            lock.verify_containerd_review_spec(&lease, intent, &id, target, spec)
+                .unwrap();
+            if role == NativeReadRole::CodexPlan {
+                let changed_role = NativeReviewSpecBinding {
+                    role: NativeReadRole::CodexPatchInference,
+                    ..spec
+                };
+                assert!(
+                    lock.verify_containerd_review_spec(&lease, intent, &id, target, changed_role)
+                        .is_err()
+                );
+            }
+            let changed = NativeReviewSpecBinding {
+                request_binding_digest: [9; 32],
+                ..spec
+            };
+            assert!(
+                lock.verify_containerd_review_spec(&lease, intent, &id, target, changed)
+                    .is_err()
+            );
+            assert!(
+                lock.mark_containerd_review_start_may_have_been_sent(
+                    &lease, intent, &id, target, changed
+                )
+                .is_err()
+            );
+            lock.mark_containerd_review_start_may_have_been_sent(&lease, intent, &id, target, spec)
+                .unwrap();
+            assert!(
+                lock.mark_containerd_review_start_may_have_been_sent(
+                    &lease, intent, &id, target, spec
+                )
+                .is_err()
+            );
+            drop(lock);
+            let lock = acquire(state.path()).unwrap();
+            lock.verify_containerd_review_spec(&lease, intent, &id, target, spec)
+                .unwrap();
+            assert!(
+                lock.mark_containerd_review_start_may_have_been_sent(
+                    &lease, intent, &id, target, spec
+                )
+                .is_err()
+            );
+            assert!(
+                lock.mark_containerd_start_may_have_been_sent(&lease, intent, &id, target)
+                    .is_err()
+            );
+            assert!(
+                lock.verify_native_compile_receipt_locked(
+                    intent,
+                    [4; 32],
+                    CandidateCompileStatus::Passed
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_containerd_target_pin_is_durable_and_backend_exclusive() {
+        use crate::containerd_local_target::ContainerdTargetFingerprint;
+        let state = TempDir::new();
+        let lock = acquire(state.path()).unwrap();
+        let lease = Lease {
+            task_id: Uuid::from_u128(0x801),
+            owner: "worker".into(),
+            fencing_token: 21,
+        };
+        let pin = ContainerdTargetFingerprint::fixture([1; 32]);
+        let changed = ContainerdTargetFingerprint::fixture([2; 32]);
+        assert_eq!(
+            lock.pin_worker_containerd_target(&lease, pin),
+            Err(SupervisorLockError::InvalidIntentRecord)
+        );
+        lock.bind_worker_lease(&lease).unwrap();
+        lock.pin_worker_containerd_target(&lease, pin).unwrap();
+        lock.pin_worker_containerd_target(&lease, pin).unwrap();
+        lock.verify_worker_containerd_target(&lease, pin).unwrap();
+        assert_eq!(
+            lock.verify_worker_containerd_target(&lease, changed),
+            Err(SupervisorLockError::InvalidIntentRecord)
+        );
+        assert_eq!(
+            lock.pin_worker_containerd_target(&lease, changed),
+            Err(SupervisorLockError::InvalidIntentRecord)
+        );
+        assert_eq!(
+            lock.pin_worker_docker_socket(&lease, Path::new("/nonexistent")),
+            Err(SupervisorLockError::InvalidIntentRecord)
+        );
+        assert_eq!(
+            lock.verify_worker_docker_socket(&lease, Path::new("/nonexistent")),
+            Err(SupervisorLockError::InvalidIntentRecord)
+        );
+        drop(lock);
+        let lock = acquire(state.path()).unwrap();
+        lock.verify_worker_containerd_target(&lease, pin).unwrap();
+        let wrong = Lease {
+            fencing_token: 22,
+            ..lease
+        };
+        assert_eq!(
+            lock.verify_worker_containerd_target(&wrong, pin),
+            Err(SupervisorLockError::InvalidIntentRecord)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_containerd_target_pin_cannot_replace_docker_or_follow_intent_creation() {
+        use crate::containerd_local_target::ContainerdTargetFingerprint;
+        let lease = Lease {
+            task_id: Uuid::from_u128(0x901),
+            owner: "worker".into(),
+            fencing_token: 23,
+        };
+        let pin = ContainerdTargetFingerprint::fixture([3; 32]);
+        let state = TempDir::new();
+        let lock = acquire(state.path()).unwrap();
+        lock.bind_worker_lease(&lease).unwrap();
+        let docker = WorkerDockerSocketPin {
+            version: 1,
+            identity: lock.require_worker_scope_identity(&lease).unwrap(),
+            socket_fingerprint: [4; 32],
+        };
+        lock.write_gateway_record(&state.path().join(WORKER_DOCKER_SOCKET_FILE), &docker)
+            .unwrap();
+        assert_eq!(
+            lock.pin_worker_containerd_target(&lease, pin),
+            Err(SupervisorLockError::InvalidIntentRecord)
+        );
+        let late_state = TempDir::new();
+        let late = acquire(late_state.path()).unwrap();
+        late.bind_worker_lease(&lease).unwrap();
+        late.persist_intent(SupervisorIntent {
+            task_id: lease.task_id,
+            operation_id: Uuid::from_u128(0x902),
+            attempt: 0,
+            fencing_token: 23,
+        })
+        .unwrap();
+        assert_eq!(
+            late.pin_worker_containerd_target(&lease, pin),
+            Err(SupervisorLockError::InvalidIntentRecord)
         );
     }
 

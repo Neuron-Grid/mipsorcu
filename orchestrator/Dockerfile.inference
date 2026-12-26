@@ -1,0 +1,56 @@
+# Build locally from the repository root. The runtime image must be pinned by
+# digest and qualified on a rootless Docker daemon before live use.
+# No provider profile or credential is a build input.
+FROM rust:1.95.0-slim-bookworm@sha256:d7482085ff5b415f84dba5647ae71606650bdef00db7aeb69f4b3d170c3e4082 AS builder
+WORKDIR /work
+COPY orchestrator/Cargo.toml orchestrator/Cargo.lock ./
+COPY orchestrator/src ./src
+RUN cargo build --release --locked --bin mipsorcu-orchestrator
+
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS providers
+ARG TARGETARCH
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+# Codex checksums: official openai/codex release rust-v0.177.3 assets.
+# Claude checksums: Anthropic's signed 2.1.358 manifest, verified against
+# fingerprint 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE.
+RUN set -eu; \
+    case "$TARGETARCH" in \
+      amd64) codex_arch=x86_64; claude_arch=linux-x64; \
+        codex_sha=bd983f2a0525cef736287e86eccc741b51867252eea891ecc2967ad6c83e191a; \
+        claude_sha=b4867406bbf4053e627d466a46dde08b509962e4f0cd240deefc08ed440617d5 ;; \
+      arm64) codex_arch=aarch64; claude_arch=linux-arm64; \
+        codex_sha=88db59695c8cf9637ae9ac9978e037d969d11c1d862f7e26847af44803746080; \
+        claude_sha=8e28298e689f84b8fbe66f09ecf9acade601a50383a2bf4631bb33dd1c21c401 ;; \
+      *) echo 'Unsupported inference worker architecture' >&2; exit 1 ;; \
+    esac; \
+    mkdir -m 0700 /download /verified; \
+    name="codex-${codex_arch}-unknown-linux-musl"; \
+    curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 600 \
+      "https://github.com/openai/codex/releases/download/rust-v0.177.3/${name}.tar.gz" -o /download/codex.tar.gz; \
+    printf '%s  %s\n' "$codex_sha" /download/codex.tar.gz | sha256sum --check --strict; \
+    tar -xOzf /download/codex.tar.gz "$name" > /verified/codex; \
+    curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 600 \
+      "https://downloads.claude.ai/claude-code-releases/2.1.358/${claude_arch}/claude" -o /verified/claude; \
+    printf '%s  %s\n' "$claude_sha" /verified/claude | sha256sum --check --strict; \
+    chmod 0555 /verified/codex /verified/claude; \
+    rm -f /download/codex.tar.gz
+
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends bash ca-certificates git \
+    && git --no-lazy-fetch --version >/dev/null \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 10001 orchestrator \
+    && useradd --system --uid 10001 --gid 10001 --create-home --home-dir /home/orchestrator --shell /usr/sbin/nologin orchestrator \
+    && mkdir -p /source /workspace /run/mipsorcu /workspaces
+COPY --from=builder --chmod=0555 /work/target/release/mipsorcu-orchestrator /usr/local/bin/mipsorcu-orchestrator
+COPY --from=providers --chmod=0555 /verified/codex /usr/local/bin/codex
+COPY --from=providers --chmod=0555 /verified/claude /usr/local/bin/claude
+USER 10001:10001
+WORKDIR /workspaces
+# Version checks are offline and never load a provider profile.
+RUN --network=none test "$(codex --version)" = 'codex-cli 0.177.3' \
+    && test "$(claude --version)" = '2.1.358 (Claude Code)'
+ENTRYPOINT ["/usr/local/bin/mipsorcu-orchestrator"]

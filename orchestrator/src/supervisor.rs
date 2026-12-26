@@ -73,6 +73,9 @@ use live_route::{LIVE_PROVIDER_ENTRYPOINT, LIVE_PROVIDER_TMPFS, collect_live_out
 pub use published_revision::{PublishedRevisionConfig, PublishedRevisionValidator};
 
 const DOCKER_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const VALIDATION_CPU_NANOS: u64 = 1_000_000_000;
+pub(crate) const VALIDATION_CPU_PERIOD_MICROS: u64 = 100_000;
+pub(crate) const VALIDATION_PIDS_LIMIT: u64 = 128;
 const MAX_CANDIDATE_CHECK_RUNTIME: Duration = Duration::from_secs(45 * 60);
 const LEASE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_API_BYTES: usize = 1024 * 1024;
@@ -148,7 +151,7 @@ const DEEPSEEK_PLAN_PROBE: OfflineProbeSpec = OfflineProbeSpec {
     prompt: "Offline transport fixture. Return a synthetic plan.",
     capture_implementation: false,
 };
-const COMPILE_ENV: [&str; 7] = [
+pub(crate) const COMPILE_ENV: [&str; 7] = [
     "PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
     "HOME=/tmp",
     "RUSTUP_HOME=/usr/local/rustup",
@@ -312,16 +315,718 @@ pub struct RootlessMockWorker {
     authorization: WorkerAuthorization,
     candidate_profile: CandidateCheckProfile,
     offline_probe: Option<Arc<OfflineProbe>>,
+    gateway_socket: Option<crate::inference_egress::GatewaySocketIdentity>,
     #[cfg(test)]
     pre_dispatch_cancel_after_gate: Option<Cancellation>,
     #[cfg(test)]
     cancel_after_create_intent: Option<Cancellation>,
 }
 
+/// Prepared backend is selected by operator configuration before task
+/// disclosure. Native Review cannot fall back to Docker or another stage.
+#[derive(Clone)]
+pub(crate) enum PreparedProviderBackend {
+    Docker(RootlessMockWorker),
+    NativeRead(NativePreparedRead),
+    NativeImplement(NativePreparedImplement),
+}
+
+/// Immutable, registered source and lease for one native read-only Review.
+/// No Docker socket is acquired; the runtime contains only operator pins.
+#[derive(Clone)]
+pub(crate) struct NativePreparedRead {
+    config: MockContainerConfig,
+    lock: Arc<SupervisorLock>,
+    store: PostgresEngineStore,
+    lease: Lease,
+    fingerprint: [u8; 32],
+    runtime: Arc<crate::containerd_cli_transport::NativeReviewRuntime>,
+}
+
+impl NativePreparedRead {
+    pub(crate) async fn new(
+        config: MockContainerConfig,
+        lock: Arc<SupervisorLock>,
+        store: PostgresEngineStore,
+        lease: Lease,
+        runtime: Arc<crate::containerd_cli_transport::NativeReviewRuntime>,
+        expected_role: crate::native_claude_channel_worker::NativeReadRole,
+    ) -> Result<Self, SupervisorError> {
+        if runtime.role() != expected_role
+            || config.source.task_id() != lease.task_id
+            || lease.fencing_token <= 0
+        {
+            return Err(SupervisorError::InvalidConfiguration);
+        }
+        let checked = config.clone();
+        let check_lock = Arc::clone(&lock);
+        tokio::task::spawn_blocking(move || {
+            validate_common_config(&checked)?;
+            check_lock.validate_state_directory(&checked.state_directory)?;
+            checked
+                .source
+                .verify_identity()
+                .map_err(|_| SupervisorError::UnsafeWorkspace)
+        })
+        .await
+        .map_err(|_| SupervisorError::Io)??;
+        let fingerprint = store
+            .register_worker_supervisor_scope(&lease, &lock)
+            .await
+            .map_err(|_| SupervisorError::LeaseUnavailable)?;
+        runtime
+            .target()
+            .recheck()
+            .await
+            .map_err(|_| SupervisorError::ContainerMismatch)?;
+        lock.pin_worker_containerd_target(&lease, runtime.target().fingerprint())?;
+        Ok(Self {
+            config,
+            lock,
+            store,
+            lease,
+            fingerprint,
+            runtime,
+        })
+    }
+
+    pub(crate) fn role(&self) -> crate::native_claude_channel_worker::NativeReadRole {
+        self.runtime.role()
+    }
+
+    async fn verify_dispatch(
+        &self,
+        dispatch: &ProviderDispatch<'_>,
+    ) -> Result<(), SupervisorError> {
+        if &self.lease != dispatch.lease()
+            || dispatch.command().request().task_id != self.lease.task_id
+            || !dispatch.matches_source_snapshot(&self.config.source)
+            || dispatch.command().provider() != self.role().provider()
+            || dispatch.command().request().stage != self.role().agent_stage()
+            || dispatch.command().request().role != self.role().agent_role()
+        {
+            return Err(SupervisorError::InvalidConfiguration);
+        }
+        let checked = self.config.clone();
+        let lock = Arc::clone(&self.lock);
+        tokio::task::spawn_blocking(move || {
+            validate_common_config(&checked)?;
+            lock.validate_state_directory(&checked.state_directory)?;
+            checked
+                .source
+                .verify_identity()
+                .map_err(|_| SupervisorError::UnsafeWorkspace)
+        })
+        .await
+        .map_err(|_| SupervisorError::Io)??;
+        self.runtime
+            .target()
+            .recheck()
+            .await
+            .map_err(|_| SupervisorError::ContainerMismatch)?;
+        self.lock
+            .verify_worker_containerd_target(&self.lease, self.runtime.target().fingerprint())?;
+        let start = tokio::time::Instant::now();
+        let remaining = tokio::time::timeout(
+            Duration::from_secs(5),
+            self.store.verify_worker_supervisor_lease(
+                &self.lease,
+                &self.fingerprint,
+                Some(&dispatch.pending_operation()),
+            ),
+        )
+        .await
+        .map_err(|_| SupervisorError::LeaseUnavailable)?
+        .map_err(|_| SupervisorError::LeaseUnavailable)?;
+        if start
+            .checked_add(remaining)
+            .is_none_or(|until| tokio::time::Instant::now() >= until)
+        {
+            return Err(SupervisorError::LeaseUnavailable);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn run_native_tool_free_read(
+        &self,
+        dispatch: &ProviderDispatch<'_>,
+        scope: &crate::source_context::PinnedSourceContext,
+        bundle: &crate::policy::PolicyBundle,
+        route: &ToolFreeInferenceRoute,
+        budget: ExecutionBudget,
+        cancellation: Cancellation,
+    ) -> Result<LiveProviderOutput, SupervisorError> {
+        let request = dispatch.command().request();
+        let pending = dispatch.pending_operation();
+        let role = self.role();
+        if role == crate::native_claude_channel_worker::NativeReadRole::CodexPatchInference {
+            return Err(SupervisorError::InvalidConfiguration);
+        }
+        let (_, source) =
+            offline_dispatch_spec(&pending, request, self.lease.task_id, role.provider())?;
+        if !source.eq_ignore_ascii_case(dispatch.source_sha())
+            || dispatch.token_budget_mode() != crate::policy::TokenBudgetMode::DevelopmentPostUsage
+            || dispatch.operator_configuration_fingerprint()
+                != Some(bundle.operator_configuration_fingerprint())
+            || route.provider() != role.provider()
+            || route.gateway().is_none()
+            || budget.remaining_model_tokens == 0
+            || cancellation.cancelled()
+        {
+            return Err(SupervisorError::InvalidConfiguration);
+        }
+        let timeout = self
+            .config
+            .operation_timeout
+            .min(budget.remaining_runtime)
+            .min(Duration::from_secs(20 * 60));
+        let deadline = tokio::time::Instant::now()
+            .checked_add(timeout)
+            .ok_or(SupervisorError::TimedOut)?;
+        if timeout.is_zero() {
+            return Err(SupervisorError::TimedOut);
+        }
+        route.verify_profile(&[
+            self.config.source.path(),
+            &self.config.workspace,
+            &self.config.state_directory,
+        ])?;
+        self.verify_dispatch(dispatch).await?;
+        let source = Arc::clone(&self.config.source);
+        let lease = self.lease.clone();
+        let approved_scope = scope.clone();
+        let bundle = bundle.clone();
+        let approved = tokio::task::spawn_blocking(move || {
+            approved_scope.read(&source, &lease, request, role.provider(), &bundle)
+        })
+        .await
+        .map_err(|_| SupervisorError::Io)?
+        .map_err(|_| SupervisorError::UnsafeWorkspace)?;
+        if cancellation.cancelled() {
+            return Err(SupervisorError::Cancelled);
+        }
+        self.verify_dispatch(dispatch).await?;
+        let input = dispatch
+            .command()
+            .tool_free_read_input(approved.text())
+            .map_err(|_| SupervisorError::InvalidConfiguration)?;
+        let invocation = match role {
+            crate::native_claude_channel_worker::NativeReadRole::ClaudeReview => dispatch
+                .command()
+                .claude_session_id()
+                .and_then(|id| Uuid::parse_str(id).ok()),
+            crate::native_claude_channel_worker::NativeReadRole::CodexPlan => {
+                dispatch.command().codex_invocation_id()
+            }
+            crate::native_claude_channel_worker::NativeReadRole::CodexPatchInference => {
+                return Err(SupervisorError::InvalidConfiguration);
+            }
+        }
+        .filter(|id| !id.is_nil())
+        .ok_or(SupervisorError::InvalidConfiguration)?;
+        let intent = SupervisorIntent {
+            task_id: request.task_id,
+            operation_id: request.operation_id,
+            attempt: request.attempt,
+            fencing_token: u64::try_from(self.lease.fencing_token)
+                .map_err(|_| SupervisorError::LeaseUnavailable)?,
+        };
+        let prepared = self.clone();
+        let route = route.clone();
+        let owner_cancellation = cancellation.clone();
+        let stdout = run_owned_lifecycle(cancellation.clone(), async move {
+            let authorization = crate::containerd_cli_transport::NativeReviewLeaseScope {
+                role,
+                inference: None,
+                target: prepared.runtime.target(),
+                lock: &prepared.lock,
+                lease: &prepared.lease,
+                store: &prepared.store,
+                fingerprint: &prepared.fingerprint,
+                pending: &pending,
+                cancellation: &owner_cancellation,
+                deadline,
+            };
+            let forbidden = [
+                prepared.config.source.path(),
+                prepared.config.workspace.as_path(),
+            ];
+            prepared
+                .runtime
+                .execute(
+                    &authorization,
+                    crate::containerd_cli_transport::NativeReviewDispatchInput {
+                        intent,
+                        invocation,
+                        route: &route,
+                        state_directory: &prepared.config.state_directory,
+                        forbidden_paths: &forbidden,
+                        input: &input,
+                    },
+                )
+                .await
+        })
+        .await?;
+        self.lock
+            .verify_stopped_worker_operation(&self.lease, intent)?;
+        self.lock.verify_gateway_stopped(&self.lease, intent)?;
+        self.verify_dispatch(dispatch).await?;
+        if cancellation.cancelled() {
+            return Err(SupervisorError::Cancelled);
+        }
+        let output = match role {
+            crate::native_claude_channel_worker::NativeReadRole::ClaudeReview => {
+                crate::provider_protocol::ProviderOutput {
+                    stdout: &stdout,
+                    final_message: None,
+                    exit_success: true,
+                }
+            }
+            crate::native_claude_channel_worker::NativeReadRole::CodexPlan => {
+                codex_plan_worker::decode_output(&stdout)
+                    .map_err(|_| SupervisorError::OutputInvalid)?
+            }
+            crate::native_claude_channel_worker::NativeReadRole::CodexPatchInference => {
+                return Err(SupervisorError::InvalidConfiguration);
+            }
+        };
+        let bytes = output.stdout.to_vec();
+        let final_message = output.final_message.map(<[u8]>::to_vec);
+        dispatch
+            .command()
+            .validate_tool_free_read_output(output)
+            .map_err(|_| SupervisorError::OutputInvalid)?;
+        // Usage accounting remains exclusively in the existing Engine parser.
+        Ok(LiveProviderOutput {
+            stdout: bytes,
+            final_message,
+            staged: None,
+        })
+    }
+
+    pub(crate) async fn run_native_patch_inference(
+        &self,
+        dispatch: &ProviderDispatch<'_>,
+        scope: &crate::source_context::PinnedSourceContext,
+        bundle: &crate::policy::PolicyBundle,
+        route: &ToolFreeInferenceRoute,
+        budget: ExecutionBudget,
+        cancellation: Cancellation,
+    ) -> Result<
+        (
+            Arc<crate::patch_apply_worker::PatchApplyJob>,
+            VerifiedInferenceStop,
+        ),
+        SupervisorError,
+    > {
+        use crate::native_claude_channel_worker::NativeReadRole;
+        let role = self.role();
+        let request = dispatch.command().request();
+        let pending = dispatch.pending_operation();
+        let (_, source) =
+            offline_dispatch_spec(&pending, request, self.lease.task_id, Provider::Codex)?;
+        if role != NativeReadRole::CodexPatchInference
+            || request.stage != AgentStage::Implement
+            || dispatch.command().provider() != Provider::Codex
+            || !source.eq_ignore_ascii_case(dispatch.source_sha())
+            || dispatch.token_budget_mode() != crate::policy::TokenBudgetMode::DevelopmentPostUsage
+            || dispatch.operator_configuration_fingerprint()
+                != Some(bundle.operator_configuration_fingerprint())
+            || route.provider() != Provider::Codex
+            || route.gateway().is_none()
+            || budget.remaining_model_tokens == 0
+            || cancellation.cancelled()
+        {
+            return Err(SupervisorError::InvalidConfiguration);
+        }
+        let timeout = self
+            .config
+            .operation_timeout
+            .min(budget.remaining_runtime)
+            .min(Duration::from_secs(20 * 60));
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or(SupervisorError::TimedOut)?;
+        if timeout.is_zero() {
+            return Err(SupervisorError::TimedOut);
+        }
+        self.verify_dispatch(dispatch).await?;
+        route.verify_profile(&[
+            self.config.source.path(),
+            &self.config.workspace,
+            &self.config.state_directory,
+        ])?;
+        let source = Arc::clone(&self.config.source);
+        let lease = self.lease.clone();
+        let scope = scope.clone();
+        let bundle = bundle.clone();
+        let approved = tokio::task::spawn_blocking(move || {
+            scope.read(&source, &lease, request, Provider::Codex, &bundle)
+        })
+        .await
+        .map_err(|_| SupervisorError::Io)?
+        .map_err(|_| SupervisorError::UnsafeWorkspace)?;
+        if cancellation.cancelled() {
+            return Err(SupervisorError::Cancelled);
+        }
+        self.verify_dispatch(dispatch).await?;
+        let command = dispatch
+            .command()
+            .prepare_bound_tool_free_patch(approved.text())
+            .map_err(|_| SupervisorError::InvalidConfiguration)?;
+        if command.source_context_digest() != approved.digest() {
+            return Err(SupervisorError::InvalidConfiguration);
+        }
+        let binding = InferenceBinding::new(
+            request,
+            u64::try_from(self.lease.fencing_token)
+                .map_err(|_| SupervisorError::LeaseUnavailable)?,
+            command.invocation_id(),
+            command.source_context_digest(),
+            dispatch.source_sha(),
+            *dispatch.request_hash(),
+        )?;
+        let pair = binding.pair();
+        // The child identity is irrevocably registered before gateway
+        // registration, metadata creation, or any request bytes.
+        self.lock.register_inference_pair(&self.lease, pair)?;
+        self.verify_dispatch(dispatch).await?;
+        if cancellation.cancelled() {
+            return Err(SupervisorError::Cancelled);
+        }
+        let child = pair.child;
+        let prepared = self.clone();
+        let route = route.clone();
+        let owner_binding = binding.clone();
+        let invocation = command.invocation_id();
+        let input = command.stdin().to_vec();
+        let owner_cancellation = cancellation.clone();
+        let frame = run_owned_lifecycle(cancellation.clone(), async move {
+            let authorization = crate::containerd_cli_transport::NativeReviewLeaseScope {
+                role,
+                inference: Some(&owner_binding),
+                target: prepared.runtime.target(),
+                lock: &prepared.lock,
+                lease: &prepared.lease,
+                store: &prepared.store,
+                fingerprint: &prepared.fingerprint,
+                pending: &pending,
+                cancellation: &owner_cancellation,
+                deadline: deadline.into(),
+            };
+            let forbidden = [
+                prepared.config.source.path(),
+                prepared.config.workspace.as_path(),
+            ];
+            prepared
+                .runtime
+                .execute(
+                    &authorization,
+                    crate::containerd_cli_transport::NativeReviewDispatchInput {
+                        intent: child,
+                        invocation,
+                        route: &route,
+                        state_directory: &prepared.config.state_directory,
+                        forbidden_paths: &forbidden,
+                        input: &input,
+                    },
+                )
+                .await
+        })
+        .await?;
+        self.lock
+            .verify_stopped_worker_operation(&self.lease, child)?;
+        self.lock
+            .verify_gateway_normal_shutdown(&self.lease, child)?;
+        self.verify_dispatch(dispatch).await?;
+        if cancellation.cancelled() {
+            return Err(SupervisorError::Cancelled);
+        }
+        let output =
+            codex_plan_worker::decode_output(&frame).map_err(|_| SupervisorError::OutputInvalid)?;
+        let result = crate::codex_adapter::parse_patch_jsonl(
+            output.stdout,
+            output.final_message.ok_or(SupervisorError::OutputInvalid)?,
+            &command,
+            output.exit_success,
+        )
+        .map_err(|_| SupervisorError::OutputInvalid)?;
+        let patch = Arc::new(
+            crate::patch_apply_worker::PatchApplyJob::new(result, request, binding.context_digest)
+                .map_err(|_| SupervisorError::OutputInvalid)?,
+        );
+        let proof = VerifiedInferenceStop {
+            binding,
+            patch_digest: patch.digest().to_owned(),
+            deadline,
+            token_limit: budget.remaining_model_tokens,
+            gateway_required: true,
+        };
+        Ok((patch, proof))
+    }
+
+    pub(crate) async fn require_native_inference_stop(
+        &self,
+        dispatch: &ProviderDispatch<'_>,
+        job: &crate::patch_apply_worker::PatchApplyJob,
+        proof: &VerifiedInferenceStop,
+    ) -> Result<(), SupervisorError> {
+        let expected = InferenceBinding::from_dispatch(dispatch, job)?;
+        if proof.binding != expected
+            || proof.patch_digest != job.digest()
+            || !proof.gateway_required
+        {
+            return Err(SupervisorError::OutputInvalid);
+        }
+        self.verify_dispatch(dispatch).await?;
+        let pair = expected.pair();
+        self.lock
+            .verify_native_inference_for_apply(&self.lease, pair)?;
+        Ok(())
+    }
+
+    pub(crate) async fn retire_native_over_budget_patch(
+        &self,
+        dispatch: &ProviderDispatch<'_>,
+        job: &crate::patch_apply_worker::PatchApplyJob,
+        proof: &VerifiedInferenceStop,
+        budget: ExecutionBudget,
+    ) -> Result<(), SupervisorError> {
+        let tokens = job
+            .reported_model_tokens()
+            .ok_or(SupervisorError::OutputInvalid)?;
+        if dispatch.token_budget_mode() != crate::policy::TokenBudgetMode::DevelopmentPostUsage
+            || budget.remaining_model_tokens != proof.token_limit
+            || tokens <= budget.remaining_model_tokens
+        {
+            return Err(SupervisorError::InvalidConfiguration);
+        }
+        self.require_native_inference_stop(dispatch, job, proof)
+            .await?;
+        let pair = proof.binding.pair();
+        // Exact child stop is known; retirement proves the apply parent was
+        // never dispatched and makes a retry impossible under this fence.
+        self.lock
+            .retire_missing_inference_member(&self.lease, pair, pair.parent)?;
+        self.lock
+            .verify_never_dispatched_worker_operation(&self.lease, pair.parent)?;
+        self.verify_dispatch(dispatch).await?;
+        Ok(())
+    }
+
+    pub(crate) fn has_durable_stop(&self, lease: &Lease, operation_id: Uuid) -> bool {
+        lease == &self.lease
+            && self
+                .lock
+                .verify_resolved_worker_operation(lease, operation_id)
+                .is_ok()
+    }
+
+    /// Cancellation never issues a second create or guesses a PID. The owned
+    /// lifecycle continues the exact held-stop path; only durable proof counts.
+    pub(crate) async fn wait_for_stopped(
+        &self,
+        lease: &Lease,
+        operation_id: Uuid,
+    ) -> Result<(), SupervisorError> {
+        if lease != &self.lease {
+            return Err(SupervisorError::LeaseUnavailable);
+        }
+        tokio::time::timeout(Duration::from_secs(45), async {
+            loop {
+                if self
+                    .lock
+                    .verify_resolved_worker_operation(lease, operation_id)
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await
+        .map_err(|_| SupervisorError::TimedOut)?
+    }
+}
+
+/// The registered Implement parent has an explicitly selected native child
+/// inference runtime and separately pinned credential-free apply runtime.
+#[derive(Clone)]
+pub(crate) struct NativePreparedImplement {
+    inference: NativePreparedRead,
+    apply: Arc<crate::containerd_cli_transport::NativePatchApplyRuntime>,
+}
+impl NativePreparedImplement {
+    pub(crate) fn new(
+        inference: NativePreparedRead,
+        apply: Arc<crate::containerd_cli_transport::NativePatchApplyRuntime>,
+    ) -> Result<Self, SupervisorError> {
+        if inference.role()
+            != crate::native_claude_channel_worker::NativeReadRole::CodexPatchInference
+            || inference.runtime.target().fingerprint() != apply.target().fingerprint()
+        {
+            return Err(SupervisorError::InvalidConfiguration);
+        }
+        Ok(Self { inference, apply })
+    }
+    pub(crate) fn inference(&self) -> &NativePreparedRead {
+        &self.inference
+    }
+    pub(crate) async fn run_patch_apply_dispatch(
+        &self,
+        dispatch: &ProviderDispatch<'_>,
+        job: Arc<crate::patch_apply_worker::PatchApplyJob>,
+        proof: &VerifiedInferenceStop,
+        budget: ExecutionBudget,
+        cancellation: Cancellation,
+    ) -> Result<StagedArtifacts, SupervisorError> {
+        self.inference
+            .require_native_inference_stop(dispatch, &job, proof)
+            .await?;
+        let remaining = proof.apply_budget(budget, job.reported_model_tokens())?;
+        let timeout = self
+            .inference
+            .config
+            .operation_timeout
+            .min(remaining)
+            .min(MAX_CANDIDATE_CHECK_RUNTIME);
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or(SupervisorError::TimedOut)?
+            .min(proof.deadline);
+        if timeout.is_zero() || cancellation.cancelled() {
+            return Err(SupervisorError::Cancelled);
+        }
+        let intent = proof.binding.pair().parent;
+        let pending = dispatch.pending_operation();
+        let prepared = self.clone();
+        let owner_proof = proof.clone();
+        let owner_cancel = cancellation.clone();
+        let staged = run_owned_lifecycle(cancellation.clone(), async move {
+            use crate::containerd_cli_transport::NativePatchApplyScope;
+            let inference = &prepared.inference;
+            let scope = NativePatchApplyScope {
+                target: prepared.apply.target(),
+                lock: &inference.lock,
+                lease: &inference.lease,
+                store: &inference.store,
+                fingerprint: &inference.fingerprint,
+                pending: &pending,
+                job: &job,
+                inference: &owner_proof,
+                cancellation: &owner_cancel,
+                deadline: deadline.into(),
+            };
+            scope.verify_live(intent).await?;
+            inference
+                .lock
+                .validate_state_directory(&inference.config.state_directory)?;
+            let source = Arc::clone(&inference.config.source);
+            let workspace = inference.config.workspace.clone();
+            let binding = tokio::task::spawn_blocking(move || {
+                let (registry, path) = acquire_workspace_registry(&workspace)?;
+                let binding = registry.bind_task_workspace(intent.task_id, &path)?;
+                registry.verify_task_workspace(&binding)?;
+                seed_worktree_from_snapshot(&source, binding.path())
+                    .map_err(|_| SupervisorError::UnsafeWorkspace)?;
+                registry.verify_task_workspace(&binding)?;
+                Ok::<_, SupervisorError>(binding)
+            })
+            .await
+            .map_err(|_| SupervisorError::Lock)??;
+            scope.verify_live(intent).await?;
+            let bytes = prepared
+                .apply
+                .execute(
+                    &scope,
+                    &inference.config.source,
+                    &binding,
+                    &inference.config.state_directory,
+                    intent,
+                )
+                .await?;
+            inference
+                .lock
+                .verify_stopped_worker_operation(&inference.lease, intent)?;
+            scope.verify_live(intent).await?;
+            let source = Arc::clone(&inference.config.source);
+            let state = inference.config.state_directory.clone();
+            let worker_job = Arc::clone(&job);
+            let staged = tokio::task::spawn_blocking(move || {
+                let (registry, _) = acquire_workspace_registry(binding.path())?;
+                registry.verify_task_workspace(&binding)?;
+                collect_applied_patch(
+                    &worker_job,
+                    &bytes,
+                    &source,
+                    intent.operation_id,
+                    &state,
+                    binding.path(),
+                )
+            })
+            .await
+            .map_err(|_| SupervisorError::Io)??;
+            if let Err(error) = scope.verify_live(intent).await {
+                staged.cleanup().map_err(|_| SupervisorError::Io)?;
+                return Err(error);
+            }
+            Ok(staged)
+        })
+        .await?;
+        if let Err(error) = self.inference.verify_dispatch(dispatch).await {
+            staged.cleanup().map_err(|_| SupervisorError::Io)?;
+            return Err(error);
+        }
+        if cancellation.cancelled() {
+            staged.cleanup().map_err(|_| SupervisorError::Io)?;
+            return Err(SupervisorError::Cancelled);
+        }
+        Ok(staged)
+    }
+    /// Cancellation may retire only the absent apply parent after the child
+    /// is fully resolved. An active/ambiguous parent remains blocked.
+    pub(crate) async fn wait_for_stopped(
+        &self,
+        lease: &Lease,
+        operation_id: Uuid,
+    ) -> Result<(), SupervisorError> {
+        if lease != &self.inference.lease {
+            return Err(SupervisorError::LeaseUnavailable);
+        }
+        let lock = &self.inference.lock;
+        tokio::time::timeout(Duration::from_secs(45), async {
+            loop {
+                if lock
+                    .verify_resolved_worker_operation(lease, operation_id)
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+                if let Ok(Some(pair)) = lock.read_inference_pair(lease, operation_id)
+                    && lock
+                        .verify_resolved_worker_intent(lease, pair.child)
+                        .is_ok()
+                    && lock
+                        .retire_missing_inference_member(lease, pair, pair.parent)
+                        .is_ok()
+                    && lock
+                        .verify_resolved_worker_operation(lease, operation_id)
+                        .is_ok()
+                {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await
+        .map_err(|_| SupervisorError::TimedOut)?
+    }
+}
+
 /// A separate, domain-separated inference operation. Its stop record must
 /// never be satisfied by the candidate apply worker's primary operation.
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct InferenceBinding {
+pub(crate) struct InferenceBinding {
     parent: AgentRequest,
     fencing_token: u64,
     invocation_id: Uuid,
@@ -418,21 +1123,84 @@ impl InferenceBinding {
             *dispatch.request_hash(),
         )
     }
+    pub(crate) fn matches_invocation(&self, invocation: Uuid) -> bool {
+        self.invocation_id == invocation
+    }
+
+    /// Derive the exact already-correlated child pair from trusted parent
+    /// binding; a primary Plan or Review lease cannot be used for inference.
+    pub(crate) fn native_pair(
+        &self,
+        lease: &Lease,
+        pending: &PendingWorkerOperation,
+        child: SupervisorIntent,
+    ) -> Result<InferenceIntentPair, SupervisorError> {
+        let pair = self.pair();
+        let source = match (pending.stage, pending.task_state) {
+            (Stage::Implement, State::Implementing) => Some(pending.base_sha.as_str()),
+            (Stage::Implement, State::Repairing) => pending.head_sha.as_deref(),
+            _ => None,
+        }
+        .ok_or(SupervisorError::InvalidConfiguration)?;
+        if pair.child != child
+            || pair.parent.task_id != lease.task_id
+            || u64::try_from(lease.fencing_token) != Ok(pair.parent.fencing_token)
+            || pending.operation_id != pair.parent.operation_id
+            || pending.attempt != pair.parent.attempt
+            || pending.request_hash != self.request_hash
+            || !source.eq_ignore_ascii_case(&self.source_sha)
+        {
+            return Err(SupervisorError::InvalidConfiguration);
+        }
+        Ok(pair)
+    }
 }
 
 /// Opaque joint evidence: only the trusted inference lifecycle in this module
 /// may construct it, after independently resolving its distinct child intent.
 /// No public constructor exists. The completed candidate's stop receipt cannot
-/// produce this proof, and no production issuer exists until inference
-/// container provisioning/credential/egress verification is implemented.
+/// produce this proof. The explicitly configured inference lifecycle is the
+/// issuer; actual production use still requires independent qualification.
+#[derive(Clone)]
 pub struct VerifiedInferenceStop {
     binding: InferenceBinding,
     patch_digest: String,
     deadline: Instant,
     token_limit: u64,
+    gateway_required: bool,
 }
 
 impl VerifiedInferenceStop {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn native_apply_pair(
+        &self,
+        lease: &Lease,
+        pending: &PendingWorkerOperation,
+        job: &crate::patch_apply_worker::PatchApplyJob,
+        intent: SupervisorIntent,
+        deadline: Instant,
+    ) -> Result<InferenceIntentPair, SupervisorError> {
+        if self.binding.parent != job.request()
+            || self.binding.invocation_id != job.invocation_id()
+            || self.binding.context_digest != job.source_context_digest()
+            || self.patch_digest != job.digest()
+            || !self.gateway_required
+            || job
+                .reported_model_tokens()
+                .is_none_or(|tokens| tokens > self.token_limit)
+            || deadline > self.deadline
+        {
+            return Err(SupervisorError::InvalidConfiguration);
+        }
+        let pair = self
+            .binding
+            .native_pair(lease, pending, self.binding.child_intent)?;
+        if pair.parent != intent {
+            return Err(SupervisorError::InvalidConfiguration);
+        }
+        Ok(pair)
+    }
+
     fn apply_budget(
         &self,
         budget: ExecutionBudget,
@@ -489,6 +1257,7 @@ pub(crate) fn verify_inference_budget_stop(
         return Err(SupervisorError::OutputInvalid);
     }
     lock.verify_stopped_worker_operation(lease, binding.child_intent)?;
+    lock.verify_gateway_stopped(lease, binding.child_intent)?;
     lock.verify_never_dispatched_worker_operation(lease, parent)?;
     Ok(())
 }
@@ -723,14 +1492,14 @@ impl CandidateCheckProfile {
         }
     }
 
-    fn bootstrap(self) -> &'static str {
+    pub(crate) fn bootstrap(self) -> &'static str {
         match self {
             Self::Compile => COMPILE_BOOTSTRAP,
             Self::RustChecks => RUST_CHECKS_BOOTSTRAP,
         }
     }
 
-    fn memory_bytes(self) -> u64 {
+    pub(crate) fn memory_bytes(self) -> u64 {
         // The test linker and tmpfs-backed Cargo target both count against memory.
         match self {
             Self::Compile => 2 * 1024 * 1024 * 1024,
@@ -738,7 +1507,7 @@ impl CandidateCheckProfile {
         }
     }
 
-    fn tmpfs(self) -> &'static str {
+    pub(crate) fn tmpfs(self) -> &'static str {
         match self {
             Self::Compile => COMPILE_TMPFS,
             Self::RustChecks => RUST_CHECKS_TMPFS,
@@ -791,12 +1560,17 @@ pub struct RegisteredCandidateValidator {
     config: RegisteredCandidateCompileConfig,
     store: PostgresEngineStore,
     lock: Option<Arc<SupervisorLock>>,
+    native: Option<Arc<crate::containerd_cli_transport::NativeValidationRuntime>>,
 }
 
 struct ExpectedCandidateCheck {
     lease: Lease,
     validation_id: Uuid,
     hint: LocalCandidateHint,
+    native: Option<(
+        Arc<crate::containerd_cli_transport::NativeValidationRuntime>,
+        tokio::time::Instant,
+    )>,
 }
 
 impl RegisteredCandidateValidator {
@@ -805,6 +1579,7 @@ impl RegisteredCandidateValidator {
             config,
             store,
             lock: None,
+            native: None,
         }
     }
 
@@ -813,6 +1588,42 @@ impl RegisteredCandidateValidator {
     pub fn with_shared_lock(mut self, lock: Arc<SupervisorLock>) -> Self {
         self.lock = Some(lock);
         self
+    }
+
+    /// Explicit alternative backend, sharing the same qualified RustChecks
+    /// runtime as the published validator. Existing Docker remains default.
+    pub fn with_native_runtime(
+        mut self,
+        runtime: Arc<crate::containerd_cli_transport::NativeValidationRuntime>,
+    ) -> Result<Self, SupervisorError> {
+        if self.native.is_some() || runtime.image() != self.config.image {
+            return Err(SupervisorError::InvalidConfiguration);
+        }
+        self.native = Some(runtime);
+        Ok(self)
+    }
+
+    pub(crate) fn has_native_runtime(&self) -> bool {
+        self.native.is_some()
+    }
+    pub(crate) fn native_composition(
+        &self,
+        store: &PostgresEngineStore,
+        lock: &Arc<SupervisorLock>,
+    ) -> Option<(
+        crate::containerd_local_target::ContainerdTargetFingerprint,
+        [u8; 32],
+    )> {
+        if !self.store.same_instance(store)
+            || !self.lock.as_ref().is_some_and(|v| Arc::ptr_eq(v, lock))
+        {
+            return None;
+        }
+        let runtime = self.native.as_ref()?;
+        Some((
+            runtime.target().fingerprint(),
+            runtime.receipt_configuration_digest(),
+        ))
     }
 
     pub(crate) async fn validate(
@@ -839,6 +1650,10 @@ impl RegisteredCandidateValidator {
             lease: lease.clone(),
             validation_id,
             hint: hint.clone(),
+            native: self
+                .native
+                .as_ref()
+                .map(|runtime| (Arc::clone(runtime), tokio::time::Instant::now() + timeout)),
         };
         let child_cancellation = cancellation.clone();
         let observation = tokio::time::timeout(
@@ -1049,7 +1864,23 @@ async fn run_registered_candidate_check_inner(
     if cancellation.cancelled() {
         return Err(SupervisorError::Cancelled);
     }
-    let client = verified_worker_client(&lock, &lease, &config.daemon_socket).await?;
+    let native = expected_check.and_then(|check| check.native.as_ref());
+    let client = if let Some((runtime, _)) = native {
+        if profile != CandidateCheckProfile::RustChecks || runtime.image() != config.image {
+            return Err(SupervisorError::InvalidConfiguration);
+        }
+        runtime
+            .target()
+            .recheck()
+            .await
+            .map_err(|_| SupervisorError::ContainerMismatch)?;
+        // The completed implementation and candidate check must use the
+        // same native target within the already registered worker scope.
+        lock.verify_worker_containerd_target(&lease, runtime.target().fingerprint())?;
+        None
+    } else {
+        Some(verified_worker_client(&lock, &lease, &config.daemon_socket).await?)
+    };
     if cancellation.cancelled() {
         return Err(SupervisorError::Cancelled);
     }
@@ -1074,51 +1905,91 @@ async fn run_registered_candidate_check_inner(
     })
     .await
     .map_err(|_| SupervisorError::Io)??;
-    let worker = RootlessMockWorker {
-        config: MockContainerConfig {
-            daemon_socket: config.daemon_socket,
-            image: config.image,
-            source: Arc::clone(&candidate),
-            workspace: config.workspace,
-            state_directory: config.state_directory,
-            memory_bytes: profile.memory_bytes(),
-            nano_cpus: 1_000_000_000,
-            pids_limit: 128,
-            cpu_period_micros: 100_000,
-            operation_timeout: MAX_CANDIDATE_CHECK_RUNTIME,
-        },
-        lock: Arc::clone(&lock),
-        client,
-        authorization: authorization.clone(),
-        candidate_profile: profile,
-        offline_probe: None,
-        #[cfg(test)]
-        pre_dispatch_cancel_after_gate: None,
-        #[cfg(test)]
-        cancel_after_create_intent: None,
+    let worker_config = MockContainerConfig {
+        daemon_socket: config.daemon_socket,
+        image: config.image,
+        source: Arc::clone(&candidate),
+        workspace: config.workspace,
+        state_directory: config.state_directory,
+        memory_bytes: profile.memory_bytes(),
+        nano_cpus: VALIDATION_CPU_NANOS,
+        pids_limit: VALIDATION_PIDS_LIMIT,
+        cpu_period_micros: VALIDATION_CPU_PERIOD_MICROS,
+        operation_timeout: MAX_CANDIDATE_CHECK_RUNTIME,
     };
-    let (result, remove_candidate) = match worker.config.validate_local(&lock).await {
-        Ok(()) if !cancellation.cancelled() => {
-            let result = worker
-                .run_candidate_compile(
-                    validation_id,
-                    &task,
-                    &hint,
-                    CandidateStaging {
-                        repository: config.repository,
-                        directory: config.staging_directory,
-                        parent_snapshot: Arc::clone(&parent),
-                    },
-                    cancellation.clone(),
-                )
-                .await;
-            let stopped = result.is_ok();
-            (result, stopped)
-        }
-        Ok(()) => (Err(SupervisorError::Cancelled), true),
-        Err(error) => (Err(error), true),
+    let staging = CandidateStaging {
+        repository: config.repository,
+        directory: config.staging_directory,
+        parent_snapshot: Arc::clone(&parent),
     };
-    drop(worker);
+    let (result, remove_candidate) = if let Some((runtime, deadline)) = native {
+        let result = run_native_candidate_compile(
+            CandidateCompilePreparation {
+                config: &worker_config,
+                profile,
+                authorization: &authorization,
+                lock: &lock,
+                validation_id,
+                task: &task,
+                hint: &hint,
+                staging,
+                cancellation: &cancellation,
+                native_receipt: None,
+            },
+            runtime,
+            *deadline,
+        )
+        .await;
+        let validation_intent = SupervisorIntent {
+            operation_id: validation_id,
+            ..implementation
+        };
+        let stopped = result.is_ok()
+            || lock
+                .verify_stopped_worker_operation(&lease, validation_intent)
+                .is_ok();
+        drop(worker_config);
+        (result, stopped)
+    } else {
+        let worker = RootlessMockWorker {
+            config: worker_config,
+            lock: Arc::clone(&lock),
+            client: client.ok_or(SupervisorError::InvalidConfiguration)?,
+            authorization: authorization.clone(),
+            candidate_profile: profile,
+            offline_probe: None,
+            gateway_socket: None,
+            #[cfg(test)]
+            pre_dispatch_cancel_after_gate: None,
+            #[cfg(test)]
+            cancel_after_create_intent: None,
+        };
+        let outcome = match worker.config.validate_local(&lock).await {
+            Ok(()) if !cancellation.cancelled() => {
+                let result = worker
+                    .run_candidate_compile(
+                        validation_id,
+                        &task,
+                        &hint,
+                        staging,
+                        cancellation.clone(),
+                    )
+                    .await;
+                let stopped = result.is_ok();
+                (result, stopped)
+            }
+            Ok(()) => {
+                drop(staging);
+                (Err(SupervisorError::Cancelled), true)
+            }
+            Err(error) => {
+                drop(staging);
+                (Err(error), true)
+            }
+        };
+        drop(worker);
+        outcome
+    };
     tokio::task::spawn_blocking(move || {
         // The parent was never mounted. Keep the candidate on any ambiguous launch or stop.
         let parent_cleanup = cleanup_compile_snapshot(parent);
@@ -1137,6 +2008,294 @@ async fn run_registered_candidate_check_inner(
         return Err(SupervisorError::Cancelled);
     }
     Ok(observation)
+}
+
+struct CandidateCompilePreparation<'a> {
+    config: &'a MockContainerConfig,
+    profile: CandidateCheckProfile,
+    authorization: &'a WorkerAuthorization,
+    lock: &'a Arc<SupervisorLock>,
+    validation_id: Uuid,
+    task: &'a TaskRecord,
+    hint: &'a LocalCandidateHint,
+    staging: CandidateStaging,
+    cancellation: &'a Cancellation,
+    native_receipt: Option<([u8; 32], [u8; 32])>,
+}
+
+struct PreparedCandidateCompile {
+    intent: SupervisorIntent,
+    binding_digest: [u8; 32],
+    recorded: Option<CandidateCompileStatus>,
+}
+
+/// Runtime-independent proof of the exact completed implementation and
+/// staged direct child. Neither backend can skip or replace these checks.
+async fn prepare_candidate_compile(
+    preparation: CandidateCompilePreparation<'_>,
+) -> Result<PreparedCandidateCompile, SupervisorError> {
+    let CandidateCompilePreparation {
+        config,
+        profile,
+        authorization,
+        lock,
+        validation_id,
+        task,
+        hint,
+        staging,
+        cancellation,
+        native_receipt,
+    } = preparation;
+    let (store, lease) = match authorization {
+        WorkerAuthorization::Registered { store, lease, .. } => (store, lease),
+        #[cfg(test)]
+        WorkerAuthorization::Synthetic => return Err(SupervisorError::LeaseUnavailable),
+    };
+    let intent =
+        bind_compile_request_for_config(config, profile, lease, validation_id, task, hint)?;
+    if staging.parent_snapshot.task_id() != lease.task_id
+        || staging.parent_snapshot.commit_sha() != hint.parent_sha
+    {
+        return Err(SupervisorError::InvalidConfiguration);
+    }
+    if cancellation.cancelled() {
+        return Err(SupervisorError::Cancelled);
+    }
+    let expected = LocalCandidateHintExpectation {
+        operation_key: hint.operation_key,
+        attempt: hint.attempt,
+        request_hash: hint.request_hash,
+        base_sha: hint.base_sha.clone(),
+        parent_sha: hint.parent_sha.clone(),
+    };
+    if !matches!(tokio::time::timeout(
+            DOCKER_TIMEOUT,
+            store.load_local_candidate_hint(lease, &expected),
+        ).await, Ok(Ok(Some(stored))) if &stored == hint)
+    {
+        return Err(SupervisorError::LeaseUnavailable);
+    }
+    authorization.verify_live().await?;
+    let binding_digest =
+        compile_binding_digest_for_config(config, profile, intent, hint, native_receipt)?;
+    let lock = Arc::clone(lock);
+    let scope_lease = lease.clone();
+    let source = Arc::clone(&config.source);
+    let implementation = SupervisorIntent {
+        operation_id: hint.operation_key,
+        ..intent
+    };
+    let recorded = tokio::task::spawn_blocking(move || {
+        lock.verify_stopped_worker_operation(&scope_lease, implementation)?;
+        let parent = &staging.parent_snapshot;
+        parent
+            .verify_identity()
+            .map_err(|_| SupervisorError::UnsafeWorkspace)?;
+        source
+            .verify_identity()
+            .map_err(|_| SupervisorError::UnsafeWorkspace)?;
+        let staged = reopen_artifacts(
+            parent,
+            intent.task_id,
+            implementation.operation_id,
+            &staging.directory,
+        )
+        .map_err(|_| SupervisorError::OutputInvalid)?;
+        let matched = verify_staged_commit_match(
+            parent,
+            &source,
+            &staged,
+            intent.task_id,
+            implementation.operation_id,
+        )
+        .map_err(|_| SupervisorError::OutputInvalid)?;
+        observe_direct_commit_parent(
+            &staging.repository,
+            matched.base_commit(),
+            matched.candidate_commit(),
+        )
+        .map_err(|_| SupervisorError::OutputInvalid)?;
+        lock.load_candidate_compile(&scope_lease, intent, binding_digest)
+            .map_err(SupervisorError::from)
+    })
+    .await
+    .map_err(|_| SupervisorError::Lock)??;
+    Ok(PreparedCandidateCompile {
+        intent,
+        binding_digest,
+        recorded,
+    })
+}
+
+async fn run_native_candidate_compile(
+    mut preparation: CandidateCompilePreparation<'_>,
+    runtime: &crate::containerd_cli_transport::NativeValidationRuntime,
+    deadline: tokio::time::Instant,
+) -> Result<CandidateCompileObservation, SupervisorError> {
+    use crate::containerd_cli_transport::{
+        NativeValidationDispatchContext, NativeValidationSubject,
+    };
+    let config = preparation.config;
+    let profile = preparation.profile;
+    let authorization = preparation.authorization;
+    let lock = preparation.lock;
+    let task = preparation.task;
+    let hint = preparation.hint;
+    let cancellation = preparation.cancellation;
+    if profile != CandidateCheckProfile::RustChecks || runtime.image() != config.image {
+        return Err(SupervisorError::InvalidConfiguration);
+    }
+    let (store, lease, fingerprint) = match authorization {
+        WorkerAuthorization::Registered {
+            store,
+            lease,
+            fingerprint,
+        } => (store, lease, fingerprint),
+        #[cfg(test)]
+        WorkerAuthorization::Synthetic => return Err(SupervisorError::LeaseUnavailable),
+    };
+    lock.validate_state_directory(&config.state_directory)?;
+    runtime
+        .target()
+        .recheck()
+        .await
+        .map_err(|_| SupervisorError::ContainerMismatch)?;
+    lock.verify_worker_containerd_target(lease, runtime.target().fingerprint())?;
+    preparation.native_receipt = Some((
+        *runtime.template_digest(),
+        runtime.receipt_configuration_digest(),
+    ));
+    let PreparedCandidateCompile {
+        intent,
+        binding_digest,
+        recorded,
+    } = prepare_candidate_compile(preparation).await?;
+    let context = NativeValidationDispatchContext {
+        target: runtime.target(),
+        lock,
+        lease,
+        store,
+        fingerprint,
+        subject: NativeValidationSubject::Candidate {
+            state: task.state,
+            hint,
+        },
+        cancellation,
+        deadline,
+        receipt_digest: binding_digest,
+    };
+    context.verify_live(intent).await?;
+    let status = if let Some(status) = recorded {
+        status
+    } else {
+        let status = runtime
+            .run(&config.source, &config.state_directory, intent, &context)
+            .await?;
+        context.verify_live(intent).await?;
+        let lock = Arc::clone(lock);
+        let lease = lease.clone();
+        tokio::task::spawn_blocking(move || {
+            lock.record_candidate_compile(&lease, intent, binding_digest, status)
+        })
+        .await
+        .map_err(|_| SupervisorError::Lock)??;
+        status
+    };
+    context.verify_live(intent).await?;
+    Ok(CandidateCompileObservation {
+        intent,
+        candidate_sha: config.source.commit_sha().to_owned(),
+        image: config.image.clone(),
+        profile,
+        status,
+    })
+}
+
+fn compile_binding_digest_for_config(
+    config: &MockContainerConfig,
+    profile: CandidateCheckProfile,
+    intent: SupervisorIntent,
+    hint: &LocalCandidateHint,
+    native: Option<([u8; 32], [u8; 32])>,
+) -> Result<[u8; 32], SupervisorError> {
+    // Bump the profile version if the container's fixed compile settings change.
+    let mut identity = json!({
+        "profile": profile.identifier(),
+        "intent": intent,
+        "implementation_id": hint.operation_key,
+        "implementation_fence": hint.original_fencing_token,
+        "request_hash": hint.request_hash,
+        "result_digest": hint.result_digest,
+        "model_tokens": hint.model_tokens,
+        "base_sha": hint.base_sha,
+        "parent_sha": hint.parent_sha,
+        "candidate_sha": hint.candidate_sha,
+        "image": config.image,
+        "script": profile.bootstrap(),
+        "env": COMPILE_ENV,
+        "tmpfs": profile.tmpfs(),
+        "memory_bytes": config.memory_bytes,
+        "nano_cpus": config.nano_cpus,
+        "cpu_period_micros": config.cpu_period_micros,
+        "pids_limit": config.pids_limit,
+        "timeout": config.operation_timeout,
+    });
+    if let Some((template, runtime)) = native {
+        identity["binding"] = json!("candidate-rust-checks-v2");
+        identity["runtime"] = json!("containerd-native-v1");
+        identity["oci_template_digest"] = json!(template);
+        identity["runtime_config_digest"] = json!(runtime);
+    }
+    let bytes = serde_json::to_vec(&identity).map_err(|_| SupervisorError::InvalidConfiguration)?;
+    Ok(Sha3_256::digest(bytes).into())
+}
+
+fn bind_compile_request_for_config(
+    config: &MockContainerConfig,
+    profile: CandidateCheckProfile,
+    lease: &Lease,
+    validation_id: Uuid,
+    task: &TaskRecord,
+    hint: &LocalCandidateHint,
+) -> Result<SupervisorIntent, SupervisorError> {
+    let task_id = lease.task_id;
+    let implementation_id = operation_key(task_id, task.attempts, task.state, Stage::Implement);
+    let parent = task.head_sha.as_deref().unwrap_or(&task.base_sha);
+    if task.task_id != task_id.to_string()
+        || !matches!(task.state, State::Implementing | State::Repairing)
+        || validation_id != profile.operation_id(task_id, task.attempts, task.state)
+        || hint.task_id != task_id
+        || hint.operation_key != implementation_id
+        || hint.attempt != task.attempts
+        || hint.base_sha != task.base_sha
+        || hint.parent_sha != parent
+        || hint.request_hash != request_hash(task, Stage::Implement)
+        || hint.original_fencing_token <= 0
+        || hint.original_fencing_token != lease.fencing_token
+        || hint.candidate_sha == parent
+        || config.source.commit_sha() != hint.candidate_sha
+        || config.source.task_id() != task_id
+        || config
+            .source
+            .path()
+            .as_os_str()
+            .as_encoded_bytes()
+            .contains(&b':')
+        || config
+            .state_directory
+            .as_os_str()
+            .as_encoded_bytes()
+            .contains(&b':')
+    {
+        return Err(SupervisorError::InvalidConfiguration);
+    }
+    Ok(SupervisorIntent {
+        task_id,
+        operation_id: validation_id,
+        attempt: task.attempts,
+        fencing_token: u64::try_from(lease.fencing_token)
+            .map_err(|_| SupervisorError::LeaseUnavailable)?,
+    })
 }
 
 fn cleanup_compile_snapshot(snapshot: Arc<SourceSnapshot>) -> Result<(), SupervisorError> {
@@ -1340,6 +2499,7 @@ impl RootlessMockWorker {
             },
             candidate_profile: CandidateCheckProfile::Compile,
             offline_probe: None,
+            gateway_socket: None,
             #[cfg(test)]
             pre_dispatch_cancel_after_gate: None,
             #[cfg(test)]
@@ -1633,6 +2793,7 @@ impl RootlessMockWorker {
         if request.stage != AgentStage::Implement
             || dispatch.command().provider() != Provider::Codex
             || route.provider() != Provider::Codex
+            || route.gateway().is_none()
             || spec.mode != CODEX_IMPLEMENT_ARTIFACT_PROBE.mode
             || dispatch.token_budget_mode() != crate::policy::TokenBudgetMode::DevelopmentPostUsage
             || !expected_source.eq_ignore_ascii_case(dispatch.source_sha())
@@ -1717,7 +2878,8 @@ impl RootlessMockWorker {
             let lease = dispatch.lease().clone();
             let lock = Arc::clone(&worker.lock);
             tokio::task::spawn_blocking(move || {
-                lock.verify_stopped_worker_operation(&lease, child)
+                lock.verify_stopped_worker_operation(&lease, child)?;
+                lock.verify_gateway_stopped(&lease, child)
             })
             .await
             .map_err(|_| SupervisorError::Lock)??;
@@ -1747,6 +2909,7 @@ impl RootlessMockWorker {
                 patch_digest: patch.digest().to_owned(),
                 deadline,
                 token_limit: budget.remaining_model_tokens,
+                gateway_required: true,
             };
             Ok((patch, proof))
         };
@@ -1843,7 +3006,8 @@ impl RootlessMockWorker {
             let lease = dispatch.lease().clone();
             let lock = Arc::clone(&worker.lock);
             tokio::task::spawn_blocking(move || {
-                lock.verify_stopped_worker_operation(&lease, intent)
+                lock.verify_stopped_worker_operation(&lease, intent)?;
+                lock.verify_gateway_stopped(&lease, intent)
             })
             .await
             .map_err(|_| SupervisorError::Lock)??;
@@ -2019,6 +3183,7 @@ impl RootlessMockWorker {
             return Err(SupervisorError::OutputInvalid);
         }
         self.verify_provider_dispatch(dispatch).await?;
+        let gateway_required = proof.gateway_required;
         let lease = dispatch.lease().clone();
         let scope = Arc::clone(&self.lock);
         tokio::task::spawn_blocking(move || {
@@ -2026,7 +3191,11 @@ impl RootlessMockWorker {
             if scope.read_inference_pair(&lease, pair.parent.operation_id)? != Some(pair) {
                 return Err(SupervisorLockError::InvalidIntentRecord);
             }
-            scope.verify_stopped_worker_operation(&lease, expected.child_intent)
+            scope.verify_stopped_worker_operation(&lease, expected.child_intent)?;
+            if gateway_required {
+                scope.verify_gateway_stopped(&lease, expected.child_intent)?;
+            }
+            Ok::<(), SupervisorLockError>(())
         })
         .await
         .map_err(|_| SupervisorError::Lock)??;
@@ -2354,72 +3523,27 @@ impl RootlessMockWorker {
         staging: CandidateStaging,
         cancellation: Cancellation,
     ) -> Result<CandidateCompileObservation, SupervisorError> {
-        let (store, lease) = match &self.authorization {
-            WorkerAuthorization::Registered { store, lease, .. } => (store, lease),
-            #[cfg(test)]
-            WorkerAuthorization::Synthetic => return Err(SupervisorError::LeaseUnavailable),
-        };
-        let intent = self.bind_compile_request(lease, validation_id, task, hint)?;
-        if staging.parent_snapshot.task_id() != lease.task_id
-            || staging.parent_snapshot.commit_sha() != hint.parent_sha
-        {
-            return Err(SupervisorError::InvalidConfiguration);
-        }
-        if cancellation.cancelled() {
-            return Err(SupervisorError::Cancelled);
-        }
-        let expected = LocalCandidateHintExpectation {
-            operation_key: hint.operation_key,
-            attempt: hint.attempt,
-            request_hash: hint.request_hash,
-            base_sha: hint.base_sha.clone(),
-            parent_sha: hint.parent_sha.clone(),
-        };
-        if !matches!(tokio::time::timeout(
-            DOCKER_TIMEOUT,
-            store.load_local_candidate_hint(lease, &expected),
-        ).await, Ok(Ok(Some(stored))) if &stored == hint)
-        {
-            return Err(SupervisorError::LeaseUnavailable);
-        }
-        self.authorization.verify_live().await?;
-        let binding_digest = self.compile_binding_digest(intent, hint)?;
-        let lock = Arc::clone(&self.lock);
-        let scope_lease = lease.clone();
-        let source = Arc::clone(&self.config.source);
-        let implementation = SupervisorIntent {
-            operation_id: hint.operation_key,
-            ..intent
-        };
-        let recorded = tokio::task::spawn_blocking(move || {
-            lock.verify_stopped_worker_operation(&scope_lease, implementation)?;
-            let parent = &staging.parent_snapshot;
-            let staged = reopen_artifacts(
-                parent,
-                intent.task_id,
-                implementation.operation_id,
-                &staging.directory,
-            )
-            .map_err(|_| SupervisorError::OutputInvalid)?;
-            let matched = verify_staged_commit_match(
-                parent,
-                &source,
-                &staged,
-                intent.task_id,
-                implementation.operation_id,
-            )
-            .map_err(|_| SupervisorError::OutputInvalid)?;
-            observe_direct_commit_parent(
-                &staging.repository,
-                matched.base_commit(),
-                matched.candidate_commit(),
-            )
-            .map_err(|_| SupervisorError::OutputInvalid)?;
-            lock.load_candidate_compile(&scope_lease, intent, binding_digest)
-                .map_err(SupervisorError::from)
+        let lease = self
+            .authorization
+            .registered_lease()
+            .ok_or(SupervisorError::LeaseUnavailable)?;
+        let PreparedCandidateCompile {
+            intent,
+            binding_digest,
+            recorded,
+        } = prepare_candidate_compile(CandidateCompilePreparation {
+            config: &self.config,
+            profile: self.candidate_profile,
+            authorization: &self.authorization,
+            lock: &self.lock,
+            validation_id,
+            task,
+            hint,
+            staging,
+            cancellation: &cancellation,
+            native_receipt: None,
         })
-        .await
-        .map_err(|_| SupervisorError::Lock)??;
+        .await?;
         let status = if let Some(status) = recorded {
             status
         } else {
@@ -2451,38 +3575,16 @@ impl RootlessMockWorker {
         })
     }
 
+    #[cfg(test)]
     fn compile_binding_digest(
         &self,
         intent: SupervisorIntent,
         hint: &LocalCandidateHint,
     ) -> Result<[u8; 32], SupervisorError> {
-        let config = &self.config;
-        // Bump the profile version if the container's fixed compile settings change.
-        let bytes = serde_json::to_vec(&json!({
-            "profile": self.candidate_profile.identifier(),
-            "intent": intent,
-            "implementation_id": hint.operation_key,
-            "implementation_fence": hint.original_fencing_token,
-            "request_hash": hint.request_hash,
-            "result_digest": hint.result_digest,
-            "model_tokens": hint.model_tokens,
-            "base_sha": hint.base_sha,
-            "parent_sha": hint.parent_sha,
-            "candidate_sha": hint.candidate_sha,
-            "image": config.image,
-            "script": self.candidate_profile.bootstrap(),
-            "env": COMPILE_ENV,
-            "tmpfs": self.candidate_profile.tmpfs(),
-            "memory_bytes": config.memory_bytes,
-            "nano_cpus": config.nano_cpus,
-            "cpu_period_micros": config.cpu_period_micros,
-            "pids_limit": config.pids_limit,
-            "timeout": config.operation_timeout,
-        }))
-        .map_err(|_| SupervisorError::InvalidConfiguration)?;
-        Ok(Sha3_256::digest(bytes).into())
+        compile_binding_digest_for_config(&self.config, self.candidate_profile, intent, hint, None)
     }
 
+    #[cfg(test)]
     fn bind_compile_request(
         &self,
         lease: &Lease,
@@ -2490,49 +3592,14 @@ impl RootlessMockWorker {
         task: &TaskRecord,
         hint: &LocalCandidateHint,
     ) -> Result<SupervisorIntent, SupervisorError> {
-        let task_id = lease.task_id;
-        let implementation_id = operation_key(task_id, task.attempts, task.state, Stage::Implement);
-        let parent = task.head_sha.as_deref().unwrap_or(&task.base_sha);
-        if task.task_id != task_id.to_string()
-            || !matches!(task.state, State::Implementing | State::Repairing)
-            || validation_id
-                != self
-                    .candidate_profile
-                    .operation_id(task_id, task.attempts, task.state)
-            || hint.task_id != task_id
-            || hint.operation_key != implementation_id
-            || hint.attempt != task.attempts
-            || hint.base_sha != task.base_sha
-            || hint.parent_sha != parent
-            || hint.request_hash != request_hash(task, Stage::Implement)
-            || hint.original_fencing_token <= 0
-            || hint.original_fencing_token != lease.fencing_token
-            || hint.candidate_sha == parent
-            || self.config.source.commit_sha() != hint.candidate_sha
-            || self.config.source.task_id() != task_id
-            || self
-                .config
-                .source
-                .path()
-                .as_os_str()
-                .as_encoded_bytes()
-                .contains(&b':')
-            || self
-                .config
-                .state_directory
-                .as_os_str()
-                .as_encoded_bytes()
-                .contains(&b':')
-        {
-            return Err(SupervisorError::InvalidConfiguration);
-        }
-        Ok(SupervisorIntent {
-            task_id,
-            operation_id: validation_id,
-            attempt: task.attempts,
-            fencing_token: u64::try_from(lease.fencing_token)
-                .map_err(|_| SupervisorError::LeaseUnavailable)?,
-        })
+        bind_compile_request_for_config(
+            &self.config,
+            self.candidate_profile,
+            lease,
+            validation_id,
+            task,
+            hint,
+        )
     }
 
     async fn run_fixed_worker(
@@ -2545,10 +3612,120 @@ impl RootlessMockWorker {
         let owner_cancellation = cancellation.clone();
         run_owned_lifecycle(cancellation, async move {
             worker
-                .run_fixed_worker_owned(intent, stage, owner_cancellation)
+                .run_fixed_worker_with_gateway(intent, stage, owner_cancellation)
                 .await
         })
         .await
+    }
+
+    /// The same independently owned lifecycle owns the private gateway as
+    /// well as the container. Even a cancelled caller cannot detach just the
+    /// gateway and claim a clean worker stop. Durable gateway receipts remain
+    /// mandatory; a process crash without them stays unresolved.
+    async fn run_fixed_worker_with_gateway(
+        mut self,
+        intent: SupervisorIntent,
+        stage: AgentStage,
+        cancellation: Cancellation,
+    ) -> Result<WorkerOutput, SupervisorError> {
+        let config = self
+            .offline_probe
+            .as_ref()
+            .and_then(|probe| probe.isolated_inference_route())
+            .and_then(|route| route.gateway())
+            .cloned();
+        let Some(config) = config else {
+            return self
+                .run_fixed_worker_owned(intent, stage, cancellation)
+                .await;
+        };
+        if self.gateway_socket.is_some()
+            || cancellation.cancelled()
+            || !self.authorization.includes(intent)
+        {
+            return Err(SupervisorError::InvalidConfiguration);
+        }
+        self.verify_execution_lease().await?.require_current()?;
+        let lease = self
+            .authorization
+            .registered_lease()
+            .cloned()
+            .ok_or(SupervisorError::LeaseUnavailable)?;
+        let lock = Arc::clone(&self.lock);
+        let registration_lease = lease.clone();
+        let registration_policy = config.policy.clone();
+        let registration = tokio::task::spawn_blocking(move || {
+            lock.register_gateway(&registration_lease, intent, &registration_policy)
+        })
+        .await
+        .map_err(|_| SupervisorError::Lock)??;
+        let runtime = self
+            .config
+            .operation_timeout
+            .min(Duration::from_secs(20 * 60));
+        let gateway = crate::inference_egress::RegisteredGatewayHandle::start(
+            &config.parent,
+            registration,
+            config.policy,
+            runtime,
+        )
+        .map_err(|_| SupervisorError::CredentialBoundaryUnavailable)?;
+        let started = match gateway.started_proof() {
+            Ok(proof) => proof,
+            Err(_) => {
+                let _ = gateway.stop().await;
+                return Err(SupervisorError::CredentialBoundaryUnavailable);
+            }
+        };
+        let lock = Arc::clone(&self.lock);
+        let start_lease = lease.clone();
+        let stored_start = tokio::task::spawn_blocking(move || {
+            lock.record_gateway_started(&start_lease, &started)
+        })
+        .await;
+        match stored_start {
+            Ok(Ok(())) => {}
+            _ => {
+                let _ = gateway.stop().await;
+                return Err(SupervisorError::Lock);
+            }
+        }
+        self.gateway_socket = Some(gateway.identity().clone());
+        let output = {
+            let execution = self.run_fixed_worker_owned(intent, stage, cancellation.clone());
+            tokio::pin!(execution);
+            let mut tick = tokio::time::interval(Duration::from_millis(50));
+            loop {
+                tokio::select! {
+                    result = &mut execution => break result,
+                    _ = tick.tick() => {
+                        if gateway.verify_live().is_err() {
+                            cancellation.cancel();
+                            break execution.await;
+                        }
+                    }
+                }
+            }
+        };
+        let stopped = gateway
+            .stop()
+            .await
+            .map_err(|_| SupervisorError::CredentialBoundaryUnavailable)?;
+        let normal = stopped.normal_shutdown();
+        let lock = Arc::clone(&self.lock);
+        tokio::task::spawn_blocking(move || {
+            lock.record_gateway_stopped(&lease, &stopped)?;
+            if normal {
+                lock.verify_gateway_normal_shutdown(&lease, intent)?;
+            }
+            Ok::<_, crate::supervisor_lock::SupervisorLockError>(())
+        })
+        .await
+        .map_err(|_| SupervisorError::Lock)??;
+        if !normal {
+            return Err(SupervisorError::CredentialBoundaryUnavailable);
+        }
+        output
     }
 
     /// The lifecycle owner is a Tokio task, not a process supervisor. Dropping
@@ -2927,6 +4104,13 @@ impl RootlessMockWorker {
                 run_state.workspace.path(),
                 &self.config.state_directory,
             ])?;
+            if job.gateway().is_some() {
+                self.gateway_socket
+                    .as_ref()
+                    .ok_or(SupervisorError::CredentialBoundaryUnavailable)?
+                    .verify()
+                    .map_err(|_| SupervisorError::CredentialBoundaryUnavailable)?;
+            }
         }
         let lease = self.verify_execution_lease().await?;
         if cancellation.cancelled() {
@@ -2994,102 +4178,16 @@ impl RootlessMockWorker {
                 let result = match stdout {
                     None => compile_status(&state).map(WorkerOutput::Compile),
                     Some(stdout) => observed_exit_code(&state).and_then(|exit_code| {
-                        if exit_code != 0 {
-                            return Err(SupervisorError::OutputInvalid);
+                        StoppedWorkerDecoder {
+                            probe: offline_probe.as_deref(),
+                            source: &source,
+                            workspace: &workspace,
+                            state_directory: &state_directory,
+                            stop_scope: &stop_scope,
+                            intent,
+                            stage,
                         }
-                        let (registry, _) = acquire_workspace_registry(workspace.path())?;
-                        registry.verify_task_workspace(&workspace)?;
-                        match offline_probe.as_deref() {
-                            Some(probe) if probe.inference_job.is_some() => {
-                                // This is only bounded data; no candidate artifact is collected.
-                                codex_plan_worker::decode_output(&stdout)
-                                    .map_err(|_| SupervisorError::OutputInvalid)?;
-                                Ok(WorkerOutput::InferenceFrame(stdout))
-                            }
-                            Some(probe) if probe.read_job.is_some() => {
-                                let output = match probe.spec.protocol {
-                                    ProviderProtocol::Codex => {
-                                        codex_plan_worker::decode_output(&stdout)
-                                            .map_err(|_| SupervisorError::OutputInvalid)?
-                                    }
-                                    ProviderProtocol::Claude => {
-                                        crate::provider_protocol::ProviderOutput {
-                                            stdout: &stdout,
-                                            final_message: None,
-                                            exit_success: true,
-                                        }
-                                    }
-                                    ProviderProtocol::DeepSeekHarness => {
-                                        return Err(SupervisorError::InvalidConfiguration);
-                                    }
-                                };
-                                let bytes = output.stdout.to_vec();
-                                let final_message = output.final_message.map(<[u8]>::to_vec);
-                                probe
-                                    .command
-                                    .validate_tool_free_read_output(output)
-                                    .map_err(|_| SupervisorError::OutputInvalid)?;
-                                Ok(WorkerOutput::LiveProvider(Box::new(LiveProviderOutput {
-                                    stdout: bytes,
-                                    final_message,
-                                    staged: None,
-                                })))
-                            }
-                            Some(probe) if probe.patch_job.is_some() => {
-                                stop_scope.validate_state_directory(&state_directory)?;
-                                let job = probe
-                                    .patch_job
-                                    .as_ref()
-                                    .ok_or(SupervisorError::InvalidConfiguration)?;
-                                collect_applied_patch(
-                                    job,
-                                    &stdout,
-                                    &source,
-                                    intent.operation_id,
-                                    &state_directory,
-                                    workspace.path(),
-                                )
-                                .map(|staged| WorkerOutput::AppliedPatch(Box::new(staged)))
-                            }
-                            Some(probe) if probe.live.is_some() => {
-                                stop_scope.validate_state_directory(&state_directory)?;
-                                collect_live_output(
-                                    probe,
-                                    stdout,
-                                    &source,
-                                    intent.operation_id,
-                                    &state_directory,
-                                    workspace.path(),
-                                )
-                                .map(|output| WorkerOutput::LiveProvider(Box::new(output)))
-                            }
-                            Some(probe) if probe.spec.capture_implementation => {
-                                stop_scope.validate_state_directory(&state_directory)?;
-                                let (staged, observed) = collect_offline_implementation(
-                                    probe,
-                                    &stdout,
-                                    &source,
-                                    intent.operation_id,
-                                    &state_directory,
-                                    workspace.path(),
-                                )?;
-                                if probe.dispatch.is_some() {
-                                    // Discard probe artifacts under the workspace binding,
-                                    // before releasing the durable stop intent.
-                                    let removed =
-                                        remove_offline_implementation_fixture(workspace.path());
-                                    staged.cleanup().map_err(|_| SupervisorError::Io)?;
-                                    removed?;
-                                    Ok(WorkerOutput::OfflineProviderProbe(observed))
-                                } else {
-                                    Ok(WorkerOutput::OfflineImplementationArtifacts(Box::new(
-                                        staged,
-                                    )))
-                                }
-                            }
-                            Some(probe) => validate_offline_probe(probe, &stdout, workspace.path()),
-                            None => parse_result(&stdout, intent, stage).map(WorkerOutput::Mock),
-                        }
+                        .decode_stdout(exit_code, stdout)
                     }),
                 };
                 let interruption = if cancellation.cancelled() {
@@ -3282,16 +4380,76 @@ impl RootlessMockWorker {
                 workspace,
                 &self.config.state_directory,
             ])?;
-            return Ok(vec![
+            let mut mounts = vec![
                 (gate, GATE_PATH, false),
                 (
                     job.profile(),
                     codex_plan_worker::INFERENCE_PROFILE_DIRECTORY,
                     true,
                 ),
-            ]);
+            ];
+            if job.gateway().is_some() {
+                let socket = self
+                    .gateway_socket
+                    .as_ref()
+                    .ok_or(SupervisorError::CredentialBoundaryUnavailable)?;
+                socket
+                    .verify()
+                    .map_err(|_| SupervisorError::CredentialBoundaryUnavailable)?;
+                mounts.push((
+                    socket.path(),
+                    crate::inference_egress::WORKER_GATEWAY_SOCKET,
+                    false,
+                ));
+            } else if self.gateway_socket.is_some() {
+                return Err(SupervisorError::InvalidConfiguration);
+            }
+            return Ok(mounts);
+        }
+        if self.gateway_socket.is_some() {
+            return Err(SupervisorError::InvalidConfiguration);
         }
         Ok(worker_binds(self.config.source.path(), gate, workspace, stage).collect())
+    }
+
+    /// Resolve only existing operator-controlled worker configuration.
+    /// Both runtime adapters must use the same fixed program, environment,
+    /// mounts and limit values. This is a recipe, not execution authority.
+    fn pinned_run_spec<'a>(
+        &'a self,
+        intent: SupervisorIntent,
+        stage: AgentStage,
+        gate_path: &'a Path,
+        workspace_path: &'a Path,
+    ) -> Result<PinnedWorkerRunSpec<'a>, SupervisorError> {
+        let mounts = self.worker_binds(gate_path, workspace_path, stage)?;
+        let (entrypoint, args) = self.worker_command(stage)?;
+        let compile = stage == AgentStage::Validate;
+        let tmpfs = if let Some(probe) = &self.offline_probe {
+            Some((probe.spec.runtime_directory, probe_tmpfs(probe)))
+        } else if compile {
+            Some(("/tmp", self.candidate_profile.tmpfs()))
+        } else {
+            None
+        };
+        Ok(PinnedWorkerRunSpec {
+            image: &self.config.image,
+            entrypoint,
+            args,
+            environment: self.worker_environment(intent, stage),
+            network: self.network_mode(),
+            directory: self.worker_directory(stage),
+            mounts,
+            tmpfs,
+            compile,
+            memory_bytes: self.config.memory_bytes,
+            cpu_period_micros: self.config.cpu_period_micros,
+            cpu_quota_micros: docker_cpu_quota(
+                self.config.nano_cpus,
+                self.config.cpu_period_micros,
+            )?,
+            pids_limit: self.config.pids_limit,
+        })
     }
 
     async fn create_container(
@@ -3302,66 +4460,9 @@ impl RootlessMockWorker {
         gate_path: &Path,
         workspace_path: &Path,
     ) -> Result<String, SupervisorError> {
-        let mounts = self
-            .worker_binds(gate_path, workspace_path, stage)?
-            .into_iter()
-            .map(|(source, target, writable)| {
-                let source = source
-                    .to_str()
-                    .ok_or(SupervisorError::InvalidConfiguration)?;
-                Ok(json!({
-                    "Type": "bind",
-                    "Source": source,
-                    "Target": target,
-                    "ReadOnly": !writable,
-                    "BindOptions": {
-                        "Propagation": PRIVATE_BIND_PROPAGATION,
-                        "NonRecursive": true,
-                        "CreateMountpoint": false,
-                    },
-                }))
-            })
-            .collect::<Result<Vec<_>, SupervisorError>>()?;
-        let compile = stage == AgentStage::Validate;
-        let (entrypoint, args) = self.worker_command(stage)?;
-        let mut body = json!({
-            "Image": self.config.image,
-            "Entrypoint": entrypoint,
-            "Cmd": args,
-            "User": "0:0",
-            "Tty": false,
-            "OpenStdin": !compile,
-            "StdinOnce": !compile,
-            "AttachStdin": !compile,
-            "AttachStdout": !compile,
-            "AttachStderr": !compile,
-            "Env": self.worker_environment(intent, stage),
-            "Labels": labels,
-            "WorkingDir": self.worker_directory(stage),
-            "Healthcheck": { "Test": ["NONE"] },
-            "HostConfig": {
-                "NetworkMode": self.network_mode(),
-                "ReadonlyRootfs": true,
-                "Privileged": false,
-                "CapDrop": ["ALL"],
-                "SecurityOpt": ["no-new-privileges:true"],
-                "Memory": self.config.memory_bytes,
-                "CpuPeriod": self.config.cpu_period_micros,
-                "CpuQuota": docker_cpu_quota(self.config.nano_cpus, self.config.cpu_period_micros)?,
-                "PidsLimit": self.config.pids_limit,
-                "Init": true,
-                "RestartPolicy": { "Name": "no" },
-                "LogConfig": { "Type": "none" },
-                "IpcMode": "private",
-                "Mounts": mounts,
-            }
-        });
-        if let Some(probe) = &self.offline_probe {
-            body["HostConfig"]["Tmpfs"] =
-                json!({(probe.spec.runtime_directory): probe_tmpfs(probe)});
-        } else if compile {
-            body["HostConfig"]["Tmpfs"] = json!({"/tmp": self.candidate_profile.tmpfs()});
-        }
+        let body = self
+            .pinned_run_spec(intent, stage, gate_path, workspace_path)?
+            .docker_create_body(labels)?;
         let response = self
             .request(
                 Method::POST,
@@ -4270,8 +5371,221 @@ fn fixed_environment(intent: SupervisorIntent, stage: AgentStage) -> Vec<String>
     }
 }
 
+/// Private, typed description of an existing worker. It is derived from
+/// the same registered inputs as the Docker lifecycle, not from observed
+/// metadata or model-provided arguments.
+struct PinnedWorkerRunSpec<'a> {
+    image: &'a str,
+    entrypoint: Vec<&'static str>,
+    args: Vec<String>,
+    environment: Vec<String>,
+    network: &'a str,
+    directory: &'static str,
+    mounts: Vec<(&'a Path, &'static str, bool)>,
+    tmpfs: Option<(&'static str, &'static str)>,
+    compile: bool,
+    memory_bytes: u64,
+    cpu_period_micros: u64,
+    cpu_quota_micros: i64,
+    pids_limit: u64,
+}
+
+impl PinnedWorkerRunSpec<'_> {
+    fn docker_create_body(
+        &self,
+        labels: &BTreeMap<String, String>,
+    ) -> Result<Value, SupervisorError> {
+        let mounts = self
+            .mounts
+            .iter()
+            .map(|(source, target, writable)| {
+                let source = source
+                    .to_str()
+                    .ok_or(SupervisorError::InvalidConfiguration)?;
+                Ok(json!({
+                    "Type": "bind",
+                    "Source": source,
+                    "Target": target,
+                    "ReadOnly": !writable,
+                    "BindOptions": {
+                        "Propagation": PRIVATE_BIND_PROPAGATION,
+                        "NonRecursive": true,
+                        "CreateMountpoint": false,
+                    },
+                }))
+            })
+            .collect::<Result<Vec<_>, SupervisorError>>()?;
+        let mut body = json!({
+            "Image": self.image,
+            "Entrypoint": self.entrypoint,
+            "Cmd": self.args,
+            "User": "0:0",
+            "Tty": false,
+            "OpenStdin": !self.compile,
+            "StdinOnce": !self.compile,
+            "AttachStdin": !self.compile,
+            "AttachStdout": !self.compile,
+            "AttachStderr": !self.compile,
+            "Env": self.environment,
+            "Labels": labels,
+            "WorkingDir": self.directory,
+            "Healthcheck": { "Test": ["NONE"] },
+            "HostConfig": {
+                "NetworkMode": self.network,
+                "ReadonlyRootfs": true,
+                "Privileged": false,
+                "CapDrop": ["ALL"],
+                "SecurityOpt": ["no-new-privileges:true"],
+                "Memory": self.memory_bytes,
+                "CpuPeriod": self.cpu_period_micros,
+                "CpuQuota": self.cpu_quota_micros,
+                "PidsLimit": self.pids_limit,
+                "Init": true,
+                "RestartPolicy": { "Name": "no" },
+                "LogConfig": { "Type": "none" },
+                "IpcMode": "private",
+                "Mounts": mounts,
+            }
+        });
+        if let Some((target, options)) = self.tmpfs {
+            body["HostConfig"]["Tmpfs"] = json!({(target): options});
+        }
+        Ok(body)
+    }
+}
+
+/// Interpret only output observed by a transport after independent stop proof.
+/// The transport must supply the actual exit code, never a worker claim.
+/// This function does not create stop evidence or grant stage authority.
+struct StoppedWorkerDecoder<'a> {
+    probe: Option<&'a OfflineProbe>,
+    source: &'a SourceSnapshot,
+    workspace: &'a WorkspaceBinding,
+    state_directory: &'a Path,
+    stop_scope: &'a SupervisorLock,
+    intent: SupervisorIntent,
+    stage: AgentStage,
+}
+
+impl StoppedWorkerDecoder<'_> {
+    fn decode_stdout(
+        &self,
+        exit_code: i32,
+        stdout: Vec<u8>,
+    ) -> Result<WorkerOutput, SupervisorError> {
+        let Self {
+            probe: offline_probe,
+            source,
+            workspace,
+            state_directory,
+            stop_scope,
+            intent,
+            stage,
+        } = *self;
+        if exit_code != 0 {
+            return Err(SupervisorError::OutputInvalid);
+        }
+        let (registry, _) = acquire_workspace_registry(workspace.path())?;
+        registry.verify_task_workspace(workspace)?;
+        match offline_probe {
+            Some(probe) if probe.inference_job.is_some() => {
+                // This is only bounded data; no candidate artifact is collected.
+                codex_plan_worker::decode_output(&stdout)
+                    .map_err(|_| SupervisorError::OutputInvalid)?;
+                Ok(WorkerOutput::InferenceFrame(stdout))
+            }
+            Some(probe) if probe.read_job.is_some() => {
+                let output = match probe.spec.protocol {
+                    ProviderProtocol::Codex => codex_plan_worker::decode_output(&stdout)
+                        .map_err(|_| SupervisorError::OutputInvalid)?,
+                    ProviderProtocol::Claude => crate::provider_protocol::ProviderOutput {
+                        stdout: &stdout,
+                        final_message: None,
+                        exit_success: true,
+                    },
+                    ProviderProtocol::DeepSeekHarness => {
+                        return Err(SupervisorError::InvalidConfiguration);
+                    }
+                };
+                let bytes = output.stdout.to_vec();
+                let final_message = output.final_message.map(<[u8]>::to_vec);
+                probe
+                    .command
+                    .validate_tool_free_read_output(output)
+                    .map_err(|_| SupervisorError::OutputInvalid)?;
+                Ok(WorkerOutput::LiveProvider(Box::new(LiveProviderOutput {
+                    stdout: bytes,
+                    final_message,
+                    staged: None,
+                })))
+            }
+            Some(probe) if probe.patch_job.is_some() => {
+                stop_scope.validate_state_directory(state_directory)?;
+                let job = probe
+                    .patch_job
+                    .as_ref()
+                    .ok_or(SupervisorError::InvalidConfiguration)?;
+                collect_applied_patch(
+                    job,
+                    &stdout,
+                    source,
+                    intent.operation_id,
+                    state_directory,
+                    workspace.path(),
+                )
+                .map(|staged| WorkerOutput::AppliedPatch(Box::new(staged)))
+            }
+            Some(probe) if probe.live.is_some() => {
+                stop_scope.validate_state_directory(state_directory)?;
+                collect_live_output(
+                    probe,
+                    stdout,
+                    source,
+                    intent.operation_id,
+                    state_directory,
+                    workspace.path(),
+                )
+                .map(|output| WorkerOutput::LiveProvider(Box::new(output)))
+            }
+            Some(probe) if probe.spec.capture_implementation => {
+                stop_scope.validate_state_directory(state_directory)?;
+                let (staged, observed) = collect_offline_implementation(
+                    probe,
+                    &stdout,
+                    source,
+                    intent.operation_id,
+                    state_directory,
+                    workspace.path(),
+                )?;
+                if probe.dispatch.is_some() {
+                    // Discard probe artifacts under the workspace binding,
+                    // before releasing the durable stop intent.
+                    let removed = remove_offline_implementation_fixture(workspace.path());
+                    staged.cleanup().map_err(|_| SupervisorError::Io)?;
+                    removed?;
+                    Ok(WorkerOutput::OfflineProviderProbe(observed))
+                } else {
+                    Ok(WorkerOutput::OfflineImplementationArtifacts(Box::new(
+                        staged,
+                    )))
+                }
+            }
+            Some(probe) => validate_offline_probe(probe, &stdout, workspace.path()),
+            None => parse_result(&stdout, intent, stage).map(WorkerOutput::Mock),
+        }
+    }
+}
+
 fn compile_status(state: &InspectState) -> Result<CandidateCompileStatus, SupervisorError> {
-    match observed_exit_code(state)? {
+    compile_exit_status(observed_exit_code(state)?)
+}
+
+/// A transport must prove that the task exited cleanly before using this
+/// exact, shared interpretation of Cargo's status code.
+pub(crate) fn compile_exit_status(
+    exit_code: i32,
+) -> Result<CandidateCompileStatus, SupervisorError> {
+    match exit_code {
         0 => Ok(CandidateCompileStatus::Passed),
         101 => Ok(CandidateCompileStatus::CargoFailed),
         _ => Err(SupervisorError::OutputInvalid),
@@ -4301,7 +5615,14 @@ fn validate_config(config: &MockContainerConfig) -> Result<(), SupervisorError> 
                 || hash.len() != 64
                 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit())
         })
-        || config.memory_bytes < 32 * 1024 * 1024
+    {
+        return Err(SupervisorError::InvalidConfiguration);
+    }
+    validate_common_config(config)
+}
+
+fn validate_common_config(config: &MockContainerConfig) -> Result<(), SupervisorError> {
+    if config.memory_bytes < 32 * 1024 * 1024
         || config.pids_limit == 0
         || validate_cpu_limits(config.nano_cpus, config.cpu_period_micros).is_err()
         || config.operation_timeout.is_zero()
@@ -4507,8 +5828,9 @@ fn validate_inspect(
     workspace_path: &Path,
 ) -> Result<(), SupervisorError> {
     let config = &worker.config;
-    let compile = stage == AgentStage::Validate;
-    let (expected_entrypoint, expected_args) = worker.worker_command(stage)?;
+    let expected_gate = expected_gate_path(&config.state_directory, labels)?;
+    let spec = worker.pinned_run_spec(intent, stage, &expected_gate, workspace_path)?;
+    let compile = spec.compile;
     let entrypoint_matches = inspect
         .config
         .entrypoint
@@ -4517,22 +5839,19 @@ fn validate_inspect(
             entrypoint
                 .iter()
                 .map(String::as_str)
-                .eq(expected_entrypoint)
+                .eq(spec.entrypoint.iter().copied())
         });
-    let expected_gate = expected_gate_path(&config.state_directory, labels)?;
-    let expected_env = worker.worker_environment(intent, stage);
-    let env_identity_matches = environment_matches(&inspect.config.env, &expected_env);
+    let env_identity_matches = environment_matches(&inspect.config.env, &spec.environment);
     let configured_binds = inspect
         .host_config
         .configured_binds
         .as_deref()
         .ok_or(SupervisorError::ContainerMismatch)?;
-    let expected_binds = worker.worker_binds(&expected_gate, workspace_path, stage)?;
-    let expected_count = expected_binds.len();
+    let expected_count = spec.mounts.len();
     if configured_binds.len() != expected_count || inspect.mounts.len() != expected_count {
         return Err(SupervisorError::ContainerMismatch);
     }
-    for (source, destination, writable) in expected_binds {
+    for (source, destination, writable) in spec.mounts.iter().copied() {
         let source = source
             .canonicalize()
             .map_err(|_| SupervisorError::UnsafeWorkspace)?;
@@ -4568,11 +5887,9 @@ fn validate_inspect(
         inspect
             .host_config
             .matches_candidate_isolation(worker.candidate_profile)
-    } else if let Some(probe) = &worker.offline_probe {
+    } else if let Some((target, options)) = spec.tmpfs {
         inspect.host_config.matches_private_isolation()
-            && inspect
-                .host_config
-                .has_only_tmpfs(probe.spec.runtime_directory, probe_tmpfs(probe))
+            && inspect.host_config.has_only_tmpfs(target, options)
     } else {
         inspect.host_config.matches_private_isolation()
             && inspect
@@ -4582,15 +5899,15 @@ fn validate_inspect(
                 .is_none_or(BTreeMap::is_empty)
     };
     if inspect.id != requested_id
-        || inspect.config.image != config.image
+        || inspect.config.image != spec.image
         || &inspect.config.labels != labels
         || !entrypoint_matches
-        || inspect.config.cmd.as_deref().unwrap_or_default() != expected_args
+        || inspect.config.cmd.as_deref().unwrap_or_default() != spec.args
         || inspect.config.user != "0:0"
         || inspect.config.tty
         || inspect.config.open_stdin == compile
         || inspect.config.stdin_once == compile
-        || inspect.config.working_dir != worker.worker_directory(stage)
+        || inspect.config.working_dir != spec.directory
         || !env_identity_matches
         || inspect
             .config
@@ -4599,19 +5916,18 @@ fn validate_inspect(
             .is_some_and(|volumes| !volumes.is_empty())
         || !healthcheck_disabled
         || !mounts_are_private
-        || inspect.host_config.network_mode != worker.network_mode()
+        || inspect.host_config.network_mode != spec.network
         || !inspect.host_config.readonly_rootfs
         || inspect.host_config.privileged
         || inspect.host_config.cap_drop != ["ALL"]
         || inspect.host_config.security_opt != ["no-new-privileges:true"]
         || inspect.host_config.init != Some(true)
         || inspect.host_config.restart_policy.name != "no"
-        || inspect.host_config.memory != config.memory_bytes
+        || inspect.host_config.memory != spec.memory_bytes
         || inspect.host_config.nano_cpus != 0
-        || inspect.host_config.cpu_period != config.cpu_period_micros
-        || inspect.host_config.cpu_quota
-            != docker_cpu_quota(config.nano_cpus, config.cpu_period_micros)?
-        || inspect.host_config.pids_limit != i64::try_from(config.pids_limit).ok()
+        || inspect.host_config.cpu_period != spec.cpu_period_micros
+        || inspect.host_config.cpu_quota != spec.cpu_quota_micros
+        || inspect.host_config.pids_limit != i64::try_from(spec.pids_limit).ok()
     {
         return Err(SupervisorError::ContainerMismatch);
     }
@@ -4854,6 +6170,17 @@ struct GateCreateFailure {
     safe_to_resolve: bool,
 }
 
+/// Native metadata creation takes ownership of the same private closed gate.
+/// Failures retain it rather than allowing a later operation to replay.
+pub(crate) fn create_retained_native_validation_gate(
+    state_directory: &Path,
+    operation_id: Uuid,
+) -> Result<(), SupervisorError> {
+    let mut gate = create_gate(state_directory, operation_id).map_err(|error| error.error)?;
+    gate.keep();
+    Ok(())
+}
+
 fn create_gate(state_directory: &Path, operation_id: Uuid) -> Result<Gate, GateCreateFailure> {
     create_gate_with_sync(
         state_directory,
@@ -5074,6 +6401,79 @@ mod tests {
     use reqwest::{Client, redirect::Policy, retry};
     use serde_json::json;
     use uuid::Uuid;
+
+    #[test]
+    fn pinned_worker_spec_keeps_runtime_independent_recipe_and_exact_docker_flags() {
+        use std::os::unix::ffi::OsStrExt;
+        let labels = BTreeMap::from([("intent".into(), "fixed".into())]);
+        let mut spec = super::PinnedWorkerRunSpec {
+            image: "example.invalid/worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            entrypoint: vec!["/usr/bin/fixed-worker"],
+            args: vec!["offline-apply-patch-worker".into(), "fixture".into()],
+            environment: vec!["PATH=/usr/bin:/bin".into()],
+            network: "none",
+            directory: "/workspace",
+            mounts: vec![
+                (Path::new("/tmp/gate"), "/run/mipsorcu/start-gate", false),
+                (Path::new("/tmp/workspace"), "/workspace", true),
+            ],
+            tmpfs: Some(("/run/mipsorcu/codex", "rw,noexec,nosuid")),
+            compile: false,
+            memory_bytes: 134217728,
+            cpu_period_micros: 100000,
+            cpu_quota_micros: 50000,
+            pids_limit: 32,
+        };
+        let body = spec.docker_create_body(&labels).unwrap();
+        assert_eq!(body["Entrypoint"], json!(["/usr/bin/fixed-worker"]));
+        assert_eq!(
+            body["Cmd"],
+            json!(["offline-apply-patch-worker", "fixture"])
+        );
+        assert_eq!(body["User"], "0:0");
+        assert_eq!(body["OpenStdin"], true);
+        assert_eq!(body["AttachStderr"], true);
+        let host = &body["HostConfig"];
+        assert_eq!(host["NetworkMode"], "none");
+        assert_eq!(host["ReadonlyRootfs"], true);
+        assert_eq!(host["Privileged"], false);
+        assert_eq!(host["CapDrop"], json!(["ALL"]));
+        assert_eq!(host["SecurityOpt"], json!(["no-new-privileges:true"]));
+        assert_eq!(host["Memory"], 134217728);
+        assert_eq!(host["CpuQuota"], 50000);
+        assert_eq!(host["PidsLimit"], 32);
+        assert_eq!(host["Mounts"][0]["ReadOnly"], true);
+        assert_eq!(host["Mounts"][1]["ReadOnly"], false);
+        assert_eq!(
+            host["Mounts"][1]["BindOptions"],
+            json!({
+                "Propagation":"rprivate","NonRecursive":true,"CreateMountpoint":false
+            })
+        );
+        assert_eq!(host["Tmpfs"]["/run/mipsorcu/codex"], "rw,noexec,nosuid");
+        spec.compile = true;
+        spec.tmpfs = Some(("/tmp", "rw,noexec,nosuid"));
+        let compile = spec.docker_create_body(&labels).unwrap();
+        for name in [
+            "OpenStdin",
+            "StdinOnce",
+            "AttachStdin",
+            "AttachStdout",
+            "AttachStderr",
+        ] {
+            assert_eq!(compile[name], false);
+        }
+        assert_eq!(compile["HostConfig"]["Tmpfs"]["/tmp"], "rw,noexec,nosuid");
+        spec.mounts.push((
+            Path::new(std::ffi::OsStr::from_bytes(b"/bad-\xff")),
+            "/bad",
+            false,
+        ));
+        assert!(matches!(
+            spec.docker_create_body(&labels),
+            Err(super::SupervisorError::InvalidConfiguration)
+        ));
+    }
 
     #[test]
     fn rust_checks_profile_version_tracks_root_and_orchestrator_validation() {
@@ -5613,6 +7013,7 @@ mod tests {
             authorization: WorkerAuthorization::Synthetic,
             candidate_profile: super::CandidateCheckProfile::Compile,
             offline_probe: None,
+            gateway_socket: None,
             config: MockContainerConfig {
                 daemon_socket,
                 image: format!("example.invalid/mock@sha256:{}", "0".repeat(64)),
@@ -6369,6 +7770,57 @@ mod tests {
     }
 
     #[test]
+    fn configured_gateway_route_without_live_socket_cannot_create_container_mounts() {
+        let task_id = Uuid::new_v4();
+        let (root, mut worker) = workspace_test_without_daemon(task_id);
+        let profile = root.0.join("dedicated-profile");
+        let gateway_parent = root.0.join("dedicated-gateway");
+        for path in [&profile, &gateway_parent] {
+            fs::create_dir(path).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let policy = crate::inference_egress::ProviderEgressPolicy::new(
+            Provider::Codex,
+            &["chatgpt.com".to_owned()],
+        )
+        .unwrap();
+        assert!(
+            super::ToolFreeInferenceRoute::new_gateway(&profile, &profile, policy.clone()).is_err()
+        );
+        let route =
+            super::ToolFreeInferenceRoute::new_gateway(&profile, &gateway_parent, policy).unwrap();
+        assert_eq!(route.network(), "none");
+        let request = AgentRequest {
+            task_id,
+            operation_id: Uuid::new_v4(),
+            attempt: 0,
+            role: AgentRole::Implementer,
+            stage: AgentStage::Plan,
+        };
+        let command = super::CODEX_PLAN_PROBE
+            .protocol
+            .prepare(request, "synthetic task")
+            .unwrap();
+        let input = command.tool_free_read_input("approved source").unwrap();
+        let mut probe = super::OfflineProbe::new(super::CODEX_PLAN_PROBE, command);
+        probe.read_job = Some(Arc::new(super::ToolFreeReadJob {
+            input,
+            request,
+            route,
+        }));
+        worker.offline_probe = Some(Arc::new(probe));
+        assert_eq!(worker.network_mode(), "none");
+        assert_eq!(
+            worker.worker_binds(
+                &root.0.join("gate"),
+                &worker.config.workspace,
+                AgentStage::Plan
+            ),
+            Err(SupervisorError::CredentialBoundaryUnavailable)
+        );
+    }
+
+    #[test]
     fn tool_free_plan_and_review_bind_only_gate_and_matching_profile() {
         let task_id = Uuid::new_v4();
         let (root, mut worker) = workspace_test_without_daemon(task_id);
@@ -6560,6 +8012,7 @@ mod tests {
             patch_digest: "a".repeat(64),
             deadline: Instant::now() + Duration::from_secs(60),
             token_limit: 100,
+            gateway_required: false,
         };
         assert!(proof.apply_budget(budget, Some(100)).unwrap() <= Duration::from_secs(60));
         assert_eq!(
@@ -6624,6 +8077,97 @@ mod tests {
         assert!(
             super::InferenceBinding::new(parent, 1, invocation, [4; 32], "../source", [5; 32])
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn native_patch_child_requires_exact_pending_parent_and_fence() {
+        use super::InferenceBinding;
+        use crate::postgres::Lease;
+        let parent = AgentRequest {
+            task_id: Uuid::from_u128(11),
+            operation_id: Uuid::from_u128(12),
+            attempt: 0,
+            role: AgentRole::Implementer,
+            stage: AgentStage::Implement,
+        };
+        let invocation = Uuid::from_u128(13);
+        let source = "a".repeat(40);
+        let binding =
+            InferenceBinding::new(parent, 7, invocation, [4; 32], &source, [5; 32]).unwrap();
+        let lease = Lease {
+            task_id: parent.task_id,
+            owner: "worker".into(),
+            fencing_token: 7,
+        };
+        let mut pending = PendingWorkerOperation {
+            operation_id: parent.operation_id,
+            stage: Stage::Implement,
+            request_hash: [5; 32],
+            task_state: State::Implementing,
+            attempt: 0,
+            issue_number: 1,
+            base_sha: source.clone(),
+            head_sha: None,
+        };
+        assert_eq!(
+            binding
+                .native_pair(&lease, &pending, binding.child_intent)
+                .unwrap(),
+            binding.pair()
+        );
+        assert!(binding.matches_invocation(invocation));
+        assert!(!binding.matches_invocation(Uuid::from_u128(20)));
+        assert!(
+            binding
+                .native_pair(&lease, &pending, binding.pair().parent)
+                .is_err()
+        );
+        let mut changed = lease.clone();
+        changed.fencing_token += 1;
+        assert!(
+            binding
+                .native_pair(&changed, &pending, binding.child_intent)
+                .is_err()
+        );
+        pending.request_hash = [9; 32];
+        assert!(
+            binding
+                .native_pair(&lease, &pending, binding.child_intent)
+                .is_err()
+        );
+        pending.request_hash = [5; 32];
+        pending.operation_id = Uuid::from_u128(99);
+        assert!(
+            binding
+                .native_pair(&lease, &pending, binding.child_intent)
+                .is_err()
+        );
+        pending.operation_id = parent.operation_id;
+        pending.stage = Stage::Plan;
+        assert!(
+            binding
+                .native_pair(&lease, &pending, binding.child_intent)
+                .is_err()
+        );
+        pending.stage = Stage::Implement;
+        pending.task_state = State::Repairing;
+        assert!(
+            binding
+                .native_pair(&lease, &pending, binding.child_intent)
+                .is_err()
+        );
+        pending.head_sha = Some("b".repeat(40));
+        assert!(
+            binding
+                .native_pair(&lease, &pending, binding.child_intent)
+                .is_err()
+        );
+        pending.head_sha = Some(source);
+        assert!(
+            binding
+                .native_pair(&lease, &pending, binding.child_intent)
+                .is_ok()
         );
     }
 
@@ -6969,6 +8513,62 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn candidate_runtime_receipt_is_bound_to_exact_hint_and_native_template() {
+        let task_id = Uuid::new_v4();
+        let candidate = "c".repeat(40);
+        let (_root, worker, listener) = workspace_test_fixture(task_id, &candidate, false);
+        assert!(listener.is_none());
+        let intent = SupervisorIntent {
+            task_id,
+            operation_id: Uuid::new_v4(),
+            attempt: 1,
+            fencing_token: 3,
+        };
+        let hint = LocalCandidateHint {
+            operation_key: Uuid::new_v4(),
+            task_id,
+            attempt: 1,
+            original_fencing_token: 3,
+            request_hash: [1; 32],
+            base_sha: "a".repeat(40),
+            parent_sha: "b".repeat(40),
+            candidate_sha: candidate,
+            result_digest: [2; 32],
+            model_tokens: 5,
+        };
+        let digest = |hint: &LocalCandidateHint, native| {
+            super::compile_binding_digest_for_config(
+                &worker.config,
+                super::CandidateCheckProfile::RustChecks,
+                intent,
+                hint,
+                native,
+            )
+            .unwrap()
+        };
+        let native = Some(([3; 32], [4; 32]));
+        assert_ne!(digest(&hint, None), digest(&hint, native));
+        assert_ne!(
+            digest(&hint, native),
+            digest(&hint, Some(([5; 32], [4; 32])))
+        );
+        assert_ne!(
+            digest(&hint, native),
+            digest(&hint, Some(([3; 32], [5; 32])))
+        );
+        let changed = LocalCandidateHint {
+            result_digest: [6; 32],
+            ..hint.clone()
+        };
+        assert_ne!(digest(&hint, native), digest(&changed, native));
+        let changed = LocalCandidateHint {
+            request_hash: [7; 32],
+            ..hint.clone()
+        };
+        assert_ne!(digest(&hint, native), digest(&changed, native));
+    }
+
     #[test]
     fn compile_request_binds_repair_operation_and_artifact_snapshot() {
         let task_id = Uuid::new_v4();
@@ -8963,6 +10563,7 @@ mod tests {
                 authorization: WorkerAuthorization::Synthetic,
                 candidate_profile: super::CandidateCheckProfile::Compile,
                 offline_probe: None,
+                gateway_socket: None,
                 config: MockContainerConfig {
                     daemon_socket,
                     image: format!("example.invalid/mock@sha256:{}", "0".repeat(64)),
@@ -9197,6 +10798,7 @@ mod tests {
                 authorization: WorkerAuthorization::Synthetic,
                 candidate_profile: super::CandidateCheckProfile::Compile,
                 offline_probe: None,
+                gateway_socket: None,
                 config: MockContainerConfig {
                     daemon_socket,
                     image: format!("example.invalid/mock@sha256:{}", "0".repeat(64)),
@@ -9261,8 +10863,40 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn uncertain_in_flight_create_reconciles_without_starting_or_removing() {
+        // The production preflight gate is process-global. Isolate this
+        // negative-control fixture from other concurrent Docker observations,
+        // rather than weakening the gate or retrying on a busy result.
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "supervisor::tests::isolated_uncertain_in_flight_create",
+                "--ignored",
+                "--nocapture",
+            ])
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .expect("start isolated cancellation fixture");
+        let deadline = std::time::Instant::now() + Duration::from_secs(12);
+        loop {
+            if let Some(status) = child.try_wait().expect("observe fixture process") {
+                assert!(status.success(), "isolated cancellation fixture failed");
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("isolated cancellation fixture exceeded its watchdog");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn uncertain_in_flight_create_reconciles_without_starting_or_removing() {
+    #[ignore = "run by the isolated cancellation fixture wrapper"]
+    async fn isolated_uncertain_in_flight_create() {
         use tokio::sync::oneshot;
 
         let root =
@@ -9350,33 +10984,45 @@ mod tests {
                 .expect("return the failed create response");
             drop(stream);
 
-            let (mut extra, _) = loop {
-                match listener.accept() {
-                    Ok(connection) => break connection,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        assert!(
-                            std::time::Instant::now() < deadline,
-                            "read-only create reconciliation did not arrive"
-                        );
-                        thread::sleep(Duration::from_millis(5));
+            // A no-candidate observation requires two matching list reads.
+            // Respond to both, so the fixture cannot pass on a failed second
+            // request or a closed socket.
+            let mut received_reconciliation_tx = Some(received_reconciliation_tx);
+            for observation in 0..2 {
+                let (mut extra, _) = loop {
+                    match listener.accept() {
+                        Ok(connection) => break connection,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(
+                                std::time::Instant::now() < deadline,
+                                "read-only create reconciliation did not arrive"
+                            );
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("fake Docker listener failed: {error}"),
                     }
-                    Err(error) => panic!("fake Docker listener failed: {error}"),
+                };
+                let (method, path) = read_http_request(extra.try_clone().expect("clone"));
+                server_requests
+                    .lock()
+                    .expect("requests mutex")
+                    .push((method.clone(), path.clone()));
+                assert_eq!(method, "GET");
+                assert!(path.starts_with("/containers/json?"));
+                if observation == 0 {
+                    received_reconciliation_tx
+                        .take()
+                        .expect("first observation signal")
+                        .send(())
+                        .expect("test is waiting for read-only reconciliation request");
                 }
-            };
-            let (method, path) = read_http_request(extra.try_clone().expect("clone"));
-            server_requests
-                .lock()
-                .expect("requests mutex")
-                .push((method.clone(), path.clone()));
-            assert_eq!(method, "GET");
-            assert!(path.starts_with("/containers/json?"));
-            received_reconciliation_tx
-                .send(())
-                .expect("test is waiting for read-only reconciliation request");
-            extra
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]")
-                .expect("return empty create reconciliation");
-            drop(extra);
+                extra
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]",
+                    )
+                    .expect("return empty create reconciliation");
+                drop(extra);
+            }
             reconciliation_tx
                 .send(())
                 .expect("test is waiting for reconciliation response");
@@ -9396,6 +11042,7 @@ mod tests {
             authorization: WorkerAuthorization::Synthetic,
             candidate_profile: super::CandidateCheckProfile::Compile,
             offline_probe: None,
+            gateway_socket: None,
             config: MockContainerConfig {
                 daemon_socket,
                 image: format!("example.invalid/mock@sha256:{}", "0".repeat(64)),
@@ -9470,10 +11117,12 @@ mod tests {
             requests[0],
             ("POST".to_owned(), "/containers/create".to_owned())
         );
-        assert!(
+        assert_eq!(
             requests
                 .iter()
-                .any(|(method, path)| method == "GET" && path.starts_with("/containers/json?"))
+                .filter(|(method, path)| method == "GET" && path.starts_with("/containers/json?"))
+                .count(),
+            2
         );
         assert!(!requests.iter().any(|(method, path)| {
             method == "DELETE"

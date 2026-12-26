@@ -50,6 +50,9 @@ pub fn run_tool_free_review(session_id: &str) -> Result<(), &'static str> {
     parse_session_id(session_id)?;
     let profile = crate::codex_plan_worker::INFERENCE_PROFILE_DIRECTORY;
     verify_tool_free_inference_environment(Path::new(REVIEW_RUN_DIRECTORY), Path::new(profile))?;
+    // --restricted still reads managed settings; the fixed image deliberately
+    // ships none. Any setting, symlink, or inaccessible location is rejected.
+    require_no_managed_settings(Path::new("/etc/claude-code"))?;
     let version = Command::new(CLAUDE_BINARY)
         .arg("--version")
         .env_clear()
@@ -71,7 +74,9 @@ pub fn run_tool_free_review(session_id: &str) -> Result<(), &'static str> {
         .env("CLAUDE_CONFIG_DIR", profile)
         .env("TMPDIR", REVIEW_RUN_DIRECTORY)
         .env("PATH", FIXED_PATH);
-    let output = crate::provider_process::run_isolated_worker(command, MAX_OUTPUT_BYTES)?;
+    configure_pinned_review_traffic(&mut command);
+    let output =
+        crate::provider_process::run_isolated_worker_with_proxy(command, MAX_OUTPUT_BYTES)?;
     if serde_json::from_slice::<serde::de::IgnoredAny>(&output).is_err() {
         return Err("provider output invalid");
     }
@@ -79,6 +84,24 @@ pub fn run_tool_free_review(session_id: &str) -> Result<(), &'static str> {
         .lock()
         .write_all(&output)
         .map_err(|_| "result write failed")
+}
+
+// Nonessential telemetry and updates are not part of the provider route.
+// The fixed worker image is updated and qualified separately. The gateway
+// remains the independent enforcement boundary even if the CLI ignores these.
+fn configure_pinned_review_traffic(command: &mut Command) {
+    command
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+        .env("DISABLE_AUTOUPDATER", "1")
+        .env("ENABLE_CLAUDEAI_MCP_SERVERS", "false")
+        .env("CLAUDE_CODE_DISABLE_ARTIFACT", "1");
+}
+
+fn require_no_managed_settings(path: &Path) -> Result<(), &'static str> {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err("managed Claude settings unavailable or present"),
+    }
 }
 
 fn tool_free_arguments(session_id: &str) -> Result<Vec<&str>, &'static str> {
@@ -91,6 +114,8 @@ fn tool_free_arguments(session_id: &str) -> Result<Vec<&str>, &'static str> {
     arguments.extend([
         "--setting-sources",
         "",
+        "--disallowedTools",
+        "mcp__*",
         "--mcp-config",
         r#"{"mcpServers":{}}"#,
         "--max-turns",
@@ -148,9 +173,58 @@ mod tests {
             args.windows(2)
                 .any(|pair| pair == ["--mcp-config", r#"{"mcpServers":{}}"#])
         );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--disallowedTools", "mcp__*"])
+        );
         assert!(args.contains(&"--restricted"));
         assert!(args.contains(&"--strict-mcp-config"));
         assert!(!args.contains(&"Read,Grep,Glob"));
+    }
+
+    #[test]
+    fn tool_free_review_disables_nonessential_traffic_and_auto_update() {
+        let mut command = std::process::Command::new("fixture");
+        command.env_clear();
+        super::configure_pinned_review_traffic(&mut command);
+        let environment: std::collections::BTreeMap<_, _> = command.get_envs().collect();
+        for key in [
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+            "DISABLE_AUTOUPDATER",
+            "CLAUDE_CODE_DISABLE_ARTIFACT",
+        ] {
+            assert_eq!(
+                environment
+                    .get(std::ffi::OsStr::new(key))
+                    .copied()
+                    .flatten(),
+                Some(std::ffi::OsStr::new("1"))
+            );
+        }
+        assert_eq!(
+            environment
+                .get(std::ffi::OsStr::new("ENABLE_CLAUDEAI_MCP_SERVERS"))
+                .copied()
+                .flatten(),
+            Some(std::ffi::OsStr::new("false")),
+        );
+    }
+
+    #[test]
+    fn tool_free_review_rejects_any_managed_settings_entry() {
+        use std::os::unix::fs::symlink;
+        let root =
+            std::env::temp_dir().join(format!("mipsorcu-managed-settings-{}", Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let settings = root.join("claude-code");
+        assert!(super::require_no_managed_settings(&settings).is_ok());
+        std::fs::create_dir(&settings).unwrap();
+        assert!(super::require_no_managed_settings(&settings).is_err());
+        std::fs::remove_dir(&settings).unwrap();
+        symlink(root.join("missing"), &settings).unwrap();
+        assert!(super::require_no_managed_settings(&settings).is_err());
+        std::fs::remove_file(&settings).unwrap();
+        std::fs::remove_dir(&root).unwrap();
     }
 
     #[test]

@@ -915,6 +915,11 @@ impl PostgresEngineStore {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) fn same_instance(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) async fn register_worker_supervisor_scope(
         &self,
         lease: &Lease,

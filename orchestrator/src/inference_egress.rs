@@ -3,7 +3,11 @@
 //! It never terminates TLS, accepts arbitrary URLs, or uses a task's input as
 //! an allowlist. The fixed CLI must validate TLS and run without tools.
 //! This module alone is not an isolation attestation or a live route issuer.
-use crate::agent::{Cancellation, Provider};
+use crate::{
+    agent::{Cancellation, Provider},
+    supervisor_lock::GatewayRegistration,
+};
+use sha3::{Digest, Sha3_256};
 use std::{
     collections::BTreeSet,
     fs,
@@ -14,11 +18,12 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::{TcpStream, UnixListener, UnixStream},
+    net::{TcpListener, TcpStream, UnixListener, UnixStream},
     task::JoinSet,
     time::{Instant, timeout_at},
 };
 
+pub(crate) const WORKER_GATEWAY_SOCKET: &str = "/run/mipsorcu/provider-egress.sock";
 const MAX_HEADER: usize = 8192;
 const MAX_HEADERS: usize = 16;
 const MAX_PENDING: usize = 4;
@@ -75,6 +80,24 @@ impl ProviderEgressPolicy {
 
     pub fn provider(&self) -> Provider {
         self.provider
+    }
+
+    /// Deterministic digest of the operator-selected exact endpoint set.
+    /// This is a policy identity, not evidence of an actual connection.
+    pub(crate) fn digest(&self) -> [u8; 32] {
+        let mut hash = Sha3_256::new();
+        hash.update(b"mipsorcu:provider-egress-policy:v1:");
+        hash.update(match self.provider {
+            Provider::Codex => b"codex".as_slice(),
+            Provider::Claude => b"claude".as_slice(),
+            Provider::DeepSeekHarness => b"unsupported".as_slice(),
+        });
+        hash.update((self.hosts.len() as u64).to_be_bytes());
+        for host in &self.hosts {
+            hash.update((host.len() as u64).to_be_bytes());
+            hash.update(host.as_bytes());
+        }
+        hash.finalize().into()
     }
 
     /// Only exact CONNECT host:443 authority. No raw HTTP, userinfo, IP
@@ -253,7 +276,7 @@ pub struct GatewaySocketIdentity {
     socket_inode: u64,
 }
 
-fn private_parent(path: &Path) -> Result<fs::Metadata, EgressError> {
+pub(crate) fn private_parent(path: &Path) -> Result<fs::Metadata, EgressError> {
     if !path.is_absolute() || fs::canonicalize(path).map_err(|_| EgressError::Io)? != path {
         return Err(EgressError::InvalidPolicy);
     }
@@ -272,6 +295,32 @@ fn private_parent(path: &Path) -> Result<fs::Metadata, EgressError> {
 impl GatewaySocketIdentity {
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub(crate) fn digest(&self) -> [u8; 32] {
+        let mut hash = Sha3_256::new();
+        hash.update(b"mipsorcu:gateway-socket:v1:");
+        hash.update(self.path.as_os_str().as_encoded_bytes());
+        for value in [
+            self.parent_device,
+            self.parent_inode,
+            self.socket_device,
+            self.socket_inode,
+        ] {
+            hash.update(value.to_be_bytes());
+        }
+        hash.finalize().into()
+    }
+
+    fn verify_removed(&self) -> Result<(), EgressError> {
+        let parent = private_parent(self.path.parent().ok_or(EgressError::InvalidPolicy)?)?;
+        if (parent.dev(), parent.ino()) != (self.parent_device, self.parent_inode) {
+            return Err(EgressError::InvalidPolicy);
+        }
+        match fs::symlink_metadata(&self.path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            _ => Err(EgressError::InvalidPolicy),
+        }
     }
 
     pub fn verify(&self) -> Result<(), EgressError> {
@@ -376,6 +425,7 @@ impl GatewayHandle {
         let result = task.await.map_err(|_| EgressError::Io)?;
         self.identity.verify()?;
         fs::remove_file(self.identity.path()).map_err(|_| EgressError::Io)?;
+        self.identity.verify_removed()?;
         Ok(result)
     }
 }
@@ -384,6 +434,208 @@ impl Drop for GatewayHandle {
     fn drop(&mut self) {
         self.cancellation.cancel();
     }
+}
+
+/// These values can be issued only by the trusted registration + actual
+/// gateway lifecycle. A process report or a socket filename is not proof.
+pub(crate) struct GatewayStartedProof {
+    registration: GatewayRegistration,
+    socket: GatewaySocketIdentity,
+}
+impl GatewayStartedProof {
+    pub(crate) fn registration(&self) -> GatewayRegistration {
+        self.registration
+    }
+    pub(crate) fn socket_digest(&self) -> [u8; 32] {
+        self.socket.digest()
+    }
+    pub(crate) fn verify_identity(&self) -> Result<(), EgressError> {
+        self.socket.verify()
+    }
+}
+
+pub(crate) struct GatewayStoppedProof {
+    registration: GatewayRegistration,
+    socket: GatewaySocketIdentity,
+    outcome: Result<(), EgressError>,
+}
+impl GatewayStoppedProof {
+    pub(crate) fn registration(&self) -> GatewayRegistration {
+        self.registration
+    }
+    pub(crate) fn socket_digest(&self) -> [u8; 32] {
+        self.socket.digest()
+    }
+    pub(crate) fn verify_removed(&self) -> Result<(), EgressError> {
+        self.socket.verify_removed()
+    }
+    pub(crate) fn normal_shutdown(&self) -> bool {
+        self.outcome == Err(EgressError::Cancelled)
+    }
+}
+
+pub(crate) struct RegisteredGatewayHandle {
+    registration: GatewayRegistration,
+    handle: GatewayHandle,
+}
+
+impl RegisteredGatewayHandle {
+    pub(crate) fn start(
+        parent: &Path,
+        registration: GatewayRegistration,
+        policy: ProviderEgressPolicy,
+        runtime: Duration,
+    ) -> Result<Self, EgressError> {
+        if registration.provider() != policy.provider()
+            || registration.policy_digest() != policy.digest()
+        {
+            return Err(EgressError::InvalidPolicy);
+        }
+        let handle =
+            GatewayHandle::start(parent, registration.intent().operation_id, policy, runtime)?;
+        Ok(Self {
+            registration,
+            handle,
+        })
+    }
+
+    pub(crate) fn verify_live(&self) -> Result<(), EgressError> {
+        self.handle.verify_live()
+    }
+
+    pub(crate) fn identity(&self) -> &GatewaySocketIdentity {
+        self.handle.identity()
+    }
+
+    pub(crate) fn started_proof(&self) -> Result<GatewayStartedProof, EgressError> {
+        self.verify_live()?;
+        Ok(GatewayStartedProof {
+            registration: self.registration,
+            socket: self.identity().clone(),
+        })
+    }
+
+    pub(crate) async fn stop(self) -> Result<GatewayStoppedProof, EgressError> {
+        let socket = self.handle.identity().clone();
+        let outcome = self.handle.stop().await?;
+        Ok(GatewayStoppedProof {
+            registration: self.registration,
+            socket,
+            outcome,
+        })
+    }
+}
+
+/// Credentialed worker side. Only the fixed, independently inspected
+/// read-only Unix socket can be reached. This task has no direct TCP egress;
+/// the listener is loopback only inside network=none.
+pub(crate) async fn bind_worker_loopback() -> Result<TcpListener, EgressError> {
+    let socket = fs::symlink_metadata(WORKER_GATEWAY_SOCKET).map_err(|_| EgressError::Io)?;
+    if !socket.file_type().is_socket() || socket.mode() & 0o7777 != 0o600 {
+        return Err(EgressError::InvalidPolicy);
+    }
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .map_err(|_| EgressError::Io)
+}
+
+pub(crate) fn loopback_proxy_url(listener: &TcpListener) -> Result<String, EgressError> {
+    proxy_url_for_address(listener.local_addr().map_err(|_| EgressError::Io)?)
+}
+
+fn proxy_url_for_address(address: SocketAddr) -> Result<String, EgressError> {
+    if address.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) || address.port() == 0 {
+        return Err(EgressError::InvalidPolicy);
+    }
+    Ok(format!("http://{address}"))
+}
+
+async fn relay_worker_connection(
+    stream: TcpStream,
+    deadline: Instant,
+    socket: PathBuf,
+) -> Result<(), EgressError> {
+    let upstream = timeout_at(
+        deadline.min(Instant::now() + CONNECT_TIMEOUT),
+        UnixStream::connect(socket),
+    )
+    .await
+    .map_err(|_| EgressError::Deadline)?
+    .map_err(|_| EgressError::Io)?;
+    let (mut incoming, mut outgoing) = stream.into_split();
+    let (mut upstream_in, mut upstream_out) = upstream.into_split();
+    timeout_at(deadline, async {
+        tokio::try_join!(
+            relay_direction(&mut incoming, &mut upstream_out, MAX_DIRECTION_BYTES),
+            relay_direction(&mut upstream_in, &mut outgoing, MAX_DIRECTION_BYTES),
+        )?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| EgressError::Deadline)?
+}
+
+pub(crate) async fn serve_worker_loopback(
+    listener: TcpListener,
+    runtime: Duration,
+    cancellation: Cancellation,
+) -> Result<(), EgressError> {
+    // The production caller cannot choose a different upstream or a TCP
+    // destination. Only the private implementation accepts a fixture path.
+    serve_worker_loopback_to(
+        listener,
+        runtime,
+        cancellation,
+        PathBuf::from(WORKER_GATEWAY_SOCKET),
+    )
+    .await
+}
+
+async fn serve_worker_loopback_to(
+    listener: TcpListener,
+    runtime: Duration,
+    cancellation: Cancellation,
+    socket: PathBuf,
+) -> Result<(), EgressError> {
+    loopback_proxy_url(&listener)?;
+    if runtime.is_zero() || runtime > MAX_GATEWAY_RUNTIME {
+        return Err(EgressError::InvalidPolicy);
+    }
+    let deadline = Instant::now() + runtime;
+    let mut active = JoinSet::new();
+    let mut accepted = 0usize;
+    let mut tick = tokio::time::interval(Duration::from_millis(20));
+    let result = loop {
+        if cancellation.cancelled() {
+            break Err(EgressError::Cancelled);
+        }
+        if Instant::now() >= deadline {
+            break Err(EgressError::Deadline);
+        }
+        tokio::select! {
+            _ = tick.tick() => {}
+            Some(result) = active.join_next(), if !active.is_empty() => {
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => break Err(error),
+                    Err(_) => break Err(EgressError::Io),
+                }
+            }
+            connection = listener.accept(), if active.len() < MAX_PENDING && accepted < MAX_CONNECTIONS => {
+                let (stream, address) = match connection { Ok(value) => value, Err(_) => break Err(EgressError::Io) };
+                if address.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) { break Err(EgressError::Denied); }
+                accepted += 1;
+                active.spawn(relay_worker_connection(stream, deadline, socket.clone()));
+            }
+            _ = tokio::time::sleep_until(deadline) => break Err(EgressError::Deadline),
+        }
+        if accepted >= MAX_CONNECTIONS && active.is_empty() {
+            break Err(EgressError::Limit);
+        }
+    };
+    active.abort_all();
+    while active.join_next().await.is_some() {}
+    result
 }
 
 /// Own one dedicated, operator-created private Unix listener until stop.
@@ -445,6 +697,25 @@ mod tests {
         ProviderEgressPolicy::new(Provider::Codex, &["chatgpt.com".to_owned()]).unwrap()
     }
     #[test]
+    fn egress_policy_digest_binds_exact_hosts_and_provider() {
+        let a = ProviderEgressPolicy::new(
+            Provider::Codex,
+            &["chatgpt.com".into(), "api.openai.com".into()],
+        )
+        .unwrap();
+        let reordered = ProviderEgressPolicy::new(
+            Provider::Codex,
+            &["api.openai.com".into(), "chatgpt.com".into()],
+        )
+        .unwrap();
+        let narrower = ProviderEgressPolicy::new(Provider::Codex, &["chatgpt.com".into()]).unwrap();
+        let claude = ProviderEgressPolicy::new(Provider::Claude, &["claude.ai".into()]).unwrap();
+        assert_eq!(a.digest(), reordered.digest());
+        assert_ne!(a.digest(), narrower.digest());
+        assert_ne!(a.digest(), claude.digest());
+    }
+
+    #[test]
     fn connect_policy_rejects_unapproved_domains_ports_and_protocols() {
         let valid = b"CONNECT chatgpt.com:443 HTTP/1.1\r\nHost: chatgpt.com:443\r\nProxy-Connection: Keep-Alive\r\n\r\n";
         assert_eq!(policy().connect_host(valid), Ok("chatgpt.com"));
@@ -499,6 +770,17 @@ mod tests {
         assert!(select_address(["[::1]:443".parse().unwrap()]).is_err());
         assert!(select_address([public; 33]).is_err());
     }
+    #[tokio::test]
+    async fn relay_proxy_url_accepts_only_ipv4_loopback_listener() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let url = loopback_proxy_url(&listener).unwrap();
+        assert!(url.starts_with("http://127.0.0.1:"));
+        assert_eq!(
+            proxy_url_for_address(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 8080))),
+            Err(EgressError::InvalidPolicy)
+        );
+    }
+
     #[test]
     fn socket_parent_requires_exact_private_directory() {
         let root = std::env::temp_dir().join(format!("egress-parent-{}", uuid::Uuid::new_v4()));
@@ -508,6 +790,130 @@ mod tests {
         assert!(private_parent(&root).is_ok());
         fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(private_parent(&root).is_err());
+        fs::remove_dir(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn actual_worker_relay_transfers_bytes_and_cancels_active_connection() {
+        // The fake upstream is a local Unix socket, not a real provider.
+        let root = std::env::temp_dir().join(format!("eg-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let socket = root.join("fixture.sock");
+        let upstream = UnixListener::bind(&socket).unwrap();
+        let loopback = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = loopback.local_addr().unwrap();
+        let cancel = Cancellation::default();
+        let task = tokio::spawn(serve_worker_loopback_to(
+            loopback,
+            Duration::from_secs(5),
+            cancel.clone(),
+            socket.clone(),
+        ));
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let (mut peer, _) = tokio::time::timeout(Duration::from_secs(2), upstream.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let request = b"synthetic connector request";
+        let response = b"synthetic connector response";
+        tokio::time::timeout(Duration::from_secs(2), async {
+            client.write_all(request).await.unwrap();
+            let mut received = vec![0; request.len()];
+            peer.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, request);
+            peer.write_all(response).await.unwrap();
+            let mut received = vec![0; response.len()];
+            client.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, response);
+        })
+        .await
+        .unwrap();
+        cancel.cancel();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap(),
+            Err(EgressError::Cancelled)
+        );
+        // Both active ends were joined and closed, not left detached.
+        assert_eq!(
+            client.read_u8().await.unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(
+            peer.read_u8().await.unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        drop(upstream);
+        fs::remove_file(socket).unwrap();
+        fs::remove_dir(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn actual_gateway_socket_denies_unapproved_connect_and_joins() {
+        // Real Linux Unix socket; the request must be denied before DNS or
+        // outbound traffic. No external service or credential is involved.
+        let root = std::env::temp_dir().join(format!("eg-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let gateway = GatewayHandle::start(
+            &root,
+            uuid::Uuid::new_v4(),
+            policy(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let identity = gateway.identity().clone();
+        gateway.verify_live().unwrap();
+        let mut client = UnixStream::connect(identity.path()).await.unwrap();
+        client
+            .write_all(
+                b"CONNECT forbidden.invalid:443 HTTP/1.1\r\nHost: forbidden.invalid:443\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(response.is_empty());
+        // Wait for the gateway owner to terminate before asking it to stop;
+        // otherwise cancellation could mask the observed denied outcome.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while gateway.verify_live().is_ok() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(gateway.stop().await, Ok(Err(EgressError::Denied)));
+        identity.verify_removed().unwrap();
+        fs::remove_dir(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn actual_gateway_cancel_closes_listener_and_joins() {
+        let root = std::env::temp_dir().join(format!("eg-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let gateway = GatewayHandle::start(
+            &root,
+            uuid::Uuid::new_v4(),
+            policy(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let identity = gateway.identity().clone();
+        gateway.verify_live().unwrap();
+        assert_eq!(gateway.stop().await, Ok(Err(EgressError::Cancelled)));
+        identity.verify_removed().unwrap();
+        assert!(UnixStream::connect(identity.path()).await.is_err());
         fs::remove_dir(&root).unwrap();
     }
 
