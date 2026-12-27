@@ -1159,6 +1159,93 @@ mod tests {
                 "{root}"
             );
         }
+
+        // A separate pair of matching static documents is not evidence
+        // provenance or authority. Both stay outside every disclosed root.
+        use crate::native_qualification_record::{
+            NativeQualificationFileContext, NativeQualificationRecordError,
+            StaticQualificationRecord, tests::independent_document_fixtures,
+        };
+        let (record_value, expected_pins_value) =
+            independent_document_fixtures(&fixture.runtime, layout.owner());
+        let record_path = fixture.root.join("qualification-record.json");
+        let evidence_pins_path = fixture.root.join("qualification-expected-pins.json");
+        let record_file = write_pin(&record_path, &record_value);
+        let pins_file = write_pin(&evidence_pins_path, &expected_pins_value);
+        let record_sha3 =
+            decode_disclosure_hash(record_file["sha3_256"].as_str().unwrap()).unwrap();
+        let evidence_pins_sha3 =
+            decode_disclosure_hash(pins_file["sha3_256"].as_str().unwrap()).unwrap();
+        let qualification_context = NativeQualificationFileContext {
+            bundle: &fixture.bundle,
+            runtime: &fixture.runtime,
+            task_pins: &task_pins,
+            layout: &layout,
+            task_id: fixture.task,
+            expected_record_sha3: record_sha3,
+            expected_pins_sha3: evidence_pins_sha3,
+        };
+        let checked = StaticQualificationRecord::load_operator_files(
+            &record_path,
+            &evidence_pins_path,
+            &qualification_context,
+        )
+        .unwrap();
+        assert_eq!(checked.digest(), &record_sha3);
+        assert!(matches!(
+            StaticQualificationRecord::load_operator_files(
+                &record_path,
+                &record_path,
+                &qualification_context
+            ),
+            Err(NativeQualificationRecordError::InvalidBoundary)
+        ));
+        for root in [
+            "runtime-plan",
+            "workspace_root",
+            "codex-profile",
+            "claude-gateway",
+            "runtime-channels",
+        ] {
+            let bad = fixture
+                .root
+                .join(root)
+                .join("qualification-expected-pins.json");
+            write_pin(&bad, &expected_pins_value);
+            assert!(
+                matches!(
+                    StaticQualificationRecord::load_operator_files(
+                        &record_path,
+                        &bad,
+                        &qualification_context
+                    ),
+                    Err(NativeQualificationRecordError::InvalidBoundary)
+                ),
+                "{root}"
+            );
+        }
+        fs::set_permissions(&evidence_pins_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            StaticQualificationRecord::load_operator_files(
+                &record_path,
+                &evidence_pins_path,
+                &qualification_context,
+            )
+            .is_err()
+        );
+        fs::set_permissions(&evidence_pins_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut changed = expected_pins_value;
+        changed["owner"] = json!("different-owner");
+        write_pin(&evidence_pins_path, &changed);
+        assert!(
+            StaticQualificationRecord::load_operator_files(
+                &record_path,
+                &evidence_pins_path,
+                &qualification_context,
+            )
+            .is_err()
+        );
+
         // The binary/profile files contain invalid bytes; even the separate
         // static runtime file checks do not pass. Intent is not qualification.
         assert!(fixture.runtime.verify_static_files().is_err());

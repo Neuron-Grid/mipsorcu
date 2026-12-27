@@ -4,17 +4,27 @@
 //! This type deliberately cannot be converted into an execution receipt or
 //! authorization. The real composed runtime must separately verify those.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 use serde::Deserialize;
 use sha3::{Digest, Sha3_256};
 use uuid::Uuid;
 
-use crate::{native_runtime_pins::NativeRuntimePins, provider_task_input::decode_disclosure_hash};
+use crate::{
+    native_execution_layout::NativeExecutionLayout,
+    native_runtime_pins::NativeRuntimePins,
+    native_task_pins::NativeTaskPins,
+    policy::PolicyBundle,
+    provider_task_input::{decode_disclosure_hash, read_private_operator_file},
+};
 
 const MAX_RECORD_BYTES: usize = 64 * 1024;
 const PURPOSE: &str = "native_runtime_qualification_record";
 const PROOF_CLASS: &str = "closed_gate_test_only_v1";
+const PIN_PURPOSE: &str = "native_runtime_qualification_expected_pins";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -125,6 +135,7 @@ impl<'a> NativeQualificationContext<'a> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NativeQualificationRecordError {
     InvalidRecord,
+    InvalidBoundary,
     InvalidBinding,
     IncompleteEvidenceClaims,
 }
@@ -132,6 +143,7 @@ impl std::fmt::Display for NativeQualificationRecordError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::InvalidRecord => "invalid native static qualification record",
+            Self::InvalidBoundary => "invalid native qualification operator file boundary",
             Self::InvalidBinding => "native static qualification binding mismatch",
             Self::IncompleteEvidenceClaims => "native static qualification claims are incomplete",
         })
@@ -181,6 +193,147 @@ struct RoleManifest {
     execution_authorized: bool,
 }
 
+/// Separate, independently selected operator pin document. It is deliberately
+/// distinct from the qualification record and cannot be derived from its
+/// claims during verification.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExpectedPinManifest {
+    version: u32,
+    purpose: String,
+    record_sha3: String,
+    static_compatibility_profile_sha3: String,
+    platform_identity_sha3: String,
+    authority_descriptor_sha3: String,
+    production_deployment: String,
+    production_target_fingerprint: String,
+    owner: String,
+    roles: [ExpectedRolePin; 5],
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExpectedRolePin {
+    role: QualificationRole,
+    trial_deployment: String,
+    trial_target_fingerprint: String,
+    operation_id: String,
+    image_manifest_sha256: String,
+    image_chain_id_sha256: String,
+    rendered_oci_sha3: String,
+    evidence_sha3: String,
+    observer_sha256: String,
+    source_tree_oid: String,
+}
+
+fn nonzero_digest(value: &str) -> Result<[u8; 32], NativeQualificationRecordError> {
+    decode_disclosure_hash(value)
+        .ok()
+        .filter(|value| *value != [0; 32])
+        .ok_or(NativeQualificationRecordError::InvalidBinding)
+}
+
+fn canonical_uuid(value: &str) -> Result<Uuid, NativeQualificationRecordError> {
+    Uuid::parse_str(value)
+        .ok()
+        .filter(|id| matches_uuid(value, *id))
+        .ok_or(NativeQualificationRecordError::InvalidBinding)
+}
+
+impl ExpectedRolePin {
+    fn into_pin(self) -> Result<RoleEvidencePin, NativeQualificationRecordError> {
+        if !valid_tree_oid(&self.source_tree_oid) {
+            return Err(NativeQualificationRecordError::InvalidBinding);
+        }
+        Ok(RoleEvidencePin {
+            role: self.role,
+            trial_deployment: canonical_uuid(&self.trial_deployment)?,
+            trial_target_fingerprint: nonzero_digest(&self.trial_target_fingerprint)?,
+            operation_id: canonical_uuid(&self.operation_id)?,
+            image_manifest_sha256: nonzero_digest(&self.image_manifest_sha256)?,
+            image_chain_id_sha256: nonzero_digest(&self.image_chain_id_sha256)?,
+            rendered_oci_sha3: nonzero_digest(&self.rendered_oci_sha3)?,
+            evidence_sha3: nonzero_digest(&self.evidence_sha3)?,
+            observer_sha256: nonzero_digest(&self.observer_sha256)?,
+            source_tree_oid: self.source_tree_oid,
+        })
+    }
+}
+
+/// Static local inputs, including two independent command-line digests.
+/// Matching bytes does not authenticate the origin of the pins or proof.
+pub struct NativeQualificationFileContext<'a> {
+    pub bundle: &'a PolicyBundle,
+    pub runtime: &'a NativeRuntimePins,
+    pub task_pins: &'a NativeTaskPins,
+    pub layout: &'a NativeExecutionLayout,
+    pub task_id: Uuid,
+    pub expected_record_sha3: [u8; 32],
+    pub expected_pins_sha3: [u8; 32],
+}
+
+struct ParsedExpectedPins {
+    roles: [RoleEvidencePin; 5],
+    platform: [u8; 32],
+    authority: [u8; 32],
+}
+
+fn parse_independent_pins(
+    bytes: &[u8],
+    expected_pins_sha3: [u8; 32],
+    expected_record_sha3: [u8; 32],
+    runtime: &NativeRuntimePins,
+    owner: &str,
+) -> Result<ParsedExpectedPins, NativeQualificationRecordError> {
+    use NativeQualificationRecordError::{InvalidBinding, InvalidRecord};
+    if bytes.is_empty()
+        || bytes.len() > MAX_RECORD_BYTES
+        || expected_pins_sha3 == [0; 32]
+        || expected_record_sha3 == [0; 32]
+        || expected_pins_sha3 == expected_record_sha3
+        || <[u8; 32]>::from(Sha3_256::digest(bytes)) != expected_pins_sha3
+    {
+        return Err(InvalidRecord);
+    }
+    let pins: ExpectedPinManifest = serde_json::from_slice(bytes).map_err(|_| InvalidRecord)?;
+    if pins.version != 1
+        || pins.purpose != PIN_PURPOSE
+        || !matches_digest(&pins.record_sha3, &expected_record_sha3)
+        || !valid_owner(owner)
+        || pins.owner != owner
+        || !matches_uuid(
+            &pins.production_deployment,
+            runtime.qualification_deployment_id(),
+        )
+        || !matches_digest(
+            &pins.production_target_fingerprint,
+            runtime.pinned_target_fingerprint(),
+        )
+        || !matches_digest(
+            &pins.static_compatibility_profile_sha3,
+            &runtime
+                .static_compatibility_profile_digest()
+                .map_err(|_| InvalidBinding)?,
+        )
+    {
+        return Err(InvalidBinding);
+    }
+    let platform = nonzero_digest(&pins.platform_identity_sha3)?;
+    let authority = nonzero_digest(&pins.authority_descriptor_sha3)?;
+    let role_pins: [RoleEvidencePin; 5] = pins
+        .roles
+        .into_iter()
+        .map(ExpectedRolePin::into_pin)
+        .collect::<Result<Vec<_>, _>>()?
+        .try_into()
+        .map_err(|_| InvalidBinding)?;
+    Ok(ParsedExpectedPins {
+        roles: role_pins,
+        platform,
+        authority,
+    })
+}
+
 fn matches_digest(value: &str, expected: &[u8; 32]) -> bool {
     *expected != [0; 32] && decode_disclosure_hash(value).ok().as_ref() == Some(expected)
 }
@@ -211,6 +364,64 @@ pub struct StaticQualificationRecord {
 }
 
 impl StaticQualificationRecord {
+    /// Load separate private pins and record files, checking both boundaries
+    /// before and after reading; no provider, daemon, database, clock or
+    /// credentials are consulted. This is still a static claims check.
+    pub fn load_operator_files(
+        record_path: &Path,
+        pins_path: &Path,
+        context: &NativeQualificationFileContext<'_>,
+    ) -> Result<Self, NativeQualificationRecordError> {
+        use NativeQualificationRecordError::{InvalidBoundary, InvalidRecord};
+        if record_path == pins_path
+            || !record_path.is_absolute()
+            || !pins_path.is_absolute()
+            || context.expected_record_sha3 == context.expected_pins_sha3
+            || context.expected_pins_sha3 == [0; 32]
+            || context.expected_record_sha3 == [0; 32]
+        {
+            return Err(InvalidBoundary);
+        }
+        let check_boundary = || {
+            context
+                .layout
+                .verify_additional_operator_files(
+                    context.bundle,
+                    context.runtime,
+                    context.task_pins,
+                    context.task_id,
+                    &[record_path, pins_path],
+                )
+                .map_err(|_| InvalidBoundary)
+        };
+        let read = |path| read_private_operator_file(path).map_err(|_| InvalidRecord);
+        check_boundary()?;
+        let pins_bytes = read(pins_path)?;
+        let record_bytes = read(record_path)?;
+        let pins = parse_independent_pins(
+            &pins_bytes,
+            context.expected_pins_sha3,
+            context.expected_record_sha3,
+            context.runtime,
+            context.layout.owner(),
+        )?;
+        let static_context = NativeQualificationContext::for_runtime(
+            context.runtime,
+            context.layout.owner(),
+            context.expected_record_sha3,
+            pins.platform,
+            pins.authority,
+            &pins.roles,
+        )?;
+        let result = Self::parse(&record_bytes, &static_context)?;
+        check_boundary()?;
+        if read(pins_path)? != pins_bytes || read(record_path)? != record_bytes {
+            return Err(InvalidRecord);
+        }
+        check_boundary()?;
+        Ok(result)
+    }
+
     pub fn parse(
         bytes: &[u8],
         context: &NativeQualificationContext<'_>,
@@ -344,7 +555,7 @@ impl StaticQualificationRecord {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::{Value, json};
 
@@ -434,6 +645,152 @@ mod tests {
     ) -> Result<StaticQualificationRecord, NativeQualificationRecordError> {
         let bytes = serde_json::to_vec(value).unwrap();
         StaticQualificationRecord::parse(&bytes, &context(&bytes, roles))
+    }
+
+    pub(crate) fn independent_document_fixtures(
+        runtime: &NativeRuntimePins,
+        owner: &str,
+    ) -> (Value, Value) {
+        let mut expected = pins();
+        for (pin, image) in expected
+            .iter_mut()
+            .zip(runtime.qualification_image_manifest_digests().unwrap())
+        {
+            pin.image_manifest_sha256 = image;
+        }
+        let mut record = fixture(&expected);
+        record["static_compatibility_profile_sha3"] =
+            json!(hex(&runtime.static_compatibility_profile_digest().unwrap()));
+        record["production_deployment"] = json!(runtime.qualification_deployment_id().to_string());
+        record["production_target_fingerprint"] = json!(hex(runtime.pinned_target_fingerprint()));
+        record["owner"] = json!(owner);
+        let roles: Vec<_> = expected
+            .iter()
+            .map(|pin| {
+                json!({
+                    "role": role_name(pin.role),
+                    "trial_deployment": pin.trial_deployment.to_string(),
+                    "trial_target_fingerprint": hex(&pin.trial_target_fingerprint),
+                    "operation_id": pin.operation_id.to_string(),
+                    "image_manifest_sha256": hex(&pin.image_manifest_sha256),
+                    "image_chain_id_sha256": hex(&pin.image_chain_id_sha256),
+                    "rendered_oci_sha3": hex(&pin.rendered_oci_sha3),
+                    "evidence_sha3": hex(&pin.evidence_sha3),
+                    "observer_sha256": hex(&pin.observer_sha256),
+                    "source_tree_oid": pin.source_tree_oid,
+                })
+            })
+            .collect();
+        let expected_pins = json!({
+            "version":1,
+            "purpose": PIN_PURPOSE,
+            "record_sha3": hex(&Sha3_256::digest(serde_json::to_vec(&record).unwrap()).into()),
+            "static_compatibility_profile_sha3": record["static_compatibility_profile_sha3"],
+            "production_deployment": record["production_deployment"],
+            "production_target_fingerprint": record["production_target_fingerprint"],
+            "platform_identity_sha3": record["platform_identity_sha3"],
+            "authority_descriptor_sha3": record["authority_descriptor_sha3"],
+            "owner":owner,
+            "roles":roles,
+        });
+        (record, expected_pins)
+    }
+
+    #[test]
+    fn independent_expected_pins_require_exact_record_role_bindings_and_schema() {
+        let bundle = crate::native_runtime_pins::tests::policy();
+        let task = Uuid::from_u128(51);
+        let value = crate::native_runtime_pins::tests::fixture(&bundle, task);
+        let raw = serde_json::to_vec(&value).unwrap();
+        let runtime =
+            NativeRuntimePins::parse(&raw, Sha3_256::digest(&raw).into(), &bundle, task).unwrap();
+        let owner = "fixture-owner";
+        let (record, pins) = independent_document_fixtures(&runtime, owner);
+        let raw = serde_json::to_vec(&record).unwrap();
+        let record_digest = Sha3_256::digest(&raw).into();
+        let check = |pin_value: &Value| {
+            let bytes = serde_json::to_vec(pin_value).unwrap();
+            let selected = parse_independent_pins(
+                &bytes,
+                Sha3_256::digest(&bytes).into(),
+                record_digest,
+                &runtime,
+                owner,
+            )?;
+            let context = NativeQualificationContext::for_runtime(
+                &runtime,
+                owner,
+                record_digest,
+                selected.platform,
+                selected.authority,
+                &selected.roles,
+            )?;
+            StaticQualificationRecord::parse(&raw, &context)
+        };
+        assert!(check(&pins).is_ok());
+        for (field, wrong) in [
+            ("version", json!(2)),
+            ("purpose", json!(PURPOSE)),
+            ("record_sha3", json!(hex(&[9; 32]))),
+            ("static_compatibility_profile_sha3", json!(hex(&[9; 32]))),
+            ("production_target_fingerprint", json!(hex(&[9; 32]))),
+            ("production_deployment", json!(Uuid::nil().to_string())),
+            ("platform_identity_sha3", json!(hex(&[0; 32]))),
+            ("authority_descriptor_sha3", json!(hex(&[0; 32]))),
+            ("owner", json!("other-owner")),
+            ("execution_authorized", json!(true)),
+        ] {
+            let mut bad = pins.clone();
+            bad[field] = wrong;
+            assert!(check(&bad).is_err(), "{field}");
+        }
+        for (field, wrong) in [
+            ("role", json!("review")),
+            ("operation_id", json!(Uuid::nil().to_string())),
+            (
+                "trial_deployment",
+                json!("00000000000000000000000000000011"),
+            ),
+            ("image_manifest_sha256", json!(hex(&[9; 32]))),
+            ("image_chain_id_sha256", json!(hex(&[9; 32]))),
+            ("trial_target_fingerprint", json!(hex(&[9; 32]))),
+            ("rendered_oci_sha3", json!(hex(&[9; 32]))),
+            ("evidence_sha3", json!(hex(&[9; 32]))),
+            ("observer_sha256", json!(hex(&[9; 32]))),
+            ("source_tree_oid", json!("A".repeat(40))),
+            ("held_stop_proven", json!(true)),
+        ] {
+            let mut bad = pins.clone();
+            bad["roles"][0][field] = wrong;
+            assert!(check(&bad).is_err(), "{field}");
+        }
+        let mut bad = pins.clone();
+        bad["roles"].as_array_mut().unwrap().pop();
+        assert!(check(&bad).is_err());
+        let mut bad = pins.clone();
+        bad["roles"].as_array_mut().unwrap().swap(0, 1);
+        assert!(check(&bad).is_err());
+        let pin_bytes = serde_json::to_vec(&pins).unwrap();
+        assert!(
+            parse_independent_pins(&pin_bytes, [9; 32], record_digest, &runtime, owner).is_err()
+        );
+        assert!(
+            parse_independent_pins(&pin_bytes, record_digest, record_digest, &runtime, owner)
+                .is_err()
+        );
+        let text = String::from_utf8(pin_bytes).unwrap();
+        let duplicate = format!("{},\"version\":1}}", &text[..text.len() - 1]);
+        let bytes = duplicate.as_bytes();
+        assert!(
+            parse_independent_pins(
+                bytes,
+                Sha3_256::digest(bytes).into(),
+                record_digest,
+                &runtime,
+                owner
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -225,6 +225,19 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         [command, ..] if command == "check-native-run-intent" => Err(
             "usage: check-native-run-intent <private-policy-file> <private-runtime-pin-file> <runtime-sha3> <private-task-pin-file> <task-sha3> <private-layout-pin-file> <layout-sha3> <task-uuid> <private-intent-file> <intent-sha3> <expected-qualification-sha3> <run|resume>".into(),
         ),
+        #[cfg(target_os = "linux")]
+        [command, policy_path, runtime_path, runtime_digest, task_path, task_digest, layout_path, layout_digest, task_id, record_path, record_digest, evidence_pins_path, evidence_pins_digest]
+            if command == "check-native-qualification-record" =>
+        {
+            check_native_qualification_record(
+                [policy_path, runtime_path, runtime_digest, task_path, task_digest, layout_path, layout_digest, task_id],
+                record_path, record_digest, evidence_pins_path, evidence_pins_digest,
+            ).await
+        }
+        #[cfg(target_os = "linux")]
+        [command, ..] if command == "check-native-qualification-record" => Err(
+            "usage: check-native-qualification-record <private-policy-file> <private-runtime-pin-file> <runtime-sha3> <private-task-pin-file> <task-sha3> <private-layout-pin-file> <layout-sha3> <task-uuid> <private-record-file> <record-sha3> <private-expected-evidence-pins-file> <pins-sha3>".into(),
+        ),
         [command, policy_path, task_id] if matches!(command.as_str(), "run" | "resume") => {
             run_or_resume(command, policy_path, task_id).await
         }
@@ -248,6 +261,10 @@ fn print_help() {
     #[cfg(target_os = "linux")]
     println!(
         "  check-native-run-intent <private-policy-file> <private-runtime-pin-file> <runtime-sha3> <private-task-pin-file> <task-sha3> <private-layout-pin-file> <layout-sha3> <task-uuid> <private-intent-file> <intent-sha3> <expected-qualification-sha3> <run|resume>  Check the separately pinned local intent, disclosure/layout boundaries and observed clock window. Does not verify runtime qualification or trusted UTC, contact a daemon, use credentials, or authorize execution."
+    );
+    #[cfg(target_os = "linux")]
+    println!(
+        "  check-native-qualification-record <private-policy-file> <private-runtime-pin-file> <runtime-sha3> <private-task-pin-file> <task-sha3> <private-layout-pin-file> <layout-sha3> <task-uuid> <private-record-file> <record-sha3> <private-expected-evidence-pins-file> <pins-sha3>  Check independently pinned qualification claims and the operator file boundaries only. Does not authenticate evidence, qualify the runtime or authorize execution."
     );
     #[cfg(unix)]
     println!(
@@ -875,6 +892,72 @@ async fn check_native_run_intent(
     }))
 }
 
+#[cfg(target_os = "linux")]
+async fn check_native_qualification_record(
+    args: [&str; 8],
+    record_path: &str,
+    record_digest: &str,
+    evidence_pins_path: &str,
+    evidence_pins_digest: &str,
+) -> Result<(), String> {
+    use mipsorcu_orchestrator::{
+        native_qualification_record::{NativeQualificationFileContext, StaticQualificationRecord},
+        provider_task_input::decode_disclosure_hash,
+    };
+    let digest = |value: &str, error: &str| match decode_disclosure_hash(value) {
+        Ok(decoded) if decoded != [0; 32] => Ok(decoded),
+        _ => Err(error.to_owned()),
+    };
+    let expected_record_sha3 = digest(
+        record_digest,
+        "qualification record digest must be canonical nonzero lowercase SHA3-256 hex",
+    )?;
+    let expected_pins_sha3 = digest(
+        evidence_pins_digest,
+        "qualification evidence pins digest must be canonical nonzero lowercase SHA3-256 hex",
+    )?;
+    let record_path = PathBuf::from(record_path);
+    let pins_path = PathBuf::from(evidence_pins_path);
+    if !record_path.is_absolute()
+        || !pins_path.is_absolute()
+        || record_path == pins_path
+        || expected_record_sha3 == expected_pins_sha3
+    {
+        return Err("qualification record and independent pins must have distinct absolute paths and digests".to_owned());
+    }
+    let checked = load_native_layout_pins(args).await?;
+    tokio::task::spawn_blocking(move || {
+        let context = NativeQualificationFileContext {
+            bundle: &checked.bundle,
+            runtime: &checked.runtime,
+            task_pins: &checked.task_pins,
+            layout: &checked.layout,
+            task_id: checked.task_id,
+            expected_record_sha3,
+            expected_pins_sha3,
+        };
+        StaticQualificationRecord::load_operator_files(&record_path, &pins_path, &context)
+            .map_err(|error| error.to_string())?;
+        Ok::<_, String>(())
+    })
+    .await
+    .map_err(|_| "native qualification record loader task failed".to_owned())??;
+    print_account_observation(&serde_json::json!({
+        "static_oci_and_seccomp_pins_verified": true,
+        "static_task_disclosure_and_route_internal_boundaries_verified": true,
+        "local_engine_layout_verified": true,
+        "qualification_record_and_independent_pins_matched": true,
+        "qualification_operator_file_boundaries_verified": true,
+        "five_test_only_role_claims_matched": true,
+        "evidence_provenance_verified": false,
+        "authority_authenticated": false,
+        "trusted_initial_utc_verified": false,
+        "local_target_and_images_observed": false,
+        "runtime_qualified": false,
+        "execution_authorized": false
+    }))
+}
+
 /// `run` and `resume` stop at the preflight until a production provider
 /// supervisor exists. Arguments and the operator policy are checked first; no
 /// environment variable, database, GitHub, or provider is touched.
@@ -1251,6 +1334,103 @@ mod tests {
                 .await
                 .unwrap_err()
                 .starts_with("usage: check-native-run-intent ")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn native_qualification_record_cli_rejects_bad_independent_inputs_before_setup() {
+        let valid = "01".repeat(32);
+        let other = "02".repeat(32);
+        let zero = "00".repeat(32);
+        for (record, pins, record_path, pins_path, error) in [
+            (
+                "bad",
+                other.as_str(),
+                "/unread/record",
+                "/unread/pins",
+                "qualification record digest must be canonical nonzero lowercase SHA3-256 hex",
+            ),
+            (
+                zero.as_str(),
+                other.as_str(),
+                "/unread/record",
+                "/unread/pins",
+                "qualification record digest must be canonical nonzero lowercase SHA3-256 hex",
+            ),
+            (
+                valid.as_str(),
+                "bad",
+                "/unread/record",
+                "/unread/pins",
+                "qualification evidence pins digest must be canonical nonzero lowercase SHA3-256 hex",
+            ),
+            (
+                valid.as_str(),
+                zero.as_str(),
+                "/unread/record",
+                "/unread/pins",
+                "qualification evidence pins digest must be canonical nonzero lowercase SHA3-256 hex",
+            ),
+            (
+                valid.as_str(),
+                valid.as_str(),
+                "/unread/record",
+                "/unread/pins",
+                "qualification record and independent pins must have distinct absolute paths and digests",
+            ),
+            (
+                valid.as_str(),
+                other.as_str(),
+                "/unread/record",
+                "/unread/record",
+                "qualification record and independent pins must have distinct absolute paths and digests",
+            ),
+            (
+                valid.as_str(),
+                other.as_str(),
+                "relative/record",
+                "/unread/pins",
+                "qualification record and independent pins must have distinct absolute paths and digests",
+            ),
+            (
+                valid.as_str(),
+                other.as_str(),
+                "/unread/record",
+                "relative/pins",
+                "qualification record and independent pins must have distinct absolute paths and digests",
+            ),
+            (
+                valid.as_str(),
+                other.as_str(),
+                "/unread/record",
+                "/unread/pins",
+                "could not load the operator policy file",
+            ),
+        ] {
+            let result = super::run(vec![
+                "check-native-qualification-record".into(),
+                "/unread/policy".into(),
+                "/unread/runtime".into(),
+                valid.clone(),
+                "/unread/task".into(),
+                valid.clone(),
+                "/unread/layout".into(),
+                valid.clone(),
+                "00000000-0000-0000-0000-000000000001".into(),
+                record_path.into(),
+                record.into(),
+                pins_path.into(),
+                pins.into(),
+            ])
+            .await;
+            assert_eq!(result.unwrap_err(), error);
+        }
+        assert!(
+            super::run(vec!["check-native-qualification-record".into()])
+                .await
+                .unwrap_err()
+                .starts_with("usage: check-native-qualification-record ")
         );
     }
 
