@@ -7,6 +7,8 @@ use crate::{
 };
 use std::collections::BTreeSet;
 
+const GATE_TIMEOUT: &str = "120";
+const GATE_SLEEP: &str = "0.02";
 const GATE_WAIT: &str = "while [ ! -s /run/mipsorcu/start-gate ]; do sleep 0.02; done";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -133,7 +135,7 @@ fn descendants(
         &[
             "/usr/bin/timeout",
             "--signal=KILL",
-            "120",
+            GATE_TIMEOUT,
             "/bin/sh",
             "-ec",
             GATE_WAIT,
@@ -147,7 +149,7 @@ fn descendants(
     // sleep exists only briefly. A complete, coherent snapshot may contain
     // zero or one sleep, but may never drop a PID that was reported.
     if members.len() == 5 {
-        child(inner, ImageExecutable::Sleep, &["sleep", "0.02"])?;
+        child(inner, ImageExecutable::Sleep, &["sleep", GATE_SLEEP])?;
     } else if members.iter().any(|m| m.parent == inner.pid) {
         return Err(invalid);
     }
@@ -175,6 +177,7 @@ use std::{
     io::Read,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 fn file_snapshot(m: &Metadata) -> (u64, u64, u32, u32, u32, u64, i64, i64, i64, i64) {
@@ -302,6 +305,18 @@ impl ValidationFixtureImagePins {
     }
 }
 
+/// Static stage and elapsed time only; never retain raw /proc data, paths,
+/// argv, environment or PIDs in diagnostics. The sample result remains the
+/// sole authority for accepting any fixture observation.
+#[derive(Clone, Copy)]
+pub(crate) struct ValidationFixtureAttemptReport {
+    pub(crate) stage: &'static str,
+    pub(crate) error: Option<NativeCgroupError>,
+    pub(crate) elapsed: Duration,
+    /// On failure this is time until rejection, not a complete sample.
+    pub(crate) coherent_elapsed: Option<Duration>,
+}
+
 pub(crate) struct ValidationFixtureTreeObservation {
     tree: StableTree,
     handles: Vec<(u32, ObservedProcessLifetime, OwnedFd)>,
@@ -391,121 +406,155 @@ impl NativeHeldCgroup {
         intent: SupervisorIntent,
         limits: NativeResourceLimits,
         pins: &ValidationFixtureImagePins,
-    ) -> Result<ValidationFixtureTreeObservation, NativeCgroupError> {
-        let invalid = NativeCgroupError::CgroupMismatch;
-        let unavailable = NativeCgroupError::Unavailable;
-        self.recheck_running(host_uid, id, intent, limits)?;
-        let cgroup = binding_path(&self.binding)?;
-        direct_cgroup_only(&cgroup)?;
-        let procs = cgroup.join("cgroup.procs");
-        let reported = exact_members(&procs)?;
-        let init_proc = PathBuf::from(format!("/proc/{}", self.pid));
-        let root_meta = pins.root.metadata().map_err(|_| unavailable)?;
-        let init_root = root_for(self.pid)?;
-        if identity(&root_meta) != identity(&init_root.metadata().map_err(|_| unavailable)?) {
-            return Err(invalid);
-        }
-        let mountinfo = read_small(&init_proc.join("mountinfo"))?;
-        let cgroup_identity = read_small(&init_proc.join("cgroup"))?;
-        let uid_map = read_small(&init_proc.join("uid_map"))?;
-        let gid_map = read_small(&init_proc.join("gid_map"))?;
-        let mut observations = Vec::new();
-        let mut handles = Vec::new();
-        for pid in &reported {
-            let lifetime = observe_process_lifetime(*pid).map_err(|_| unavailable)?;
-            let handle = pidfd_open(
-                Pid::from_raw(i32::try_from(*pid).map_err(|_| invalid)?).ok_or(invalid)?,
-                PidfdFlags::empty(),
-            )
-            .map_err(|_| unavailable)?;
-            if pidfd_flags(&handle)? != rustix::event::PollFlags::empty() {
+    ) -> (
+        Result<ValidationFixtureTreeObservation, NativeCgroupError>,
+        ValidationFixtureAttemptReport,
+    ) {
+        let attempt_started = Instant::now();
+        let mut stage = "held-before";
+        let mut coherent_started = None;
+        let mut coherent_elapsed = None;
+        let result = (|| {
+            let invalid = NativeCgroupError::CgroupMismatch;
+            let unavailable = NativeCgroupError::Unavailable;
+            self.recheck_running(host_uid, id, intent, limits)?;
+            let cgroup = binding_path(&self.binding)?;
+            direct_cgroup_only(&cgroup)?;
+            let procs = cgroup.join("cgroup.procs");
+            stage = "members-before";
+            coherent_started = Some(Instant::now());
+            let reported = exact_members(&procs)?;
+            stage = "init-root";
+            let init_proc = PathBuf::from(format!("/proc/{}", self.pid));
+            let root_meta = pins.root.metadata().map_err(|_| unavailable)?;
+            let init_root = root_for(self.pid)?;
+            if identity(&root_meta) != identity(&init_root.metadata().map_err(|_| unavailable)?) {
                 return Err(invalid);
             }
-            let proc = PathBuf::from(format!("/proc/{pid}"));
-            let status = read_small(&proc.join("status"))?;
-            check_validation_status(&status, host_uid, host_gid)?;
-            let parent = status_field(&status, "PPid")?
-                .parse::<u32>()
-                .map_err(|_| invalid)?;
-            let namespace = status_field(&status, "NSpid")?
-                .split_ascii_whitespace()
-                .map(|s| s.parse::<u32>().map_err(|_| invalid))
-                .collect::<Result<Vec<_>, _>>()?;
-            if parent != lifetime.fixture_parent_pid()
-                || namespace.len() != 2
-                || namespace[0] != *pid
+            let mountinfo = read_small(&init_proc.join("mountinfo"))?;
+            let cgroup_identity = read_small(&init_proc.join("cgroup"))?;
+            let uid_map = read_small(&init_proc.join("uid_map"))?;
+            let gid_map = read_small(&init_proc.join("gid_map"))?;
+            let mut observations = Vec::new();
+            let mut handles = Vec::new();
+            for pid in &reported {
+                stage = "member-lifetime";
+                let lifetime = observe_process_lifetime(*pid).map_err(|_| unavailable)?;
+                let handle = pidfd_open(
+                    Pid::from_raw(i32::try_from(*pid).map_err(|_| invalid)?).ok_or(invalid)?,
+                    PidfdFlags::empty(),
+                )
+                .map_err(|_| unavailable)?;
+                if pidfd_flags(&handle)? != rustix::event::PollFlags::empty() {
+                    return Err(invalid);
+                }
+                let proc = PathBuf::from(format!("/proc/{pid}"));
+                stage = "member-status";
+                let status = read_small(&proc.join("status"))?;
+                check_validation_status(&status, host_uid, host_gid)?;
+                let parent = status_field(&status, "PPid")?
+                    .parse::<u32>()
+                    .map_err(|_| invalid)?;
+                let namespace = status_field(&status, "NSpid")?
+                    .split_ascii_whitespace()
+                    .map(|s| s.parse::<u32>().map_err(|_| invalid))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if parent != lifetime.fixture_parent_pid()
+                    || namespace.len() != 2
+                    || namespace[0] != *pid
+                {
+                    return Err(invalid);
+                }
+                stage = "member-root-mount-cgroup-maps";
+                let root = root_for(*pid)?;
+                if identity(&root.metadata().map_err(|_| unavailable)?) != identity(&root_meta)
+                    || read_small(&proc.join("mountinfo"))? != mountinfo
+                    || read_small(&proc.join("cgroup"))? != cgroup_identity
+                    || read_small(&proc.join("uid_map"))? != uid_map
+                    || read_small(&proc.join("gid_map"))? != gid_map
+                {
+                    return Err(invalid);
+                }
+                stage = "member-namespaces";
+                for ns in ["pid", "mnt", "ipc", "uts", "net", "cgroup", "user"] {
+                    let a = fs::metadata(init_proc.join("ns").join(ns)).map_err(|_| unavailable)?;
+                    let b = fs::metadata(proc.join("ns").join(ns)).map_err(|_| unavailable)?;
+                    if a.ino() == 0 || identity(&a) != identity(&b) {
+                        return Err(invalid);
+                    }
+                }
+                stage = "member-network-rlimits";
+                check_validation_network(&read_small(&proc.join("net/dev"))?)?;
+                check_validation_rlimits(&read_small(&proc.join("limits"))?)?;
+                stage = "member-executable";
+                let executable = if *pid == self.pid {
+                    // The caller has already independently proved fixed init
+                    // executable against its host pin and the real mount.
+                    ImageExecutable::PinnedInit
+                } else {
+                    pins.observe_executable(&proc)?
+                };
+                stage = "member-argv-lifetime";
+                let cmdline = read_small(&proc.join("cmdline"))?;
+                let argv = cmdline
+                    .strip_suffix('\0')
+                    .ok_or(invalid)?
+                    .split('\0')
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                if argv.iter().any(String::is_empty)
+                    || pidfd_flags(&handle)? != rustix::event::PollFlags::empty()
+                    || observe_process_lifetime(*pid).map_err(|_| unavailable)? != lifetime
+                {
+                    return Err(invalid);
+                }
+                observations.push(Member {
+                    pid: *pid,
+                    parent,
+                    namespace_pid: namespace[1],
+                    start_ticks: lifetime.fixture_start_ticks(),
+                    executable,
+                    argv,
+                });
+                handles.push((*pid, lifetime, handle));
+            }
+            stage = "topology";
+            let tree = descendants(self.pid, &reported, &observations)?;
+            stage = "members-after";
+            if exact_members(&procs)? != reported
+                || read_small(&init_proc.join("mountinfo"))? != mountinfo
             {
                 return Err(invalid);
             }
-            let root = root_for(*pid)?;
-            if identity(&root.metadata().map_err(|_| unavailable)?) != identity(&root_meta)
-                || read_small(&proc.join("mountinfo"))? != mountinfo
-                || read_small(&proc.join("cgroup"))? != cgroup_identity
-                || read_small(&proc.join("uid_map"))? != uid_map
-                || read_small(&proc.join("gid_map"))? != gid_map
-            {
-                return Err(invalid);
-            }
-            for ns in ["pid", "mnt", "ipc", "uts", "net", "cgroup", "user"] {
-                let a = fs::metadata(init_proc.join("ns").join(ns)).map_err(|_| unavailable)?;
-                let b = fs::metadata(proc.join("ns").join(ns)).map_err(|_| unavailable)?;
-                if a.ino() == 0 || identity(&a) != identity(&b) {
+            stage = "members-lifetime-after";
+            for (pid, lifetime, handle) in &handles {
+                if pidfd_flags(handle)? != rustix::event::PollFlags::empty()
+                    || observe_process_lifetime(*pid).map_err(|_| unavailable)? != *lifetime
+                {
                     return Err(invalid);
                 }
             }
-            check_validation_network(&read_small(&proc.join("net/dev"))?)?;
-            check_validation_rlimits(&read_small(&proc.join("limits"))?)?;
-            let executable = if *pid == self.pid {
-                // The caller has already independently proved fixed init
-                // executable against its host pin and the real mount.
-                ImageExecutable::PinnedInit
-            } else {
-                pins.observe_executable(&proc)?
-            };
-            let cmdline = read_small(&proc.join("cmdline"))?;
-            let argv = cmdline
-                .strip_suffix('\0')
-                .ok_or(invalid)?
-                .split('\0')
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
-            if argv.iter().any(String::is_empty)
-                || pidfd_flags(&handle)? != rustix::event::PollFlags::empty()
-                || observe_process_lifetime(*pid).map_err(|_| unavailable)? != lifetime
-            {
-                return Err(invalid);
-            }
-            observations.push(Member {
-                pid: *pid,
-                parent,
-                namespace_pid: namespace[1],
-                start_ticks: lifetime.fixture_start_ticks(),
-                executable,
-                argv,
-            });
-            handles.push((*pid, lifetime, handle));
-        }
-        let tree = descendants(self.pid, &reported, &observations)?;
-        if exact_members(&procs)? != reported
-            || read_small(&init_proc.join("mountinfo"))? != mountinfo
-        {
-            return Err(invalid);
-        }
-        for (pid, lifetime, handle) in &handles {
-            if pidfd_flags(handle)? != rustix::event::PollFlags::empty()
-                || observe_process_lifetime(*pid).map_err(|_| unavailable)? != *lifetime
-            {
-                return Err(invalid);
-            }
-        }
-        direct_cgroup_only(&cgroup)?;
-        self.recheck_running(host_uid, id, intent, limits)?;
-        // Only the persistent identities are held between complete samples.
-        // The short-lived leaf was checked as part of the entire snapshot.
-        handles.retain(|(pid, _, _)| tree.persistent.iter().any(|(p, _)| p == pid));
-        let result = ValidationFixtureTreeObservation { tree, handles };
-        result.still_live()?;
-        Ok(result)
+            coherent_elapsed = coherent_started.map(|started| started.elapsed());
+            stage = "held-after";
+            direct_cgroup_only(&cgroup)?;
+            self.recheck_running(host_uid, id, intent, limits)?;
+            // Only the persistent identities are held between complete samples.
+            // The short-lived leaf was checked as part of the entire snapshot.
+            handles.retain(|(pid, _, _)| tree.persistent.iter().any(|(p, _)| p == pid));
+            let result = ValidationFixtureTreeObservation { tree, handles };
+            stage = "persistent-lifetime";
+            result.still_live()?;
+            stage = "complete";
+            Ok(result)
+        })();
+        let report = ValidationFixtureAttemptReport {
+            stage,
+            error: result.as_ref().err().copied(),
+            elapsed: attempt_started.elapsed(),
+            coherent_elapsed: coherent_elapsed
+                .or_else(|| coherent_started.map(|started| started.elapsed())),
+        };
+        (result, report)
     }
 }
 
@@ -538,7 +587,7 @@ mod tests {
                 &[
                     "/usr/bin/timeout",
                     "--signal=KILL",
-                    "120",
+                    GATE_TIMEOUT,
                     "/bin/sh",
                     "-ec",
                     GATE_WAIT,
@@ -551,7 +600,7 @@ mod tests {
                 ImageExecutable::Dash,
                 &["/bin/sh", "-ec", GATE_WAIT],
             ),
-            member(104, 103, 5, ImageExecutable::Sleep, &["sleep", "0.02"]),
+            member(104, 103, 5, ImageExecutable::Sleep, &["sleep", GATE_SLEEP]),
         ]
     }
 
@@ -561,6 +610,23 @@ mod tests {
             &members.iter().map(|m| m.pid).collect::<Vec<_>>(),
             members,
         )
+    }
+
+    #[test]
+    fn validation_fixture_expected_argv_matches_fixed_gate_guard() {
+        let expected = format!(
+            "if ! /usr/bin/timeout --signal=KILL {GATE_TIMEOUT} /bin/sh -ec '{GATE_WAIT}'; then"
+        );
+        assert_eq!(
+            NATIVE_VALIDATION_GUARD.lines().next(),
+            Some(expected.as_str())
+        );
+        assert_eq!(
+            GATE_WAIT,
+            format!("while [ ! -s /run/mipsorcu/start-gate ]; do sleep {GATE_SLEEP}; done")
+        );
+        assert_eq!(NATIVE_VALIDATION_GUARD.lines().nth(1), Some("    exit 125"));
+        assert_eq!(NATIVE_VALIDATION_GUARD.lines().nth(2), Some("fi"));
     }
 
     #[test]
@@ -574,7 +640,7 @@ mod tests {
             103,
             6,
             ImageExecutable::Sleep,
-            &["sleep", "0.02"],
+            &["sleep", GATE_SLEEP],
         ));
         members.reverse();
         assert_eq!(snapshot(&members).unwrap(), first);
@@ -598,7 +664,7 @@ mod tests {
             103,
             6,
             ImageExecutable::Sleep,
-            &["sleep", "0.02"],
+            &["sleep", GATE_SLEEP],
         ));
         assert!(snapshot(&extra).is_err());
         for (index, parent) in [(0, 100), (1, 103), (2, 100), (3, 101), (4, 102)] {

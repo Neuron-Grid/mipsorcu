@@ -5,8 +5,9 @@
 use super::*;
 use crate::{
     containerd_cgroup::{
-        ClosedGateFixtureKernelProfile, NativeHeldCgroup, NativeMemoryOutcome,
+        ClosedGateFixtureKernelProfile, NativeCgroupError, NativeHeldCgroup, NativeMemoryOutcome,
         NativeResourceLimits, NativeValidationOomGuard,
+        validation_fixture_model::ValidationFixtureAttemptReport,
     },
     containerd_preflight::{ContainerdDaemonIdentity, ContainerdScope},
     native_claude_channel_worker::NativeReadRole,
@@ -545,6 +546,92 @@ fn closed_gate_role_policy_rejects_cross_role_payloads() {
     assert!(checked_policy(ProbeRole::Validation, None, Some(&digest), intent).is_none());
 }
 
+/// Retry only complete samples within the existing bound. Static diagnostic
+/// fields never authorize a sample or convert an error into success.
+struct ValidationTreeAttempts<T> {
+    value: Result<T, tokio::time::error::Elapsed>,
+    count: u32,
+    last: Option<ValidationFixtureAttemptReport>,
+}
+
+impl<T> ValidationTreeAttempts<T> {
+    fn require_complete(self, phase: &'static str) -> T {
+        if let Some(report) = self.last {
+            eprintln!(
+                "closed-gate-probe: Validation {phase} attempts={} stage={} error={:?} elapsed={:?} coherent_elapsed={:?}",
+                self.count, report.stage, report.error, report.elapsed, report.coherent_elapsed,
+            );
+        }
+        self.value.expect(phase)
+    }
+}
+
+async fn sample_validation_tree<T>(
+    budget: Duration,
+    mut sample: impl FnMut() -> (Result<T, NativeCgroupError>, ValidationFixtureAttemptReport),
+) -> ValidationTreeAttempts<T> {
+    let mut count = 0u32;
+    let mut last = None;
+    let value = tokio::time::timeout(budget, async {
+        loop {
+            count = count.saturating_add(1);
+            let (result, report) = sample();
+            last = Some(report);
+            if let Ok(value) = result {
+                break value;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    ValidationTreeAttempts { value, count, last }
+}
+
+#[tokio::test]
+async fn validation_fixture_retry_preserves_final_stage_and_failure() {
+    let sample = |error| ValidationFixtureAttemptReport {
+        stage: "member-argv-lifetime",
+        error,
+        elapsed: Duration::from_millis(21),
+        coherent_elapsed: Some(Duration::from_millis(19)),
+    };
+    let failed = sample_validation_tree(Duration::from_millis(25), || {
+        (
+            Err::<(), _>(NativeCgroupError::Unavailable),
+            sample(Some(NativeCgroupError::Unavailable)),
+        )
+    })
+    .await;
+    assert!(failed.value.is_err());
+    assert!(failed.count >= 1);
+    let last = failed.last.unwrap();
+    assert_eq!(last.stage, "member-argv-lifetime");
+    assert_eq!(last.error, Some(NativeCgroupError::Unavailable));
+    assert_eq!(last.coherent_elapsed, Some(Duration::from_millis(19)));
+    let mut count = 0;
+    let recovered = sample_validation_tree(Duration::from_secs(5), || {
+        count += 1;
+        if count == 1 {
+            (
+                Err(NativeCgroupError::CgroupMismatch),
+                sample(Some(NativeCgroupError::CgroupMismatch)),
+            )
+        } else {
+            (
+                Ok(42),
+                ValidationFixtureAttemptReport {
+                    stage: "complete",
+                    ..sample(None)
+                },
+            )
+        }
+    })
+    .await;
+    assert_eq!(recovered.value.unwrap(), 42);
+    assert_eq!(recovered.count, 2);
+    assert_eq!(recovered.last.unwrap().stage, "complete");
+}
+
 #[tokio::test]
 #[ignore = "requires explicit operator approval for a new isolated ARM64 closed-gate trial; read-only observer, never launches"]
 async fn native_closed_gate_isolation_and_held_stop_observer() {
@@ -835,24 +922,19 @@ async fn native_closed_gate_isolation_and_held_stop_observer() {
         let pins = held
             .pin_validation_fixture_executables(manifest.host_uid, manifest.host_gid)
             .unwrap();
-        let first = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                assert_eq!(gate_identity(&gate, manifest.host_uid), gate_before);
-                if let Ok(tree) = held.verify_closed_gate_validation_tree(
-                    manifest.host_uid,
-                    manifest.host_gid,
-                    &cid,
-                    intent,
-                    limits,
-                    &pins,
-                ) {
-                    break tree;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+        let first = sample_validation_tree(Duration::from_secs(5), || {
+            assert_eq!(gate_identity(&gate, manifest.host_uid), gate_before);
+            held.verify_closed_gate_validation_tree(
+                manifest.host_uid,
+                manifest.host_gid,
+                &cid,
+                intent,
+                limits,
+                &pins,
+            )
         })
         .await
-        .expect("complete Validation tree observation");
+        .require_complete("first complete Validation tree observation");
         validation_observation = Some((pins, first));
     } else {
         match manifest.role.read_role() {
@@ -916,24 +998,19 @@ async fn native_closed_gate_isolation_and_held_stop_observer() {
             &pinned_init,
         )
         .unwrap();
-        let second = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                assert_eq!(gate_identity(&gate, manifest.host_uid), gate_before);
-                if let Ok(tree) = held.verify_closed_gate_validation_tree(
-                    manifest.host_uid,
-                    manifest.host_gid,
-                    &cid,
-                    intent,
-                    limits,
-                    pins,
-                ) {
-                    break tree;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+        let second = sample_validation_tree(Duration::from_secs(5), || {
+            assert_eq!(gate_identity(&gate, manifest.host_uid), gate_before);
+            held.verify_closed_gate_validation_tree(
+                manifest.host_uid,
+                manifest.host_gid,
+                &cid,
+                intent,
+                limits,
+                pins,
+            )
         })
         .await
-        .expect("second complete Validation tree observation");
+        .require_complete("second complete Validation tree observation");
         first.same_stable_tree(&second).unwrap();
         serde_json::json!({"cid":manifest.cid,"init_pid":pid,"persistent_pids":first.persistent_pids(),"checks":2,"gate_released":false})
     } else {
