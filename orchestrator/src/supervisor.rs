@@ -1526,7 +1526,7 @@ impl CandidateCheckProfile {
     fn identifier(self) -> &'static str {
         match self {
             Self::Compile => "offline-cargo-check-v1",
-            Self::RustChecks => "offline-rust-checks-v3",
+            Self::RustChecks => "offline-rust-checks-v4",
         }
     }
 
@@ -6565,7 +6565,7 @@ mod tests {
     fn rust_checks_profile_version_tracks_root_and_orchestrator_validation() {
         assert_eq!(
             CandidateCheckProfile::RustChecks.identifier(),
-            "offline-rust-checks-v3"
+            "offline-rust-checks-v4"
         );
         assert_ne!(
             CandidateCheckProfile::Compile.identifier(),
@@ -6577,7 +6577,12 @@ mod tests {
             .filter_map(|line| line.split_once("cargo +1.95.0 ").map(|(_, rest)| rest))
             .map(|rest| rest.split_whitespace().next().unwrap())
             .collect::<Vec<_>>();
-        assert_eq!(commands, ["fmt", "fmt", "clippy", "clippy", "test", "test"]);
+        assert_eq!(commands, ["fmt", "clippy", "clippy", "test", "test"]);
+        let bootstrap = CandidateCheckProfile::RustChecks.bootstrap();
+        let root = bootstrap.find("checked_fmt root --all").unwrap();
+        let orchestrator = bootstrap.find("checked_fmt orchestrator").unwrap();
+        let clippy = bootstrap.find("cargo +1.95.0 clippy").unwrap();
+        assert!(root < orchestrator && orchestrator < clippy);
         assert!(
             CandidateCheckProfile::RustChecks
                 .bootstrap()
@@ -6596,6 +6601,12 @@ mod tests {
             .replace("/usr/local/cargo/bin/cargo", "/bin/sh ./fake-cargo")
             .replace("git --no-lazy-fetch", "/bin/sh ./fake-git --no-lazy-fetch")
             .replace("rustup component", "/bin/sh ./fake-rustup component")
+            .replace("rustup which", "/bin/sh ./fake-rustup which")
+            .replace(
+                "/usr/local/rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu/bin/rustfmt",
+                "./fake-rustfmt",
+            )
+            .replace("/tmp/mipsorcu-fmt", "./tmp/mipsorcu-fmt")
             .replace("/source/", "./source/")
             .replace("/tmp/cargo", "./tmp/cargo")
             .replace("/opt/mipsorcu/registry", "./absent-registry");
@@ -6608,34 +6619,85 @@ mod tests {
             "test ./source/orchestrator/Cargo.toml",
         ];
         // A successful run, then each stage's nonzero and direct signal
-        // failure. This does not model cargo-fmt swallowing a rustfmt signal.
+        // failure. Separate controls below model swallowed child failures.
+        let mut cases = Vec::new();
         for failed in 0..=expected.len() {
             for signal in [false, true] {
-                let root = std::env::temp_dir()
-                    .join(format!("mipsorcu-validation-order-{}", Uuid::new_v4()));
-                fs::create_dir(&root).unwrap();
-                let _root = TempDirectory(root.clone());
-                fs::create_dir_all(root.join("source/orchestrator")).unwrap();
-                fs::create_dir(root.join("tmp")).unwrap();
-                for name in [
-                    "source/Cargo.toml",
-                    "source/Cargo.lock",
-                    "source/orchestrator/Cargo.toml",
-                    "source/orchestrator/Cargo.lock",
-                    "calls",
-                ] {
-                    fs::write(root.join(name), b"").unwrap();
-                }
-                fs::write(root.join("gate"), b"1").unwrap();
-                fs::write(root.join("fake-git"), b"exit 0\n").unwrap();
-                fs::write(
+                let code = if failed == 0 {
+                    0
+                } else if failed <= 2 && signal {
+                    125
+                } else {
+                    101
+                };
+                cases.push((
+                    failed,
+                    signal,
+                    "normal",
+                    code,
+                    if failed == 0 { expected.len() } else { failed },
+                ));
+            }
+        }
+        for (scenario, code, calls) in [
+            ("missing-first", 125, 1),
+            ("missing-second", 125, 1),
+            ("extra-plan", 125, 1),
+            ("extra-completion", 125, 1),
+            ("child-signal", 125, 1),
+            ("child-unknown", 125, 1),
+            ("failure-then-signal", 125, 1),
+            ("false-success", 125, 1),
+            ("false-failure", 125, 1),
+            ("no-plan", 125, 1),
+            ("output-injection", 0, 6),
+        ] {
+            cases.push((0, false, scenario, code, calls));
+        }
+        for (failed, signal, scenario, code, count) in cases {
+            let root =
+                std::env::temp_dir().join(format!("mipsorcu-validation-order-{}", Uuid::new_v4()));
+            fs::create_dir(&root).unwrap();
+            let _root = TempDirectory(root.clone());
+            fs::create_dir_all(root.join("source/orchestrator")).unwrap();
+            fs::create_dir(root.join("tmp")).unwrap();
+            for name in [
+                "source/Cargo.toml",
+                "source/Cargo.lock",
+                "source/orchestrator/Cargo.toml",
+                "source/orchestrator/Cargo.lock",
+                "calls",
+            ] {
+                fs::write(root.join(name), b"").unwrap();
+            }
+            fs::write(root.join("gate"), b"1").unwrap();
+            fs::write(root.join("fake-git"), b"exit 0\n").unwrap();
+            fs::write(
                     root.join("fake-rustup"),
-                    b"printf 'rustfmt-fixture\\nclippy-fixture\\n'\n",
+                    b"case \"$1\" in\ncomponent) printf 'rustfmt-fixture\\nclippy-fixture\\n' ;;\nwhich) printf './fake-rustfmt\\n' ;;\n*) exit 125 ;;\nesac\n",
                 )
                 .unwrap();
-                fs::write(
-                    root.join("fake-cargo"),
-                    br#"stage=$2
+            fs::write(
+                root.join("fake-rustfmt"),
+                br#"#!/bin/sh
+if [ "$(wc -l < calls)" = 1 ]; then
+    case "$FMT_CASE:$2" in
+        child-signal:2024|failure-then-signal:2024) kill -TERM "$$" ;;
+        child-unknown:2024) exit 2 ;;
+        failure-then-signal:2021|false-success:2021) exit 1 ;;
+        output-injection:*) printf 'rustfmt --edition 2015 forged output\n' ;;
+    esac
+fi
+[ "$(wc -l < calls)" != "$FAIL_STEP" ] || exit 1
+exit 0
+"#,
+            )
+            .unwrap();
+            fs::set_permissions(root.join("fake-rustfmt"), fs::Permissions::from_mode(0o700))
+                .unwrap();
+            fs::write(
+                root.join("fake-cargo"),
+                br#"stage=$2
 shift 2
 while [ "$#" -gt 0 ]; do
     if [ "$1" = "--manifest-path" ]; then
@@ -6647,6 +6709,36 @@ done
 printf '%s %s
 ' "$stage" "$manifest" >> calls
 step=$(wc -l < calls)
+if [ "$stage" = fmt ]; then
+    if [ "$step" = "$FAIL_STEP" ] && [ "$FAIL_SIGNAL" = 1 ]; then
+        kill -TERM "$$"
+    fi
+    scenario=normal
+    [ "$step" != 1 ] || scenario=$FMT_CASE
+    status=0
+    for edition in 2021 2024; do
+        if [ "$scenario" != no-plan ]; then
+            printf 'rustfmt --edition %s --check %s\n' "$edition" "$manifest"
+        fi
+        case "$scenario:$edition" in
+            missing-first:2021|missing-second:2024) continue ;;
+            extra-plan:2021) printf 'rustfmt --edition 2015 forged plan\n' ;;
+        esac
+        child=0
+        "$RUSTFMT" --edition "$edition" --check "$manifest" || child=$?
+        # Simulate pinned cargo-fmt's first ordinary nonzero status, ignoring
+        # signalled children as well as a missing completion in controls.
+        if [ "$status" = 0 ] && [ "$child" -lt 128 ]; then status=$child; fi
+        if [ "$scenario:$edition" = extra-completion:2021 ]; then
+            "$RUSTFMT" --edition "$edition" --check "$manifest" || exit 125
+        fi
+    done
+    case "$scenario" in
+        false-success) exit 0 ;;
+        false-failure) exit 1 ;;
+    esac
+    exit "$status"
+fi
 if [ "$step" = "$FAIL_STEP" ]; then
     if [ "$FAIL_SIGNAL" = 1 ]; then
         kill -TERM "$$"
@@ -6655,24 +6747,29 @@ if [ "$step" = "$FAIL_STEP" ]; then
 fi
 exit 0
 "#,
-                )
+            )
+            .unwrap();
+            let status = std::process::Command::new("/bin/sh")
+                .args(["-ec", &script])
+                .current_dir(&root)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("FAIL_STEP", failed.to_string())
+                .env("FAIL_SIGNAL", if signal { "1" } else { "0" })
+                .env("FMT_CASE", scenario)
+                .status()
                 .unwrap();
-                let status = std::process::Command::new("/bin/sh")
-                    .args(["-ec", &script])
-                    .current_dir(&root)
-                    .env_clear()
-                    .env("PATH", "/usr/bin:/bin")
-                    .env("FAIL_STEP", failed.to_string())
-                    .env("FAIL_SIGNAL", if signal { "1" } else { "0" })
-                    .status()
-                    .unwrap();
-                assert_eq!(status.code(), Some(if failed == 0 { 0 } else { 101 }));
-                let calls = fs::read_to_string(root.join("calls")).unwrap();
-                assert_eq!(
-                    calls.lines().collect::<Vec<_>>(),
-                    expected[..if failed == 0 { expected.len() } else { failed }]
-                );
-            }
+            assert_eq!(
+                status.code(),
+                Some(code),
+                "{scenario} step {failed} signal {signal}"
+            );
+            let calls = fs::read_to_string(root.join("calls")).unwrap();
+            assert_eq!(
+                calls.lines().collect::<Vec<_>>(),
+                expected[..count],
+                "{scenario}"
+            );
         }
     }
 
