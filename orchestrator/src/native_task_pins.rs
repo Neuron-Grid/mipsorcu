@@ -1291,7 +1291,8 @@ mod tests {
         }
 
         use crate::native_static_preflight::{
-            CheckedStaticNativePreflight, StaticNativePreflightContext, StaticNativePreflightError,
+            CheckedStaticNativePreflight, StaticNativeLiveContext, StaticNativePreflightContext,
+            StaticNativePreflightError,
         };
         // Bind the SAME checked qualification digest to the SAME immutable
         // intent and clock statement, not four individually valid documents
@@ -1346,6 +1347,34 @@ mod tests {
         let preflight_sha3: [u8; 32] =
             Sha3_256::digest(serde_json::to_vec(&preflight).unwrap()).into();
         assert_eq!(composed.digest(), &preflight_sha3);
+
+        // Both negative live handoffs must fail before reading the synthetic
+        // daemon identity or initiating any socket observation.
+        let executor = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let live_context = |mode| StaticNativeLiveContext {
+            bundle: &fixture.bundle,
+            runtime: &fixture.runtime,
+            task_pins: fixture.load(&fixture.manifest).unwrap(),
+            layout: &layout,
+            task_id: fixture.task,
+            mode,
+        };
+        assert_eq!(
+            executor.block_on(composed.check_live_read_only(live_context(RunMode::Resume))),
+            Err(StaticNativePreflightError::LiveBindingMismatch)
+        );
+        let mut changed_anchor = composed_anchor.clone();
+        changed_anchor["owner"] = json!("different-owner");
+        write_pin(&composed_anchor_path, &changed_anchor);
+        assert_eq!(
+            executor.block_on(composed.check_live_read_only(live_context(RunMode::Run))),
+            Err(StaticNativePreflightError::InvalidManifest)
+        );
+        write_pin(&composed_anchor_path, &composed_anchor);
+
         for (key, wrong) in [
             ("task_id", json!(Uuid::from_u128(100))),
             ("mode", json!("resume")),

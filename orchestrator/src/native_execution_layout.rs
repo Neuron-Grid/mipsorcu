@@ -239,7 +239,31 @@ impl NativeExecutionLayout {
         task_pins: NativeTaskPins,
         task_id: Uuid,
     ) -> Result<PreparedNativeExecutionInputs, NativeExecutionLayoutError> {
+        self.prepare_full_native_with_operator_files(bundle, runtime, task_pins, task_id, &[])
+            .await
+    }
+
+    /// Additional independently pinned operator files remain outside all
+    /// runtime/route roots and are checked from the actual child/daemon path
+    /// views as well. This is read-only observation, not authority.
+    pub(crate) async fn prepare_full_native_with_operator_files(
+        &self,
+        bundle: &PolicyBundle,
+        runtime: &NativeRuntimePins,
+        task_pins: NativeTaskPins,
+        task_id: Uuid,
+        additional_files: &[&Path],
+    ) -> Result<PreparedNativeExecutionInputs, NativeExecutionLayoutError> {
         use NativeExecutionLayoutError::InvalidDirectory;
+        if !additional_files.is_empty() {
+            self.verify_additional_operator_files(
+                bundle,
+                runtime,
+                &task_pins,
+                task_id,
+                additional_files,
+            )?;
+        }
         let runtime_directories = runtime
             .directory_identities()
             .map_err(|_| InvalidDirectory)?;
@@ -284,6 +308,7 @@ impl NativeExecutionLayout {
                 .map(Path::to_path_buf),
         );
         path_view.push(self.path.clone());
+        path_view.extend(additional_files.iter().map(|path| path.to_path_buf()));
         // The prepared runtimes already bind the independently pinned
         // target; read only the operator path metadata through that target's
         // actual child and daemon roots. Do not trust host-only path views.
@@ -297,6 +322,15 @@ impl NativeExecutionLayout {
         task_pins
             .verify_host_runtime_boundary(runtime, bundle, task_id)
             .map_err(|_| InvalidDirectory)?;
+        if !additional_files.is_empty() {
+            self.verify_additional_operator_files(
+                bundle,
+                runtime,
+                &task_pins,
+                task_id,
+                additional_files,
+            )?;
+        }
         let routes = task_pins
             .into_connected_inputs(runtime, bundle, task_id)
             .map_err(|_| InvalidDirectory)?;

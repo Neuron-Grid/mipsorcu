@@ -256,15 +256,19 @@ async fn run(args: Vec<String>) -> Result<(), String> {
 
         #[cfg(target_os = "linux")]
         [command, policy_path, runtime_path, runtime_digest, task_path, task_digest, layout_path, layout_digest, task_id, manifest_path, manifest_digest, mode]
-            if matches!(command.as_str(), "check-native-static-preflight" | "check-native-static-preflight-window") =>
+            if matches!(command.as_str(), "check-native-static-preflight" | "check-native-static-preflight-window" | "check-native-static-preflight-live") =>
         {
             check_native_static_preflight(
                 [policy_path, runtime_path, runtime_digest, task_path, task_digest, layout_path, layout_digest, task_id],
-                manifest_path, manifest_digest, mode, command == "check-native-static-preflight-window",
+                manifest_path, manifest_digest, mode, match command.as_str() {
+                    "check-native-static-preflight-window" => StaticPreflightObservation::ClockWindow,
+                    "check-native-static-preflight-live" => StaticPreflightObservation::LiveTarget,
+                    _ => StaticPreflightObservation::StaticOnly,
+                },
             ).await
         }
         #[cfg(target_os = "linux")]
-        [command, ..] if matches!(command.as_str(), "check-native-static-preflight" | "check-native-static-preflight-window") => Err(
+        [command, ..] if matches!(command.as_str(), "check-native-static-preflight" | "check-native-static-preflight-window" | "check-native-static-preflight-live") => Err(
             format!("usage: {command} <private-policy-file> <private-runtime-pin-file> <runtime-sha3> <private-task-pin-file> <task-sha3> <private-layout-pin-file> <layout-sha3> <task-uuid> <private-static-preflight-file> <manifest-sha3> <run|resume>"),
         ),
         [command, policy_path, task_id] if matches!(command.as_str(), "run" | "resume") => {
@@ -301,7 +305,7 @@ fn print_help() {
     );
     #[cfg(target_os = "linux")]
     println!(
-        "  check-native-static-preflight <private-policy-file> <private-runtime-pin-file> <runtime-sha3> <private-task-pin-file> <task-sha3> <private-layout-pin-file> <layout-sha3> <task-uuid> <private-static-preflight-file> <manifest-sha3> <run|resume>  Match qualification claims, separately pinned intent and clock statement in one immutable local context.\n  check-native-static-preflight-window <same arguments>  Additionally check the local monotonic clock window. Neither authenticates evidence or authority, qualifies the runtime, accesses credentials, or authorizes execution."
+        "  check-native-static-preflight <private-policy-file> <private-runtime-pin-file> <runtime-sha3> <private-task-pin-file> <task-sha3> <private-layout-pin-file> <layout-sha3> <task-uuid> <private-static-preflight-file> <manifest-sha3> <run|resume>  Match qualification claims, separately pinned intent and clock statement in one immutable local context.\n  check-native-static-preflight-window <same arguments>  Additionally check the local monotonic clock window.\n  check-native-static-preflight-live <same arguments>  Additionally observe the pinned local target/images and operator path views, read-only, without opening credentials or a gateway. None authenticates evidence or authority, qualifies the runtime, or authorizes execution."
     );
     #[cfg(unix)]
     println!(
@@ -1109,15 +1113,25 @@ async fn check_native_clock_statement(
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum StaticPreflightObservation {
+    StaticOnly,
+    ClockWindow,
+    LiveTarget,
+}
+
+#[cfg(target_os = "linux")]
 async fn check_native_static_preflight(
     args: [&str; 8],
     path: &str,
     digest: &str,
     mode: &str,
-    observe_window: bool,
+    observation: StaticPreflightObservation,
 ) -> Result<(), String> {
     use mipsorcu_orchestrator::{
-        native_static_preflight::{CheckedStaticNativePreflight, StaticNativePreflightContext},
+        native_static_preflight::{
+            CheckedStaticNativePreflight, StaticNativeLiveContext, StaticNativePreflightContext,
+        },
         provider_task_input::decode_disclosure_hash,
         run_preflight::RunMode,
     };
@@ -1135,7 +1149,7 @@ async fn check_native_static_preflight(
         return Err("static preflight path must be absolute".to_owned());
     }
     let checked = load_native_layout_pins(args).await?;
-    tokio::task::spawn_blocking(move || {
+    let (preflight, checked) = tokio::task::spawn_blocking(move || {
         let context = StaticNativePreflightContext {
             bundle: &checked.bundle,
             runtime: &checked.runtime,
@@ -1146,17 +1160,38 @@ async fn check_native_static_preflight(
         };
         let preflight = CheckedStaticNativePreflight::load_operator_file(&path, expected, &context)
             .map_err(|error| error.to_string())?;
-        if observe_window {
-            preflight
-                .check_local_clock_window()
-                .map_err(|error| error.to_string())?
-                .recheck()
-                .map_err(|error| error.to_string())?;
-        }
-        Ok::<_, String>(())
+        Ok::<_, String>((preflight, checked))
     })
     .await
     .map_err(|_| "native static preflight loader task failed".to_owned())??;
+    match observation {
+        StaticPreflightObservation::StaticOnly => {}
+        StaticPreflightObservation::ClockWindow => {
+            tokio::task::spawn_blocking(move || {
+                preflight
+                    .check_local_clock_window()
+                    .map_err(|error| error.to_string())?
+                    .recheck()
+                    .map_err(|error| error.to_string())?;
+                Ok::<_, String>(())
+            })
+            .await
+            .map_err(|_| "native clock window task failed".to_owned())??;
+        }
+        StaticPreflightObservation::LiveTarget => {
+            preflight
+                .check_live_read_only(StaticNativeLiveContext {
+                    bundle: &checked.bundle,
+                    runtime: &checked.runtime,
+                    task_pins: checked.task_pins,
+                    layout: &checked.layout,
+                    task_id: checked.task_id,
+                    mode,
+                })
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+    }
     print_account_observation(&serde_json::json!({
         "static_oci_and_seccomp_pins_verified": true,
         "static_task_disclosure_and_route_internal_boundaries_verified": true,
@@ -1167,13 +1202,15 @@ async fn check_native_static_preflight(
         "operator_intent_and_clock_statement_pins_matched": true,
         "all_preflight_file_boundaries_verified": true,
         "full_policy_runtime_bound": true,
-        "local_monotonic_window_checked": observe_window,
+        "local_monotonic_window_checked": observation == StaticPreflightObservation::ClockWindow,
         "evidence_provenance_verified": false,
         "qualification_authority_authenticated": false,
         "clock_authority_authenticated": false,
         "clock_rate_bound_verified": false,
         "trusted_initial_utc_verified": false,
-        "local_target_and_images_observed": false,
+        "local_target_and_images_observed": observation == StaticPreflightObservation::LiveTarget,
+        "live_operator_path_views_checked": observation == StaticPreflightObservation::LiveTarget,
+        "qualification_platform_live_verified": false,
         "runtime_qualified": false,
         "execution_authorized": false
     }))
@@ -1794,6 +1831,7 @@ mod tests {
         for command in [
             "check-native-static-preflight",
             "check-native-static-preflight-window",
+            "check-native-static-preflight-live",
         ] {
             for (path, pin, mode, error) in [
                 (

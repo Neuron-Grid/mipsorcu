@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::{
     native_clock_anchor::{CheckedOperatorClockWindow, NativeClockAnchorError},
-    native_execution_layout::NativeExecutionLayout,
+    native_execution_layout::{NativeExecutionLayout, PreparedNativeBinding},
     native_qualification_record::{NativeQualificationFileContext, StaticQualificationRecord},
     native_run_intent::{
         BoundOperatorClockStatement, NativeClockStatementFilePins, NativeRunIntent,
@@ -35,6 +35,7 @@ pub enum StaticNativePreflightError {
     InvalidBoundary,
     QualificationClaimsMismatch,
     ClockStatementMismatch,
+    LiveBindingMismatch,
 }
 impl std::fmt::Display for StaticNativePreflightError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -45,6 +46,7 @@ impl std::fmt::Display for StaticNativePreflightError {
                 "native static preflight qualification claims mismatch"
             }
             Self::ClockStatementMismatch => "native static preflight clock statement mismatch",
+            Self::LiveBindingMismatch => "native static preflight live target or binding mismatch",
         })
     }
 }
@@ -57,6 +59,34 @@ pub struct StaticNativePreflightContext<'a> {
     pub layout: &'a NativeExecutionLayout,
     pub task_id: Uuid,
     pub mode: RunMode,
+}
+
+/// Parameters for explicitly selected read-only local target observation.
+/// No credentials, DB, gateway, or model are present.
+pub struct StaticNativeLiveContext<'a> {
+    pub bundle: &'a PolicyBundle,
+    pub runtime: &'a NativeRuntimePins,
+    pub task_pins: NativeTaskPins,
+    pub layout: &'a NativeExecutionLayout,
+    pub task_id: Uuid,
+    pub mode: RunMode,
+}
+
+fn expected_binding(context: &StaticNativePreflightContext<'_>) -> PreparedNativeBinding {
+    let policy = context.bundle.task_policy();
+    PreparedNativeBinding {
+        task_id: context.task_id,
+        configuration_fingerprint: context.bundle.operator_configuration_fingerprint(),
+        runtime_pin_digest: *context.runtime.digest(),
+        task_pin_digest: *context.task_pins.digest(),
+        layout_pin_digest: *context.layout.digest(),
+        target_fingerprint: *context.runtime.pinned_target_fingerprint(),
+        owner: context.layout.owner().to_owned(),
+        lease_ttl: context.layout.lease_ttl(),
+        max_attempts: policy.max_attempts,
+        max_runtime: policy.max_runtime,
+        max_model_tokens: policy.max_model_tokens,
+    }
 }
 
 #[derive(Deserialize)]
@@ -196,6 +226,9 @@ pub struct CheckedStaticNativePreflight {
     digest: [u8; 32],
     qualification: StaticQualificationRecord,
     clock_statement: BoundOperatorClockStatement,
+    binding: PreparedNativeBinding,
+    mode: RunMode,
+    documents: Vec<CheckedFile>,
 }
 impl CheckedStaticNativePreflight {
     pub fn load_operator_file(
@@ -278,11 +311,108 @@ impl CheckedStaticNativePreflight {
             }
         }
         verify(&paths)?;
+        let documents = vec![
+            CheckedFile {
+                path: path.to_owned(),
+                sha3: expected,
+            },
+            pins.qualification_record,
+            pins.qualification_expected_pins,
+            pins.intent,
+            pins.clock_statement,
+        ];
         Ok(Self {
             digest: expected,
             qualification,
             clock_statement,
+            binding: expected_binding(context),
+            mode: context.mode,
+            documents,
         })
+    }
+
+    fn check_binding(
+        &self,
+        candidate: &PreparedNativeBinding,
+        mode: RunMode,
+    ) -> Result<(), StaticNativePreflightError> {
+        if candidate != &self.binding
+            || mode != self.mode
+            || &candidate.target_fingerprint != self.qualification.production_target_fingerprint()
+        {
+            return Err(StaticNativePreflightError::LiveBindingMismatch);
+        }
+        Ok(())
+    }
+
+    fn recheck_documents(&self) -> Result<(), StaticNativePreflightError> {
+        for file in &self.documents {
+            let raw = read_private_operator_file(&file.path)
+                .map_err(|_| StaticNativePreflightError::InvalidManifest)?;
+            if <[u8; 32]>::from(Sha3_256::digest(&raw)) != file.sha3 {
+                return Err(StaticNativePreflightError::InvalidManifest);
+            }
+        }
+        Ok(())
+    }
+
+    /// Explicit read-only diagnostic: validate the static binding first,
+    /// then observe the pinned live target/images and operator path views.
+    /// An internally consistent target observation cannot authenticate
+    /// prior test evidence or the clock authority. No prepared runtime
+    /// object is released for execution by this method.
+    pub async fn check_live_read_only(
+        &self,
+        context: StaticNativeLiveContext<'_>,
+    ) -> Result<(), StaticNativePreflightError> {
+        use StaticNativePreflightError::{InvalidBoundary, LiveBindingMismatch};
+        let candidate = expected_binding(&StaticNativePreflightContext {
+            bundle: context.bundle,
+            runtime: context.runtime,
+            task_pins: &context.task_pins,
+            layout: context.layout,
+            task_id: context.task_id,
+            mode: context.mode,
+        });
+        self.check_binding(&candidate, context.mode)?;
+        self.recheck_documents()?;
+        let paths: Vec<&Path> = self
+            .documents
+            .iter()
+            .map(|file| file.path.as_path())
+            .collect();
+        context
+            .layout
+            .verify_additional_operator_files(
+                context.bundle,
+                context.runtime,
+                &context.task_pins,
+                context.task_id,
+                &paths,
+            )
+            .map_err(|_| InvalidBoundary)?;
+        let prepared = context
+            .layout
+            .prepare_full_native_with_operator_files(
+                context.bundle,
+                context.runtime,
+                context.task_pins,
+                context.task_id,
+                &paths,
+            )
+            .await
+            .map_err(|_| LiveBindingMismatch)?;
+        self.check_binding(prepared.binding(), context.mode)?;
+        self.recheck_documents()?;
+        let target = prepared.runtimes().plan.target();
+        let paths: Vec<PathBuf> = paths.into_iter().map(Path::to_path_buf).collect();
+        target
+            .verify_operator_path_view(&paths)
+            .await
+            .map_err(|_| InvalidBoundary)?;
+        target.recheck().await.map_err(|_| LiveBindingMismatch)?;
+        self.recheck_documents()?;
+        Ok(())
     }
 
     pub fn digest(&self) -> &[u8; 32] {
