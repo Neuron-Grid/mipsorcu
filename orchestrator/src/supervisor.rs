@@ -1526,7 +1526,7 @@ impl CandidateCheckProfile {
     fn identifier(self) -> &'static str {
         match self {
             Self::Compile => "offline-cargo-check-v1",
-            Self::RustChecks => "offline-rust-checks-v4",
+            Self::RustChecks => "offline-rust-checks-v5",
         }
     }
 
@@ -6565,7 +6565,7 @@ mod tests {
     fn rust_checks_profile_version_tracks_root_and_orchestrator_validation() {
         assert_eq!(
             CandidateCheckProfile::RustChecks.identifier(),
-            "offline-rust-checks-v4"
+            "offline-rust-checks-v5"
         );
         assert_ne!(
             CandidateCheckProfile::Compile.identifier(),
@@ -6651,6 +6651,9 @@ mod tests {
             ("false-failure", 125, 1),
             ("no-plan", 125, 1),
             ("output-injection", 0, 6),
+            ("missing-config-second", 125, 1),
+            ("nonempty-config-second", 125, 1),
+            ("symlink-config-second", 125, 1),
         ] {
             cases.push((0, false, scenario, code, calls));
         }
@@ -6699,17 +6702,26 @@ exit 0
                 root.join("fake-cargo"),
                 br#"stage=$2
 shift 2
+manifest=
+config=
+verbose=0
+check=0
 while [ "$#" -gt 0 ]; do
-    if [ "$1" = "--manifest-path" ]; then
-        manifest=$2
-        break
-    fi
+    case "$1" in
+        --manifest-path) manifest=$2; shift ;;
+        --config-path) config=$2; shift ;;
+        --verbose) verbose=1 ;;
+        --check) check=1 ;;
+    esac
     shift
 done
 printf '%s %s
 ' "$stage" "$manifest" >> calls
 step=$(wc -l < calls)
 if [ "$stage" = fmt ]; then
+    [ "$config" = ./tmp/mipsorcu-fmt/rustfmt.toml ] && [ -f "$config" ] && \
+        [ ! -L "$config" ] && [ ! -s "$config" ] && \
+        [ "$verbose" = 1 ] && [ "$check" = 1 ] || exit 125
     if [ "$step" = "$FAIL_STEP" ] && [ "$FAIL_SIGNAL" = 1 ]; then
         kill -TERM "$$"
     fi
@@ -6725,17 +6737,20 @@ if [ "$stage" = fmt ]; then
             extra-plan:2021) printf 'rustfmt --edition 2015 forged plan\n' ;;
         esac
         child=0
-        "$RUSTFMT" --edition "$edition" --check "$manifest" || child=$?
+        "$RUSTFMT" --edition "$edition" --check "$manifest" --config-path "$config" || child=$?
         # Simulate pinned cargo-fmt's first ordinary nonzero status, ignoring
         # signalled children as well as a missing completion in controls.
         if [ "$status" = 0 ] && [ "$child" -lt 128 ]; then status=$child; fi
         if [ "$scenario:$edition" = extra-completion:2021 ]; then
-            "$RUSTFMT" --edition "$edition" --check "$manifest" || exit 125
+            "$RUSTFMT" --edition "$edition" --check "$manifest" --config-path "$config" || exit 125
         fi
     done
     case "$scenario" in
         false-success) exit 0 ;;
         false-failure) exit 1 ;;
+        missing-config-second) rm -- "$config" || exit 125 ;;
+        nonempty-config-second) printf 'disable_all_formatting = true\n' > "$config" || exit 125 ;;
+        symlink-config-second) mv -- "$config" "$config.saved" && ln -s rustfmt.toml.saved "$config" || exit 125 ;;
     esac
     exit "$status"
 fi

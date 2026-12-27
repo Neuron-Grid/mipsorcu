@@ -47,6 +47,10 @@ esac
 [ -f "$fmt_binary" ] && [ -x "$fmt_binary" ] || exit 125
 fmt_root=/tmp/mipsorcu-fmt
 mkdir -m 0700 "$fmt_root" || exit 125
+# An existing empty config selects the pinned rustfmt defaults and prevents
+# candidate configuration discovery, including local dependencies.
+fmt_config="$fmt_root/rustfmt.toml"
+(umask 077; : > "$fmt_config") || exit 125
 cat > "$fmt_root/guard" <<'RUSTFMT_GUARD' || exit 125
 #!/bin/sh
 # Only a completed rustfmt child can write a record. Its stdout and stderr
@@ -66,13 +70,16 @@ chmod 0700 "$fmt_root/guard" || exit 125
 checked_fmt() {
     fmt_dir="$fmt_root/$1"
     shift
+    # A missing config would otherwise be reported like a formatting failure.
+    [ -f "$fmt_config" ] && [ ! -L "$fmt_config" ] && \
+        [ -r "$fmt_config" ] && [ ! -s "$fmt_config" ] || return 125
     mkdir -m 0700 "$fmt_dir" || return 125
     (umask 077; : > "$fmt_dir/completed" && : > "$fmt_dir/planned") || return 125
     fmt_status=0
     RUSTFMT="$fmt_root/guard" MIPSORCU_RUSTFMT_BINARY="$fmt_binary" \
         MIPSORCU_RUSTFMT_COMPLETED="$fmt_dir/completed" \
         /usr/local/cargo/bin/cargo +1.95.0 fmt --verbose "$@" -- --check \
-        > "$fmt_dir/planned" 2>/dev/null || fmt_status=$?
+        --config-path "$fmt_config" > "$fmt_dir/planned" 2>/dev/null || fmt_status=$?
     planned="$(LC_ALL=C grep -c '^rustfmt --edition ' "$fmt_dir/planned")" || return 125
     completed="$(wc -l < "$fmt_dir/completed")" || return 125
     valid="$(LC_ALL=C grep -c -x -e 'done 0' -e 'done 1' "$fmt_dir/completed")" || return 125
@@ -93,8 +100,10 @@ checked_fmt() {
 }
 
 # Finish formatting both crates before any build script, proc-macro or
-# test from the candidate can execute. The later checks still run arbitrary
-# candidate code; their success is not independent proof of correctness.
+# test from the candidate can execute. A successful fmt checks only the
+# range selected by rustfmt: skip attributes, unexpanded macros and includes
+# need not be formatted. The later checks still run arbitrary candidate code;
+# their success is not independent proof of correctness.
 checked_fmt root --all --manifest-path /source/Cargo.toml || exit "$?"
 checked_fmt orchestrator --manifest-path /source/orchestrator/Cargo.toml || exit "$?"
 

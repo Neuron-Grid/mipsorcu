@@ -38,6 +38,10 @@ class OfflineContainerPolicyTest < Minitest::Test
     assert_operator CANDIDATE_RUST_CHECKS.index(expected_fmt_calls.last), :<,
                     CANDIDATE_RUST_CHECKS.index('cargo +1.95.0 clippy')
     assert_includes CANDIDATE_RUST_CHECKS, 'RUSTFMT="$fmt_root/guard"'
+    assert_includes CANDIDATE_RUST_CHECKS, 'fmt_config="$fmt_root/rustfmt.toml"'
+    assert_includes CANDIDATE_RUST_CHECKS, '(umask 077; : > "$fmt_config") || exit 125'
+    assert_includes CANDIDATE_RUST_CHECKS, '--config-path "$fmt_config"'
+    assert_includes CANDIDATE_RUST_CHECKS, '[ ! -s "$fmt_config" ] || return 125'
     assert_equal 2, CANDIDATE_RUST_CHECKS.scan('cargo +1.95.0 clippy').length
     assert_equal 2, CANDIDATE_RUST_CHECKS.scan('cargo +1.95.0 test').length
     ['/source/Cargo.toml', '/source/orchestrator/Cargo.toml'].each do |manifest|
