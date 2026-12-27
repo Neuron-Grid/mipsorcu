@@ -366,15 +366,7 @@ impl ContainerdScope {
             v.is_empty()
                 || serde_json::from_str::<PrivateIpc>(v).is_ok_and(|ipc| ipc.mode == "private")
         });
-        // containerd v2.3.2 runc options protobuf field 9 is
-        // systemd_cgroup=true: exactly [0x48, 0x01], base64 "SAE=".
-        // No alternate runtime binary, root or other extra option is
-        // tolerated in this fixed synthetic qualification.
-        let runtime_options_ok = container.runtime.options.as_ref().is_some_and(|options| {
-            options.type_url == "containerd.runc.v1.Options" && options.value == "SAE="
-        });
-        if !runtime_options_ok
-            || container.snapshot_key.as_deref() != Some(id)
+        if container.snapshot_key.as_deref() != Some(id)
             || labels.get("nerdctl/state-dir").map(String::as_str) != Some(expected_state_dir)
             || labels.get("nerdctl/namespace").map(String::as_str) != Some(self.namespace())
             || labels.get("nerdctl/name").map(String::as_str) != Some(expected_name)
@@ -431,7 +423,7 @@ impl ContainerdScope {
         if container.id != expected_container_id
             || container.image != expected_image
             || container.snapshotter != self.snapshotter
-            || container.runtime.name != REQUIRED_RUNTIME
+            || !container.runtime.matches_fixed_implicit_runc()
             || container
                 .sandbox_id
                 .as_deref()
@@ -515,10 +507,25 @@ struct PrivateIpc {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
 struct NativeRuntime {
     name: String,
     options: Option<NativeRuntimeOptions>,
+}
+
+impl NativeRuntime {
+    /// The fixed implicit-runc recipe serializes protobuf field 9
+    /// (systemd_cgroup=true), exactly [0x48, 0x01] or base64 "SAE=".
+    /// Require the same options on every observation, including running and
+    /// stopped tasks. A matching name alone is insufficient: e.g. field 6
+    /// BinaryName selects a different executable with this same runtime name.
+    /// This is only configured metadata, not actual executable-selection proof.
+    fn matches_fixed_implicit_runc(&self) -> bool {
+        self.name == REQUIRED_RUNTIME
+            && self.options.as_ref().is_some_and(|options| {
+                options.type_url == "containerd.runc.v1.Options" && options.value == "SAE="
+            })
+    }
 }
 
 #[derive(Deserialize)]
@@ -782,7 +789,9 @@ mod tests {
         labels.insert("nerdctl/name".to_owned(), "synthetic".to_owned());
         let data = json!([{
             "ID": id, "Image": image, "Labels": labels, "Snapshotter": "overlayfs",
-            "Runtime": {"Name": REQUIRED_RUNTIME}, "SandboxID": "",
+            "Runtime": {"Name": REQUIRED_RUNTIME, "Options": {
+                "type_url":"containerd.runc.v1.Options", "value":"SAE="
+            }}, "SandboxID": "",
             "Process": {"Pid": 42, "Status": {"Status": "running", "ExitStatus": 0}}
         }]);
         (scope, intent, id, image, data)
@@ -856,6 +865,86 @@ mod tests {
     }
 
     #[test]
+    fn all_task_observations_require_exact_fixed_runtime_options() {
+        let (scope, intent, id, image, data) = fixture();
+        let invalid = [
+            (
+                json!({"Name": REQUIRED_RUNTIME}),
+                ContainerdObservationError::IdentityMismatch,
+            ),
+            (
+                json!({"Name": REQUIRED_RUNTIME, "Options": null}),
+                ContainerdObservationError::IdentityMismatch,
+            ),
+            (
+                json!({"Name": REQUIRED_RUNTIME, "Options": {"type_url":"containerd.runc.v1.Options","value":""}}),
+                ContainerdObservationError::IdentityMismatch,
+            ),
+            (
+                json!({"Name": REQUIRED_RUNTIME, "Options": {"type_url":"another.Options","value":"SAE="}}),
+                ContainerdObservationError::IdentityMismatch,
+            ),
+            // BinaryName bytes for /usr/bin/runc plus systemd_cgroup=true.
+            (
+                json!({"Name": REQUIRED_RUNTIME, "Options": {"type_url":"containerd.runc.v1.Options","value":"Mg0vdXNyL2Jpbi9ydW5jSAE="}}),
+                ContainerdObservationError::IdentityMismatch,
+            ),
+            // Same systemd value but duplicate field 9.
+            (
+                json!({"Name": REQUIRED_RUNTIME, "Options": {"type_url":"containerd.runc.v1.Options","value":"SAFIAQ=="}}),
+                ContainerdObservationError::IdentityMismatch,
+            ),
+            (
+                json!({"Name": REQUIRED_RUNTIME, "Options": {"type_url":"containerd.runc.v1.Options","value":"SAE=","Other":true}}),
+                ContainerdObservationError::InvalidResponse,
+            ),
+            (
+                json!({"Name": REQUIRED_RUNTIME, "Options": data[0]["Runtime"]["Options"], "Other":true}),
+                ContainerdObservationError::InvalidResponse,
+            ),
+        ];
+        for (process, expected) in [
+            (
+                json!({"Pid":42,"Status":{"Status":"created"}}),
+                Ok(ContainerdTaskObservation::Created),
+            ),
+            (
+                json!({"Pid":42,"Status":{"Status":"running"}}),
+                Ok(ContainerdTaskObservation::Running { pid: 42 }),
+            ),
+            (
+                json!({"Pid":0,"Status":{"Status":"stopped","ExitStatus":0}}),
+                Ok(ContainerdTaskObservation::StoppedReported { exit_status: 0 }),
+            ),
+            (json!(null), Err(ContainerdObservationError::StateUnknown)),
+        ] {
+            let mut changed = data.clone();
+            changed[0]["Process"] = process;
+            let bytes = serde_json::to_vec(&changed).unwrap();
+            assert_eq!(
+                scope.observe_native_container(&id, &intent, &image, &bytes),
+                expected
+            );
+            assert_eq!(
+                scope.check_native_container_identity(&id, &intent, &image, &bytes),
+                Ok(())
+            );
+            for (runtime, error) in &invalid {
+                changed[0]["Runtime"] = runtime.clone();
+                let bytes = serde_json::to_vec(&changed).unwrap();
+                assert_eq!(
+                    scope.observe_native_container(&id, &intent, &image, &bytes),
+                    Err(*error)
+                );
+                assert_eq!(
+                    scope.check_native_container_identity(&id, &intent, &image, &bytes),
+                    Err(*error)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn missing_or_ambiguous_task_is_not_stopped() {
         let (scope, intent, id, image, mut data) = fixture();
         let observe = |data: &Value| {
@@ -904,7 +993,15 @@ mod tests {
         let duplicate_label =
             text.replace("\"Labels\":{", "\"Labels\":{\"nerdctl/name\":\"other\",");
         let duplicate_id = text.replace("\"ID\":", &format!("\"ID\":\"{}\",\"ID\":", id));
-        for input in [duplicate_label, duplicate_id] {
+        let duplicate_runtime_name =
+            text.replace("\"Name\":", "\"Name\":\"io.containerd.runc.v2\",\"Name\":");
+        let duplicate_option_value = text.replace("\"value\":", "\"value\":\"SAE=\",\"value\":");
+        for input in [
+            duplicate_label,
+            duplicate_id,
+            duplicate_runtime_name,
+            duplicate_option_value,
+        ] {
             assert_eq!(
                 scope.observe_native_container(&id, &intent, &image, input.as_bytes()),
                 Err(ContainerdObservationError::InvalidResponse)
@@ -957,6 +1054,12 @@ mod tests {
             }
         });
         assert_eq!(check(&data), Ok(()));
+        let mut altered_runtime = data.clone();
+        altered_runtime[0]["Runtime"]["Options"]["value"] = json!("Mg0vdXNyL2Jpbi9ydW5jSAE=");
+        assert_eq!(
+            check(&altered_runtime),
+            Err(ContainerdObservationError::IdentityMismatch)
+        );
         for (pointer, wrong) in [
             ("/0/Spec/process/noNewPrivileges", json!(false)),
             (
