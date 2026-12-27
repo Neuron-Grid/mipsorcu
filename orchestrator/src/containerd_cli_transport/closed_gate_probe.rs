@@ -107,6 +107,8 @@ struct ProbeManifest {
     nerdctl_sha3: String,
     ctr: PathBuf,
     ctr_sha3: String,
+    tini: PathBuf,
+    tini_sha3: String,
     rendered_oci_sha3: String,
 }
 
@@ -492,7 +494,7 @@ async fn native_closed_gate_isolation_and_held_stop_observer() {
     assert!(bytes.len() <= 16384);
     assert_eq!(<[u8; 32]>::from(Sha3_256::digest(&bytes)), expected);
     let manifest: ProbeManifest = serde_json::from_slice(&bytes).expect("probe manifest schema");
-    assert_eq!(manifest.version, 1);
+    assert_eq!(manifest.version, 2);
     assert_ne!(manifest.host_uid, 0);
     assert_eq!(manifest.host_uid, manifest.host_gid);
     assert_eq!(rustix::process::geteuid().as_raw(), manifest.host_uid);
@@ -547,6 +549,22 @@ async fn native_closed_gate_isolation_and_held_stop_observer() {
     let spec_value: serde_json::Value =
         serde_json::from_slice(&spec_bytes).expect("expected value");
     assert!(policy.matches_expected_value(&spec_value));
+    let init_mounts = spec_value["mounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|mount| mount["destination"] == "/sbin/tini")
+        .collect::<Vec<_>>();
+    assert_eq!(init_mounts.len(), 1);
+    assert!(manifest.tini.is_absolute());
+    assert_eq!(
+        manifest.tini.file_name().and_then(|value| value.to_str()),
+        Some("tini")
+    );
+    assert_eq!(init_mounts[0]["source"].as_str(), manifest.tini.to_str());
+    let tini_sha = decode_disclosure_hash(&manifest.tini_sha3).expect("pinned init digest");
+    let pinned_init = verify_binary_hold(&manifest.tini, manifest.host_uid, tini_sha)
+        .expect("pinned host init identity");
     let gate_mounts = spec_value["mounts"]
         .as_array()
         .unwrap()
@@ -716,6 +734,7 @@ async fn native_closed_gate_isolation_and_held_stop_observer() {
                 manifest.host_gid,
                 target.validation_reference_pids(),
                 role,
+                &pinned_init,
             )
             .unwrap(),
         None => held
@@ -723,6 +742,7 @@ async fn native_closed_gate_isolation_and_held_stop_observer() {
                 manifest.host_uid,
                 manifest.host_gid,
                 target.validation_reference_pids(),
+                &pinned_init,
             )
             .unwrap(),
     };
@@ -730,6 +750,7 @@ async fn native_closed_gate_isolation_and_held_stop_observer() {
     let child_profile = ClosedGateFixtureKernelProfile {
         reference_pids: target.validation_reference_pids(),
         role: manifest.role.read_role(),
+        pinned_init: &pinned_init,
     };
     let child = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -765,7 +786,7 @@ async fn native_closed_gate_isolation_and_held_stop_observer() {
             &cid,
             intent,
             limits,
-            child_profile
+            child_profile,
         )
         .unwrap(),
         child

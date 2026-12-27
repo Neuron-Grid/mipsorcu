@@ -11,8 +11,10 @@ use std::{
 };
 
 use crate::{
+    containerd_cli_transport::VerifiedPinnedBinary,
     containerd_host_identity::observe_process_lifetime,
     containerd_reconcile::NativeContainerId,
+    containerd_runtime_device_mounts::FixedDestinationKind,
     supervisor_lock::{SupervisorBinding, SupervisorIntent},
 };
 
@@ -35,11 +37,56 @@ enum NativeKernelProfile {
     PatchApply,
 }
 
+impl NativeKernelProfile {
+    fn ordinary_destinations(self) -> Vec<(&'static str, FixedDestinationKind)> {
+        use FixedDestinationKind::{Directory, RegularFile, Socket};
+        let mut destinations = vec![
+            ("/", Directory),
+            ("/proc", Directory),
+            ("/dev", Directory),
+            ("/sys", Directory),
+            ("/sys/fs/cgroup", Directory),
+            ("/dev/pts", Directory),
+            ("/dev/shm", Directory),
+            ("/dev/mqueue", Directory),
+            ("/etc/resolv.conf", RegularFile),
+            ("/etc/hosts", RegularFile),
+            ("/etc/hostname", RegularFile),
+            ("/run/mipsorcu/start-gate", RegularFile),
+        ];
+        match self {
+            Self::Validation => destinations.extend([("/source", Directory), ("/tmp", Directory)]),
+            Self::PatchApply => destinations.extend([
+                ("/workspace", Directory),
+                (
+                    crate::containerd_patch_apply_recipe::PATCH_RUNTIME,
+                    Directory,
+                ),
+                (crate::patch_apply_worker::NATIVE_PATCH_INPUT, RegularFile),
+            ]),
+            Self::Read(role) => destinations.extend([
+                (role.run_directory(), Directory),
+                (
+                    crate::codex_plan_worker::INFERENCE_PROFILE_DIRECTORY,
+                    Directory,
+                ),
+                (crate::inference_egress::WORKER_GATEWAY_SOCKET, Socket),
+                (
+                    crate::native_claude_channel_worker::WORKER_CHANNEL_SOCKET,
+                    Socket,
+                ),
+            ]),
+        }
+        destinations
+    }
+}
+
 #[cfg(test)]
 #[derive(Clone, Copy)]
-pub(crate) struct ClosedGateFixtureKernelProfile {
+pub(crate) struct ClosedGateFixtureKernelProfile<'a> {
     pub(crate) reference_pids: [u32; 2],
     pub(crate) role: Option<crate::native_claude_channel_worker::NativeReadRole>,
+    pub(crate) pinned_init: &'a VerifiedPinnedBinary,
 }
 
 /// Test-only diagnostic for the fixed observer; the production error contract
@@ -340,12 +387,14 @@ impl NativeHeldCgroup {
         host_uid: u32,
         host_gid: u32,
         reference_pids: [u32; 2],
+        pinned_init: &VerifiedPinnedBinary,
     ) -> Result<(), NativeCgroupError> {
         self.verify_worker_security(
             host_uid,
             host_gid,
             reference_pids,
             NativeKernelProfile::Validation,
+            pinned_init,
         )
     }
 
@@ -355,12 +404,14 @@ impl NativeHeldCgroup {
         host_gid: u32,
         reference_pids: [u32; 2],
         role: crate::native_claude_channel_worker::NativeReadRole,
+        pinned_init: &VerifiedPinnedBinary,
     ) -> Result<(), NativeCgroupError> {
         self.verify_worker_security(
             host_uid,
             host_gid,
             reference_pids,
             NativeKernelProfile::Read(role),
+            pinned_init,
         )
     }
 
@@ -369,12 +420,14 @@ impl NativeHeldCgroup {
         host_uid: u32,
         host_gid: u32,
         reference_pids: [u32; 2],
+        pinned_init: &VerifiedPinnedBinary,
     ) -> Result<(), NativeCgroupError> {
         self.verify_worker_security(
             host_uid,
             host_gid,
             reference_pids,
             NativeKernelProfile::PatchApply,
+            pinned_init,
         )
     }
 
@@ -384,6 +437,7 @@ impl NativeHeldCgroup {
         host_gid: u32,
         reference_pids: [u32; 2],
         profile: NativeKernelProfile,
+        pinned_init: &VerifiedPinnedBinary,
     ) -> Result<(), NativeCgroupError> {
         let mismatch = NativeCgroupError::CgroupMismatch;
         let unavailable = NativeCgroupError::Unavailable;
@@ -418,6 +472,14 @@ impl NativeHeldCgroup {
                 .and_then(|devices| check_validation_network(&devices)),
         )?;
         let raw_mounts = kernel_check("mountinfo-read", read_small(&proc.join("mountinfo")))?;
+        kernel_check(
+            "destination-alias",
+            crate::containerd_runtime_device_mounts::verify_ordinary_destinations(
+                self.pid,
+                &raw_mounts,
+                &profile.ordinary_destinations(),
+            ),
+        )?;
         let mounts = kernel_check(
             "runtime-device-mount-identity",
             crate::containerd_runtime_device_mounts::ordinary_mounts(
@@ -425,6 +487,7 @@ impl NativeHeldCgroup {
                 self.pid,
                 reference_pids,
                 &raw_mounts,
+                pinned_init,
             ),
         )?;
         match profile {
@@ -490,7 +553,7 @@ impl NativeHeldCgroup {
         id: &NativeContainerId,
         intent: SupervisorIntent,
         limits: NativeResourceLimits,
-        profile: ClosedGateFixtureKernelProfile,
+        profile: ClosedGateFixtureKernelProfile<'_>,
     ) -> Result<u32, NativeCgroupError> {
         use rustix::process::{Pid, PidfdFlags, pidfd_open};
         let invalid = NativeCgroupError::CgroupMismatch;
@@ -528,6 +591,17 @@ impl NativeHeldCgroup {
         }
         check_validation_network(&read_small(&child_proc.join("net/dev"))?)?;
         let raw_mounts = read_small(&child_proc.join("mountinfo"))?;
+        let kernel_profile = profile
+            .role
+            .map_or(NativeKernelProfile::PatchApply, NativeKernelProfile::Read);
+        kernel_check(
+            "child-destination-alias",
+            crate::containerd_runtime_device_mounts::verify_ordinary_destinations(
+                child,
+                &raw_mounts,
+                &kernel_profile.ordinary_destinations(),
+            ),
+        )?;
         let mounts = kernel_check(
             "child-runtime-device-mount-identity",
             crate::containerd_runtime_device_mounts::ordinary_mounts(
@@ -535,6 +609,7 @@ impl NativeHeldCgroup {
                 self.pid,
                 profile.reference_pids,
                 &raw_mounts,
+                profile.pinned_init,
             ),
         )?;
         match profile.role {

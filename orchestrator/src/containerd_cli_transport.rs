@@ -9,7 +9,7 @@ use std::{
     fs::{self, File, Metadata},
     io::Read,
     os::unix::fs::MetadataExt,
-    path::Path,
+    path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
 };
@@ -902,18 +902,66 @@ fn validate_ancestors(path: &Path, uid: u32) -> Result<(), ReadTransportError> {
     Ok(())
 }
 
+/// A hash-verified host binary kept open across the independent kernel
+/// observation. The original pathname, held fd and observed guest inode
+/// must still identify the same file, not merely identical copied bytes.
+pub(crate) struct VerifiedPinnedBinary {
+    path: PathBuf,
+    uid: u32,
+    file: File,
+    original: Metadata,
+}
+
+impl VerifiedPinnedBinary {
+    pub(crate) fn verify_observed_metadata(
+        &self,
+        observed: &Metadata,
+    ) -> Result<(), ReadTransportError> {
+        let invalid = ReadTransportError::InvalidConfiguration;
+        validate_ancestors(&self.path, self.uid)?;
+        let held = self.file.metadata().map_err(|_| invalid)?;
+        let current = fs::symlink_metadata(&self.path).map_err(|_| invalid)?;
+        if !safe_binary(&held, self.uid)
+            || !safe_binary(&current, self.uid)
+            || snapshot(&self.original) != snapshot(&held)
+            || snapshot(&self.original) != snapshot(&current)
+            || snapshot(&self.original) != snapshot(observed)
+        {
+            return Err(invalid);
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn verify_binary(
     path: &Path,
     uid: u32,
     expected: [u8; 32],
 ) -> Result<(), ReadTransportError> {
+    verify_binary_hold(path, uid, expected).map(|_| ())
+}
+
+pub(crate) fn verify_binary_hold(
+    path: &Path,
+    uid: u32,
+    expected: [u8; 32],
+) -> Result<VerifiedPinnedBinary, ReadTransportError> {
     let invalid = ReadTransportError::InvalidConfiguration;
     validate_ancestors(path, uid)?;
     let before = fs::symlink_metadata(path).map_err(|_| invalid)?;
     if !safe_binary(&before, uid) {
         return Err(invalid);
     }
-    let mut file = File::open(path).map_err(|_| invalid)?;
+    let fd = rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|_| invalid)?;
+    let mut file = File::from(fd);
     let opened = file.metadata().map_err(|_| invalid)?;
     if !safe_binary(&opened, uid) || snapshot(&before) != snapshot(&opened) {
         return Err(invalid);
@@ -938,7 +986,13 @@ pub(crate) fn verify_binary(
     {
         return Err(invalid);
     }
-    Ok(())
+    validate_ancestors(path, uid)?;
+    Ok(VerifiedPinnedBinary {
+        path: path.to_owned(),
+        uid,
+        file,
+        original: before,
+    })
 }
 
 fn verify_validation_seccomp_file(
@@ -1013,6 +1067,53 @@ fn snapshot(meta: &Metadata) -> (u64, u64, u32, u32, u64, i64, i64, i64, i64) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pinned_binary_observation_refuses_identical_bytes_from_another_inode() {
+        use sha3::{Digest, Sha3_256};
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        let uid = crate::supervisor_lock::current_uid().unwrap();
+        let candidates = [
+            Some(std::env::temp_dir()),
+            Some(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))),
+            std::env::var_os("HOME").map(std::path::PathBuf::from),
+        ];
+        let parent = candidates
+            .into_iter()
+            .flatten()
+            .filter_map(|p| std::fs::canonicalize(p).ok())
+            .find(|p| {
+                p.ancestors().all(|a| {
+                    std::fs::symlink_metadata(a).is_ok_and(|m| {
+                        m.is_dir() && (m.uid() == 0 || m.uid() == uid) && m.mode() & 0o022 == 0
+                    })
+                })
+            })
+            .expect("private test ancestry");
+        let root = parent.join(format!("mipsorcu-pinned-init-{}", uuid::Uuid::new_v4()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let original = root.join("tini");
+        let copy = root.join("copy");
+        let bytes = b"synthetic executable bytes; never executed";
+        for path in [&original, &copy] {
+            std::fs::write(path, bytes).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let pin =
+            super::verify_binary_hold(&original, uid, Sha3_256::digest(bytes).into()).unwrap();
+        let exact = pin.verify_observed_metadata(&std::fs::metadata(&original).unwrap());
+        let different_inode = pin.verify_observed_metadata(&std::fs::metadata(&copy).unwrap());
+        std::fs::rename(&copy, &original).unwrap();
+        let replaced = pin.verify_observed_metadata(&std::fs::metadata(&original).unwrap());
+        drop(pin);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(exact.is_ok());
+        assert!(different_inode.is_err());
+        assert!(replaced.is_err());
+    }
+
     #[test]
     fn native_review_request_binding_changes_with_every_authorized_subject() {
         use uuid::Uuid;
@@ -4078,8 +4179,20 @@ impl NativeSyntheticCreateTransport {
             let live_until = authorization.verify_live(intent).await?;
             held.recheck_running(uid, &created.created.id, intent, limits)
                 .map_err(|_| SupervisorError::CgroupMismatch)?;
-            held.verify_validation_security(uid, uid, target.validation_reference_pids())
-                .map_err(|_| SupervisorError::ContainerMismatch)?;
+            let init = plan.init_binary().to_owned();
+            let init_sha3 = self.init_sha3;
+            let pinned_init =
+                tokio::task::spawn_blocking(move || verify_binary_hold(&init, uid, init_sha3))
+                    .await
+                    .map_err(|_| SupervisorError::ContainerMismatch)?
+                    .map_err(|_| SupervisorError::ContainerMismatch)?;
+            held.verify_validation_security(
+                uid,
+                uid,
+                target.validation_reference_pids(),
+                &pinned_init,
+            )
+            .map_err(|_| SupervisorError::ContainerMismatch)?;
             if !held.validation_memory_before_release() {
                 return Err(SupervisorError::OutputInvalid);
             }
@@ -4339,10 +4452,18 @@ impl NativeSyntheticCreateTransport {
                 .map_err(|_| SupervisorError::CgroupMismatch)?;
             plan.verify_inputs()
                 .map_err(|_| SupervisorError::ContainerMismatch)?;
+            let init = plan.init_binary().to_owned();
+            let init_sha3 = self.init_sha3;
+            let pinned_init =
+                tokio::task::spawn_blocking(move || verify_binary_hold(&init, uid, init_sha3))
+                    .await
+                    .map_err(|_| SupervisorError::ContainerMismatch)?
+                    .map_err(|_| SupervisorError::ContainerMismatch)?;
             held.verify_patch_apply_security(
                 uid,
                 created.host_gid,
                 target.validation_reference_pids(),
+                &pinned_init,
             )
             .map_err(|_| SupervisorError::ContainerMismatch)?;
             if !held.validation_memory_before_release() {
@@ -4651,11 +4772,19 @@ impl NativeSyntheticCreateTransport {
             let until = verify_live().await?;
             held.recheck_running(uid, &created.created.id, intent, limits)
                 .map_err(|_| SupervisorError::CgroupMismatch)?;
+            let init = plan.init_binary().to_owned();
+            let init_sha3 = self.init_sha3;
+            let pinned_init =
+                tokio::task::spawn_blocking(move || verify_binary_hold(&init, uid, init_sha3))
+                    .await
+                    .map_err(|_| SupervisorError::ContainerMismatch)?
+                    .map_err(|_| SupervisorError::ContainerMismatch)?;
             held.verify_review_security(
                 uid,
                 created.host_gid,
                 target.validation_reference_pids(),
                 plan.role(),
+                &pinned_init,
             )
             .map_err(|_| SupervisorError::ContainerMismatch)?;
             if !held.validation_memory_before_release()

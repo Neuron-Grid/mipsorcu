@@ -22,7 +22,7 @@ use rustix::{
     io::Errno,
 };
 
-use crate::containerd_cgroup::NativeCgroupError;
+use crate::{containerd_cgroup::NativeCgroupError, containerd_cli_transport::VerifiedPinnedBinary};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Special {
@@ -529,6 +529,7 @@ fn verify_tini_mount(
     target: &str,
     expected_id: u64,
     device: u64,
+    pinned_init: &VerifiedPinnedBinary,
 ) -> Result<(), NativeCgroupError> {
     let invalid = NativeCgroupError::CgroupMismatch;
     let unavailable = NativeCgroupError::Unavailable;
@@ -567,9 +568,102 @@ fn verify_tini_mount(
         {
             return Err(invalid);
         }
+        pinned_init
+            .verify_observed_metadata(&meta)
+            .map_err(|_| invalid)?;
+        pinned_init
+            .verify_observed_metadata(&exe)
+            .map_err(|_| invalid)?;
         Ok(identity(&meta))
     };
     if sample()? != sample()? {
+        return Err(invalid);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum FixedDestinationKind {
+    Directory,
+    RegularFile,
+    Socket,
+}
+
+fn exact_destination_mount(raw: &str, destination: &str) -> Result<(u64, u64), NativeCgroupError> {
+    let invalid = NativeCgroupError::CgroupMismatch;
+    let mut found = None;
+    for line in raw.lines() {
+        let (left, right) = line.split_once(" - ").ok_or(invalid)?;
+        let fields = left.split_ascii_whitespace().collect::<Vec<_>>();
+        if fields.len() < 6 || right.split_ascii_whitespace().count() != 3 {
+            return Err(invalid);
+        }
+        if fields[4] == destination {
+            let id = fields[0].parse::<u64>().map_err(|_| invalid)?;
+            if id == 0 || found.replace((id, mount_device(fields[2])?)).is_some() {
+                return Err(invalid);
+            }
+        }
+    }
+    found.ok_or(invalid)
+}
+
+/// Every non-tini fixed OCI destination must be its own exact kernel mount,
+/// with no path alias, hidden duplicate, or symlink (including the final
+/// element). The ordinary role policy still checks ro/rw and forbidden
+/// mounts independently. Only O_PATH metadata is read, never file contents.
+pub(crate) fn verify_ordinary_destinations(
+    guest_pid: u32,
+    raw: &str,
+    destinations: &[(&str, FixedDestinationKind)],
+) -> Result<(), NativeCgroupError> {
+    let invalid = NativeCgroupError::CgroupMismatch;
+    let unavailable = NativeCgroupError::Unavailable;
+    if destinations.is_empty() || guest_pid == 0 || guest_pid == std::process::id() {
+        return Err(invalid);
+    }
+    let lifetime = || {
+        crate::containerd_host_identity::observe_process_lifetime(guest_pid)
+            .map_err(|_| unavailable)
+    };
+    let namespace = || -> Result<_, NativeCgroupError> {
+        let metadata =
+            fs::metadata(format!("/proc/{guest_pid}/ns/mnt")).map_err(|_| unavailable)?;
+        if metadata.ino() == 0 {
+            return Err(invalid);
+        }
+        Ok((metadata.dev(), metadata.ino()))
+    };
+    let before = (lifetime()?, namespace()?);
+    let guest = process_root(guest_pid)?;
+    let mut seen = BTreeSet::new();
+    for (path, kind) in destinations {
+        if matches!(*path, "/sbin/tini" | "/usr/sbin/tini") || !seen.insert(*path) {
+            return Err(invalid);
+        }
+        let (expected_id, expected_device) = exact_destination_mount(raw, path)?;
+        let sample = || -> Result<_, NativeCgroupError> {
+            let file = open_target(&guest, path)?.ok_or(invalid)?;
+            let meta = file.metadata().map_err(|_| unavailable)?;
+            let correct_kind = match kind {
+                FixedDestinationKind::Directory => meta.is_dir(),
+                FixedDestinationKind::RegularFile => meta.is_file(),
+                FixedDestinationKind::Socket => meta.file_type().is_socket(),
+            };
+            if !correct_kind
+                || meta.ino() == 0
+                || meta.dev() != expected_device
+                || mount_id(&file)? != expected_id
+            {
+                return Err(invalid);
+            }
+            Ok((meta.dev(), meta.ino(), meta.mode()))
+        };
+        if sample()? != sample()? {
+            return Err(invalid);
+        }
+    }
+    if (lifetime()?, namespace()?) != before {
         return Err(invalid);
     }
     Ok(())
@@ -583,6 +677,7 @@ pub(crate) fn ordinary_mounts(
     init_pid: u32,
     reference_pids: [u32; 2],
     raw: &str,
+    pinned_init: &VerifiedPinnedBinary,
 ) -> Result<String, NativeCgroupError> {
     let invalid = NativeCgroupError::CgroupMismatch;
     let host_pid = std::process::id();
@@ -669,7 +764,7 @@ pub(crate) fn ordinary_mounts(
     })?;
     verify_fixed_paths(&guest, &a, &b, &host, raw)?;
     let ordinary = normalize_tini_mount(&ordinary, |target, id, dev| {
-        verify_tini_mount(&guest, init_pid, target, id, dev)
+        verify_tini_mount(&guest, init_pid, target, id, dev, pinned_init)
     })?;
     if observe_lifetimes() != before || mount_namespaces()? != before_mounts {
         return Err(invalid);
@@ -1003,6 +1098,51 @@ mod tests {
         }
         fs::remove_dir(&root).unwrap();
         assert_eq!(results, [true, true, false, false, false]);
+    }
+
+    #[test]
+    fn fixed_destinations_reject_alias_missing_and_shadowed_mounts() {
+        let row = "7 1 179:2 /fixture/resolv /etc/resolv.conf rw,noatime - ext4 /dev/fixture rw\n";
+        assert_eq!(
+            exact_destination_mount(row, "/etc/resolv.conf").unwrap(),
+            (7, makedev(179, 2))
+        );
+        for wrong in [
+            row.replace("/etc/resolv.conf", "/run/stub-resolv.conf"),
+            row.replace("7 1", "0 1"),
+            format!("{row}{row}"),
+            String::new(),
+        ] {
+            assert!(exact_destination_mount(&wrong, "/etc/resolv.conf").is_err());
+        }
+    }
+
+    #[test]
+    fn fixed_destination_leaf_and_parent_symlink_are_not_regular_files() {
+        use std::os::unix::fs::{DirBuilderExt, symlink};
+        let root = std::env::temp_dir().join(format!(
+            "mipsorcu-destination-alias-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        fs::create_dir(root.join("etc")).unwrap();
+        fs::write(root.join("etc/real"), b"synthetic").unwrap();
+        symlink("real", root.join("etc/resolv.conf")).unwrap();
+        symlink("etc", root.join("alias")).unwrap();
+        let guest = File::open(&root).unwrap();
+        let regular = |p| {
+            open_target(&guest, p)
+                .ok()
+                .flatten()
+                .is_some_and(|f| f.metadata().is_ok_and(|m| m.is_file()))
+        };
+        let observations = [
+            regular("/etc/real"),
+            regular("/etc/resolv.conf"),
+            regular("/alias/real"),
+        ];
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(observations, [true, false, false]);
     }
 
     #[test]
