@@ -22,13 +22,14 @@ use std::{
 };
 use uuid::Uuid;
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum ProbeRole {
     Apply,
     Inference,
     Plan,
     Review,
+    Validation,
 }
 impl ProbeRole {
     fn name(self) -> &'static str {
@@ -37,11 +38,12 @@ impl ProbeRole {
             Self::Inference => "inference",
             Self::Plan => "plan",
             Self::Review => "review",
+            Self::Validation => "validation",
         }
     }
     fn read_role(self) -> Option<NativeReadRole> {
         match self {
-            Self::Apply => None,
+            Self::Apply | Self::Validation => None,
             Self::Inference => Some(NativeReadRole::CodexPatchInference),
             Self::Plan => Some(NativeReadRole::CodexPlan),
             Self::Review => Some(NativeReadRole::ClaudeReview),
@@ -51,6 +53,9 @@ impl ProbeRole {
         match self {
             Self::Apply => {
                 "docker.io/library/mipsorcu-native-apply@sha256:1f8ad801e8203e1fc5d194aeb5b360e7bb037be1fc4d3e27eb0eacc1f1d4e093"
+            }
+            Self::Validation => {
+                "docker.io/library/mipsorcu-validation@sha256:a123b9f3a4f58600ae1c6bd9abc39453e488ffd46c925be4532ba34b05b15c2d"
             }
             _ => {
                 "docker.io/library/mipsorcu-native-inference@sha256:da68c829d5ad7a5466c951d39b72c506c6eeb23a2ee09ad75c9a57bd25b1b829"
@@ -62,6 +67,10 @@ impl ProbeRole {
             Self::Apply => (
                 "sha256:6c9027518f3657cb3a3c4fcafb574276a5def1b55742029c921bd865f113830d",
                 "sha256:b7665d8335af6915a96155181fae3793d18eafdadfc584d10c0739f8cf4ff12f",
+            ),
+            Self::Validation => (
+                "sha256:b0ffc1aa9689aa01dadcb3077d81693a3e68a49f156067e5321be2541a18ed37",
+                "sha256:516ba2143a6b5439331c4f3bfaae9f4093a54632f4dfdc79aa560152ec7b064f",
             ),
             _ => (
                 "sha256:f3ce84d49639401fda380a32e2de3de47fea0695eb102a42d5440f6cbd48cc32",
@@ -76,6 +85,12 @@ impl ProbeRole {
                 cpu_quota_micros: 50000,
                 cpu_period_micros: 100000,
                 pids_limit: 32,
+            },
+            Self::Validation => NativeResourceLimits {
+                memory_bytes: 4294967296,
+                cpu_quota_micros: 100000,
+                cpu_period_micros: 100000,
+                pids_limit: 128,
             },
             _ => NativeResourceLimits {
                 memory_bytes: 1073741824,
@@ -118,6 +133,41 @@ fn checked_policy(
     patch: Option<&str>,
     intent: SupervisorIntent,
 ) -> Option<NativeOciIsolationPolicy> {
+    if role == ProbeRole::Validation {
+        if invocation.is_some() || patch.is_some() {
+            return None;
+        }
+        let limits = role.limits();
+        return Some(NativeOciIsolationPolicy {
+            args: [
+                "/sbin/tini",
+                "--",
+                "/bin/sh",
+                "-ec",
+                crate::containerd_validation_recipe::NATIVE_VALIDATION_GUARD,
+                "mipsorcu-validate",
+                crate::supervisor::CandidateCheckProfile::RustChecks.bootstrap(),
+            ].map(str::to_owned).to_vec(),
+            env: [
+                "PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                "RUST_VERSION=1.95.0",
+                "RUSTUP_HOME=/usr/local/rustup",
+                "CARGO_HOME=/tmp/cargo",
+                "HOME=/tmp",
+                "CARGO_TARGET_DIR=/tmp/target",
+                "CARGO_NET_OFFLINE=true",
+                "HOSTNAME=mipsorcu-validate",
+            ].map(str::to_owned).to_vec(),
+            cwd: "/".into(),
+            uid: 0,
+            gid: 0,
+            additional_gids: vec![0],
+            memory_bytes: limits.memory_bytes,
+            cpu_quota_micros: limits.cpu_quota_micros,
+            cpu_period_micros: limits.cpu_period_micros,
+            pids_limit: limits.pids_limit,
+        });
+    }
     let mut args = vec![
         "/sbin/tini".to_owned(),
         "--".to_owned(),
@@ -192,7 +242,8 @@ fn verify_fixture_inputs(
     intent: SupervisorIntent,
 ) {
     use crate::containerd_oci_contract::{
-        PATCH_APPLY_MOUNT_ORDER, exact_native_mount_order, native_read_mount_order,
+        PATCH_APPLY_MOUNT_ORDER, VALIDATION_MOUNT_ORDER, exact_native_mount_order,
+        native_read_mount_order,
     };
     let mounts = expected["mounts"].as_array().expect("mounts");
     let check_mount = |destination: &str, source: &Path, readonly: bool| {
@@ -206,7 +257,18 @@ fn verify_fixture_inputs(
         assert_eq!(options.iter().any(|x| x == "ro"), readonly);
         assert!(options.iter().any(|x| x == "bind"));
     };
-    if let Some(role) = manifest.role.read_role() {
+    if manifest.role == ProbeRole::Validation {
+        exact_native_mount_order(expected, &VALIDATION_MOUNT_ORDER)
+            .expect("fixed Validation mount order");
+        let source = role_root.join("source");
+        crate::inference_egress::private_parent(&source).expect("private synthetic source");
+        assert_eq!(fs::read_dir(&source).unwrap().count(), 1);
+        assert_eq!(
+            read_private_operator_file(&source.join("fixture.txt")).unwrap(),
+            b"synthetic, never executed\n"
+        );
+        check_mount("/source", &source, true);
+    } else if let Some(role) = manifest.role.read_role() {
         exact_native_mount_order(expected, &native_read_mount_order(role.run_directory()))
             .expect("fixed read mount order");
         let profile = role_root.join("empty-profile");
@@ -476,6 +538,11 @@ fn closed_gate_role_policy_rejects_cross_role_payloads() {
     assert!(checked_policy(ProbeRole::Apply, None, Some(&digest), intent).is_some());
     assert!(checked_policy(ProbeRole::Apply, invocation, Some(&digest), intent).is_none());
     assert!(checked_policy(ProbeRole::Apply, None, Some("invalid"), intent).is_none());
+    let validation = checked_policy(ProbeRole::Validation, None, None, intent).unwrap();
+    assert_eq!(validation.memory_bytes, 4294967296);
+    assert_eq!(validation.args[2], "/bin/sh");
+    assert!(checked_policy(ProbeRole::Validation, invocation, None, intent).is_none());
+    assert!(checked_policy(ProbeRole::Validation, None, Some(&digest), intent).is_none());
 }
 
 #[tokio::test]
@@ -727,49 +794,84 @@ async fn native_closed_gate_isolation_and_held_stop_observer() {
     let mut held = NativeHeldCgroup::acquire(manifest.host_uid, &cid, pid, intent, limits)
         .expect("held init+cgroup");
     held.bind_validation_memory(oom).unwrap();
-    match manifest.role.read_role() {
-        Some(role) => held
-            .verify_review_security(
-                manifest.host_uid,
-                manifest.host_gid,
-                target.validation_reference_pids(),
-                role,
-                &pinned_init,
-            )
-            .unwrap(),
-        None => held
-            .verify_patch_apply_security(
-                manifest.host_uid,
-                manifest.host_gid,
-                target.validation_reference_pids(),
-                &pinned_init,
-            )
-            .unwrap(),
-    };
-    eprintln!("closed-gate-probe: verifying child isolation");
-    let child_profile = ClosedGateFixtureKernelProfile {
-        reference_pids: target.validation_reference_pids(),
-        role: manifest.role.read_role(),
-        pinned_init: &pinned_init,
-    };
-    let child = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            assert_eq!(gate_identity(&gate, manifest.host_uid), gate_before);
-            if let Ok(child) = held.verify_closed_gate_fixture_child(
-                manifest.host_uid,
-                manifest.host_gid,
-                &cid,
-                intent,
-                limits,
-                child_profile,
-            ) {
-                break child;
+    let mut validation_observation = None;
+    let mut ordinary_observation = None;
+    if manifest.role == ProbeRole::Validation {
+        held.verify_validation_security(
+            manifest.host_uid,
+            manifest.host_gid,
+            target.validation_reference_pids(),
+            &pinned_init,
+        )
+        .unwrap();
+        let pins = held
+            .pin_validation_fixture_executables(manifest.host_uid, manifest.host_gid)
+            .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                assert_eq!(gate_identity(&gate, manifest.host_uid), gate_before);
+                if let Ok(tree) = held.verify_closed_gate_validation_tree(
+                    manifest.host_uid,
+                    manifest.host_gid,
+                    &cid,
+                    intent,
+                    limits,
+                    &pins,
+                ) {
+                    break tree;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        })
+        .await
+        .expect("complete Validation tree observation");
+        validation_observation = Some((pins, first));
+    } else {
+        match manifest.role.read_role() {
+            Some(role) => held
+                .verify_review_security(
+                    manifest.host_uid,
+                    manifest.host_gid,
+                    target.validation_reference_pids(),
+                    role,
+                    &pinned_init,
+                )
+                .unwrap(),
+            None => held
+                .verify_patch_apply_security(
+                    manifest.host_uid,
+                    manifest.host_gid,
+                    target.validation_reference_pids(),
+                    &pinned_init,
+                )
+                .unwrap(),
         }
-    })
-    .await
-    .expect("actual wrapper child isolation");
+        eprintln!("closed-gate-probe: verifying child isolation");
+        let child_profile = ClosedGateFixtureKernelProfile {
+            reference_pids: target.validation_reference_pids(),
+            role: manifest.role.read_role(),
+            pinned_init: &pinned_init,
+        };
+        let child = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                assert_eq!(gate_identity(&gate, manifest.host_uid), gate_before);
+                if let Ok(child) = held.verify_closed_gate_fixture_child(
+                    manifest.host_uid,
+                    manifest.host_gid,
+                    &cid,
+                    intent,
+                    limits,
+                    child_profile,
+                ) {
+                    break child;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("actual wrapper child isolation");
+        ordinary_observation = Some((child_profile, child));
+    }
     read.check_full_oci_contract(&target, cid.as_str(), &intent, image, &policy, &spec)
         .await
         .unwrap();
@@ -777,26 +879,57 @@ async fn native_closed_gate_isolation_and_held_stop_observer() {
         .unwrap();
     assert!(held.validation_memory_before_release());
     assert_eq!(gate_identity(&gate, manifest.host_uid), gate_before);
-    // A second independent reading while still held, with no gate release.
     tokio::time::sleep(Duration::from_secs(5)).await;
-    assert_eq!(
-        held.verify_closed_gate_fixture_child(
+    let isolation = if let Some((pins, first)) = &validation_observation {
+        held.verify_validation_security(
             manifest.host_uid,
             manifest.host_gid,
-            &cid,
-            intent,
-            limits,
-            child_profile,
+            target.validation_reference_pids(),
+            &pinned_init,
         )
-        .unwrap(),
-        child
-    );
+        .unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                assert_eq!(gate_identity(&gate, manifest.host_uid), gate_before);
+                if let Ok(tree) = held.verify_closed_gate_validation_tree(
+                    manifest.host_uid,
+                    manifest.host_gid,
+                    &cid,
+                    intent,
+                    limits,
+                    pins,
+                ) {
+                    break tree;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("second complete Validation tree observation");
+        first.same_stable_tree(&second).unwrap();
+        serde_json::json!({"cid":manifest.cid,"init_pid":pid,"persistent_pids":first.persistent_pids(),"checks":2,"gate_released":false})
+    } else {
+        let (child_profile, child) = ordinary_observation.expect("ordinary wrapper observation");
+        assert_eq!(
+            held.verify_closed_gate_fixture_child(
+                manifest.host_uid,
+                manifest.host_gid,
+                &cid,
+                intent,
+                limits,
+                child_profile
+            )
+            .unwrap(),
+            child
+        );
+        serde_json::json!({"cid":manifest.cid,"init_pid":pid,"child_pid":child,"checks":2,"gate_released":false})
+    };
     held.recheck_running(manifest.host_uid, &cid, intent, limits)
         .unwrap();
     assert_eq!(gate_identity(&gate, manifest.host_uid), gate_before);
     write_new(
         &role_root.join("closed-gate-isolation-observed"),
-        &serde_json::to_vec(&serde_json::json!({"cid":manifest.cid,"init_pid":pid,"child_pid":child,"checks":2,"gate_released":false})).unwrap(),
+        &serde_json::to_vec(&isolation).unwrap(),
     );
     eprintln!("closed-gate-probe: isolation observed; waiting for natural stop");
     // No gate release and no signal: wait for bounded natural non-zero
@@ -823,6 +956,14 @@ async fn native_closed_gate_isolation_and_held_stop_observer() {
         .await
         .expect("matching stopped task observations");
     assert_ne!(stopped.exit_status(), 0, "closed gate cannot succeed");
+    if manifest.role == ProbeRole::Validation {
+        assert_eq!(
+            stopped.exit_status(),
+            125,
+            "Validation closed gate must time out"
+        );
+    }
+
     let proof = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             assert_eq!(gate_identity(&gate, manifest.host_uid), gate_before);

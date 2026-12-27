@@ -156,6 +156,359 @@ fn descendants(
     })
 }
 
+use super::{
+    NativeHeldCgroup, NativeResourceLimits, binding_path, check_validation_network,
+    check_validation_rlimits, check_validation_status, pidfd_flags, read_small, status_field,
+};
+use crate::{
+    containerd_host_identity::{ObservedProcessLifetime, observe_process_lifetime},
+    containerd_reconcile::NativeContainerId,
+    supervisor_lock::SupervisorIntent,
+};
+use rustix::{
+    fd::OwnedFd,
+    fs::{Mode, OFlags, ResolveFlags, open, openat2},
+    process::{Pid, PidfdFlags, pidfd_open},
+};
+use std::{
+    fs::{self, File, Metadata},
+    io::Read,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
+
+fn file_snapshot(m: &Metadata) -> (u64, u64, u32, u32, u32, u64, i64, i64, i64, i64) {
+    (
+        m.dev(),
+        m.ino(),
+        m.mode(),
+        m.uid(),
+        m.gid(),
+        m.len(),
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime(),
+        m.ctime_nsec(),
+    )
+}
+
+fn root_for(pid: u32) -> Result<File, NativeCgroupError> {
+    open(
+        format!("/proc/{pid}/root"),
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(|_| NativeCgroupError::Unavailable)
+}
+
+fn identity(m: &Metadata) -> (u64, u64) {
+    (m.dev(), m.ino())
+}
+
+struct GuestImageExecutable {
+    path: &'static str,
+    file: File,
+    metadata: Metadata,
+    kind: ImageExecutable,
+}
+
+/// A test-only set of three exact regular image executables, held by FD.
+/// It cannot authorize a process or create a production receipt.
+pub(crate) struct ValidationFixtureImagePins {
+    root: File,
+    programs: Vec<GuestImageExecutable>,
+}
+
+impl ValidationFixtureImagePins {
+    fn acquire(pid: u32, uid: u32, gid: u32) -> Result<Self, NativeCgroupError> {
+        let unavailable = NativeCgroupError::Unavailable;
+        let invalid = NativeCgroupError::CgroupMismatch;
+        let root = root_for(pid)?;
+        let mut programs = Vec::new();
+        for path in ["/usr/bin/dash", "/usr/bin/timeout", "/usr/bin/sleep"] {
+            let mut file = File::from(
+                openat2(
+                    &root,
+                    path,
+                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                    Mode::empty(),
+                    ResolveFlags::IN_ROOT | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+                )
+                .map_err(|_| unavailable)?,
+            );
+            let metadata = file.metadata().map_err(|_| unavailable)?;
+            if !metadata.is_file()
+                || metadata.ino() == 0
+                || metadata.uid() != uid
+                || metadata.gid() != gid
+                || metadata.mode() & 0o7777 != 0o755
+                || !(1..=199256).contains(&metadata.len())
+            {
+                return Err(invalid);
+            }
+            let mut bytes = Vec::new();
+            (&mut file)
+                .take(metadata.len() + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| unavailable)?;
+            if bytes.len() as u64 != metadata.len()
+                || file_snapshot(&metadata)
+                    != file_snapshot(&file.metadata().map_err(|_| unavailable)?)
+            {
+                return Err(invalid);
+            }
+            let hash = crate::artifact_receiver::hash_hex(&bytes);
+            let kind = classify_image_executable(path, metadata.len(), &hash)?;
+            programs.push(GuestImageExecutable {
+                path,
+                file,
+                metadata,
+                kind,
+            });
+        }
+        Ok(Self { root, programs })
+    }
+
+    fn observe_executable(&self, proc: &Path) -> Result<ImageExecutable, NativeCgroupError> {
+        let unavailable = NativeCgroupError::Unavailable;
+        let invalid = NativeCgroupError::CgroupMismatch;
+        let exe = proc.join("exe");
+        let link = fs::read_link(&exe).map_err(|_| unavailable)?;
+        let program = self
+            .programs
+            .iter()
+            .find(|p| link == Path::new(p.path))
+            .ok_or(invalid)?;
+        let original = file_snapshot(&program.metadata);
+        let current = File::from(
+            openat2(
+                &self.root,
+                program.path,
+                OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+                ResolveFlags::IN_ROOT | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+            )
+            .map_err(|_| unavailable)?,
+        );
+        if original != file_snapshot(&program.file.metadata().map_err(|_| unavailable)?)
+            || original != file_snapshot(&current.metadata().map_err(|_| unavailable)?)
+            || original != file_snapshot(&fs::metadata(&exe).map_err(|_| unavailable)?)
+            || fs::read_link(&exe).map_err(|_| unavailable)? != link
+        {
+            return Err(invalid);
+        }
+        Ok(program.kind)
+    }
+}
+
+pub(crate) struct ValidationFixtureTreeObservation {
+    tree: StableTree,
+    handles: Vec<(u32, ObservedProcessLifetime, OwnedFd)>,
+}
+
+impl ValidationFixtureTreeObservation {
+    pub(crate) fn persistent_pids(&self) -> [u32; 4] {
+        self.tree.persistent.map(|(pid, _)| pid)
+    }
+
+    fn still_live(&self) -> Result<(), NativeCgroupError> {
+        for (pid, lifetime, fd) in &self.handles {
+            if pidfd_flags(fd)? != rustix::event::PollFlags::empty()
+                || observe_process_lifetime(*pid).map_err(|_| NativeCgroupError::Unavailable)?
+                    != *lifetime
+            {
+                return Err(NativeCgroupError::CgroupMismatch);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn same_stable_tree(&self, other: &Self) -> Result<(), NativeCgroupError> {
+        self.still_live()?;
+        other.still_live()?;
+        if self.tree != other.tree {
+            return Err(NativeCgroupError::CgroupMismatch);
+        }
+        Ok(())
+    }
+}
+
+fn exact_members(path: &Path) -> Result<Vec<u32>, NativeCgroupError> {
+    let invalid = NativeCgroupError::CgroupMismatch;
+    let mut result = read_small(path)?
+        .lines()
+        .map(|line| line.parse::<u32>().map_err(|_| invalid))
+        .collect::<Result<Vec<_>, _>>()?;
+    result.sort_unstable();
+    if !(4..=5).contains(&result.len())
+        || result.contains(&0)
+        || result.windows(2).any(|w| w[0] == w[1])
+    {
+        return Err(invalid);
+    }
+    Ok(result)
+}
+
+fn direct_cgroup_only(path: &Path) -> Result<(), NativeCgroupError> {
+    let invalid = NativeCgroupError::CgroupMismatch;
+    let stat = read_small(&path.join("cgroup.stat"))?;
+    let mut n = stat.lines().filter_map(|line| {
+        let (key, value) = line.split_once(' ')?;
+        (key == "nr_descendants").then_some(value)
+    });
+    if n.next() != Some("0") || n.next().is_some() {
+        return Err(invalid);
+    }
+    Ok(())
+}
+
+impl NativeHeldCgroup {
+    pub(crate) fn pin_validation_fixture_executables(
+        &self,
+        host_uid: u32,
+        host_gid: u32,
+    ) -> Result<ValidationFixtureImagePins, NativeCgroupError> {
+        let pins = ValidationFixtureImagePins::acquire(self.pid, host_uid, host_gid)?;
+        if pidfd_flags(&self.pidfd)? != rustix::event::PollFlags::empty()
+            || observe_process_lifetime(self.pid).map_err(|_| NativeCgroupError::Unavailable)?
+                != self.lifetime
+        {
+            return Err(NativeCgroupError::CgroupMismatch);
+        }
+        Ok(pins)
+    }
+
+    /// All PIDs in a single coherent sample must be observed. Transient
+    /// churn may cause a rejected sample; only a wholly fresh sample may
+    /// subsequently pass. The independent init/cgroup stop handle is outside
+    /// this fixture-specific predicate and remains held.
+    pub(crate) fn verify_closed_gate_validation_tree(
+        &self,
+        host_uid: u32,
+        host_gid: u32,
+        id: &NativeContainerId,
+        intent: SupervisorIntent,
+        limits: NativeResourceLimits,
+        pins: &ValidationFixtureImagePins,
+    ) -> Result<ValidationFixtureTreeObservation, NativeCgroupError> {
+        let invalid = NativeCgroupError::CgroupMismatch;
+        let unavailable = NativeCgroupError::Unavailable;
+        self.recheck_running(host_uid, id, intent, limits)?;
+        let cgroup = binding_path(&self.binding)?;
+        direct_cgroup_only(&cgroup)?;
+        let procs = cgroup.join("cgroup.procs");
+        let reported = exact_members(&procs)?;
+        let init_proc = PathBuf::from(format!("/proc/{}", self.pid));
+        let root_meta = pins.root.metadata().map_err(|_| unavailable)?;
+        let init_root = root_for(self.pid)?;
+        if identity(&root_meta) != identity(&init_root.metadata().map_err(|_| unavailable)?) {
+            return Err(invalid);
+        }
+        let mountinfo = read_small(&init_proc.join("mountinfo"))?;
+        let cgroup_identity = read_small(&init_proc.join("cgroup"))?;
+        let uid_map = read_small(&init_proc.join("uid_map"))?;
+        let gid_map = read_small(&init_proc.join("gid_map"))?;
+        let mut observations = Vec::new();
+        let mut handles = Vec::new();
+        for pid in &reported {
+            let lifetime = observe_process_lifetime(*pid).map_err(|_| unavailable)?;
+            let handle = pidfd_open(
+                Pid::from_raw(i32::try_from(*pid).map_err(|_| invalid)?).ok_or(invalid)?,
+                PidfdFlags::empty(),
+            )
+            .map_err(|_| unavailable)?;
+            if pidfd_flags(&handle)? != rustix::event::PollFlags::empty() {
+                return Err(invalid);
+            }
+            let proc = PathBuf::from(format!("/proc/{pid}"));
+            let status = read_small(&proc.join("status"))?;
+            check_validation_status(&status, host_uid, host_gid)?;
+            let parent = status_field(&status, "PPid")?
+                .parse::<u32>()
+                .map_err(|_| invalid)?;
+            let namespace = status_field(&status, "NSpid")?
+                .split_ascii_whitespace()
+                .map(|s| s.parse::<u32>().map_err(|_| invalid))
+                .collect::<Result<Vec<_>, _>>()?;
+            if parent != lifetime.fixture_parent_pid()
+                || namespace.len() != 2
+                || namespace[0] != *pid
+            {
+                return Err(invalid);
+            }
+            let root = root_for(*pid)?;
+            if identity(&root.metadata().map_err(|_| unavailable)?) != identity(&root_meta)
+                || read_small(&proc.join("mountinfo"))? != mountinfo
+                || read_small(&proc.join("cgroup"))? != cgroup_identity
+                || read_small(&proc.join("uid_map"))? != uid_map
+                || read_small(&proc.join("gid_map"))? != gid_map
+            {
+                return Err(invalid);
+            }
+            for ns in ["pid", "mnt", "ipc", "uts", "net", "cgroup", "user"] {
+                let a = fs::metadata(init_proc.join("ns").join(ns)).map_err(|_| unavailable)?;
+                let b = fs::metadata(proc.join("ns").join(ns)).map_err(|_| unavailable)?;
+                if a.ino() == 0 || identity(&a) != identity(&b) {
+                    return Err(invalid);
+                }
+            }
+            check_validation_network(&read_small(&proc.join("net/dev"))?)?;
+            check_validation_rlimits(&read_small(&proc.join("limits"))?)?;
+            let executable = if *pid == self.pid {
+                // The caller has already independently proved fixed init
+                // executable against its host pin and the real mount.
+                ImageExecutable::PinnedInit
+            } else {
+                pins.observe_executable(&proc)?
+            };
+            let cmdline = read_small(&proc.join("cmdline"))?;
+            let argv = cmdline
+                .strip_suffix('\0')
+                .ok_or(invalid)?
+                .split('\0')
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            if argv.iter().any(String::is_empty)
+                || pidfd_flags(&handle)? != rustix::event::PollFlags::empty()
+                || observe_process_lifetime(*pid).map_err(|_| unavailable)? != lifetime
+            {
+                return Err(invalid);
+            }
+            observations.push(Member {
+                pid: *pid,
+                parent,
+                namespace_pid: namespace[1],
+                start_ticks: lifetime.fixture_start_ticks(),
+                executable,
+                argv,
+            });
+            handles.push((*pid, lifetime, handle));
+        }
+        let tree = descendants(self.pid, &reported, &observations)?;
+        if exact_members(&procs)? != reported
+            || read_small(&init_proc.join("mountinfo"))? != mountinfo
+        {
+            return Err(invalid);
+        }
+        for (pid, lifetime, handle) in &handles {
+            if pidfd_flags(handle)? != rustix::event::PollFlags::empty()
+                || observe_process_lifetime(*pid).map_err(|_| unavailable)? != *lifetime
+            {
+                return Err(invalid);
+            }
+        }
+        direct_cgroup_only(&cgroup)?;
+        self.recheck_running(host_uid, id, intent, limits)?;
+        // Only the persistent identities are held between complete samples.
+        // The short-lived leaf was checked as part of the entire snapshot.
+        handles.retain(|(pid, _, _)| tree.persistent.iter().any(|(p, _)| p == pid));
+        let result = ValidationFixtureTreeObservation { tree, handles };
+        result.still_live()?;
+        Ok(result)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -181,6 +181,17 @@ pub(crate) struct ObservedProcessLifetime {
     boot_id: uuid::Uuid,
 }
 
+#[cfg(test)]
+impl ObservedProcessLifetime {
+    pub(crate) fn fixture_start_ticks(self) -> u64 {
+        self.start_ticks
+    }
+
+    pub(crate) fn fixture_parent_pid(self) -> u32 {
+        self.parent_pid
+    }
+}
+
 pub(crate) fn observe_process_lifetime(
     pid: u32,
 ) -> Result<ObservedProcessLifetime, RootlessIdentityError> {

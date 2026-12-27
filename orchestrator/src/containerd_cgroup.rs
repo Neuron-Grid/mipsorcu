@@ -19,7 +19,7 @@ use crate::{
 };
 
 #[cfg(test)]
-mod validation_fixture_model;
+pub(crate) mod validation_fixture_model;
 
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 const MAX_CGROUP_FILE: usize = 64 * 1024;
