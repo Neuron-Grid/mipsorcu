@@ -890,7 +890,10 @@ pub(crate) fn validate_private_layout(root: &Path, uid: u32) -> Result<(), ReadT
 
 fn validate_ancestors(path: &Path, uid: u32) -> Result<(), ReadTransportError> {
     let invalid = ReadTransportError::InvalidConfiguration;
-    if uid == 0 || path.canonicalize().map_err(|_| invalid)? != path {
+    if uid == 0
+        || !crate::provider_task_input::operator_absolute_path_spelling(path)
+        || path.canonicalize().map_err(|_| invalid)?.as_os_str() != path.as_os_str()
+    {
         return Err(invalid);
     }
     for parent in path.ancestors().skip(1) {

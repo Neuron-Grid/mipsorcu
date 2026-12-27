@@ -234,6 +234,55 @@ impl PinnedIssueDisclosures {
     }
 }
 
+/// Lexically exact absolute UTF-8 operator paths. `Path` comparisons and
+/// `components()` silently normalize repeated separators and interior `.`;
+/// the independent pin must instead have a single canonical spelling.
+#[cfg(target_os = "linux")]
+pub(crate) fn operator_absolute_path_spelling(path: &std::path::Path) -> bool {
+    path.to_str().is_some_and(|value| {
+        value.strip_prefix('/').is_some_and(|rest| {
+            !rest.is_empty()
+                && !rest.contains(['\0', '\n', '\r'])
+                && rest
+                    .split('/')
+                    .all(|part| !part.is_empty() && part != "." && part != "..")
+        })
+    })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn operator_path_spelling_does_not_normalize_aliases() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
+    assert!(operator_absolute_path_spelling(Path::new(
+        "/private/bin/runc"
+    )));
+    for alias in [
+        "/private//bin/runc",
+        "/private/./bin/runc",
+        "/private/bin/runc/",
+        "//private/bin/runc",
+        "/private/../bin/runc",
+        "/",
+        "relative/runc",
+        "/private/\n/runc",
+        "/private/\0/runc",
+        "/private/\r/runc",
+    ] {
+        assert!(
+            !operator_absolute_path_spelling(Path::new(alias)),
+            "{alias:?}"
+        );
+    }
+    assert!(!operator_absolute_path_spelling(Path::new(
+        OsStr::from_bytes(b"/private/\xff")
+    )));
+    assert_eq!(
+        Path::new("/private//bin/runc"),
+        Path::new("/private/bin/runc")
+    );
+}
+
 /// The host operator owns this directory; candidate code must not have access
 /// to it. The expected digest is a separate trust anchor and is checked over
 /// the exact bytes even if the file changes while being read.
@@ -245,7 +294,12 @@ pub(crate) fn read_private_operator_file(path: &std::path::Path) -> Result<Vec<u
         os::unix::fs::{MetadataExt, OpenOptionsExt},
     };
 
-    if !path.is_absolute() || fs::canonicalize(path).map_err(|_| Failure::Unavailable)? != path {
+    if !operator_absolute_path_spelling(path)
+        || fs::canonicalize(path)
+            .map_err(|_| Failure::Unavailable)?
+            .as_os_str()
+            != path.as_os_str()
+    {
         return Err(Failure::InvalidInput);
     }
     let parent = path.parent().ok_or(Failure::InvalidInput)?;
@@ -312,7 +366,10 @@ pub(crate) fn read_private_operator_file(path: &std::path::Path) -> Result<Vec<u
         || !same_identity(&directory, &current_directory)
         || operator_ancestor_identities(path, uid)? != ancestors
         || bytes.len() as u64 != before.len()
-        || fs::canonicalize(path).map_err(|_| Failure::Unavailable)? != path
+        || fs::canonicalize(path)
+            .map_err(|_| Failure::Unavailable)?
+            .as_os_str()
+            != path.as_os_str()
     {
         return Err(Failure::InvalidInput);
     }

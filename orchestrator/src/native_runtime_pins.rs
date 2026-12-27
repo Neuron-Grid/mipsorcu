@@ -621,14 +621,7 @@ pub struct NativeRuntimePins {
 }
 
 pub(crate) fn absolute_clean(path: &Path) -> bool {
-    path.is_absolute()
-        && path != Path::new("/")
-        && path
-            .components()
-            .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
-        && path
-            .to_str()
-            .is_some_and(|s| !s.contains(['\0', '\n', '\r']))
+    crate::provider_task_input::operator_absolute_path_spelling(path)
 }
 
 pub(crate) fn overlap(a: &Path, b: &Path) -> bool {
@@ -1838,6 +1831,25 @@ pub(crate) mod tests {
         let mut old = original;
         old["version"] = json!(1);
         assert!(parse(&old, &bundle, task).is_err());
+    }
+
+    #[test]
+    fn independently_pinned_binary_path_requires_exact_spelling() {
+        let bundle = policy();
+        let task = Uuid::from_u128(52);
+        let baseline = fixture(&bundle, task);
+        assert!(parse(&baseline, &bundle, task).is_ok());
+        for alias in [
+            "/private//bin/runc",
+            "/private/./bin/runc",
+            "/private/bin/runc/",
+            "//private/bin/runc",
+            "/private/bin/../bin/runc",
+        ] {
+            let mut changed = baseline.clone();
+            changed["binaries"]["runc"]["path"] = json!(alias);
+            assert!(parse(&changed, &bundle, task).is_err(), "{alias}");
+        }
     }
 
     #[test]
