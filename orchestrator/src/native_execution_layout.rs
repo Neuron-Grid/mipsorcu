@@ -175,6 +175,31 @@ impl NativeExecutionLayout {
         Duration::from_secs(self.manifest.lease_ttl_seconds)
     }
 
+    /// Additional operator documents are not part of the candidate or
+    /// inference disclosure. Confirm their file identities and mount
+    /// boundaries before and after separately pinned record loading.
+    pub(crate) fn verify_additional_operator_files(
+        &self,
+        bundle: &PolicyBundle,
+        runtime: &NativeRuntimePins,
+        task_pins: &NativeTaskPins,
+        task_id: Uuid,
+        files: &[&Path],
+    ) -> Result<(), NativeExecutionLayoutError> {
+        use NativeExecutionLayoutError::InvalidDirectory;
+        self.verify_live_local_boundaries(bundle, runtime, task_pins, task_id)?;
+        if files.iter().any(|file| overlap(file, &self.path)) {
+            return Err(InvalidDirectory);
+        }
+        task_pins
+            .verify_additional_operator_files(runtime, bundle, task_id, &self.identities, files)
+            .map_err(|_| InvalidDirectory)?;
+        if root_identities(&self.manifest.roots, &self.path)? != self.identities {
+            return Err(InvalidDirectory);
+        }
+        Ok(())
+    }
+
     /// Derive the local Engine adapter inputs from independently pinned
     /// runtime/task/layout configurations, without opening a lock, DB
     /// connection, gateway, repository or provider. It grants no permission
@@ -286,6 +311,8 @@ impl NativeExecutionLayout {
                 &self.identities,
             )
             .map_err(|_| InvalidDirectory)?
+            || !protected_files_outside_directory_roots(&[self.path.as_path()], &runtime_roots)
+                .map_err(|_| InvalidDirectory)?
         {
             return Err(InvalidDirectory);
         }

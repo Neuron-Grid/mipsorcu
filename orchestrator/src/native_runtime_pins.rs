@@ -360,6 +360,9 @@ impl NativeRuntimePins {
     pub fn digest(&self) -> &[u8; 32] {
         &self.digest
     }
+    pub(crate) fn pinned_target_fingerprint(&self) -> &[u8; 32] {
+        &self.target_fingerprint
+    }
     pub(crate) fn matches_task_policy(&self, bundle: &PolicyBundle, task_id: Uuid) -> bool {
         !task_id.is_nil()
             && self.pins.task_id == task_id
@@ -817,12 +820,141 @@ impl NativeRuntimePins {
     }
 }
 
+/// A bind mount preserves the underlying device but can hide all of a
+/// directory's original lexical ancestors. Reject distinct mounts of the
+/// same device rather than guessing their underlying tree relationship.
+/// Btrfs subvolumes can have different device numbers within one filesystem;
+/// conservatively reject cross-mount Btrfs pairs too.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct BoundaryMount {
+    device: u64,
+    mount_id: u64,
+    filesystem: u64,
+}
+
+fn boundary_mount(
+    path: &Path,
+    metadata: &std::fs::Metadata,
+) -> Result<BoundaryMount, NativeRuntimePinError> {
+    use NativeRuntimePinError::UnavailableTarget;
+    use rustix::fs::{AtFlags, CWD, StatxFlags, makedev, statfs, statx};
+    use std::os::unix::fs::MetadataExt;
+    let observed = statx(
+        CWD,
+        path,
+        AtFlags::SYMLINK_NOFOLLOW | AtFlags::NO_AUTOMOUNT,
+        StatxFlags::BASIC_STATS | StatxFlags::MNT_ID,
+    )
+    .map_err(|_| UnavailableTarget)?;
+    let mask = StatxFlags::from_bits_retain(observed.stx_mask);
+    let device = makedev(observed.stx_dev_major, observed.stx_dev_minor);
+    if !mask.contains(StatxFlags::INO | StatxFlags::MNT_ID)
+        || observed.stx_mnt_id == 0
+        || device != metadata.dev()
+        || observed.stx_ino != metadata.ino()
+    {
+        return Err(UnavailableTarget);
+    }
+    let filesystem = u64::try_from(statfs(path).map_err(|_| UnavailableTarget)?.f_type)
+        .map_err(|_| UnavailableTarget)?;
+    Ok(BoundaryMount {
+        device,
+        mount_id: observed.stx_mnt_id,
+        filesystem,
+    })
+}
+
+fn mount_alias_possible(left: BoundaryMount, right: BoundaryMount) -> bool {
+    left.mount_id != right.mount_id
+        && (left.device == right.device
+            || (left.filesystem == 0x9123683E && right.filesystem == 0x9123683E))
+}
+
+// /proc/self/mountinfo escapes spaces, tabs, newlines and backslashes.
+// Decode only the kernel's four escape forms, never shell-expand a value.
+fn mountinfo_path(encoded: &[u8]) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut decoded = Vec::with_capacity(encoded.len());
+    let mut i = 0;
+    while i < encoded.len() {
+        if encoded[i] != b'\\' {
+            decoded.push(encoded[i]);
+            i += 1;
+            continue;
+        }
+        let escape = encoded.get(i + 1..i + 4)?;
+        decoded.push(match escape {
+            b"040" => b' ',
+            b"011" => b'\t',
+            b"012" => b'\n',
+            b"134" => b'\\',
+            _ => return None,
+        });
+        i += 4;
+    }
+    if decoded.contains(&0) {
+        return None;
+    }
+    let path = PathBuf::from(std::ffi::OsString::from_vec(decoded));
+    (path.is_absolute()
+        && path
+            .components()
+            .all(|part| matches!(part, Component::RootDir | Component::Normal(_))))
+    .then_some(path)
+}
+
+fn has_nested_mount(info: &[u8], root: &Path, mount_id: u64) -> Option<bool> {
+    let mut found_root_mount = false;
+    let mut nested = false;
+    for line in info
+        .split(|&byte| byte == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        let fields: Vec<&[u8]> = line.split(|&byte| byte == b' ').collect();
+        if fields.len() < 10 || !fields.contains(&b"-".as_slice()) {
+            return None;
+        }
+        let id = std::str::from_utf8(fields[0]).ok()?.parse::<u64>().ok()?;
+        let mountpoint = mountinfo_path(fields[4])?;
+        if id == mount_id {
+            if found_root_mount || !root.starts_with(&mountpoint) {
+                return None;
+            }
+            found_root_mount = true;
+        }
+        if mountpoint != root && mountpoint.starts_with(root) {
+            nested = true;
+        }
+    }
+    found_root_mount.then_some(nested)
+}
+
+fn check_no_nested_mounts(root: &Path, mount_id: u64) -> Result<(), NativeRuntimePinError> {
+    use NativeRuntimePinError::UnavailableTarget;
+    use std::io::Read;
+    const MAX_MOUNTINFO_BYTES: u64 = 2 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    std::fs::File::open("/proc/self/mountinfo")
+        .map_err(|_| UnavailableTarget)?
+        .take(MAX_MOUNTINFO_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| UnavailableTarget)?;
+    if bytes.len() as u64 > MAX_MOUNTINFO_BYTES
+        || !bytes.ends_with(b"\n")
+        || has_nested_mount(&bytes, root, mount_id) != Some(false)
+    {
+        return Err(UnavailableTarget);
+    }
+    Ok(())
+}
+
 /// Snapshot the actual root and its ancestors independently from lexical
 /// paths. A bind-mounted parent can otherwise expose a disjoint-looking
 /// subtree with no duplicate root inode in either directory list.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct DirectoryAncestry {
     root: (u64, u64),
+    mount: BoundaryMount,
     ancestors: Vec<(u64, u64)>,
 }
 
@@ -838,9 +970,11 @@ pub(crate) fn observe_directory_ancestry(
         if (metadata.dev(), metadata.ino()) != entry.1 {
             return Err(UnavailableTarget);
         }
+        let mount = boundary_mount(&entry.0, &metadata)?;
+        check_no_nested_mounts(&entry.0, mount.mount_id)?;
         let ancestors = crate::provider_task_input::operator_ancestor_identities(&entry.0, uid)
             .map_err(|_| UnavailableTarget)?;
-        Ok(ancestors)
+        Ok((mount, ancestors))
     };
     let before = observe()?;
     if observe()? != before {
@@ -848,7 +982,9 @@ pub(crate) fn observe_directory_ancestry(
     }
     Ok(DirectoryAncestry {
         root: entry.1,
+        mount: before.0,
         ancestors: before
+            .1
             .into_iter()
             .map(|(dev, ino, _, _)| (dev, ino))
             .collect(),
@@ -857,6 +993,7 @@ pub(crate) fn observe_directory_ancestry(
 
 pub(crate) fn ancestry_overlap(left: &DirectoryAncestry, right: &DirectoryAncestry) -> bool {
     left.root == right.root
+        || mount_alias_possible(left.mount, right.mount)
         || left.ancestors.contains(&right.root)
         || right.ancestors.contains(&left.root)
 }
@@ -892,20 +1029,48 @@ pub(crate) fn protected_files_outside_directory_roots(
 ) -> Result<bool, NativeRuntimePinError> {
     let uid = crate::supervisor_lock::current_uid()
         .map_err(|_| NativeRuntimePinError::UnavailableTarget)?;
+    let unavailable = NativeRuntimePinError::UnavailableTarget;
+    let observed_roots = roots
+        .iter()
+        .map(observe_directory_ancestry)
+        .collect::<Result<Vec<_>, _>>()?;
     for file in files {
-        let before = crate::provider_task_input::operator_ancestor_identities(file, uid)
-            .map_err(|_| NativeRuntimePinError::UnavailableTarget)?;
-        if roots.iter().any(|root| {
-            overlap(file, &root.0) || before.iter().any(|(dev, ino, _, _)| root.1 == (*dev, *ino))
-        }) {
+        let observe = || {
+            let metadata = std::fs::symlink_metadata(file).map_err(|_| unavailable)?;
+            if !metadata.is_file() {
+                return Err(unavailable);
+            }
+            let mount = boundary_mount(file, &metadata)?;
+            let ancestors = crate::provider_task_input::operator_ancestor_identities(file, uid)
+                .map_err(|_| unavailable)?;
+            Ok((mount, ancestors))
+        };
+        let before = observe()?;
+        if roots
+            .iter()
+            .zip(&observed_roots)
+            .any(|(root, observation)| {
+                overlap(file, &root.0)
+                    || mount_alias_possible(before.0, observation.mount)
+                    || before
+                        .1
+                        .iter()
+                        .any(|(dev, ino, _, _)| root.1 == (*dev, *ino))
+            })
+        {
             return Ok(false);
         }
-        if crate::provider_task_input::operator_ancestor_identities(file, uid)
-            .map_err(|_| NativeRuntimePinError::UnavailableTarget)?
-            != before
-        {
-            return Err(NativeRuntimePinError::UnavailableTarget);
+        if observe()? != before {
+            return Err(unavailable);
         }
+    }
+    if roots
+        .iter()
+        .map(observe_directory_ancestry)
+        .collect::<Result<Vec<_>, _>>()?
+        != observed_roots
+    {
+        return Err(unavailable);
     }
     Ok(true)
 }
@@ -922,6 +1087,10 @@ fn unexpected_runtime_aliases(
             .iter()
             .enumerate()
             .any(|(prior_index, prior)| {
+                if mount_alias_possible(observations[index].mount, observations[prior_index].mount)
+                {
+                    return true;
+                }
                 if prior.0 == entry.0 {
                     return prior.1 != entry.1;
                 }
@@ -1025,20 +1194,101 @@ pub(crate) mod tests {
         // /private/runtime/plan is a distinct root inode below it.
         let alias = DirectoryAncestry {
             root: (1, 20),
+            mount: BoundaryMount {
+                device: 1,
+                mount_id: 2,
+                filesystem: 0xEF53,
+            },
             ancestors: vec![(1, 9), (1, 1)],
         };
         let work = DirectoryAncestry {
             root: (1, 31),
+            mount: BoundaryMount {
+                device: 1,
+                mount_id: 1,
+                filesystem: 0xEF53,
+            },
             ancestors: vec![(1, 20), (1, 2), (1, 1)],
         };
         assert!(ancestry_overlap(&alias, &work));
         assert!(ancestry_overlap(&work, &alias));
         let sibling = DirectoryAncestry {
             root: (1, 32),
+            mount: BoundaryMount {
+                device: 1,
+                mount_id: 1,
+                filesystem: 0xEF53,
+            },
             ancestors: vec![(1, 20), (1, 2), (1, 1)],
         };
         assert!(!ancestry_overlap(&work, &sibling));
         assert!(ancestry_overlap(&work, &work));
+    }
+
+    #[test]
+    fn bind_mount_child_aliases_are_rejected_even_without_shared_ancestor() {
+        let work = DirectoryAncestry {
+            root: (1, 20),
+            mount: BoundaryMount {
+                device: 1,
+                mount_id: 1,
+                filesystem: 0xEF53,
+            },
+            ancestors: vec![(1, 2), (1, 1)],
+        };
+        let alias = DirectoryAncestry {
+            root: (1, 31),
+            mount: BoundaryMount {
+                device: 1,
+                mount_id: 2,
+                filesystem: 0xEF53,
+            },
+            ancestors: vec![(1, 9), (1, 1)],
+        };
+        assert!(ancestry_overlap(&work, &alias));
+        assert!(ancestry_overlap(&alias, &work));
+        assert!(!mount_alias_possible(
+            work.mount,
+            BoundaryMount {
+                device: 2,
+                mount_id: 3,
+                filesystem: 0x01021994
+            }
+        ));
+        assert!(mount_alias_possible(
+            BoundaryMount {
+                device: 3,
+                mount_id: 3,
+                filesystem: 0x9123683E
+            },
+            BoundaryMount {
+                device: 4,
+                mount_id: 4,
+                filesystem: 0x9123683E
+            }
+        ));
+    }
+
+    #[test]
+    fn nested_mount_report_is_bounded_and_requires_exact_mount_identity() {
+        let base=b"1 0 1:1 / / rw - ext4 /dev/example rw\n2 1 1:1 /parent /alias rw - ext4 /dev/example rw\n";
+        assert_eq!(has_nested_mount(base, Path::new("/alias"), 2), Some(false));
+        assert_eq!(
+            has_nested_mount(base, Path::new("/alias/private"), 2),
+            Some(false)
+        );
+        assert_eq!(has_nested_mount(base, Path::new("/private"), 2), None);
+        let mut nested = base.to_vec();
+        nested.extend_from_slice(b"3 2 2:1 / /alias/private\\040child rw - tmpfs tmpfs rw\n");
+        assert_eq!(
+            has_nested_mount(&nested, Path::new("/alias"), 2),
+            Some(true)
+        );
+        assert_eq!(
+            has_nested_mount(&nested, Path::new("/alias/private child"), 3),
+            Some(false)
+        );
+        assert_eq!(mountinfo_path(b"/alias/\\077bad"), None);
     }
 
     #[test]

@@ -875,6 +875,13 @@ mod tests {
                 Err(ContainerdObservationError::StateUnknown)
             );
         }
+        // Actual nerdctl 2.3.5 native inspect before task creation entirely
+        // omits Process. Do not turn this into a Created or stopped proof.
+        data[0].as_object_mut().unwrap().remove("Process");
+        assert_eq!(
+            observe(&data),
+            Err(ContainerdObservationError::StateUnknown)
+        );
         data[0]["Process"] = json!({"Status":{"Status":"stopped","ExitStatus":0}});
         assert_eq!(
             observe(&data),

@@ -74,6 +74,8 @@ pub mod native_claude_channel_worker;
 #[cfg(target_os = "linux")]
 pub mod native_execution_layout;
 #[cfg(target_os = "linux")]
+pub mod native_run_intent;
+#[cfg(target_os = "linux")]
 pub mod native_runtime_pins;
 #[cfg(target_os = "linux")]
 pub mod native_task_pins;

@@ -272,6 +272,134 @@ fn verify_fixture_inputs(
     }
 }
 
+// Qualification-only predicate: native inspect may omit Process for a
+// metadata-only container. This does NOT turn StateUnknown into Created,
+// prove it never ran, or issue start/stop authority. Require exact bound
+// reconciliation plus an independent *unfiltered* namespace view.
+fn fixture_metadata_without_task(
+    cid: &NativeContainerId,
+    observation: &NativeCreateObservation,
+    inspect: &[u8],
+    all_metadata: &[u8],
+    all_tasks: &[u8],
+) -> bool {
+    if inspect.len() > MAX_OUTPUT_BYTES
+        || observation
+            != &(NativeCreateObservation::BoundCandidateReported {
+                id: cid.clone(),
+                task_reported: false,
+            })
+    {
+        return false;
+    }
+    let Ok([record]) = serde_json::from_slice::<[serde_json::Value; 1]>(inspect) else {
+        return false;
+    };
+    let Some(object) = record.as_object() else {
+        return false;
+    };
+    if object.contains_key("Process")
+        || record["ID"].as_str() != Some(cid.as_str())
+        || record["SnapshotKey"].as_str() != Some(cid.as_str())
+    {
+        return false;
+    }
+    match (
+        parse_ctr_quiet_ids(all_metadata),
+        parse_ctr_quiet_ids(all_tasks),
+    ) {
+        (Ok(metadata), Ok(tasks)) => {
+            metadata.len() == 1 && metadata.contains(cid) && tasks.is_empty()
+        }
+        _ => false,
+    }
+}
+
+fn require_no_start_marker(role_root: &Path) {
+    assert!(
+        matches!(
+            fs::symlink_metadata(role_root.join("closed-gate-start-sent.json")),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+        ),
+        "test controller has not recorded start dispatch"
+    );
+}
+
+#[test]
+fn closed_gate_metadata_only_requires_independent_no_task_observations() {
+    let cid = NativeContainerId::from_cidfile_bytes("a".repeat(64).as_bytes()).unwrap();
+    let other = "b".repeat(64);
+    let matching = NativeCreateObservation::BoundCandidateReported {
+        id: cid.clone(),
+        task_reported: false,
+    };
+    let native = serde_json::json!([{"ID": cid.as_str(), "SnapshotKey": cid.as_str()}]);
+    let bytes = serde_json::to_vec(&native).unwrap();
+    let metadata = format!("{}\n", cid.as_str());
+    let check = |observation: &NativeCreateObservation, inspect: &[u8], md: &[u8], tasks: &[u8]| {
+        fixture_metadata_without_task(&cid, observation, inspect, md, tasks)
+    };
+    assert!(check(&matching, &bytes, metadata.as_bytes(), b""));
+    // StateUnknown from the ordinary inspect parser is not a substitute
+    // for this predicate: any present Process, even null, is rejected.
+    for process in [
+        serde_json::Value::Null,
+        serde_json::json!({}),
+        serde_json::json!({"Pid": 42, "Status": {"Status": "created"}}),
+        serde_json::json!({"Pid": 42, "Status": {"Status": "running"}}),
+        serde_json::json!({"Status": {"Status": "stopped", "ExitStatus": 0}}),
+    ] {
+        let mut record = native.clone();
+        record[0]["Process"] = process;
+        assert!(!check(
+            &matching,
+            &serde_json::to_vec(&record).unwrap(),
+            metadata.as_bytes(),
+            b""
+        ));
+    }
+    assert!(!check(
+        &NativeCreateObservation::BoundCandidateReported {
+            id: cid.clone(),
+            task_reported: true,
+        },
+        &bytes,
+        metadata.as_bytes(),
+        b""
+    ));
+    assert!(!check(
+        &NativeCreateObservation::NoMatchingMetadataReported,
+        &bytes,
+        metadata.as_bytes(),
+        b""
+    ));
+    assert!(!check(
+        &matching,
+        &bytes,
+        metadata.as_bytes(),
+        metadata.as_bytes()
+    ));
+    let unrelated = format!("{other}\n");
+    assert!(!check(
+        &matching,
+        &bytes,
+        metadata.as_bytes(),
+        unrelated.as_bytes()
+    ));
+    let extras = format!("{metadata}{unrelated}");
+    assert!(!check(&matching, &bytes, extras.as_bytes(), b""));
+    assert!(!check(&matching, &bytes, b"", b""));
+    assert!(!check(&matching, &bytes, cid.as_str().as_bytes(), b""));
+    let mut wrong = native;
+    wrong[0]["SnapshotKey"] = serde_json::json!(other);
+    assert!(!check(
+        &matching,
+        &serde_json::to_vec(&wrong).unwrap(),
+        metadata.as_bytes(),
+        b""
+    ));
+}
+
 fn write_new(path: &Path, data: &[u8]) {
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -394,6 +522,7 @@ async fn native_closed_gate_isolation_and_held_stop_observer() {
             .any(|x| x == "ro")
     );
     verify_fixture_inputs(&manifest, &role_root, &spec_value, intent);
+    eprintln!("closed-gate-probe: fixture verified");
     let scope = ContainerdScope::new(
         manifest.deployment,
         ContainerdDaemonIdentity {
@@ -404,9 +533,11 @@ async fn native_closed_gate_isolation_and_held_stop_observer() {
         "overlayfs",
     )
     .unwrap();
+    eprintln!("closed-gate-probe: observing target");
     let target = ObservedLocalContainerdTarget::observe(scope.clone(), manifest.host_uid)
         .await
         .expect("exact rootless target");
+    eprintln!("closed-gate-probe: target verified");
     let nerdctl = manifest.nerdctl.clone();
     let ctr = manifest.ctr.clone();
     assert!(nerdctl.is_absolute() && ctr.is_absolute());
@@ -423,7 +554,9 @@ async fn native_closed_gate_isolation_and_held_stop_observer() {
     let recipe = NerdctlReadRecipe::new(nerdctl, work, manifest.host_uid, scope).unwrap();
     let read = NerdctlReadTransport::new(recipe, nerdctl_sha);
     let image = manifest.role.image();
+    eprintln!("closed-gate-probe: checking native info");
     read.check_native_info(&target).await.unwrap();
+    eprintln!("closed-gate-probe: checking image");
     let chain = read
         .check_native_image(&target, image, "arm64")
         .await
@@ -431,6 +564,7 @@ async fn native_closed_gate_isolation_and_held_stop_observer() {
     let (leaf, parent) = manifest.role.chain();
     assert_eq!(chain.leaf, leaf);
     assert_eq!(chain.parent.as_deref(), Some(parent));
+    eprintln!("closed-gate-probe: checking snapshot");
     let active = read
         .read_ctr(
             &target,
@@ -447,6 +581,7 @@ async fn native_closed_gate_isolation_and_held_stop_observer() {
         .await
         .expect("exact active snapshot metadata");
     verify_created_snapshot(&chain, cid.as_str(), &active).expect("pinned image chain parent");
+    eprintln!("closed-gate-probe: reconciling undispatched task");
     let observation = read
         .reconcile_uncertain_create(&target, &ctr, ctr_sha, &intent, Some(&cid))
         .await
@@ -458,16 +593,48 @@ async fn native_closed_gate_isolation_and_held_stop_observer() {
             task_reported: false
         }
     );
+    eprintln!("closed-gate-probe: checking full OCI");
     read.check_full_oci_contract(&target, cid.as_str(), &intent, image, &policy, &spec)
         .await
         .unwrap();
-    assert_eq!(
-        read.observe_container(&target, cid.as_str(), &intent, image)
-            .await
-            .unwrap(),
-        ContainerdTaskObservation::Created
-    );
+    eprintln!("closed-gate-probe: checking metadata-only state");
+    require_no_start_marker(&role_root);
+    // Actual nerdctl/containerd create stores container metadata with no
+    // Process. The normal observer intentionally reports StateUnknown.
+    // For this separate fixture only, use the correct independent evidence
+    // instead of requiring a nonexistent containerd task in Created state.
+    let inspect = read
+        .invoke_fixed_nerdctl(&target, read.recipe.inspect_args(cid.as_str()).unwrap())
+        .await
+        .unwrap();
+    read.recipe
+        .scope()
+        .check_native_oci_isolation(cid.as_str(), &intent, image, &policy, &inspect)
+        .unwrap();
+    spec.check_native_inspect(&inspect).unwrap();
+    let all_metadata = read
+        .read_ctr(&target, &ctr, ctr_sha, &["containers", "list", "--quiet"])
+        .await
+        .unwrap();
+    let all_tasks = read
+        .read_ctr(&target, &ctr, ctr_sha, &["tasks", "list", "--quiet"])
+        .await
+        .unwrap();
+    assert!(fixture_metadata_without_task(
+        &cid,
+        &observation,
+        &inspect,
+        &all_metadata,
+        &all_tasks
+    ));
+    let after = read
+        .reconcile_uncertain_create(&target, &ctr, ctr_sha, &intent, Some(&cid))
+        .await
+        .unwrap();
+    assert_eq!(after, observation);
     assert_eq!(gate_identity(&gate, manifest.host_uid), gate_before);
+    require_no_start_marker(&role_root);
+    eprintln!("closed-gate-probe: acquiring OOM guard");
     let oom = NativeValidationOomGuard::acquire(manifest.host_uid).expect("pre-start OOM guard");
     // This file means OBSERVER READY only. It is not a start permit; the
     // separate operator-approved fixture controller owns any start action.
@@ -475,6 +642,7 @@ async fn native_closed_gate_isolation_and_held_stop_observer() {
         &role_root.join("closed-gate-observer-ready"),
         manifest.cid.as_bytes(),
     );
+    eprintln!("closed-gate-probe: ready; no start permission issued");
     let pid =
         tokio::time::timeout(Duration::from_secs(60), async {
             loop {
@@ -495,6 +663,7 @@ async fn native_closed_gate_isolation_and_held_stop_observer() {
         })
         .await
         .expect("bounded externally started fixture");
+    eprintln!("closed-gate-probe: acquiring held cgroup");
     let limits = manifest.role.limits();
     let mut held = NativeHeldCgroup::acquire(manifest.host_uid, &cid, pid, intent, limits)
         .expect("held init+cgroup");
@@ -516,6 +685,7 @@ async fn native_closed_gate_isolation_and_held_stop_observer() {
             )
             .unwrap(),
     };
+    eprintln!("closed-gate-probe: verifying child isolation");
     let child = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             assert_eq!(gate_identity(&gate, manifest.host_uid), gate_before);
@@ -562,6 +732,7 @@ async fn native_closed_gate_isolation_and_held_stop_observer() {
         &role_root.join("closed-gate-isolation-observed"),
         &serde_json::to_vec(&serde_json::json!({"cid":manifest.cid,"init_pid":pid,"child_pid":child,"checks":2,"gate_released":false})).unwrap(),
     );
+    eprintln!("closed-gate-probe: isolation observed; waiting for natural stop");
     // No gate release and no signal: wait for bounded natural non-zero
     // gate timeout and retain the live pidfd/cgroup FD through reaping.
     let stop = tokio::time::timeout(Duration::from_secs(145), async {
@@ -580,6 +751,7 @@ async fn native_closed_gate_isolation_and_held_stop_observer() {
     })
     .await;
     stop.expect("closed-gate fixture must stop");
+    eprintln!("closed-gate-probe: verifying stopped metadata and held evidence");
     let stopped = read
         .observe_stopped_task(&target, &ctr, ctr_sha, &intent, &cid, image)
         .await

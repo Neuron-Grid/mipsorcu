@@ -454,6 +454,45 @@ impl NativeTaskPins {
         Ok(())
     }
 
+    /// Check additional private operator records against both native work
+    /// roots and provider-accessible route roots. This is a read-only boundary
+    /// check and does not make the records execution authority.
+    pub(crate) fn verify_additional_operator_files(
+        &self,
+        runtime: &NativeRuntimePins,
+        bundle: &PolicyBundle,
+        task_id: Uuid,
+        layout_roots: &[DirectoryIdentity],
+        files: &[&Path],
+    ) -> Result<(), NativeTaskPinError> {
+        self.verify_host_runtime_boundary(runtime, bundle, task_id)?;
+        if files.is_empty()
+            || files.iter().any(|file| {
+                !absolute_clean(file)
+                    || !runtime.disjoint_from_task_paths(&[file])
+                    || self
+                        .protected_files
+                        .iter()
+                        .any(|existing| existing.as_path() != *file && overlap(existing, file))
+            })
+        {
+            return Err(NativeTaskPinError::InvalidBoundary);
+        }
+        let runtime_roots = runtime
+            .directory_identities()
+            .map_err(|_| NativeTaskPinError::InvalidBoundary)?;
+        self.verify_runtime_disjoint(layout_roots, files)?;
+        self.verify_runtime_disjoint(&runtime_roots, files)?;
+        if runtime
+            .directory_identities()
+            .map_err(|_| NativeTaskPinError::InvalidBoundary)?
+            != runtime_roots
+        {
+            return Err(NativeTaskPinError::InvalidBoundary);
+        }
+        Ok(())
+    }
+
     /// Pass the existing strongly typed route inputs to a separately
     /// qualified connected execution. No model or database is touched.
     pub fn into_connected_inputs(
@@ -817,6 +856,27 @@ mod tests {
                 )
                 .is_err()
         );
+        // An independently pinned execution intent still cannot pass the
+        // private boundary while the live runtime directories are missing.
+        // In particular no read of the absent intent file is attempted,
+        // and no daemon or credentials are used.
+        let intent_context = crate::native_run_intent::NativeRunIntentContext {
+            bundle: &fixture.bundle,
+            runtime: &fixture.runtime,
+            task_pins: &task_pins,
+            layout: &layout,
+            task_id: fixture.task,
+            mode: crate::run_preflight::RunMode::Run,
+            expected_qualification_sha3: [7; 32],
+        };
+        assert!(matches!(
+            crate::native_run_intent::NativeRunIntent::load_operator_file(
+                &fixture.root.join("missing-intent.json"),
+                [8; 32],
+                &intent_context,
+            ),
+            Err(crate::native_run_intent::NativeRunIntentError::InvalidBoundary)
+        ));
         // Full typed composition fails on missing live runtime directories
         // before any daemon observation. No model or credentials are involved.
         assert!(
@@ -877,6 +937,158 @@ mod tests {
                 .iter()
                 .all(|name| fs::read_dir(fixture.root.join(name)).unwrap().count() == 0)
         );
+    }
+
+    #[test]
+    fn operator_run_intent_checks_all_local_file_boundaries_without_qualification() {
+        use crate::{
+            native_execution_layout::NativeExecutionLayout,
+            native_run_intent::{NativeRunIntent, NativeRunIntentContext, NativeRunIntentError},
+            run_preflight::RunMode,
+        };
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let mut fixture = Fixture::new();
+        let uid = crate::supervisor_lock::current_uid().unwrap();
+        let private_dir = |path: &Path| {
+            fs::create_dir(path).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        let hex = |bytes: &[u8; 32]| bytes.iter().map(|v| format!("{v:02x}")).collect::<String>();
+        let mut runtime_manifest =
+            crate::native_runtime_pins::tests::fixture(&fixture.bundle, fixture.task);
+        runtime_manifest["host"]["uid"] = json!(uid);
+        runtime_manifest["host"]["gid"] = json!(uid);
+        let pin_root = fixture.root.join("operator-runtime-pins");
+        private_dir(&pin_root);
+        for name in ["nerdctl", "ctr", "tini"] {
+            runtime_manifest["binaries"][name] =
+                write_pin(&pin_root.join(name), &json!("not an executable"));
+        }
+        let seccomp = write_pin(&pin_root.join("seccomp.json"), &json!("not a profile"));
+        let channels = fixture.root.join("runtime-channels");
+        private_dir(&channels);
+        for name in ["plan", "review", "inference", "apply", "validation"] {
+            let work = fixture.root.join(format!("runtime-{name}"));
+            private_dir(&work);
+            for sub in ["home", "config", "data", "nerdctl-data"] {
+                private_dir(&work.join(sub));
+            }
+            let config = work.join("nerdctl.toml");
+            fs::write(&config, b"").unwrap();
+            fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+            runtime_manifest["roles"][name]["work_root"] = json!(work);
+            runtime_manifest["roles"][name]["template"] = write_pin(
+                &pin_root.join(format!("{name}.json")),
+                &json!("not an OCI template"),
+            );
+            runtime_manifest["roles"][name]["seccomp"] = seccomp.clone();
+            if matches!(name, "plan" | "review" | "inference") {
+                runtime_manifest["roles"][name]["channel_parent"] = json!(channels);
+            }
+        }
+        // A metadata-only synthetic layout is not qualification. No OCI
+        // template is executed, no binary is invoked, and no daemon exists.
+        let bytes = serde_json::to_vec(&runtime_manifest).unwrap();
+        fixture.runtime = NativeRuntimePins::parse(
+            &bytes,
+            Sha3_256::digest(&bytes).into(),
+            &fixture.bundle,
+            fixture.task,
+        )
+        .unwrap();
+        fixture.manifest["runtime_pin_sha3"] = json!(hex(fixture.runtime.digest()));
+        let task_pins = fixture.load(&fixture.manifest).unwrap();
+        let mut roots = serde_json::Map::new();
+        for name in [
+            "repository",
+            "operation_root",
+            "workspace_root",
+            "state_directory",
+            "evidence_workspace_root",
+            "commit_base_snapshot_parent",
+            "commit_candidate_snapshot_parent",
+            "candidate_parent_snapshot_directory",
+            "candidate_snapshot_directory",
+            "candidate_validation_workspace",
+            "published_snapshot_directory",
+            "published_validation_workspace",
+        ] {
+            let path = fixture.root.join(name);
+            private_dir(&path);
+            roots.insert(name.into(), json!(path));
+        }
+        let layout_value = json!({
+            "version":1,"task_id":fixture.task,
+            "configuration_fingerprint":hex(&fixture.bundle.operator_configuration_fingerprint()),
+            "runtime_pin_sha3":hex(fixture.runtime.digest()),
+            "task_pin_sha3":hex(task_pins.digest()),
+            "owner":"local-intent-test","lease_ttl_seconds":60,
+            "roots":roots
+        });
+        let layout_path = fixture.root.join("layout.json");
+        let layout_pin = write_pin(&layout_path, &layout_value);
+        let layout = NativeExecutionLayout::load_operator_file(
+            &layout_path,
+            decode_disclosure_hash(layout_pin["sha3_256"].as_str().unwrap()).unwrap(),
+            &fixture.bundle,
+            &fixture.runtime,
+            &task_pins,
+            fixture.task,
+        )
+        .unwrap();
+        let context = NativeRunIntentContext {
+            bundle: &fixture.bundle,
+            runtime: &fixture.runtime,
+            task_pins: &task_pins,
+            layout: &layout,
+            task_id: fixture.task,
+            mode: RunMode::Run,
+            expected_qualification_sha3: [9; 32],
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let intent_value = json!({
+            "version":1,"purpose":"native_task_execution_intent","task_id":fixture.task.to_string(),
+            "mode":"run","configuration_fingerprint":hex(&fixture.bundle.operator_configuration_fingerprint()),
+            "runtime_pin_sha3":hex(fixture.runtime.digest()),"task_pin_sha3":hex(task_pins.digest()),
+            "layout_pin_sha3":hex(layout.digest()),
+            "native_target_fingerprint":hex(fixture.runtime.pinned_target_fingerprint()),
+            "runtime_qualification_sha3":"09".repeat(32),"owner":"local-intent-test",
+            "lease_ttl_seconds":60,"max_attempts":3,"max_runtime_seconds":600,"max_model_tokens":10000,
+            "not_before_unix_seconds":now.saturating_sub(10),"expires_unix_seconds":now+1200
+        });
+        let intent_path = fixture.root.join("intent.json");
+        let intent_pin = write_pin(&intent_path, &intent_value);
+        let expected = decode_disclosure_hash(intent_pin["sha3_256"].as_str().unwrap()).unwrap();
+        let intent = NativeRunIntent::load_operator_file(&intent_path, expected, &context).unwrap();
+        assert_eq!(intent.task_id(), fixture.task);
+        assert_eq!(intent.qualification_digest(), &[9; 32]);
+        assert!(matches!(
+            NativeRunIntent::load_operator_file(&intent_path, [5; 32], &context),
+            Err(NativeRunIntentError::InvalidPin)
+        ));
+        for root in [
+            "runtime-plan",
+            "workspace_root",
+            "codex-profile",
+            "claude-gateway",
+            "runtime-channels",
+        ] {
+            let bad = fixture.root.join(root).join("intent.json");
+            write_pin(&bad, &intent_value);
+            assert!(
+                matches!(
+                    NativeRunIntent::load_operator_file(&bad, expected, &context),
+                    Err(NativeRunIntentError::InvalidBoundary)
+                ),
+                "{root}"
+            );
+        }
+        // The binary/profile files contain invalid bytes; even the separate
+        // static runtime file checks do not pass. Intent is not qualification.
+        assert!(fixture.runtime.verify_static_files().is_err());
     }
 
     #[test]
