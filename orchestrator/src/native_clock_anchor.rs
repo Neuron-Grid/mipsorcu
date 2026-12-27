@@ -143,6 +143,16 @@ struct QuorumSourceClaim {
     radius_ns: u64,
 }
 
+/// Preselected server and request nonce for offline signature verification.
+/// The operator must obtain these from a trusted key configuration and fresh
+/// request collector, not from the packet evidence or its claimed digest.
+/// Merely supplying this value does not establish either provenance or time.
+pub struct ExpectedRoughtimeSource<'a> {
+    pub operator_id: &'a str,
+    pub public_key: [u8; 32],
+    pub request_nonce: [u8; 32],
+}
+
 /// A statement with an independently matched digest and bindings; it grants
 /// no authority and is never named `TrustedUtc`. Only an independently
 /// verified real time source and clock-rate qualification could make its
@@ -434,6 +444,39 @@ impl OperatorClockAnchor {
         evidence: &[u8],
         evidence_sha3: [u8; 32],
     ) -> Result<OperatorUtcInterval, NativeClockAnchorError> {
+        self.check_packet_evidence(quorum_raw, quorum_sha3, evidence, evidence_sha3, None)
+    }
+
+    /// In addition to exact byte binding, verify three RFC 10049 v1 signed
+    /// assertions against separately selected keys/nonces. This verifies the
+    /// asserted MIDP and RADI, not source independence, nonce freshness,
+    /// authentic collection samples, oscillator bounds or true UTC. It does
+    /// not mint any runtime qualification or execution authority.
+    pub fn check_signed_quorum_packet_evidence(
+        &self,
+        quorum_raw: &[u8],
+        quorum_sha3: [u8; 32],
+        evidence: &[u8],
+        evidence_sha3: [u8; 32],
+        expected: &[ExpectedRoughtimeSource<'_>; 3],
+    ) -> Result<OperatorUtcInterval, NativeClockAnchorError> {
+        self.check_packet_evidence(
+            quorum_raw,
+            quorum_sha3,
+            evidence,
+            evidence_sha3,
+            Some(expected),
+        )
+    }
+
+    fn check_packet_evidence(
+        &self,
+        quorum_raw: &[u8],
+        quorum_sha3: [u8; 32],
+        evidence: &[u8],
+        evidence_sha3: [u8; 32],
+        expected: Option<&[ExpectedRoughtimeSource<'_>; 3]>,
+    ) -> Result<OperatorUtcInterval, NativeClockAnchorError> {
         use NativeClockAnchorError::{InvalidPin, InvalidQuorum};
         use std::collections::BTreeSet;
         let interval = self.check_quorum_claims(quorum_raw, quorum_sha3)?;
@@ -461,7 +504,7 @@ impl OperatorClockAnchor {
             .ok_or(InvalidQuorum)?;
         let mut rest = rest.strip_prefix(&quorum_sha3).ok_or(InvalidQuorum)?;
         let mut distinct_packets = BTreeSet::new();
-        for source in quorum.sources {
+        for (index, source) in quorum.sources.into_iter().enumerate() {
             let entry = rest;
             let (key, remaining) = rest.split_at_checked(32).ok_or(InvalidQuorum)?;
             let (nonce, remaining) = remaining.split_at_checked(32).ok_or(InvalidQuorum)?;
@@ -474,6 +517,27 @@ impl OperatorClockAnchor {
             }
             let (request, remaining) = take_raw_time_packet(remaining)?;
             let (response, remaining) = take_raw_time_packet(remaining)?;
+            if let Some(expected) = expected {
+                let selected = &expected[index];
+                if selected.operator_id != source.operator_id
+                    || key != selected.public_key
+                    || nonce != selected.request_nonce
+                {
+                    return Err(InvalidQuorum);
+                }
+                let signed = crate::native_roughtime::verify_pair(
+                    &selected.public_key,
+                    &selected.request_nonce,
+                    request,
+                    response,
+                )
+                .map_err(|_| InvalidQuorum)?;
+                if signed.midpoint_unix_ns != source.midpoint_unix_ns
+                    || signed.radius_ns != source.radius_ns
+                {
+                    return Err(InvalidQuorum);
+                }
+            }
             if !distinct_packets.insert(<[u8; 32]>::from(Sha3_256::digest(request)))
                 || !distinct_packets.insert(<[u8; 32]>::from(Sha3_256::digest(response)))
             {
@@ -943,6 +1007,87 @@ mod tests {
             )
             .is_err()
         );
+
+        // Same exact arithmetic and local envelope, now backed by independent
+        // synthetic Ed25519 vectors. The byte-only diagnostic must still
+        // accept its opaque test frames, but the signature path must not.
+        use crate::native_roughtime::tests::{bytes, vectors};
+        let signed_vectors: Vec<_> = vectors().into_iter().filter(|v| v.valid).collect();
+        let selected: [ExpectedRoughtimeSource<'_>; 3] =
+            std::array::from_fn(|i| ExpectedRoughtimeSource {
+                operator_id: ["synthetic-0", "synthetic-1", "synthetic-2"][i],
+                public_key: bytes(&signed_vectors[i].key).try_into().unwrap(),
+                request_nonce: bytes(&signed_vectors[i].nonce).try_into().unwrap(),
+            });
+        let signed_entries: Vec<Vec<u8>> = signed_vectors
+            .iter()
+            .zip(&selected)
+            .map(|(v, selected)| {
+                let mut entry = selected.public_key.to_vec();
+                entry.extend_from_slice(&selected.request_nonce);
+                for packet in [bytes(&v.request), bytes(&v.response)] {
+                    entry.extend_from_slice(&(packet.len() as u32).to_be_bytes());
+                    entry.extend_from_slice(&packet);
+                }
+                entry
+            })
+            .collect();
+        let (raw, pin, evidence) = make(&signed_entries);
+        let signed =
+            |raw: &[u8], pin, evidence: &[u8], selected: &[ExpectedRoughtimeSource<'_>; 3]| {
+                a.check_signed_quorum_packet_evidence(
+                    raw,
+                    pin,
+                    evidence,
+                    Sha3_256::digest(evidence).into(),
+                    selected,
+                )
+            };
+        assert_eq!(signed(&raw, pin, &evidence, &selected).unwrap(), result);
+        let mut wrong = selected;
+        wrong[0].request_nonce[0] ^= 1;
+        assert!(signed(&raw, pin, &evidence, &wrong).is_err());
+        wrong[0].request_nonce[0] ^= 1;
+        wrong[0].public_key[0] ^= 1;
+        assert!(signed(&raw, pin, &evidence, &wrong).is_err());
+        wrong[0].public_key[0] ^= 1;
+        wrong[0].operator_id = "different-operator";
+        assert!(signed(&raw, pin, &evidence, &wrong).is_err());
+        wrong[0].operator_id = "synthetic-0";
+        // Re-pin corrupted packet bytes and the entire envelope. Old byte
+        // binding accepts this; signature validation must reject it.
+        let mut bad = signed_entries.clone();
+        *bad[0].last_mut().unwrap() ^= 1;
+        let (raw, pin, evidence) = make(&bad);
+        assert!(
+            a.check_quorum_packet_evidence(
+                &raw,
+                pin,
+                &evidence,
+                Sha3_256::digest(&evidence).into()
+            )
+            .is_ok()
+        );
+        assert!(signed(&raw, pin, &evidence, &wrong).is_err());
+        // The third outlier does not change the median. A modified claimed
+        // timestamp can pass the arithmetic but must fail the signature path.
+        let (raw, _pin, evidence) = make(&signed_entries);
+        let mut altered: Value = serde_json::from_slice(&raw).unwrap();
+        altered["sources"][2]["midpoint_unix_ns"] = json!((UTC + 30) * NANO);
+        let raw = serde_json::to_vec(&altered).unwrap();
+        let pin: [u8; 32] = Sha3_256::digest(&raw).into();
+        let mut evidence = evidence;
+        evidence[8..40].copy_from_slice(&pin);
+        assert!(
+            a.check_quorum_packet_evidence(
+                &raw,
+                pin,
+                &evidence,
+                Sha3_256::digest(&evidence).into()
+            )
+            .is_ok()
+        );
+        assert!(signed(&raw, pin, &evidence, &wrong).is_err());
     }
 
     #[test]

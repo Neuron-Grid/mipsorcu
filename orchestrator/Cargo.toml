@@ -17,4 +17,6 @@ uuid = { version = "1.29.2", features = ["serde", "v4"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 # OCI ChainID interoperability requires SHA-256, not an application digest.
 sha2 = "=0.11.1"
+# Reuse the existing locked signature implementation for offline RFC 10049 verification.
+ring = "=0.17.14"
 rustix = { version = "=1.1.6", default-features = false, features = ["std", "fs", "process", "event", "net", "time"] }

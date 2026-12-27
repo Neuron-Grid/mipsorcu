@@ -808,6 +808,7 @@ name = "mipsorcu-orchestrator"
 version = "0.1.0"
 dependencies = [
  "reqwest",
+ "ring",
  "rustix",
  "serde",
  "serde_json",

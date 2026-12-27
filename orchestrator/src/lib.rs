@@ -82,6 +82,8 @@ pub mod native_execution_layout;
 #[cfg(target_os = "linux")]
 pub mod native_qualification_record;
 #[cfg(target_os = "linux")]
+mod native_roughtime;
+#[cfg(target_os = "linux")]
 pub mod native_run_intent;
 #[cfg(target_os = "linux")]
 pub mod native_runtime_pins;
