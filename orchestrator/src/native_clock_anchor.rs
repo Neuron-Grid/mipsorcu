@@ -23,6 +23,7 @@ const MAX_SAMPLE_SPAN_NS: u64 = 250_000_000;
 const MAX_RECORD_BYTES: usize = 8 * 1024;
 const MAX_QUORUM_BYTES: usize = 32 * 1024;
 const MAX_QUORUM_COLLECTION_NS: u64 = 10 * NANO;
+const MAX_ROUGHTIME_PROBE_NS: u64 = 2 * NANO;
 // Independent local evidence envelope, not a Roughtime wire encoding.
 const PACKET_EVIDENCE_MAGIC: &[u8; 8] = b"MIPUTC01";
 const MAX_RAW_TIME_PACKET: usize = 8 * 1024;
@@ -62,13 +63,14 @@ pub struct NativeClockAnchorBinding<'a> {
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
-struct MonotonicSample {
-    boot_id: Uuid,
-    time_namespace_device: u64,
-    time_namespace_inode: u64,
-    boottime_before_ns: u64,
-    monotonic_raw_ns: u64,
-    boottime_after_ns: u64,
+/// A recorded observation, not proof that a clock or sampler is trusted.
+pub struct MonotonicSample {
+    pub boot_id: Uuid,
+    pub time_namespace_device: u64,
+    pub time_namespace_inode: u64,
+    pub boottime_before_ns: u64,
+    pub monotonic_raw_ns: u64,
+    pub boottime_after_ns: u64,
 }
 
 impl MonotonicSample {
@@ -151,6 +153,31 @@ pub struct ExpectedRoughtimeSource<'a> {
     pub operator_id: &'a str,
     pub public_key: [u8; 32],
     pub request_nonce: [u8; 32],
+}
+
+/// A server identity selected independently of the evidence. Distinct IDs
+/// and keys are necessary, not proof of operators' actual independence.
+pub struct ExpectedRoughtimeOperator<'a> {
+    pub operator_id: &'a str,
+    pub public_key: [u8; 32],
+}
+
+/// Exact request/response frames and claimed local collection observations.
+pub struct RoughtimeProbe<'a> {
+    pub request: &'a [u8],
+    pub response: &'a [u8],
+    pub sent: MonotonicSample,
+    pub received: MonotonicSample,
+}
+
+/// Strict offline verification input for two passes over three selected
+/// servers, in the same order. Random values must be independently supplied
+/// by a fresh CSPRNG-backed collector, never selected from the evidence.
+/// This type does not establish collector or server provenance.
+pub struct RoughtimeMeasurement<'a> {
+    pub operators: [ExpectedRoughtimeOperator<'a>; 3],
+    pub random: [[u8; 32]; 6],
+    pub probes: [RoughtimeProbe<'a>; 6],
 }
 
 /// A statement with an independently matched digest and bindings; it grants
@@ -466,6 +493,137 @@ impl OperatorClockAnchor {
             evidence,
             evidence_sha3,
             Some(expected),
+        )
+    }
+
+    /// Verify the pinned three-source quorum using the second round of a
+    /// six-probe RFC 10049 section 8.2 measurement. The first probe nonce is
+    /// the independently supplied randomness; each subsequent nonce hashes
+    /// the previous full response and its independent random value. Check
+    /// every causal pair, recorded clock ordering and bounded RTT, then bind
+    /// the second round's exact frames and samples to the original quorum.
+    ///
+    /// This is an offline diagnostic, NOT a collector, proof of fresh
+    /// randomness, verified clock rate, true UTC or execution authority.
+    /// No network or clock operation is performed.
+    pub fn check_chained_quorum_packet_evidence(
+        &self,
+        quorum_raw: &[u8],
+        quorum_sha3: [u8; 32],
+        evidence: &[u8],
+        evidence_sha3: [u8; 32],
+        measurement: &RoughtimeMeasurement<'_>,
+    ) -> Result<OperatorUtcInterval, NativeClockAnchorError> {
+        use NativeClockAnchorError::{InvalidPin, InvalidQuorum};
+        use std::collections::BTreeSet;
+
+        // Bound and bind the existing input before processing any new data.
+        self.check_quorum_packet_evidence(quorum_raw, quorum_sha3, evidence, evidence_sha3)?;
+        let quorum: QuorumManifest = serde_json::from_slice(quorum_raw).map_err(|_| InvalidPin)?;
+        let mut operators = BTreeSet::new();
+        let mut keys = BTreeSet::new();
+        for operator in &measurement.operators {
+            if operator.operator_id.is_empty()
+                || operator.operator_id.len() > 64
+                || !operator
+                    .operator_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                || !operators.insert(operator.operator_id)
+                || operator.public_key == [0; 32]
+                || !keys.insert(operator.public_key)
+            {
+                return Err(InvalidQuorum);
+            }
+        }
+        let probes = &measurement.probes;
+        let (_, total) = elapsed_clock_bounds(probes[0].sent, self.record.sample)?;
+        if total > MAX_QUORUM_COLLECTION_NS {
+            return Err(InvalidQuorum);
+        }
+        let mut random_seen = BTreeSet::new();
+        let mut nonce_seen = BTreeSet::new();
+        let mut nonces = [[0; 32]; 6];
+        let mut max_lower = 0;
+        let mut second_evidence = PACKET_EVIDENCE_MAGIC.to_vec();
+        second_evidence.extend_from_slice(&quorum_sha3);
+        for (i, probe) in probes.iter().enumerate() {
+            let random = measurement.random[i];
+            if random == [0; 32] || !random_seen.insert(random) {
+                return Err(InvalidQuorum);
+            }
+            if i > 0 {
+                elapsed_clock_bounds(probes[i - 1].received, probe.sent)?;
+            }
+            let (_, rtt) = elapsed_clock_bounds(probe.sent, probe.received)?;
+            elapsed_clock_bounds(probe.received, self.record.sample)?;
+            if rtt > MAX_ROUGHTIME_PROBE_NS {
+                return Err(InvalidQuorum);
+            }
+            let nonce = if i == 0 {
+                random
+            } else {
+                crate::native_roughtime::chained_nonce(probes[i - 1].response, &random)
+            };
+            if !nonce_seen.insert(nonce) {
+                return Err(InvalidQuorum);
+            }
+            nonces[i] = nonce;
+            let operator = &measurement.operators[i % 3];
+            let signed = crate::native_roughtime::verify_pair(
+                &operator.public_key,
+                &nonce,
+                probe.request,
+                probe.response,
+            )
+            .map_err(|_| InvalidQuorum)?;
+            let lower = signed
+                .midpoint_unix_ns
+                .checked_sub(signed.radius_ns)
+                .ok_or(InvalidQuorum)?;
+            let upper = signed
+                .midpoint_unix_ns
+                .checked_add(signed.radius_ns)
+                .ok_or(InvalidQuorum)?;
+            // Equivalent to checking every earlier lower bound against
+            // this upper bound; adjacent-only checks are insufficient.
+            if max_lower > upper {
+                return Err(InvalidQuorum);
+            }
+            max_lower = max_lower.max(lower);
+            if i >= 3 {
+                let source = &quorum.sources[i - 3];
+                if source.operator_id != operator.operator_id
+                    || source.sent != probe.sent
+                    || source.received != probe.received
+                {
+                    return Err(InvalidQuorum);
+                }
+                second_evidence.extend_from_slice(&operator.public_key);
+                second_evidence.extend_from_slice(&nonce);
+                for packet in [probe.request, probe.response] {
+                    let len = u32::try_from(packet.len()).map_err(|_| InvalidQuorum)?;
+                    second_evidence.extend_from_slice(&len.to_be_bytes());
+                    second_evidence.extend_from_slice(packet);
+                }
+            }
+        }
+        // Same key and nonce alone do not imply the same signed response.
+        // Use byte equality, including full original framed requests.
+        if second_evidence != evidence {
+            return Err(InvalidQuorum);
+        }
+        let expected = std::array::from_fn(|i| ExpectedRoughtimeSource {
+            operator_id: measurement.operators[i].operator_id,
+            public_key: measurement.operators[i].public_key,
+            request_nonce: nonces[i + 3],
+        });
+        self.check_signed_quorum_packet_evidence(
+            quorum_raw,
+            quorum_sha3,
+            evidence,
+            evidence_sha3,
+            &expected,
         )
     }
 
@@ -812,6 +970,194 @@ mod tests {
         let mut wrong = value;
         wrong["utc_upper_unix_ns"] = json!((UTC + 6) * NANO);
         assert!(parse(&wrong).is_err());
+    }
+    #[test]
+    fn six_probe_chained_measurement_binds_causal_order_and_exact_last_round() {
+        use crate::native_roughtime::tests::{Vector, bytes};
+        #[derive(Deserialize)]
+        struct Case {
+            label: String,
+            random: [String; 6],
+            probes: [Vector; 6],
+        }
+        let cases: Vec<Case> = serde_json::from_str(include_str!(
+            "../tests/fixtures/roughtime-v1-measurement.json"
+        ))
+        .unwrap();
+        let json_sample = |x: MonotonicSample| {
+            json!({
+                "boot_id":x.boot_id,"time_namespace_device":x.time_namespace_device,
+                "time_namespace_inode":x.time_namespace_inode,"boottime_before_ns":x.boottime_before_ns,
+                "monotonic_raw_ns":x.monotonic_raw_ns,"boottime_after_ns":x.boottime_after_ns
+            })
+        };
+        let hex_digest = |data: &[u8]| {
+            Sha3_256::digest(data)
+                .iter()
+                .map(|v| format!("{v:02x}"))
+                .collect::<String>()
+        };
+        let anchor_sample = sample(100, 90);
+        let at = |ns: u64| MonotonicSample {
+            boottime_before_ns: 99 * NANO + ns,
+            monotonic_raw_ns: 89 * NANO + ns,
+            boottime_after_ns: 99 * NANO + ns + 1_000_000,
+            ..anchor_sample
+        };
+        for case in cases {
+            let keys: [[u8; 32]; 6] =
+                std::array::from_fn(|i| bytes(&case.probes[i].key).try_into().unwrap());
+            let nonces: [[u8; 32]; 6] =
+                std::array::from_fn(|i| bytes(&case.probes[i].nonce).try_into().unwrap());
+            let requests: [Vec<u8>; 6] = std::array::from_fn(|i| bytes(&case.probes[i].request));
+            let responses: [Vec<u8>; 6] = std::array::from_fn(|i| bytes(&case.probes[i].response));
+            // Independently signed semantic controls: every pair is valid.
+            for i in 0..6 {
+                assert!(
+                    crate::native_roughtime::verify_pair(
+                        &keys[i],
+                        &nonces[i],
+                        &requests[i],
+                        &responses[i]
+                    )
+                    .is_ok()
+                );
+            }
+            let mut measurement = RoughtimeMeasurement {
+                operators: std::array::from_fn(|i| ExpectedRoughtimeOperator {
+                    operator_id: ["synthetic-0", "synthetic-1", "synthetic-2"][i],
+                    public_key: keys[i],
+                }),
+                random: std::array::from_fn(|i| bytes(&case.random[i]).try_into().unwrap()),
+                probes: std::array::from_fn(|i| RoughtimeProbe {
+                    request: &requests[i],
+                    response: &responses[i],
+                    sent: at(i as u64 * 100_000_000),
+                    received: at(i as u64 * 100_000_000 + 50_000_000),
+                }),
+            };
+            let mut entries = Vec::new();
+            let mut lows = [0; 3];
+            let mut highs = [0; 3];
+            let mut sources = Vec::new();
+            for i in 3..6 {
+                let mut entry = keys[i].to_vec();
+                entry.extend_from_slice(&nonces[i]);
+                for packet in [&requests[i], &responses[i]] {
+                    entry.extend_from_slice(&(packet.len() as u32).to_be_bytes());
+                    entry.extend_from_slice(packet);
+                }
+                let mut framed = PACKET_EVIDENCE_MAGIC.to_vec();
+                framed.extend_from_slice(&entry);
+                let mid = case.probes[i].midpoint * NANO;
+                let rad = case.probes[i].radius * NANO;
+                let (_, delta) =
+                    elapsed_clock_bounds(measurement.probes[i].sent, anchor_sample).unwrap();
+                lows[i - 3] = mid - rad;
+                highs[i - 3] = mid + rad + delta;
+                sources.push(json!({
+                    "operator_id":measurement.operators[i-3].operator_id,
+                    "public_key_sha3":hex_digest(&keys[i]),"nonce_sha3":hex_digest(&nonces[i]),
+                    "packet_evidence_sha3":hex_digest(&framed),
+                    "sent":json_sample(measurement.probes[i].sent),
+                    "received":json_sample(measurement.probes[i].received),
+                    "midpoint_unix_ns":mid,"radius_ns":rad
+                }));
+                entries.push(entry);
+            }
+            lows.sort_unstable();
+            highs.sort_unstable();
+            let mut value = fixture();
+            value["sample"] = json_sample(anchor_sample);
+            value["utc_lower_unix_ns"] = json!(lows[1]);
+            value["utc_upper_unix_ns"] = json!(highs[1]);
+            if case.label == "radius_three" {
+                // Even correctly signed claims cannot silently widen the
+                // existing five-second authorization diagnostic.
+                assert!(highs[1] - lows[1] >= 6 * NANO);
+                assert!(parse(&value).is_err());
+                continue;
+            }
+            let anchor = parse(&value).unwrap();
+            let q = json!({"version":1,"purpose":"native_operator_utc_quorum_claims",
+                "task_id":value["task_id"],"mode":value["mode"],"intent_sha3":value["intent_sha3"],
+                "target_sha3":value["target_sha3"],"authority_sha3":value["authority_sha3"],
+                "anchor_sha3":anchor.digest().iter().map(|v|format!("{v:02x}")).collect::<String>(),
+                "owner":value["owner"],"sources":sources});
+            let raw = serde_json::to_vec(&q).unwrap();
+            let pin: [u8; 32] = Sha3_256::digest(&raw).into();
+            let mut evidence = PACKET_EVIDENCE_MAGIC.to_vec();
+            evidence.extend_from_slice(&pin);
+            for entry in entries {
+                evidence.extend_from_slice(&entry);
+            }
+            let evidence_pin = Sha3_256::digest(&evidence).into();
+            let expected = std::array::from_fn(|i| ExpectedRoughtimeSource {
+                operator_id: ["synthetic-0", "synthetic-1", "synthetic-2"][i],
+                public_key: keys[i + 3],
+                request_nonce: nonces[i + 3],
+            });
+            // Old single-round diagnostic intentionally cannot establish
+            // all causal pairs. The six-probe path must distinguish them.
+            assert!(
+                anchor
+                    .check_signed_quorum_packet_evidence(
+                        &raw,
+                        pin,
+                        &evidence,
+                        evidence_pin,
+                        &expected
+                    )
+                    .is_ok()
+            );
+            let check = |m: &RoughtimeMeasurement<'_>| {
+                anchor.check_chained_quorum_packet_evidence(&raw, pin, &evidence, evidence_pin, m)
+            };
+            if case.label == "nonadjacent_inconsistent" {
+                assert!(check(&measurement).is_err());
+                continue;
+            }
+            assert_eq!(case.label, "consistent");
+            assert_eq!(
+                check(&measurement).unwrap(),
+                OperatorUtcInterval {
+                    earliest_unix_ns: lows[1],
+                    latest_unix_ns: highs[1]
+                }
+            );
+            measurement.random[0][0] ^= 1;
+            assert!(check(&measurement).is_err());
+            measurement.random[0][0] ^= 1;
+            measurement.random[2][0] ^= 1;
+            assert!(check(&measurement).is_err());
+            measurement.random[2][0] ^= 1;
+            let saved_random = measurement.random[3];
+            measurement.random[3] = measurement.random[0];
+            assert!(check(&measurement).is_err());
+            measurement.random[3] = saved_random;
+            measurement.operators[1].operator_id = "synthetic-0";
+            assert!(check(&measurement).is_err());
+            measurement.operators[1].operator_id = "synthetic-1";
+            measurement.operators[1].public_key = keys[0];
+            assert!(check(&measurement).is_err());
+            measurement.operators[1].public_key = keys[1];
+            measurement.probes[1].sent = measurement.probes[0].sent;
+            assert!(check(&measurement).is_err());
+            measurement.probes[1].sent = at(100_000_000);
+            measurement.probes[1].received.boot_id = Uuid::from_u128(5);
+            assert!(check(&measurement).is_err());
+            measurement.probes[1].received = at(150_000_000);
+            measurement.probes[0].sent = sample(96, 86);
+            assert!(check(&measurement).is_err()); // RTT, even within total window
+            measurement.probes[0].sent = at(0);
+            measurement.probes[4].sent = at(401_000_000);
+            assert!(check(&measurement).is_err()); // exact final-round sample binding
+            measurement.probes[4].sent = at(400_000_000);
+            measurement.probes[5].response = &responses[2];
+            assert!(check(&measurement).is_err()); // replay from first round
+            measurement.probes[5].response = &responses[5];
+            assert!(check(&measurement).is_ok());
+        }
     }
     #[test]
     fn three_source_quorum_claim_is_exact_arithmetic_not_authenticated_time() {

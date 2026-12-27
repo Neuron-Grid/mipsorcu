@@ -113,6 +113,18 @@ fn frame(packet: &[u8]) -> Result<Message<'_>> {
     Message::parse(message)
 }
 
+/// RFC 10049 section 8.2 uses an unprefixed hash of the entire previous
+/// response frame and fresh 32-byte randomness, not the Merkle domains.
+pub(crate) fn chained_nonce(previous_response: &[u8], random: &[u8; 32]) -> [u8; 32] {
+    let mut hash = Sha512::new();
+    hash.update(previous_response);
+    hash.update(random);
+    let digest = hash.finalize();
+    let mut truncated = [0; 32];
+    truncated.copy_from_slice(&digest[..32]);
+    truncated
+}
+
 fn hash_parts(domain: u8, parts: &[&[u8]]) -> [u8; 32] {
     let mut hash = Sha512::new();
     hash.update([domain]);

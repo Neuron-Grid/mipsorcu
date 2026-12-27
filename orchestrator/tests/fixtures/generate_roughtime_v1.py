@@ -16,10 +16,10 @@ def message(fields):
 def frame(fields):
  m=message(fields);return b'ROUGHTIM'+u32(len(m))+m
 
-def case(i,variant='good'):
+def case(i,variant='good',nonce_override=None,midpoint_override=None,radius_override=None):
  long=Ed25519PrivateKey.from_private_bytes(bytes([20+i])*32); key=long.public_key().public_bytes(Encoding.Raw,PublicFormat.Raw)
  short=Ed25519PrivateKey.from_private_bytes(bytes([40+i])*32); pub=short.public_key().public_bytes(Encoding.Raw,PublicFormat.Raw)
- nonce=bytes([60+i])*32
+ nonce=bytes([60+i])*32 if nonce_override is None else nonce_override
  req={b'VER\0':u32(1),b'NONC':nonce,b'TYPE':u32(0),b'SRV\0':H(b'\xff'+key),b'ZZZZ':bytes(992)}
  if variant=='bad_request_type':req[b'TYPE']=u32(1)
  if variant=='bad_srv':req[b'SRV\0']=bytes(32)
@@ -27,7 +27,7 @@ def case(i,variant='good'):
  if variant=='bad_request_version':req[b'VER\0']=u32(2)
  if variant=='missing_srv':del req[b'SRV\0']
  request=frame(req)
- mid=1800000000+(20 if i==2 else 0); rad=1; mint=mid-100; maxt=mid+100
+ mid=1800000000+(20 if i==2 else 0) if midpoint_override is None else midpoint_override; rad=1 if radius_override is None else radius_override; mint=mid-100; maxt=mid+100
  if variant=='zero_radius':rad=0
  if variant=='midpoint_outside_delegation':mint=mid+1
  if variant=='midpoint_overflow':mid=2**64-1; mint=mid-1; maxt=mid
@@ -55,7 +55,8 @@ def case(i,variant='good'):
  if variant=='path_wrong_size':siblings=[b'\0'*4]
  response=frame({b'SIG\0':sig,b'NONC':nonce if variant!='nonce_mismatch' else bytes([99])*32,b'TYPE':u32(1 if variant!='bad_response_type' else 0),b'PATH':b''.join(siblings),b'SREP':srep,b'CERT':cert,b'INDX':u32(idx)})
  return dict(label=f'{variant}-{i}', key=key.hex(),nonce=nonce.hex(),request=request.hex(),response=response.hex(),midpoint=mid if variant=='good' else 0,radius=rad if variant=='good' else 0,valid=variant=='good')
-a=[case(i) for i in range(3)]
-for v in ['bad_request_type','bad_srv','bad_padding','bad_request_version','missing_srv','zero_radius','midpoint_outside_delegation','midpoint_overflow','radius_underflow','bad_merkle_root','wrong_delegation_context','wrong_response_context','bad_signature','index_unused_bits','path_wrong_size','bad_response_version','versions_duplicate','versions_missing','signed_unknown_tag','nonce_mismatch','bad_response_type']:
- a.append(case(1,v))
-print(json.dumps(a,indent=2))
+if __name__ == '__main__':
+ a=[case(i) for i in range(3)]
+ for v in ['bad_request_type','bad_srv','bad_padding','bad_request_version','missing_srv','zero_radius','midpoint_outside_delegation','midpoint_overflow','radius_underflow','bad_merkle_root','wrong_delegation_context','wrong_response_context','bad_signature','index_unused_bits','path_wrong_size','bad_response_version','versions_duplicate','versions_missing','signed_unknown_tag','nonce_mismatch','bad_response_type']:
+  a.append(case(1,v))
+ print(json.dumps(a,indent=2))
