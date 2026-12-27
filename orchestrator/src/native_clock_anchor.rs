@@ -23,6 +23,10 @@ const MAX_SAMPLE_SPAN_NS: u64 = 250_000_000;
 const MAX_RECORD_BYTES: usize = 8 * 1024;
 const MAX_QUORUM_BYTES: usize = 32 * 1024;
 const MAX_QUORUM_COLLECTION_NS: u64 = 10 * NANO;
+// Independent local evidence envelope, not a Roughtime wire encoding.
+const PACKET_EVIDENCE_MAGIC: &[u8; 8] = b"MIPUTC01";
+const MAX_RAW_TIME_PACKET: usize = 8 * 1024;
+const MAX_PACKET_EVIDENCE: usize = 8 + 32 + 3 * (64 + 8 + 2 * MAX_RAW_TIME_PACKET);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NativeClockAnchorError {
@@ -229,6 +233,33 @@ fn elapsed_clock_bounds(
     Ok((lower, upper))
 }
 
+// The local envelope uses big-endian bounded lengths. The opaque packet
+// must have one complete RFC 10049 outer frame (ROUGHTIM + little-endian
+// message length). This is a structural check, not a Roughtime parser.
+fn take_raw_time_packet(raw: &[u8]) -> Result<(&[u8], &[u8]), NativeClockAnchorError> {
+    use NativeClockAnchorError::InvalidQuorum;
+    let (len, rest) = raw.split_at_checked(4).ok_or(InvalidQuorum)?;
+    let len = u32::from_be_bytes(len.try_into().map_err(|_| InvalidQuorum)?) as usize;
+    if !(16..=MAX_RAW_TIME_PACKET).contains(&len) {
+        return Err(InvalidQuorum);
+    }
+    let (packet, rest) = rest.split_at_checked(len).ok_or(InvalidQuorum)?;
+    if packet.get(..8) != Some(b"ROUGHTIM") {
+        return Err(InvalidQuorum);
+    }
+    let declared = u32::from_le_bytes(
+        packet
+            .get(8..12)
+            .ok_or(InvalidQuorum)?
+            .try_into()
+            .map_err(|_| InvalidQuorum)?,
+    ) as usize;
+    if declared != len - 12 || !declared.is_multiple_of(4) {
+        return Err(InvalidQuorum);
+    }
+    Ok((packet, rest))
+}
+
 impl OperatorClockAnchor {
     /// Validate exact, independently pinned bytes without using local wall
     /// time or any network service. Caller must separately enforce private
@@ -388,6 +419,89 @@ impl OperatorClockAnchor {
             earliest_unix_ns: earliest,
             latest_unix_ns: latest,
         })
+    }
+
+    /// Byte binding only, never signature/nonce/authority authentication.
+    /// The independent quorum manifest binds the raw key and nonce hashes
+    /// plus a domain-separated digest of each exact framed packet pair.
+    /// The evidence file has its own independent digest and binds the
+    /// quorum digest, ordered slots, and full request/response outer frames.
+    /// No Roughtime tag, signature, or signed timestamp is interpreted here.
+    pub fn check_quorum_packet_evidence(
+        &self,
+        quorum_raw: &[u8],
+        quorum_sha3: [u8; 32],
+        evidence: &[u8],
+        evidence_sha3: [u8; 32],
+    ) -> Result<OperatorUtcInterval, NativeClockAnchorError> {
+        use NativeClockAnchorError::{InvalidPin, InvalidQuorum};
+        use std::collections::BTreeSet;
+        let interval = self.check_quorum_claims(quorum_raw, quorum_sha3)?;
+        if evidence.len() > MAX_PACKET_EVIDENCE
+            || evidence_sha3 == [0; 32]
+            || evidence_sha3 == quorum_sha3
+            || evidence_sha3 == self.digest
+            || <[u8; 32]>::from(Sha3_256::digest(evidence)) != evidence_sha3
+        {
+            return Err(InvalidPin);
+        }
+        let quorum: QuorumManifest = serde_json::from_slice(quorum_raw).map_err(|_| InvalidPin)?;
+        let digest = |value: &str| decode_disclosure_hash(value).map_err(|_| InvalidPin);
+        if [
+            digest(&quorum.intent_sha3)?,
+            digest(&quorum.target_sha3)?,
+            digest(&quorum.authority_sha3)?,
+        ]
+        .contains(&evidence_sha3)
+        {
+            return Err(InvalidPin);
+        }
+        let rest = evidence
+            .strip_prefix(PACKET_EVIDENCE_MAGIC)
+            .ok_or(InvalidQuorum)?;
+        let mut rest = rest.strip_prefix(&quorum_sha3).ok_or(InvalidQuorum)?;
+        let mut distinct_packets = BTreeSet::new();
+        for source in quorum.sources {
+            let entry = rest;
+            let (key, remaining) = rest.split_at_checked(32).ok_or(InvalidQuorum)?;
+            let (nonce, remaining) = remaining.split_at_checked(32).ok_or(InvalidQuorum)?;
+            if key == [0; 32]
+                || nonce == [0; 32]
+                || <[u8; 32]>::from(Sha3_256::digest(key)) != digest(&source.public_key_sha3)?
+                || <[u8; 32]>::from(Sha3_256::digest(nonce)) != digest(&source.nonce_sha3)?
+            {
+                return Err(InvalidQuorum);
+            }
+            let (request, remaining) = take_raw_time_packet(remaining)?;
+            let (response, remaining) = take_raw_time_packet(remaining)?;
+            if !distinct_packets.insert(<[u8; 32]>::from(Sha3_256::digest(request)))
+                || !distinct_packets.insert(<[u8; 32]>::from(Sha3_256::digest(response)))
+            {
+                return Err(InvalidQuorum);
+            }
+            let consumed = entry
+                .len()
+                .checked_sub(remaining.len())
+                .ok_or(InvalidQuorum)?;
+            let mut hasher = Sha3_256::new();
+            hasher.update(PACKET_EVIDENCE_MAGIC);
+            hasher.update(entry.get(..consumed).ok_or(InvalidQuorum)?);
+            if <[u8; 32]>::from(hasher.finalize()) != digest(&source.packet_evidence_sha3)?
+                || [
+                    digest(&source.public_key_sha3)?,
+                    digest(&source.nonce_sha3)?,
+                    digest(&source.packet_evidence_sha3)?,
+                ]
+                .contains(&evidence_sha3)
+            {
+                return Err(InvalidQuorum);
+            }
+            rest = remaining;
+        }
+        if !rest.is_empty() {
+            return Err(InvalidQuorum);
+        }
+        Ok(interval)
     }
 
     fn interval_at(
@@ -728,6 +842,132 @@ mod tests {
         let raw = serde_json::to_vec(&q).unwrap();
         assert!(a.check_quorum_claims(&raw, [0; 32]).is_err());
         assert!(a.check_quorum_claims(&raw, *a.digest()).is_err());
+
+        // Deliberately unauthentic, opaque outer frames. The new evidence
+        // diagnostic binds bytes, and must not be confused with RFC crypto.
+        let hex = |bytes: &[u8]| {
+            Sha3_256::digest(bytes)
+                .iter()
+                .map(|v| format!("{v:02x}"))
+                .collect::<String>()
+        };
+        let mut entries = Vec::new();
+        for i in 0..3_u8 {
+            let mut entry = vec![40 + i; 32];
+            entry.extend_from_slice(&[50 + i; 32]);
+            for marker in [1 + i, 11 + i] {
+                entry.extend_from_slice(&16_u32.to_be_bytes());
+                entry.extend_from_slice(b"ROUGHTIM");
+                entry.extend_from_slice(&4_u32.to_le_bytes());
+                entry.extend_from_slice(&[marker; 4]);
+            }
+            entries.push(entry);
+        }
+        let make = |entries: &[Vec<u8>]| {
+            let mut bound = q.clone();
+            for (i, entry) in entries.iter().enumerate() {
+                bound["sources"][i]["public_key_sha3"] = json!(hex(&entry[..32]));
+                bound["sources"][i]["nonce_sha3"] = json!(hex(&entry[32..64]));
+                let mut framed = PACKET_EVIDENCE_MAGIC.to_vec();
+                framed.extend_from_slice(entry);
+                bound["sources"][i]["packet_evidence_sha3"] = json!(hex(&framed));
+            }
+            let raw = serde_json::to_vec(&bound).unwrap();
+            let pin: [u8; 32] = Sha3_256::digest(&raw).into();
+            let mut evidence = PACKET_EVIDENCE_MAGIC.to_vec();
+            evidence.extend_from_slice(&pin);
+            for entry in entries {
+                evidence.extend_from_slice(entry);
+            }
+            (raw, pin, evidence)
+        };
+        let (raw, pin, evidence) = make(&entries);
+        let evidence_pin: [u8; 32] = Sha3_256::digest(&evidence).into();
+        assert_eq!(
+            a.check_quorum_packet_evidence(&raw, pin, &evidence, evidence_pin)
+                .unwrap(),
+            result
+        );
+        for offset in [0, 8, 40, 72, 104, 108, 116, 120, 124, 127] {
+            let mut bad = evidence.clone();
+            bad[offset] ^= 1;
+            assert!(
+                a.check_quorum_packet_evidence(&raw, pin, &bad, Sha3_256::digest(&bad).into())
+                    .is_err(),
+                "{offset}"
+            );
+        }
+        for length in [0, 40, evidence.len() - 1] {
+            let bad = &evidence[..length];
+            assert!(
+                a.check_quorum_packet_evidence(&raw, pin, bad, Sha3_256::digest(bad).into())
+                    .is_err()
+            );
+        }
+        let mut trailing = evidence.clone();
+        trailing.push(0);
+        assert!(
+            a.check_quorum_packet_evidence(
+                &raw,
+                pin,
+                &trailing,
+                Sha3_256::digest(&trailing).into()
+            )
+            .is_err()
+        );
+        assert!(
+            a.check_quorum_packet_evidence(&raw, pin, &evidence, [1; 32])
+                .is_err()
+        );
+        let mut malformed = entries.clone();
+        malformed[1][64..68].copy_from_slice(&u32::MAX.to_be_bytes());
+        let (raw, pin, evidence) = make(&malformed);
+        assert!(
+            a.check_quorum_packet_evidence(
+                &raw,
+                pin,
+                &evidence,
+                Sha3_256::digest(&evidence).into()
+            )
+            .is_err()
+        );
+        let mut duplicate = entries.clone();
+        duplicate[1][64..84].copy_from_slice(&entries[0][64..84]);
+        let (raw, pin, evidence) = make(&duplicate);
+        assert!(
+            a.check_quorum_packet_evidence(
+                &raw,
+                pin,
+                &evidence,
+                Sha3_256::digest(&evidence).into()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn packet_evidence_outer_framing_is_bounded_and_exact() {
+        let mut data = 16_u32.to_be_bytes().to_vec();
+        data.extend_from_slice(b"ROUGHTIM");
+        data.extend_from_slice(&4_u32.to_le_bytes());
+        data.extend_from_slice(&[1; 4]);
+        data.push(99);
+        assert_eq!(
+            take_raw_time_packet(&data).unwrap(),
+            (&data[4..20], &[99][..])
+        );
+        for bad in [&data[..3], &data[..19]] {
+            assert!(take_raw_time_packet(bad).is_err());
+        }
+        let mut bad = data.clone();
+        bad[12] = 8;
+        assert!(take_raw_time_packet(&bad).is_err());
+        let mut bad = data.clone();
+        bad[4] = 0;
+        assert!(take_raw_time_packet(&bad).is_err());
+        let mut bad = data.clone();
+        bad[..4].copy_from_slice(&((MAX_RAW_TIME_PACKET + 1) as u32).to_be_bytes());
+        assert!(take_raw_time_packet(&bad).is_err());
     }
 
     #[test]

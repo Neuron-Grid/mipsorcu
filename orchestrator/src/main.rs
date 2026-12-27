@@ -252,7 +252,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
             check_native_clock_statement(
                 [policy_path, runtime_path, runtime_digest, task_path, task_digest, layout_path, layout_digest, task_id],
                 [intent_path, intent_digest, qualification_digest, mode, anchor_path, anchor_digest, clock_authority_digest],
-                command == "check-native-clock-window", None,
+                command == "check-native-clock-window", None, None,
             ).await
         }
         #[cfg(target_os = "linux")]
@@ -262,9 +262,23 @@ async fn run(args: Vec<String>) -> Result<(), String> {
             check_native_clock_statement(
                 [policy_path, runtime_path, runtime_digest, task_path, task_digest, layout_path, layout_digest, task_id],
                 [intent_path, intent_digest, qualification_digest, mode, anchor_path, anchor_digest, clock_authority_digest],
-                false, Some((quorum_path,quorum_digest)),
+                false, Some((quorum_path,quorum_digest)), None,
             ).await
         }
+        #[cfg(target_os = "linux")]
+        [command, policy_path, runtime_path, runtime_digest, task_path, task_digest, layout_path, layout_digest, task_id, intent_path, intent_digest, qualification_digest, mode, anchor_path, anchor_digest, clock_authority_digest, quorum_path, quorum_digest, evidence_path, evidence_digest]
+            if command == "check-native-clock-quorum-packet-evidence" =>
+        {
+            check_native_clock_statement(
+                [policy_path, runtime_path, runtime_digest, task_path, task_digest, layout_path, layout_digest, task_id],
+                [intent_path, intent_digest, qualification_digest, mode, anchor_path, anchor_digest, clock_authority_digest],
+                false, Some((quorum_path,quorum_digest)), Some((evidence_path,evidence_digest)),
+            ).await
+        }
+        #[cfg(target_os = "linux")]
+        [command, ..] if command == "check-native-clock-quorum-packet-evidence" => Err(
+            "usage: check-native-clock-quorum-packet-evidence <same arguments as check-native-clock-quorum-claims> <private-packet-evidence-file> <evidence-sha3>".into(),
+        ),
         #[cfg(target_os = "linux")]
         [command, ..] if command == "check-native-clock-quorum-claims" => Err(
             "usage: check-native-clock-quorum-claims <same arguments as check-native-clock-statement> <private-quorum-file> <quorum-sha3>".into(),
@@ -325,7 +339,7 @@ fn print_help() {
     );
     #[cfg(target_os = "linux")]
     println!(
-        "  check-native-clock-statement <...layout pins...> <private-intent-file> <intent-sha3> <expected-qualification-sha3> <run|resume> <private-clock-anchor-file> <anchor-sha3> <expected-clock-authority-sha3>  Match the separate private clock statement to the exact intent with no wall clock, network or daemon.\n  check-native-clock-window <same arguments>  Additionally check the local boot/time namespace and conservative monotonic window for the full policy runtime. Neither command authenticates the clock authority, establishes trusted UTC or authorizes execution.\n  check-native-clock-quorum-claims <same arguments as check-native-clock-statement> <private-quorum-file> <quorum-sha3>  Match independently pinned three-source time claims to the exact original clock anchor's conservative arithmetic. No packet authentication, trusted UTC, local clock, network, or execution authorization."
+        "  check-native-clock-statement <...layout pins...> <private-intent-file> <intent-sha3> <expected-qualification-sha3> <run|resume> <private-clock-anchor-file> <anchor-sha3> <expected-clock-authority-sha3>  Match the separate private clock statement to the exact intent with no wall clock, network or daemon.\n  check-native-clock-window <same arguments>  Additionally check the local boot/time namespace and conservative monotonic window for the full policy runtime. Neither command authenticates the clock authority, establishes trusted UTC or authorizes execution.\n  check-native-clock-quorum-claims <same arguments as check-native-clock-statement> <private-quorum-file> <quorum-sha3>  Match independently pinned three-source time claims to the exact original clock anchor's conservative arithmetic. No packet authentication, trusted UTC, local clock, network, or execution authorization.\n  check-native-clock-quorum-packet-evidence <same arguments as check-native-clock-quorum-claims> <private-packet-evidence-file> <evidence-sha3>  Additionally bind exact independently pinned opaque packet bytes and raw key/nonce hashes. No Roughtime tag/signature/nonce authentication, local clock or execution authorization."
     );
     #[cfg(target_os = "linux")]
     println!(
@@ -1061,6 +1075,7 @@ async fn check_native_clock_statement(
     clock_args: [&str; 7],
     observe_window: bool,
     quorum_args: Option<(&str, &str)>,
+    evidence_args: Option<(&str, &str)>,
 ) -> Result<(), String> {
     use mipsorcu_orchestrator::{
         native_run_intent::{
@@ -1129,6 +1144,15 @@ async fn check_native_clock_statement(
         if !path.is_absolute()||path==intent_path||path==anchor_path||selected.contains(&pin)||observe_window {return Err("quorum claims require a distinct absolute path and independent digest; no live observation".to_owned());}
         Ok((path,pin))
     }).transpose()?;
+    let evidence = evidence_args.map(|(path,pin)| {
+        let path=PathBuf::from(path);
+        let pin=digest(pin,"packet evidence digest must be canonical nonzero lowercase SHA3-256 hex")?;
+        if !path.is_absolute() || path==intent_path || path==anchor_path || selected.contains(&pin) || observe_window || quorum.as_ref().is_none_or(|(q,p)| path==*q || pin==*p) {
+            return Err("packet evidence requires a distinct absolute path and independent digest; no live observation".to_owned());
+        }
+        Ok((path,pin))
+    }).transpose()?;
+    let evidence_requested = evidence.is_some();
     let quorum_requested = quorum.is_some();
     let checked = load_native_layout_pins(args).await?;
     tokio::task::spawn_blocking(move || {
@@ -1142,6 +1166,18 @@ async fn check_native_clock_statement(
             expected_qualification_sha3: qualification_sha3,
         };
         if let Some((path, pin)) = quorum {
+            if let Some((evidence_path, evidence_pin)) = evidence {
+                NativeRunIntent::load_operator_clock_quorum_packet_evidence(
+                    &intent_path,
+                    &anchor_path,
+                    (&path, pin),
+                    (&evidence_path, evidence_pin),
+                    &pins,
+                    &context,
+                )
+                .map_err(|error| error.to_string())?;
+                return Ok::<_, String>(());
+            }
             NativeRunIntent::load_operator_clock_quorum_claims(
                 &intent_path,
                 &anchor_path,
@@ -1180,6 +1216,8 @@ async fn check_native_clock_statement(
         "full_policy_runtime_bound": true,
         "local_monotonic_window_checked": observe_window,
         "three_source_quorum_arithmetic_claims_matched":quorum_requested,
+        "clock_packet_evidence_bytes_matched":evidence_requested,
+        "clock_packet_nonce_authenticated":false,
         "clock_packets_authenticated":false,
         "clock_authority_authenticated": false,
         "clock_rate_bound_verified": false,
@@ -1904,6 +1942,72 @@ mod tests {
                     .starts_with(&format!("usage: {command} "))
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn packet_evidence_cli_rejects_aliases_and_bad_pins_before_setup() {
+        let hash = |v: u8| format!("{v:02x}").repeat(32);
+        let command = "check-native-clock-quorum-packet-evidence";
+        let args = vec![
+            command.into(),
+            "/unread/policy".into(),
+            "/unread/runtime".into(),
+            hash(1),
+            "/unread/task".into(),
+            hash(2),
+            "/unread/layout".into(),
+            hash(3),
+            "00000000-0000-0000-0000-000000000001".into(),
+            "/unread/intent".into(),
+            hash(4),
+            hash(5),
+            "run".into(),
+            "/unread/anchor".into(),
+            hash(6),
+            hash(7),
+            "/unread/quorum".into(),
+            hash(8),
+            "/unread/evidence".into(),
+            hash(9),
+        ];
+        for (path, pin, error) in [
+            (
+                "/unread/evidence",
+                "bad".to_owned(),
+                "packet evidence digest must be canonical nonzero lowercase SHA3-256 hex",
+            ),
+            (
+                "/unread/quorum",
+                hash(9),
+                "packet evidence requires a distinct absolute path and independent digest; no live observation",
+            ),
+            (
+                "/unread/evidence",
+                hash(8),
+                "packet evidence requires a distinct absolute path and independent digest; no live observation",
+            ),
+            (
+                "relative/evidence",
+                hash(9),
+                "packet evidence requires a distinct absolute path and independent digest; no live observation",
+            ),
+        ] {
+            let mut changed = args.clone();
+            changed[18] = path.into();
+            changed[19] = pin;
+            assert_eq!(super::run(changed).await.unwrap_err(), error);
+        }
+        assert!(
+            super::run(vec![command.into()])
+                .await
+                .unwrap_err()
+                .starts_with("usage: check-native-clock-quorum-packet-evidence ")
+        );
+        assert_eq!(
+            super::run(args).await.unwrap_err(),
+            "could not load the operator policy file"
+        );
     }
 
     #[cfg(target_os = "linux")]

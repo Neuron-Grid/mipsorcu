@@ -487,6 +487,69 @@ impl NativeRunIntent {
         Ok(interval)
     }
 
+    /// Static packet-byte evidence binding with all four files independently
+    /// pinned and rechecked. No clock reads, network or authentication.
+    pub fn load_operator_clock_quorum_packet_evidence(
+        intent_path: &Path,
+        anchor_path: &Path,
+        quorum: (&Path, [u8; 32]),
+        evidence: (&Path, [u8; 32]),
+        pins: &NativeClockStatementFilePins,
+        context: &NativeRunIntentContext<'_>,
+    ) -> Result<OperatorUtcInterval, NativeRunIntentError> {
+        use NativeRunIntentError::{InvalidBoundary, InvalidClockQuorum, InvalidPin};
+        let paths = [intent_path, anchor_path, quorum.0, evidence.0];
+        let digests = [
+            pins.intent_sha3,
+            pins.anchor_sha3,
+            quorum.1,
+            evidence.1,
+            pins.clock_authority_sha3,
+            context.expected_qualification_sha3,
+        ];
+        if paths
+            .iter()
+            .enumerate()
+            .any(|(i, path)| !path.is_absolute() || paths[..i].contains(path))
+            || digests
+                .iter()
+                .enumerate()
+                .any(|(i, pin)| *pin == [0; 32] || digests[..i].contains(pin))
+        {
+            return Err(InvalidPin);
+        }
+        let boundary = || {
+            context
+                .layout
+                .verify_additional_operator_files(
+                    context.bundle,
+                    context.runtime,
+                    context.task_pins,
+                    context.task_id,
+                    &paths,
+                )
+                .map_err(|_| InvalidBoundary)
+        };
+        boundary()?;
+        let statement =
+            Self::load_operator_clock_statement(intent_path, anchor_path, pins, context)?;
+        let quorum_raw = read_private_operator_file(quorum.0).map_err(|_| InvalidPin)?;
+        let evidence_raw = read_private_operator_file(evidence.0).map_err(|_| InvalidPin)?;
+        let interval = statement
+            .anchor
+            .check_quorum_packet_evidence(&quorum_raw, quorum.1, &evidence_raw, evidence.1)
+            .map_err(|_| InvalidClockQuorum)?;
+        boundary()?;
+        for (path, expected) in paths.into_iter().zip(digests) {
+            let bytes = read_private_operator_file(path).map_err(|_| InvalidPin)?;
+            if <[u8; 32]>::from(Sha3_256::digest(&bytes)) != expected {
+                return Err(InvalidPin);
+            }
+        }
+        boundary()?;
+        Ok(interval)
+    }
+
     fn parse(
         bytes: &[u8],
         expected_sha3: [u8; 32],
