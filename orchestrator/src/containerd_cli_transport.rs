@@ -6060,3 +6060,7 @@ mod actual_native_qualification {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "containerd_cli_transport/closed_gate_probe.rs"]
+mod closed_gate_probe;

@@ -202,6 +202,16 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         [command, ..] if command == "check-native-task-pins" => Err(
             "usage: check-native-task-pins <private-policy-file> <private-runtime-pin-file> <runtime-sha3> <private-task-pin-file> <task-sha3> <task-uuid>".into(),
         ),
+        #[cfg(target_os = "linux")]
+        [command, policy_path, runtime_path, runtime_digest, task_path, task_digest, layout_path, layout_digest, task_id]
+            if matches!(command.as_str(), "check-native-layout-pins" | "check-native-live-pins") =>
+        {
+            check_native_layout_pins([policy_path, runtime_path, runtime_digest, task_path, task_digest, layout_path, layout_digest, task_id],command == "check-native-live-pins").await
+        }
+        #[cfg(target_os = "linux")]
+        [command, ..] if matches!(command.as_str(), "check-native-layout-pins" | "check-native-live-pins") => Err(
+            format!("usage: {command} <private-policy-file> <private-runtime-pin-file> <runtime-sha3> <private-task-pin-file> <task-sha3> <private-layout-pin-file> <layout-sha3> <task-uuid>"),
+        ),
         [command, policy_path, task_id] if matches!(command.as_str(), "run" | "resume") => {
             run_or_resume(command, policy_path, task_id).await
         }
@@ -220,7 +230,7 @@ fn print_help() {
     );
     #[cfg(target_os = "linux")]
     println!(
-        "\n  check-disclosure-registry <policy-file> <absolute-private-registry-file> <sha3-256>  Validate a locally pinned operator disclosure registry without accessing the database, GitHub, credentials or a provider. This is not an execution permit.\n  check-native-runtime-pins <private-policy-file> <private-pin-file> <sha3-256> <task-uuid>  Check the independent five-role OCI and seccomp pins. No daemon, credentials, provider or execution authorization.\n  check-native-task-pins <private-policy-file> <private-runtime-pin-file> <runtime-sha3> <private-task-pin-file> <task-sha3> <task-uuid>  Check matching task-specific source and issue disclosure pins and private gateway/profile boundaries. No gateway start, credentials, daemon, or execution authorization."
+        "\n  check-disclosure-registry <policy-file> <absolute-private-registry-file> <sha3-256>  Validate a locally pinned operator disclosure registry without accessing the database, GitHub, credentials or a provider. This is not an execution permit.\n  check-native-runtime-pins <private-policy-file> <private-pin-file> <sha3-256> <task-uuid>  Check the independent five-role OCI and seccomp pins. No daemon, credentials, provider or execution authorization.\n  check-native-task-pins <private-policy-file> <private-runtime-pin-file> <runtime-sha3> <private-task-pin-file> <task-sha3> <task-uuid>  Check matching task-specific source and issue disclosure pins and private gateway/profile boundaries. No gateway start, credentials, daemon, or execution authorization.\n  check-native-layout-pins <private-policy-file> <private-runtime-pin-file> <runtime-sha3> <private-task-pin-file> <task-sha3> <private-layout-pin-file> <layout-sha3> <task-uuid>  Check the three independent manifests and existing private Engine roots. No runtime qualification, DB, credentials, gateway, or execution authorization.\n  check-native-live-pins <private-policy-file> <private-runtime-pin-file> <runtime-sha3> <private-task-pin-file> <task-sha3> <private-layout-pin-file> <layout-sha3> <task-uuid>  Explicit bounded read-only local target/image observations and native composition inputs. No pulls, creates, starts, runtime qualification, DB, credentials, gateway, or execution authorization."
     );
     #[cfg(unix)]
     println!(
@@ -657,7 +667,91 @@ async fn check_native_task_pins(
     .map_err(|_| "native task pin loader task failed".to_owned())??;
     print_account_observation(&serde_json::json!({
         "static_oci_and_seccomp_pins_verified": true,
-        "static_task_disclosure_and_gateway_config_verified": true,
+        "static_task_disclosure_and_route_internal_boundaries_verified": true,
+        "live_runtime_route_boundaries_verified": false,
+        "live_issue_verified": false,
+        "gateway_started": false,
+        "runtime_qualified": false,
+        "execution_authorized": false
+    }))
+}
+
+#[cfg(target_os = "linux")]
+async fn check_native_layout_pins(args: [&str; 8], observe_live: bool) -> Result<(), String> {
+    use mipsorcu_orchestrator::{
+        native_execution_layout::NativeExecutionLayout, native_runtime_pins::NativeRuntimePins,
+        native_task_pins::NativeTaskPins, provider_task_input::decode_disclosure_hash,
+    };
+    let [
+        policy_path,
+        runtime_path,
+        runtime_digest,
+        task_path,
+        task_digest,
+        layout_path,
+        layout_digest,
+        task_id,
+    ] = args;
+    let task_id = Uuid::parse_str(task_id)
+        .ok()
+        .filter(|id| !id.is_nil() && id.to_string() == task_id)
+        .ok_or("task id must be a canonical non-nil UUID")?;
+    let runtime_digest = decode_disclosure_hash(runtime_digest)
+        .map_err(|_| "runtime pin digest must be canonical lowercase SHA3-256 hex")?;
+    let task_digest = decode_disclosure_hash(task_digest)
+        .map_err(|_| "task pin digest must be canonical lowercase SHA3-256 hex")?;
+    let layout_digest = decode_disclosure_hash(layout_digest)
+        .map_err(|_| "layout pin digest must be canonical lowercase SHA3-256 hex")?;
+    let [policy_path, runtime_path, task_path, layout_path] =
+        [policy_path, runtime_path, task_path, layout_path].map(PathBuf::from);
+    let (bundle, runtime, task_pins, layout) = tokio::task::spawn_blocking(move || {
+        let bundle = PolicyBundle::load_private_for_execution(&policy_path)
+            .map_err(|_| "could not load the operator policy file".to_owned())?;
+        let runtime =
+            NativeRuntimePins::load_operator_file(&runtime_path, runtime_digest, &bundle, task_id)
+                .map_err(|err| err.to_string())?;
+        runtime
+            .verify_static_files()
+            .map_err(|err| err.to_string())?;
+        let task_pins = NativeTaskPins::load_operator_file(
+            &task_path,
+            task_digest,
+            &bundle,
+            &runtime,
+            task_id,
+            &[&policy_path],
+        )
+        .map_err(|err| err.to_string())?;
+        let layout = NativeExecutionLayout::load_operator_file(
+            &layout_path,
+            layout_digest,
+            &bundle,
+            &runtime,
+            &task_pins,
+            task_id,
+        )
+        .map_err(|err| err.to_string())?;
+        Ok::<_, String>((bundle, runtime, task_pins, layout))
+    })
+    .await
+    .map_err(|_| "native execution layout loader task failed".to_owned())??;
+    if observe_live {
+        // This explicitly selected command still cannot prepare credentials,
+        // a task store, gateway or execution. Static success alone must not
+        // fall through to these read-only daemon observations.
+        layout
+            .prepare_full_native(&bundle, &runtime, task_pins, task_id)
+            .await
+            .map_err(|err| err.to_string())?;
+    }
+    print_account_observation(&serde_json::json!({
+        "static_oci_and_seccomp_pins_verified": true,
+        "static_task_disclosure_and_route_internal_boundaries_verified": true,
+        "live_runtime_route_boundaries_verified": observe_live,
+        "local_engine_layout_verified": true,
+        "live_runtime_boundaries_verified": observe_live,
+        "local_target_and_images_observed": observe_live,
+        "native_composition_inputs_prepared": observe_live,
         "live_issue_verified": false,
         "gateway_started": false,
         "runtime_qualified": false,
@@ -904,6 +998,36 @@ mod tests {
             ])
             .await;
             assert_eq!(result.unwrap_err(), expected);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn native_layout_pin_cli_rejects_bad_hash_before_file_access() {
+        let id = "00000000-0000-0000-0000-000000000001";
+        let valid = "01".repeat(32);
+        for command in ["check-native-layout-pins", "check-native-live-pins"] {
+            for (hash, error) in [
+                (
+                    "bad",
+                    "layout pin digest must be canonical lowercase SHA3-256 hex",
+                ),
+                (valid.as_str(), "could not load the operator policy file"),
+            ] {
+                let result = super::run(vec![
+                    command.into(),
+                    "/not/read/policy".into(),
+                    "/not/read/runtime".into(),
+                    valid.clone(),
+                    "/not/read/task".into(),
+                    valid.clone(),
+                    "/not/read/layout".into(),
+                    hash.into(),
+                    id.into(),
+                ])
+                .await;
+                assert_eq!(result.unwrap_err(), error);
+            }
         }
     }
 

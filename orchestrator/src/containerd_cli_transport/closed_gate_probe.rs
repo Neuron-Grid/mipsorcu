@@ -1,0 +1,616 @@
+//! Test-only read/hold probe. The separately authorized fixture controller
+//! creates and starts exactly one credential-free container with its gate
+//! closed. This module has no create, start, gate release, kill, remove,
+//! database, credential, or Engine receipt path.
+use super::*;
+use crate::{
+    containerd_cgroup::{
+        NativeHeldCgroup, NativeMemoryOutcome, NativeResourceLimits, NativeValidationOomGuard,
+    },
+    containerd_preflight::{ContainerdDaemonIdentity, ContainerdScope},
+    native_claude_channel_worker::NativeReadRole,
+    provider_task_input::{decode_disclosure_hash, read_private_operator_file},
+};
+use serde::Deserialize;
+use sha3::{Digest, Sha3_256};
+use std::{
+    fs,
+    io::Write,
+    os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+};
+use uuid::Uuid;
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ProbeRole {
+    Apply,
+    Inference,
+    Plan,
+    Review,
+}
+impl ProbeRole {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Apply => "apply",
+            Self::Inference => "inference",
+            Self::Plan => "plan",
+            Self::Review => "review",
+        }
+    }
+    fn read_role(self) -> Option<NativeReadRole> {
+        match self {
+            Self::Apply => None,
+            Self::Inference => Some(NativeReadRole::CodexPatchInference),
+            Self::Plan => Some(NativeReadRole::CodexPlan),
+            Self::Review => Some(NativeReadRole::ClaudeReview),
+        }
+    }
+    fn image(self) -> &'static str {
+        match self {
+            Self::Apply => {
+                "docker.io/library/mipsorcu-native-apply@sha256:1f8ad801e8203e1fc5d194aeb5b360e7bb037be1fc4d3e27eb0eacc1f1d4e093"
+            }
+            _ => {
+                "docker.io/library/mipsorcu-native-inference@sha256:da68c829d5ad7a5466c951d39b72c506c6eeb23a2ee09ad75c9a57bd25b1b829"
+            }
+        }
+    }
+    fn chain(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Apply => (
+                "sha256:6c9027518f3657cb3a3c4fcafb574276a5def1b55742029c921bd865f113830d",
+                "sha256:b7665d8335af6915a96155181fae3793d18eafdadfc584d10c0739f8cf4ff12f",
+            ),
+            _ => (
+                "sha256:f3ce84d49639401fda380a32e2de3de47fea0695eb102a42d5440f6cbd48cc32",
+                "sha256:fab1275350eab7a45da6409ebea4b69306ca7a4e8451b90ea90e6dada4a83835",
+            ),
+        }
+    }
+    fn limits(self) -> NativeResourceLimits {
+        match self {
+            Self::Apply => NativeResourceLimits {
+                memory_bytes: 134217728,
+                cpu_quota_micros: 50000,
+                cpu_period_micros: 100000,
+                pids_limit: 32,
+            },
+            _ => NativeResourceLimits {
+                memory_bytes: 1073741824,
+                cpu_quota_micros: 100000,
+                cpu_period_micros: 100000,
+                pids_limit: 128,
+            },
+        }
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProbeManifest {
+    version: u32,
+    trial_root: PathBuf,
+    deployment: Uuid,
+    role: ProbeRole,
+    task_id: Uuid,
+    operation_id: Uuid,
+    invocation_id: Option<Uuid>,
+    patch_sha3: Option<String>,
+    cid: String,
+    host_uid: u32,
+    host_gid: u32,
+    daemon_uuid: Uuid,
+    daemon_pid: u32,
+    daemon_pid_namespace_inode: u64,
+    nerdctl: PathBuf,
+    nerdctl_sha3: String,
+    ctr: PathBuf,
+    ctr_sha3: String,
+    rendered_oci_sha3: String,
+}
+
+fn checked_policy(
+    role: ProbeRole,
+    invocation: Option<Uuid>,
+    patch: Option<&str>,
+    intent: SupervisorIntent,
+) -> Option<NativeOciIsolationPolicy> {
+    let mut args = vec![
+        "/sbin/tini".to_owned(),
+        "--".to_owned(),
+        "/usr/local/bin/mipsorcu-orchestrator".to_owned(),
+    ];
+    let hostname = match role.read_role() {
+        Some(kind) => {
+            let id = invocation.filter(|id| !id.is_nil())?;
+            if patch.is_some() {
+                return None;
+            }
+            args.extend([kind.wrapper_mode().to_owned(), id.to_string()]);
+            kind.hostname()
+        }
+        None => {
+            if invocation.is_some() {
+                return None;
+            }
+            let patch = patch?;
+            decode_disclosure_hash(patch).ok()?;
+            args.extend([
+                "native-offline-apply-patch-file-worker".to_owned(),
+                intent.task_id.to_string(),
+                intent.operation_id.to_string(),
+                patch.to_owned(),
+            ]);
+            "mipsorcu-apply"
+        }
+    };
+    let limits = role.limits();
+    Some(NativeOciIsolationPolicy {
+        args,
+        env: vec![
+            "PATH=/usr/local/bin:/usr/bin:/bin".to_owned(),
+            format!("HOSTNAME={hostname}"),
+        ],
+        cwd: "/".into(),
+        uid: 0,
+        gid: 0,
+        additional_gids: vec![0],
+        memory_bytes: limits.memory_bytes,
+        cpu_quota_micros: limits.cpu_quota_micros,
+        cpu_period_micros: limits.cpu_period_micros,
+        pids_limit: limits.pids_limit,
+    })
+}
+
+fn gate_identity(path: &Path, uid: u32) -> (u64, u64, i64, i64, i64, i64) {
+    assert_eq!(path.canonicalize().expect("canonical gate"), path);
+    let m = fs::symlink_metadata(path).expect("gate");
+    assert!(
+        m.is_file()
+            && m.uid() == uid
+            && m.mode() & 0o7777 == 0o600
+            && m.nlink() == 1
+            && m.len() == 0,
+        "gate closed"
+    );
+    (
+        m.dev(),
+        m.ino(),
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime(),
+        m.ctime_nsec(),
+    )
+}
+fn verify_fixture_inputs(
+    manifest: &ProbeManifest,
+    role_root: &Path,
+    expected: &serde_json::Value,
+    intent: SupervisorIntent,
+) {
+    use crate::containerd_oci_contract::{
+        PATCH_APPLY_MOUNT_ORDER, exact_native_mount_order, native_read_mount_order,
+    };
+    let mounts = expected["mounts"].as_array().expect("mounts");
+    let check_mount = |destination: &str, source: &Path, readonly: bool| {
+        let found: Vec<_> = mounts
+            .iter()
+            .filter(|mount| mount["destination"] == destination)
+            .collect();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0]["source"].as_str(), source.to_str());
+        let options = found[0]["options"].as_array().expect("mount options");
+        assert_eq!(options.iter().any(|x| x == "ro"), readonly);
+        assert!(options.iter().any(|x| x == "bind"));
+    };
+    if let Some(role) = manifest.role.read_role() {
+        exact_native_mount_order(expected, &native_read_mount_order(role.run_directory()))
+            .expect("fixed read mount order");
+        let profile = role_root.join("empty-profile");
+        crate::inference_egress::private_parent(&profile).expect("empty private profile");
+        assert!(
+            fs::read_dir(&profile).unwrap().next().is_none(),
+            "profile must stay empty"
+        );
+        let prefix = manifest.role.name().chars().next().unwrap();
+        let gateway = manifest.trial_root.join(format!("{prefix}g.sock"));
+        let channel = manifest.trial_root.join(format!("{prefix}c.sock"));
+        let mut identities = Vec::new();
+        let unix = fs::read_to_string("/proc/net/unix").expect("socket table");
+        for socket in [&gateway, &channel] {
+            let m = fs::symlink_metadata(socket).expect("isolated dummy listener node");
+            assert!(
+                m.file_type().is_socket()
+                    && m.uid() == manifest.host_uid
+                    && m.gid() == manifest.host_gid
+                    && m.mode() & 0o7777 == 0o600
+            );
+            let name = socket.to_str().unwrap();
+            // The separate fixture controller creates these two listeners
+            // exclusively for counting accepts and closes any connection
+            // without reading, writing or forwarding. Never accept a
+            // production socket or an ambiguously bound pathname here.
+            let rows: Vec<Vec<&str>> = unix
+                .lines()
+                .map(|line| line.split_ascii_whitespace().collect::<Vec<_>>())
+                .filter(|row| row.last() == Some(&name))
+                .collect();
+            assert_eq!(rows.len(), 1, "unique dummy listener");
+            assert!(
+                rows[0].len() == 8
+                    && rows[0][3] == "00010000"
+                    && rows[0][4] == "0001"
+                    && rows[0][5] == "01",
+                "dummy stream listener expected"
+            );
+            identities.push((m.dev(), m.ino()));
+        }
+        assert_ne!(identities[0], identities[1]);
+        check_mount("/run/mipsorcu/inference-profile", &profile, false);
+        check_mount("/run/mipsorcu/provider-egress.sock", &gateway, true);
+        check_mount("/run/mipsorcu/worker-channel.sock", &channel, true);
+    } else {
+        exact_native_mount_order(expected, &PATCH_APPLY_MOUNT_ORDER)
+            .expect("fixed apply mount order");
+        let workspace = role_root.join("workspace");
+        crate::inference_egress::private_parent(&workspace).expect("private synthetic workspace");
+        assert_eq!(fs::read_dir(&workspace).unwrap().count(), 1);
+        let fixture = read_private_operator_file(&workspace.join("fixture.txt"))
+            .expect("exact synthetic fixture");
+        assert_eq!(fixture, b"before\n");
+        let patch = role_root
+            .join("runtime")
+            .join(format!("patch-{}.input", intent.operation_id));
+        let bytes = read_private_operator_file(&patch).expect("synthetic patch");
+        assert_eq!(bytes,b"diff --git a/fixture.txt b/fixture.txt\n--- a/fixture.txt\n+++ b/fixture.txt\n@@ -1 +1 @@\n-before\n+after\n");
+        assert_eq!(
+            <[u8; 32]>::from(Sha3_256::digest(&bytes)),
+            decode_disclosure_hash(manifest.patch_sha3.as_deref().unwrap()).unwrap()
+        );
+        check_mount("/workspace", &workspace, false);
+        check_mount("/run/mipsorcu/patch-input", &patch, true);
+    }
+}
+
+fn write_new(path: &Path, data: &[u8]) {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .expect("new test evidence");
+    file.write_all(data).expect("write evidence");
+    file.sync_all().expect("sync evidence");
+    fs::File::open(path.parent().unwrap())
+        .unwrap()
+        .sync_all()
+        .unwrap();
+}
+
+#[test]
+fn closed_gate_role_policy_rejects_cross_role_payloads() {
+    let intent = SupervisorIntent {
+        task_id: Uuid::from_u128(1),
+        operation_id: Uuid::from_u128(2),
+        attempt: 0,
+        fencing_token: 1,
+    };
+    let invocation = Some(Uuid::from_u128(3));
+    let digest = "ab".repeat(32);
+    for role in [ProbeRole::Inference, ProbeRole::Plan, ProbeRole::Review] {
+        assert!(checked_policy(role, invocation, None, intent).is_some());
+        assert!(checked_policy(role, invocation, Some(&digest), intent).is_none());
+        assert!(checked_policy(role, None, None, intent).is_none());
+    }
+    assert!(checked_policy(ProbeRole::Apply, None, Some(&digest), intent).is_some());
+    assert!(checked_policy(ProbeRole::Apply, invocation, Some(&digest), intent).is_none());
+    assert!(checked_policy(ProbeRole::Apply, None, Some("invalid"), intent).is_none());
+}
+
+#[tokio::test]
+#[ignore = "requires explicit operator approval for a new isolated ARM64 closed-gate trial; read-only observer, never launches"]
+async fn native_closed_gate_isolation_and_held_stop_observer() {
+    assert_eq!(std::env::consts::ARCH, "aarch64");
+    let path = PathBuf::from(
+        std::env::var_os("MIPSORCU_CLOSED_GATE_PROBE_MANIFEST").expect("explicit probe manifest"),
+    );
+    let expected = decode_disclosure_hash(
+        &std::env::var("MIPSORCU_CLOSED_GATE_PROBE_SHA3")
+            .expect("independent probe manifest digest"),
+    )
+    .expect("canonical digest");
+    let bytes = read_private_operator_file(&path).expect("private manifest");
+    assert!(bytes.len() <= 16384);
+    assert_eq!(<[u8; 32]>::from(Sha3_256::digest(&bytes)), expected);
+    let manifest: ProbeManifest = serde_json::from_slice(&bytes).expect("probe manifest schema");
+    assert_eq!(manifest.version, 1);
+    assert_ne!(manifest.host_uid, 0);
+    assert_eq!(manifest.host_uid, manifest.host_gid);
+    assert_eq!(rustix::process::geteuid().as_raw(), manifest.host_uid);
+    assert_eq!(rustix::process::getegid().as_raw(), manifest.host_gid);
+    assert!(!manifest.deployment.is_nil());
+    let root = &manifest.trial_root;
+    assert!(root.is_absolute());
+    assert_eq!(
+        root.file_name().and_then(|value| value.to_str()),
+        Some(format!(".mipsorcu-native-meta-{}", manifest.deployment).as_str())
+    );
+    crate::inference_egress::private_parent(root).expect("private trial root");
+    let role_root = root.join(format!("{}-metadata", manifest.role.name()));
+    crate::inference_egress::private_parent(&role_root).expect("private role root");
+    assert_eq!(path, role_root.join("closed-gate-probe.json"));
+    let namespace = read_private_operator_file(&root.join("qualification-namespace"))
+        .expect("namespace marker");
+    assert_eq!(
+        namespace,
+        format!("mipsorcu-{}\n", manifest.deployment).as_bytes()
+    );
+    let work = role_root.join("runtime");
+    let state = role_root.join("state");
+    let intent = SupervisorIntent {
+        task_id: manifest.task_id,
+        operation_id: manifest.operation_id,
+        attempt: 0,
+        fencing_token: 1,
+    };
+    assert!(!intent.task_id.is_nil() && !intent.operation_id.is_nil());
+    let cid =
+        NativeContainerId::from_cidfile_bytes(manifest.cid.as_bytes()).expect("canonical cid");
+    let cid_path = work.join(format!("cid-{}", intent.operation_id));
+    assert_eq!(
+        read_native_cidfile(&cid_path, manifest.host_uid).unwrap(),
+        cid
+    );
+    let gate = state.join(format!(".mipsorcu-gate-{}", intent.operation_id));
+    let gate_before = gate_identity(&gate, manifest.host_uid);
+    let spec_bytes = read_private_operator_file(&role_root.join("expected-rendered.json"))
+        .expect("expected OCI");
+    let spec_sha =
+        decode_disclosure_hash(&manifest.rendered_oci_sha3).expect("expected OCI digest");
+    let spec = PinnedNativeOciSpec::parse(&spec_bytes, spec_sha).expect("pinned rendered spec");
+    let policy = checked_policy(
+        manifest.role,
+        manifest.invocation_id,
+        manifest.patch_sha3.as_deref(),
+        intent,
+    )
+    .expect("fixed role policy");
+    let spec_value: serde_json::Value =
+        serde_json::from_slice(&spec_bytes).expect("expected value");
+    assert!(policy.matches_expected_value(&spec_value));
+    let gate_mounts = spec_value["mounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|mount| mount["destination"] == "/run/mipsorcu/start-gate")
+        .collect::<Vec<_>>();
+    assert_eq!(gate_mounts.len(), 1);
+    assert_eq!(gate_mounts[0]["source"].as_str(), gate.to_str());
+    assert!(
+        gate_mounts[0]["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x == "ro")
+    );
+    verify_fixture_inputs(&manifest, &role_root, &spec_value, intent);
+    let scope = ContainerdScope::new(
+        manifest.deployment,
+        ContainerdDaemonIdentity {
+            uuid: manifest.daemon_uuid,
+            pid: manifest.daemon_pid,
+            pid_namespace_inode: manifest.daemon_pid_namespace_inode,
+        },
+        "overlayfs",
+    )
+    .unwrap();
+    let target = ObservedLocalContainerdTarget::observe(scope.clone(), manifest.host_uid)
+        .await
+        .expect("exact rootless target");
+    let nerdctl = manifest.nerdctl.clone();
+    let ctr = manifest.ctr.clone();
+    assert!(nerdctl.is_absolute() && ctr.is_absolute());
+    assert_eq!(
+        nerdctl.file_name().and_then(|value| value.to_str()),
+        Some("nerdctl")
+    );
+    assert_eq!(
+        ctr.file_name().and_then(|value| value.to_str()),
+        Some("ctr")
+    );
+    let ctr_sha = decode_disclosure_hash(&manifest.ctr_sha3).unwrap();
+    let nerdctl_sha = decode_disclosure_hash(&manifest.nerdctl_sha3).unwrap();
+    let recipe = NerdctlReadRecipe::new(nerdctl, work, manifest.host_uid, scope).unwrap();
+    let read = NerdctlReadTransport::new(recipe, nerdctl_sha);
+    let image = manifest.role.image();
+    read.check_native_info(&target).await.unwrap();
+    let chain = read
+        .check_native_image(&target, image, "arm64")
+        .await
+        .unwrap();
+    let (leaf, parent) = manifest.role.chain();
+    assert_eq!(chain.leaf, leaf);
+    assert_eq!(chain.parent.as_deref(), Some(parent));
+    let active = read
+        .read_ctr(
+            &target,
+            &ctr,
+            ctr_sha,
+            &[
+                "snapshots",
+                "--snapshotter",
+                "overlayfs",
+                "info",
+                cid.as_str(),
+            ],
+        )
+        .await
+        .expect("exact active snapshot metadata");
+    verify_created_snapshot(&chain, cid.as_str(), &active).expect("pinned image chain parent");
+    let observation = read
+        .reconcile_uncertain_create(&target, &ctr, ctr_sha, &intent, Some(&cid))
+        .await
+        .unwrap();
+    assert_eq!(
+        observation,
+        NativeCreateObservation::BoundCandidateReported {
+            id: cid.clone(),
+            task_reported: false
+        }
+    );
+    read.check_full_oci_contract(&target, cid.as_str(), &intent, image, &policy, &spec)
+        .await
+        .unwrap();
+    assert_eq!(
+        read.observe_container(&target, cid.as_str(), &intent, image)
+            .await
+            .unwrap(),
+        ContainerdTaskObservation::Created
+    );
+    assert_eq!(gate_identity(&gate, manifest.host_uid), gate_before);
+    let oom = NativeValidationOomGuard::acquire(manifest.host_uid).expect("pre-start OOM guard");
+    // This file means OBSERVER READY only. It is not a start permit; the
+    // separate operator-approved fixture controller owns any start action.
+    write_new(
+        &role_root.join("closed-gate-observer-ready"),
+        manifest.cid.as_bytes(),
+    );
+    let pid =
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                assert_eq!(gate_identity(&gate, manifest.host_uid), gate_before);
+                match read
+                    .observe_container(&target, cid.as_str(), &intent, image)
+                    .await
+                {
+                    Ok(ContainerdTaskObservation::Running { pid }) => break pid,
+                    Ok(ContainerdTaskObservation::Created)
+                    | Err(ReadTransportError::Observation(
+                        ContainerdObservationError::StateUnknown,
+                    )) => {}
+                    _ => panic!("unexpected pre-hold observation"),
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("bounded externally started fixture");
+    let limits = manifest.role.limits();
+    let mut held = NativeHeldCgroup::acquire(manifest.host_uid, &cid, pid, intent, limits)
+        .expect("held init+cgroup");
+    held.bind_validation_memory(oom).unwrap();
+    match manifest.role.read_role() {
+        Some(role) => held
+            .verify_review_security(
+                manifest.host_uid,
+                manifest.host_gid,
+                target.validation_reference_pids(),
+                role,
+            )
+            .unwrap(),
+        None => held
+            .verify_patch_apply_security(
+                manifest.host_uid,
+                manifest.host_gid,
+                target.validation_reference_pids(),
+            )
+            .unwrap(),
+    };
+    let child = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            assert_eq!(gate_identity(&gate, manifest.host_uid), gate_before);
+            if let Ok(child) = held.verify_closed_gate_fixture_child(
+                manifest.host_uid,
+                manifest.host_gid,
+                &cid,
+                intent,
+                limits,
+                manifest.role.read_role(),
+            ) {
+                break child;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("actual wrapper child isolation");
+    read.check_full_oci_contract(&target, cid.as_str(), &intent, image, &policy, &spec)
+        .await
+        .unwrap();
+    held.recheck_running(manifest.host_uid, &cid, intent, limits)
+        .unwrap();
+    assert!(held.validation_memory_before_release());
+    assert_eq!(gate_identity(&gate, manifest.host_uid), gate_before);
+    // A second independent reading while still held, with no gate release.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        held.verify_closed_gate_fixture_child(
+            manifest.host_uid,
+            manifest.host_gid,
+            &cid,
+            intent,
+            limits,
+            manifest.role.read_role()
+        )
+        .unwrap(),
+        child
+    );
+    held.recheck_running(manifest.host_uid, &cid, intent, limits)
+        .unwrap();
+    assert_eq!(gate_identity(&gate, manifest.host_uid), gate_before);
+    write_new(
+        &role_root.join("closed-gate-isolation-observed"),
+        &serde_json::to_vec(&serde_json::json!({"cid":manifest.cid,"init_pid":pid,"child_pid":child,"checks":2,"gate_released":false})).unwrap(),
+    );
+    // No gate release and no signal: wait for bounded natural non-zero
+    // gate timeout and retain the live pidfd/cgroup FD through reaping.
+    let stop = tokio::time::timeout(Duration::from_secs(145), async {
+        loop {
+            assert_eq!(gate_identity(&gate, manifest.host_uid), gate_before);
+            match read
+                .observe_container(&target, cid.as_str(), &intent, image)
+                .await
+            {
+                Ok(ContainerdTaskObservation::Running { pid: observed }) if observed == pid => {}
+                Ok(ContainerdTaskObservation::StoppedReported { .. }) => break,
+                _ => panic!("unexpected post-hold observation"),
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await;
+    stop.expect("closed-gate fixture must stop");
+    let stopped = read
+        .observe_stopped_task(&target, &ctr, ctr_sha, &intent, &cid, image)
+        .await
+        .expect("matching stopped task observations");
+    assert_ne!(stopped.exit_status(), 0, "closed gate cannot succeed");
+    let proof = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            assert_eq!(gate_identity(&gate, manifest.host_uid), gate_before);
+            if let Ok(proof) = held.verified_stop_evidence() {
+                break proof;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("exact held stop evidence");
+    assert!(
+        proof
+            .validation_memory
+            .as_ref()
+            .is_some_and(|value| value.outcome == NativeMemoryOutcome::Clean)
+    );
+    assert_eq!(gate_identity(&gate, manifest.host_uid), gate_before);
+    verify_fixture_inputs(&manifest, &role_root, &spec_value, intent);
+    write_new(
+        &role_root.join("closed-gate-stop-observed.json"),
+        &serde_json::to_vec(&serde_json::json!({
+            "test_only":true,"role":manifest.role.name(),"cid":manifest.cid,
+            "exit_status":stopped.exit_status(),"gate_released":false,"proof":proof,
+            "execution_authorized":false,"worker_receipt":false
+        }))
+        .unwrap(),
+    );
+}

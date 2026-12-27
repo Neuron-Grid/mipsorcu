@@ -419,6 +419,85 @@ impl NativeHeldCgroup {
         live()
     }
 
+    /// Test-only independent check of the actual wrapper child while the
+    /// guest gate stays closed. The production receipt is still based on
+    /// the exact namespace-init pidfd and the held cgroup.
+    #[cfg(test)]
+    pub(crate) fn verify_closed_gate_fixture_child(
+        &self,
+        host_uid: u32,
+        host_gid: u32,
+        id: &NativeContainerId,
+        intent: SupervisorIntent,
+        limits: NativeResourceLimits,
+        role: Option<crate::native_claude_channel_worker::NativeReadRole>,
+    ) -> Result<u32, NativeCgroupError> {
+        use rustix::process::{Pid, PidfdFlags, pidfd_open};
+        let invalid = NativeCgroupError::CgroupMismatch;
+        let unavailable = NativeCgroupError::Unavailable;
+        self.recheck_running(host_uid, id, intent, limits)?;
+        let cgroup = binding_path(&self.binding)?;
+        let procs_path = cgroup.join("cgroup.procs");
+        let procs = read_small(&procs_path)?;
+        let child = closed_gate_child_pid(&procs, self.pid)?;
+        let lifetime = observe_process_lifetime(child).map_err(|_| unavailable)?;
+        let process = Pid::from_raw(i32::try_from(child).map_err(|_| invalid)?).ok_or(invalid)?;
+        let child_fd = pidfd_open(process, PidfdFlags::empty()).map_err(|_| unavailable)?;
+        if pidfd_flags(&child_fd)? != rustix::event::PollFlags::empty() {
+            return Err(invalid);
+        }
+        let child_proc = PathBuf::from(format!("/proc/{child}"));
+        let init_proc = PathBuf::from(format!("/proc/{}", self.pid));
+        let status = read_small(&child_proc.join("status"))?;
+        check_validation_status(&status, host_uid, host_gid)?;
+        let parent = status_field(&status, "PPid")?
+            .parse::<u32>()
+            .map_err(|_| invalid)?;
+        let nspid = status_field(&status, "NSpid")?
+            .split_ascii_whitespace()
+            .map(|v| v.parse::<u32>().map_err(|_| invalid))
+            .collect::<Result<Vec<_>, _>>()?;
+        if parent != self.pid
+            || nspid.len() != 2
+            || nspid[0] != child
+            || nspid[1] <= 1
+            || fs::read_link(child_proc.join("exe")).map_err(|_| unavailable)?
+                != Path::new("/usr/local/bin/mipsorcu-orchestrator")
+        {
+            return Err(invalid);
+        }
+        check_validation_network(&read_small(&child_proc.join("net/dev"))?)?;
+        let mounts = read_small(&child_proc.join("mountinfo"))?;
+        match role {
+            Some(role) => check_review_mountinfo(role, &mounts)?,
+            None => check_patch_apply_mountinfo(&mounts)?,
+        }
+        check_validation_rlimits(&read_small(&child_proc.join("limits"))?)?;
+        for ns in ["pid", "mnt", "ipc", "uts", "net", "cgroup", "user"] {
+            let a = fs::metadata(init_proc.join("ns").join(ns)).map_err(|_| unavailable)?;
+            let b = fs::metadata(child_proc.join("ns").join(ns)).map_err(|_| unavailable)?;
+            if (a.dev(), a.ino()) != (b.dev(), b.ino()) || a.ino() == 0 {
+                return Err(invalid);
+            }
+        }
+        for map in ["uid_map", "gid_map"] {
+            if read_small(&init_proc.join(map))? != read_small(&child_proc.join(map))? {
+                return Err(invalid);
+            }
+        }
+        if pidfd_flags(&child_fd)? != rustix::event::PollFlags::empty()
+            || observe_process_lifetime(child).map_err(|_| unavailable)? != lifetime
+            || closed_gate_child_pid(&read_small(&procs_path)?, self.pid)? != child
+        {
+            return Err(invalid);
+        }
+        self.recheck_running(host_uid, id, intent, limits)?;
+        if pidfd_flags(&child_fd)? != rustix::event::PollFlags::empty() {
+            return Err(invalid);
+        }
+        Ok(child)
+    }
+
     /// Exact original namespace-init handle only. No numeric PID or group
     /// fallback; an exited/reaped pidfd is left for independent stop proof.
     pub(crate) fn request_validation_stop(
@@ -984,6 +1063,41 @@ fn status_field<'a>(status: &'a str, name: &str) -> Result<&'a str, NativeCgroup
         return Err(invalid);
     }
     Ok(value)
+}
+
+#[cfg(test)]
+fn closed_gate_child_pid(procs: &str, init: u32) -> Result<u32, NativeCgroupError> {
+    let invalid = NativeCgroupError::CgroupMismatch;
+    let pids = procs
+        .lines()
+        .map(|value| value.parse::<u32>().map_err(|_| invalid))
+        .collect::<Result<Vec<_>, _>>()?;
+    if init == 0
+        || pids.len() != 2
+        || pids[0] == pids[1]
+        || pids.contains(&0)
+        || !pids.contains(&init)
+    {
+        return Err(invalid);
+    }
+    pids.into_iter().find(|pid| *pid != init).ok_or(invalid)
+}
+
+#[cfg(test)]
+#[test]
+fn closed_gate_fixture_requires_exact_init_and_one_child() {
+    assert_eq!(closed_gate_child_pid("100\n101\n", 100).unwrap(), 101);
+    assert_eq!(closed_gate_child_pid("101\n100\n", 100).unwrap(), 101);
+    for procs in [
+        "100\n",
+        "100\n101\n102\n",
+        "100\n100\n",
+        "101\n102\n",
+        "0\n100\n",
+        "100\n-1\n",
+    ] {
+        assert!(closed_gate_child_pid(procs, 100).is_err());
+    }
 }
 
 fn check_validation_status(status: &str, uid: u32, gid: u32) -> Result<(), NativeCgroupError> {

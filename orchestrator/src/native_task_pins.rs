@@ -11,7 +11,11 @@ use uuid::Uuid;
 use crate::{
     agent::{AgentStage, Provider},
     inference_egress::ProviderEgressPolicy,
-    native_runtime_pins::{DirectoryIdentity, FilePin, NativeRuntimePins, absolute_clean, overlap},
+    native_runtime_pins::{
+        DirectoryIdentity, FilePin, NativeRuntimePins, absolute_clean, ancestry_overlap,
+        directory_groups_disjoint, observe_directory_ancestry, overlap,
+        protected_files_outside_directory_roots,
+    },
     policy::{PolicyBundle, TokenBudgetMode},
     provider_task_input::{
         PinnedIssueDisclosures, decode_disclosure_hash, read_private_operator_file,
@@ -88,6 +92,7 @@ pub struct NativeTaskPins {
     task_id: Uuid,
     runtime_pin_digest: [u8; 32],
     policy_fingerprint: [u8; 32],
+    protected_files: Vec<PathBuf>,
     registry: PinnedIssueDisclosures,
     implement_scope: PinnedSourceContext,
     inference_route: ToolFreeInferenceRoute,
@@ -249,7 +254,14 @@ impl NativeTaskPins {
                 route.gateway_identity().ok_or(InvalidBoundary)?,
             ));
         }
-        if !distinct_route_identities(&identities) {
+        if !distinct_route_identities(&identities) || !route_ancestries_disjoint(&identities)? {
+            return Err(InvalidBoundary);
+        }
+        let route_directories: Vec<DirectoryIdentity> = identities
+            .iter()
+            .map(|entry| (entry.2.to_path_buf(), entry.3))
+            .collect();
+        if !protected_files_outside_roots(&files, &route_directories)? {
             return Err(InvalidBoundary);
         }
         Ok(Self {
@@ -257,6 +269,7 @@ impl NativeTaskPins {
             task_id,
             runtime_pin_digest: *runtime.digest(),
             policy_fingerprint: fingerprint,
+            protected_files: files.iter().map(|path| path.to_path_buf()).collect(),
             registry,
             implement_scope,
             inference_route,
@@ -277,6 +290,45 @@ impl NativeTaskPins {
 
     pub fn digest(&self) -> &[u8; 32] {
         &self.digest
+    }
+
+    /// The layout may share neither protected operator input paths nor
+    /// profile/gateway boundaries, including same-directory aliases.
+    pub(crate) fn verify_execution_layout(
+        &self,
+        runtime: &NativeRuntimePins,
+        bundle: &PolicyBundle,
+        task_id: Uuid,
+        directories: &[DirectoryIdentity],
+        layout_manifest_path: &Path,
+    ) -> Result<(), NativeTaskPinError> {
+        if self.task_id != task_id
+            || self.runtime_pin_digest != *runtime.digest()
+            || !runtime.matches_task_policy(bundle, task_id)
+            || self.policy_fingerprint != bundle.operator_configuration_fingerprint()
+        {
+            return Err(NativeTaskPinError::InvalidPin);
+        }
+        let paths: Vec<_> = directories.iter().map(|entry| entry.0.as_path()).collect();
+        if !runtime.disjoint_from_task_paths(&paths)
+            || !runtime.disjoint_from_task_paths(&[layout_manifest_path])
+            || self.protected_files.iter().any(|file| {
+                overlap(file, layout_manifest_path) || paths.iter().any(|path| overlap(file, path))
+            })
+        {
+            return Err(NativeTaskPinError::InvalidBoundary);
+        }
+        // The manifest itself also cannot reside in a provider-accessible route.
+        for route in [
+            &self.inference_route,
+            &self.read_roles[0].route,
+            &self.read_roles[1].route,
+        ] {
+            route
+                .verify_profile(&[layout_manifest_path])
+                .map_err(|_| NativeTaskPinError::InvalidBoundary)?;
+        }
+        self.verify_runtime_disjoint(directories, &[layout_manifest_path])
     }
 
     /// Read-only construction of both halves of the registered native
@@ -300,7 +352,7 @@ impl NativeTaskPins {
         let directories = runtime
             .directory_identities()
             .map_err(|_| NativeTaskPinError::InvalidBoundary)?;
-        self.verify_runtime_disjoint(&directories)?;
+        self.verify_runtime_disjoint(&directories, &runtime.pinned_file_paths())?;
         let runtimes = runtime
             .prepare_runtime_set()
             .await
@@ -312,7 +364,7 @@ impl NativeTaskPins {
         {
             return Err(NativeTaskPinError::InvalidBoundary);
         }
-        self.verify_runtime_disjoint(&directories)?;
+        self.verify_runtime_disjoint(&directories, &runtime.pinned_file_paths())?;
         let routes = self.into_connected_inputs(runtime, bundle, task_id)?;
         Ok(PreparedNativeRuntimeAndRoutes { runtimes, routes })
     }
@@ -320,8 +372,10 @@ impl NativeTaskPins {
     fn verify_runtime_disjoint(
         &self,
         directories: &[DirectoryIdentity],
+        extra_protected: &[&Path],
     ) -> Result<(), NativeTaskPinError> {
         let paths: Vec<&Path> = directories.iter().map(|entry| entry.0.as_path()).collect();
+        let mut route_identities = Vec::with_capacity(6);
         for route in [
             &self.inference_route,
             &self.read_roles[0].route,
@@ -330,16 +384,72 @@ impl NativeTaskPins {
             route
                 .verify_profile(&paths)
                 .map_err(|_| NativeTaskPinError::InvalidBoundary)?;
-            let profile = route.profile_identity();
-            let gateway = route
-                .gateway_identity()
-                .ok_or(NativeTaskPinError::InvalidBoundary)?;
-            if directories
-                .iter()
-                .any(|entry| entry.1 == profile || entry.1 == gateway)
-            {
-                return Err(NativeTaskPinError::InvalidBoundary);
-            }
+            let gateway = route.gateway().ok_or(NativeTaskPinError::InvalidBoundary)?;
+            route_identities.push((
+                route.provider(),
+                false,
+                route.profile(),
+                route.profile_identity(),
+            ));
+            route_identities.push((
+                route.provider(),
+                true,
+                gateway.parent.as_path(),
+                route
+                    .gateway_identity()
+                    .ok_or(NativeTaskPinError::InvalidBoundary)?,
+            ));
+        }
+        if !distinct_route_identities(&route_identities)
+            || !route_ancestries_disjoint(&route_identities)?
+        {
+            return Err(NativeTaskPinError::InvalidBoundary);
+        }
+        let route_directories: Vec<DirectoryIdentity> = route_identities
+            .iter()
+            .map(|entry| (entry.2.to_path_buf(), entry.3))
+            .collect();
+        if !directory_groups_disjoint(directories, &route_directories)
+            .map_err(|_| NativeTaskPinError::InvalidBoundary)?
+        {
+            return Err(NativeTaskPinError::InvalidBoundary);
+        }
+        let mut protected: Vec<&Path> = self.protected_files.iter().map(PathBuf::as_path).collect();
+        protected.extend_from_slice(extra_protected);
+        if !protected_files_outside_roots(&protected, directories)?
+            || !protected_files_outside_roots(&protected, &route_directories)?
+        {
+            return Err(NativeTaskPinError::InvalidBoundary);
+        }
+        Ok(())
+    }
+
+    /// Verify the actual local runtime/route boundary without a daemon
+    /// request. Useful for the full layout composition before and after
+    /// its independently bounded runtime/image observation.
+    pub(crate) fn verify_host_runtime_boundary(
+        &self,
+        runtime: &NativeRuntimePins,
+        bundle: &PolicyBundle,
+        task_id: Uuid,
+    ) -> Result<(), NativeTaskPinError> {
+        if self.task_id != task_id
+            || !runtime.matches_task_policy(bundle, task_id)
+            || self.runtime_pin_digest != *runtime.digest()
+            || self.policy_fingerprint != bundle.operator_configuration_fingerprint()
+        {
+            return Err(NativeTaskPinError::InvalidPin);
+        }
+        let directories = runtime
+            .directory_identities()
+            .map_err(|_| NativeTaskPinError::InvalidBoundary)?;
+        self.verify_runtime_disjoint(&directories, &runtime.pinned_file_paths())?;
+        if runtime
+            .directory_identities()
+            .map_err(|_| NativeTaskPinError::InvalidBoundary)?
+            != directories
+        {
+            return Err(NativeTaskPinError::InvalidBoundary);
         }
         Ok(())
     }
@@ -381,6 +491,41 @@ fn distinct_route_identities(entries: &[(Provider, bool, &Path, (u64, u64))]) ->
             }
         })
     })
+}
+
+fn route_ancestries_disjoint(
+    entries: &[(Provider, bool, &Path, (u64, u64))],
+) -> Result<bool, NativeTaskPinError> {
+    let paths: Vec<DirectoryIdentity> = entries
+        .iter()
+        .map(|entry| (entry.2.to_path_buf(), entry.3))
+        .collect();
+    let observe = || {
+        paths
+            .iter()
+            .map(observe_directory_ancestry)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| NativeTaskPinError::InvalidBoundary)
+    };
+    let before = observe()?;
+    let disjoint = entries.iter().enumerate().all(|(i, e)| {
+        entries[..i].iter().enumerate().all(|(j, p)| {
+            (e.0 == p.0 && e.1 == p.1 && e.2 == p.2 && e.3 == p.3)
+                || !ancestry_overlap(&before[i], &before[j])
+        })
+    });
+    if observe()? != before {
+        return Err(NativeTaskPinError::InvalidBoundary);
+    }
+    Ok(disjoint)
+}
+
+fn protected_files_outside_roots(
+    files: &[&Path],
+    roots: &[DirectoryIdentity],
+) -> Result<bool, NativeTaskPinError> {
+    protected_files_outside_directory_roots(files, roots)
+        .map_err(|_| NativeTaskPinError::InvalidBoundary)
 }
 
 /// Prepared configuration, not a qualification or authorization token.
@@ -601,6 +746,137 @@ mod tests {
                 write_pin(&fixture.root.join(format!("bad-{name}.json")), &registry);
             assert!(fixture.load(&manifest).is_err(), "{pointer}");
         }
+    }
+
+    #[tokio::test]
+    async fn execution_layout_is_pinned_and_separate_from_disclosure_and_runtime() {
+        use crate::native_execution_layout::NativeExecutionLayout;
+        let fixture = Fixture::new();
+        let task_pins = fixture.load(&fixture.manifest).unwrap();
+        let names = [
+            "repository",
+            "operation_root",
+            "workspace_root",
+            "state_directory",
+            "evidence_workspace_root",
+            "commit_base_snapshot_parent",
+            "commit_candidate_snapshot_parent",
+            "candidate_parent_snapshot_directory",
+            "candidate_snapshot_directory",
+            "candidate_validation_workspace",
+            "published_snapshot_directory",
+            "published_validation_workspace",
+        ];
+        let mut roots = serde_json::Map::new();
+        for name in names {
+            let directory = fixture.root.join(name);
+            fs::create_dir(&directory).unwrap();
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+            roots.insert(name.into(), json!(directory));
+        }
+        let manifest = json!({
+            "version": 1,
+            "task_id": fixture.task,
+            "configuration_fingerprint": fixture.runtime.matches_task_policy(&fixture.bundle,fixture.task)
+                .then(|| fixture.bundle.operator_configuration_fingerprint().iter().map(|x| format!("{x:02x}")).collect::<String>()).unwrap(),
+            "runtime_pin_sha3": fixture.runtime.digest().iter().map(|x| format!("{x:02x}")).collect::<String>(),
+            "task_pin_sha3": task_pins.digest().iter().map(|x| format!("{x:02x}")).collect::<String>(),
+            "owner": "test-worker",
+            "lease_ttl_seconds": 60,
+            "roots": roots
+        });
+        let path = fixture.root.join("execution-layout.json");
+        let load = |value: &Value| {
+            let bytes = serde_json::to_vec(value).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            NativeExecutionLayout::load_operator_file(
+                &path,
+                Sha3_256::digest(&bytes).into(),
+                &fixture.bundle,
+                &fixture.runtime,
+                &task_pins,
+                fixture.task,
+            )
+        };
+        let layout = load(&manifest).unwrap();
+        assert_eq!(
+            layout.roots().candidate_staging_directory(),
+            fixture.root.join("state_directory")
+        );
+        assert_eq!(layout.owner(), "test-worker");
+        assert_eq!(layout.lease_ttl(), std::time::Duration::from_secs(60));
+        // No local runtime target was prepared. Static success is no live permit.
+        assert!(
+            layout
+                .verify_live_local_boundaries(
+                    &fixture.bundle,
+                    &fixture.runtime,
+                    &task_pins,
+                    fixture.task
+                )
+                .is_err()
+        );
+        // Full typed composition fails on missing live runtime directories
+        // before any daemon observation. No model or credentials are involved.
+        assert!(
+            layout
+                .prepare_full_native(
+                    &fixture.bundle,
+                    &fixture.runtime,
+                    fixture.load(&fixture.manifest).unwrap(),
+                    fixture.task
+                )
+                .await
+                .is_err()
+        );
+        for (pointer, value) in [
+            ("/task_pin_sha3", json!("00".repeat(32))),
+            ("/task_id", json!(Uuid::new_v4())),
+            (
+                "/roots/repository",
+                manifest["roots"]["state_directory"].clone(),
+            ),
+            (
+                "/roots/repository",
+                fixture.manifest["roles"]["plan"]["profile"].clone(),
+            ),
+            ("/roots/state_directory", json!(fixture.root)),
+            ("/owner", json!("bad\nowner")),
+            ("/lease_ttl_seconds", json!(0)),
+        ] {
+            let mut bad = manifest.clone();
+            *bad.pointer_mut(pointer).unwrap() = value;
+            assert!(load(&bad).is_err(), "{pointer}");
+        }
+        fs::set_permissions(
+            fixture.root.join("state_directory"),
+            fs::Permissions::from_mode(0o777),
+        )
+        .unwrap();
+        assert!(load(&manifest).is_err());
+        fs::set_permissions(
+            fixture.root.join("state_directory"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        assert!(load(&manifest).is_ok());
+        assert!(
+            NativeExecutionLayout::load_operator_file(
+                &path,
+                [0; 32],
+                &fixture.bundle,
+                &fixture.runtime,
+                &task_pins,
+                fixture.task
+            )
+            .is_err()
+        );
+        assert!(
+            names
+                .iter()
+                .all(|name| fs::read_dir(fixture.root.join(name)).unwrap().count() == 0)
+        );
     }
 
     #[test]

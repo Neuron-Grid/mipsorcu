@@ -283,6 +283,8 @@ pub(crate) fn private_parent(path: &Path) -> Result<fs::Metadata, EgressError> {
     let uid = crate::supervisor_lock::current_uid().map_err(|_| EgressError::Io)?;
     let ancestors = crate::provider_task_input::operator_ancestor_identities(path, uid)
         .map_err(|_| EgressError::InvalidPolicy)?;
+    crate::provider_task_input::verify_operator_filesystem(path)
+        .map_err(|_| EgressError::InvalidPolicy)?;
     let metadata = fs::symlink_metadata(path).map_err(|_| EgressError::Io)?;
     let after = fs::symlink_metadata(path).map_err(|_| EgressError::Io)?;
     if !metadata.is_dir()
@@ -303,6 +305,8 @@ pub(crate) fn private_parent(path: &Path) -> Result<fs::Metadata, EgressError> {
     {
         return Err(EgressError::InvalidPolicy);
     }
+    crate::provider_task_input::verify_operator_filesystem(path)
+        .map_err(|_| EgressError::InvalidPolicy)?;
     Ok(metadata)
 }
 

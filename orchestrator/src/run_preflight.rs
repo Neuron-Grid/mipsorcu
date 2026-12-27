@@ -316,6 +316,9 @@ pub async fn run_connected_rootless_with_full_native(
         || native.inference.target().fingerprint() != target
         || native.apply.target().fingerprint() != target
         || native.validation.target().fingerprint() != target
+        // Implement stages into the registered state directory. An
+        // independently reopened candidate must use that exact root.
+        || config.candidate_validator.staging_directory != config.worker.state_directory
         || read_roles.len() != 2
         || ![AgentStage::Plan, AgentStage::Review]
             .iter()

@@ -251,6 +251,7 @@ pub(crate) fn read_private_operator_file(path: &std::path::Path) -> Result<Vec<u
     let parent = path.parent().ok_or(Failure::InvalidInput)?;
     let uid = crate::supervisor_lock::current_uid().map_err(|_| Failure::Unavailable)?;
     let ancestors = operator_ancestor_identities(path, uid)?;
+    verify_operator_filesystem(path)?;
     let private_directory = |metadata: &fs::Metadata| {
         metadata.is_dir() && metadata.uid() == uid && metadata.mode() & 0o7777 == 0o700
     };
@@ -286,7 +287,15 @@ pub(crate) fn read_private_operator_file(path: &std::path::Path) -> Result<Vec<u
         .open(path)
         .map_err(|_| Failure::Unavailable)?;
     let opened = file.metadata().map_err(|_| Failure::Unavailable)?;
-    if !private_file(&opened) || !same_version(&before, &opened) {
+    let filesystem = rustix::fs::fstatfs(&file)
+        .map_err(|_| Failure::Unavailable)?
+        .f_type;
+    if u64::try_from(filesystem)
+        .ok()
+        .is_none_or(|kind| !approved_operator_filesystem(kind))
+        || !private_file(&opened)
+        || !same_version(&before, &opened)
+    {
         return Err(Failure::InvalidInput);
     }
     let mut bytes = Vec::with_capacity(before.len() as usize);
@@ -296,6 +305,7 @@ pub(crate) fn read_private_operator_file(path: &std::path::Path) -> Result<Vec<u
         .map_err(|_| Failure::Unavailable)?;
     let after = fs::symlink_metadata(path).map_err(|_| Failure::Unavailable)?;
     let current_directory = fs::symlink_metadata(parent).map_err(|_| Failure::Unavailable)?;
+    verify_operator_filesystem(path)?;
     if !private_file(&after)
         || !same_version(&opened, &after)
         || !private_directory(&current_directory)
@@ -307,6 +317,45 @@ pub(crate) fn read_private_operator_file(path: &std::path::Path) -> Result<Vec<u
         return Err(Failure::InvalidInput);
     }
     Ok(bytes)
+}
+
+/// Operator pins rely on local Linux inode/ownership/ACL semantics. Remote
+/// and userspace-managed filesystems cannot silently extend that contract.
+#[cfg(target_os = "linux")]
+fn approved_operator_filesystem(kind: u64) -> bool {
+    matches!(
+        kind,
+        0xEF53 |         // ext2/3/4
+        0x58465342 |     // XFS
+        0x9123683E |     // Btrfs
+        0x01021994 |     // tmpfs
+        0x794C7630 // overlayfs (e.g. isolated CI host)
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn verify_operator_filesystem(path: &std::path::Path) -> Result<(), Failure> {
+    let kind = rustix::fs::statfs(path)
+        .map_err(|_| Failure::Unavailable)?
+        .f_type;
+    if u64::try_from(kind)
+        .ok()
+        .is_none_or(|kind| !approved_operator_filesystem(kind))
+    {
+        return Err(Failure::InvalidInput);
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn operator_filesystem_allowlist_rejects_remote_and_fuse() {
+    for kind in [0xEF53, 0x58465342, 0x9123683E, 0x01021994, 0x794C7630] {
+        assert!(approved_operator_filesystem(kind));
+    }
+    for kind in [0x6969, 0xFF534D42, 0x65735546, 0] {
+        assert!(!approved_operator_filesystem(kind));
+    }
 }
 
 /// Snapshot every ancestor that could replace a directory entry. Require
@@ -324,6 +373,7 @@ pub(crate) fn operator_ancestor_identities(
         .skip(1)
         .map(|path| {
             let metadata = fs::symlink_metadata(path).map_err(|_| Failure::Unavailable)?;
+            verify_operator_filesystem(path)?;
             let mode = metadata.mode() & 0o7777;
             let trusted = metadata.uid() == 0 || metadata.uid() == uid;
             let write_protected = mode & 0o022 == 0 || (metadata.uid() == 0 && mode & 0o1000 != 0);

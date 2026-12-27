@@ -367,6 +367,37 @@ impl NativeRuntimePins {
                 == Some(bundle.operator_configuration_fingerprint())
     }
 
+    /// Config inputs for the existing native-only Engine adapter. Actual
+    /// per-role limits and images remain enforced by each typed runtime.
+    pub(crate) fn execution_config_pins(
+        &self,
+    ) -> Result<(&str, NativeResourceLimits), NativeRuntimePinError> {
+        let limits = self
+            .pins
+            .roles
+            .inference
+            .limits
+            .ok_or(NativeRuntimePinError::InvalidPin)?
+            .checked()?;
+        Ok((&self.pins.roles.validation.image, limits))
+    }
+
+    pub(crate) fn pinned_file_paths(&self) -> Vec<&Path> {
+        let mut result = vec![
+            self.pins.binaries.nerdctl.path.as_path(),
+            self.pins.binaries.ctr.path.as_path(),
+            self.pins.binaries.tini.path.as_path(),
+        ];
+        for role in self.pins.roles.all() {
+            result.push(role.template.path.as_path());
+            result.push(role.seccomp.path.as_path());
+        }
+        if let Some(manifest) = &self.manifest_path {
+            result.push(manifest.as_path());
+        }
+        result
+    }
+
     /// No task-controlled route directory or disclosure file may overlap the
     /// fixed runtime work roots, sockets, executable or template pins.
     /// This is a path preflight; dispatch still checks the live identities.
@@ -377,8 +408,13 @@ impl NativeRuntimePins {
             &binaries.ctr.path,
             &binaries.tini.path,
         ];
+        let runtime_root = PathBuf::from(format!("/run/user/{}", self.pins.host.uid));
+        let daemon_directory = runtime_root.join("containerd");
+        let rootless_directory = runtime_root.join("containerd-rootless");
         paths.iter().all(|path| {
             absolute_clean(path)
+                && !overlap(path, &daemon_directory)
+                && !overlap(path, &rootless_directory)
                 && self
                     .manifest_path
                     .as_ref()
@@ -591,7 +627,10 @@ impl NativeRuntimePins {
                 entries.push((path, (metadata.dev(), metadata.ino())));
             }
         }
-        if !distinct_directory_identities(&entries) {
+        if !distinct_directory_identities(&entries)
+            || unexpected_runtime_aliases(&entries)?
+            || !protected_files_outside_directory_roots(&self.pinned_file_paths(), &entries)?
+        {
             return Err(InvalidPin);
         }
         Ok(entries)
@@ -778,6 +817,136 @@ impl NativeRuntimePins {
     }
 }
 
+/// Snapshot the actual root and its ancestors independently from lexical
+/// paths. A bind-mounted parent can otherwise expose a disjoint-looking
+/// subtree with no duplicate root inode in either directory list.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DirectoryAncestry {
+    root: (u64, u64),
+    ancestors: Vec<(u64, u64)>,
+}
+
+pub(crate) fn observe_directory_ancestry(
+    entry: &DirectoryIdentity,
+) -> Result<DirectoryAncestry, NativeRuntimePinError> {
+    use NativeRuntimePinError::UnavailableTarget;
+    use std::os::unix::fs::MetadataExt;
+    let uid = crate::supervisor_lock::current_uid().map_err(|_| UnavailableTarget)?;
+    let observe = || {
+        let metadata =
+            crate::inference_egress::private_parent(&entry.0).map_err(|_| UnavailableTarget)?;
+        if (metadata.dev(), metadata.ino()) != entry.1 {
+            return Err(UnavailableTarget);
+        }
+        let ancestors = crate::provider_task_input::operator_ancestor_identities(&entry.0, uid)
+            .map_err(|_| UnavailableTarget)?;
+        Ok(ancestors)
+    };
+    let before = observe()?;
+    if observe()? != before {
+        return Err(UnavailableTarget);
+    }
+    Ok(DirectoryAncestry {
+        root: entry.1,
+        ancestors: before
+            .into_iter()
+            .map(|(dev, ino, _, _)| (dev, ino))
+            .collect(),
+    })
+}
+
+pub(crate) fn ancestry_overlap(left: &DirectoryAncestry, right: &DirectoryAncestry) -> bool {
+    left.root == right.root
+        || left.ancestors.contains(&right.root)
+        || right.ancestors.contains(&left.root)
+}
+
+/// Different boundary groups must be separate both lexically and through
+/// actual root/ancestor inode identity. Ordinary shared ancestors are allowed.
+pub(crate) fn directory_groups_disjoint(
+    left: &[DirectoryIdentity],
+    right: &[DirectoryIdentity],
+) -> Result<bool, NativeRuntimePinError> {
+    let observe = |entries: &[DirectoryIdentity]| {
+        entries
+            .iter()
+            .map(observe_directory_ancestry)
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let a = observe(left)?;
+    let b = observe(right)?;
+    let disjoint = left.iter().zip(&a).all(|(left, left_ancestry)| {
+        right.iter().zip(&b).all(|(right, right_ancestry)| {
+            !overlap(&left.0, &right.0) && !ancestry_overlap(left_ancestry, right_ancestry)
+        })
+    });
+    if observe(left)? != a || observe(right)? != b {
+        return Err(NativeRuntimePinError::UnavailableTarget);
+    }
+    Ok(disjoint)
+}
+
+pub(crate) fn protected_files_outside_directory_roots(
+    files: &[&Path],
+    roots: &[DirectoryIdentity],
+) -> Result<bool, NativeRuntimePinError> {
+    let uid = crate::supervisor_lock::current_uid()
+        .map_err(|_| NativeRuntimePinError::UnavailableTarget)?;
+    for file in files {
+        let before = crate::provider_task_input::operator_ancestor_identities(file, uid)
+            .map_err(|_| NativeRuntimePinError::UnavailableTarget)?;
+        if roots.iter().any(|root| {
+            overlap(file, &root.0) || before.iter().any(|(dev, ino, _, _)| root.1 == (*dev, *ino))
+        }) {
+            return Ok(false);
+        }
+        if crate::provider_task_input::operator_ancestor_identities(file, uid)
+            .map_err(|_| NativeRuntimePinError::UnavailableTarget)?
+            != before
+        {
+            return Err(NativeRuntimePinError::UnavailableTarget);
+        }
+    }
+    Ok(true)
+}
+
+fn unexpected_runtime_aliases(
+    entries: &[DirectoryIdentity],
+) -> Result<bool, NativeRuntimePinError> {
+    let observations = entries
+        .iter()
+        .map(observe_directory_ancestry)
+        .collect::<Result<Vec<_>, _>>()?;
+    let aliases = entries.iter().enumerate().any(|(index, entry)| {
+        entries[..index]
+            .iter()
+            .enumerate()
+            .any(|(prior_index, prior)| {
+                if prior.0 == entry.0 {
+                    return prior.1 != entry.1;
+                }
+                if entry.0.starts_with(&prior.0) {
+                    return !observations[index].ancestors.contains(&prior.1)
+                        || observations[prior_index].ancestors.contains(&entry.1);
+                }
+                if prior.0.starts_with(&entry.0) {
+                    return !observations[prior_index].ancestors.contains(&entry.1)
+                        || observations[index].ancestors.contains(&prior.1);
+                }
+                ancestry_overlap(&observations[index], &observations[prior_index])
+            })
+    });
+    if entries
+        .iter()
+        .map(observe_directory_ancestry)
+        .collect::<Result<Vec<_>, _>>()?
+        != observations
+    {
+        return Err(NativeRuntimePinError::UnavailableTarget);
+    }
+    Ok(aliases)
+}
+
 fn distinct_directory_identities(entries: &[DirectoryIdentity]) -> bool {
     entries.iter().enumerate().all(|(index, entry)| {
         entries[..index].iter().all(|prior| {
@@ -848,6 +1017,28 @@ pub(crate) mod tests {
     ) -> Result<NativeRuntimePins, NativeRuntimePinError> {
         let bytes = serde_json::to_vec(value).unwrap();
         NativeRuntimePins::parse(&bytes, Sha3_256::digest(&bytes).into(), bundle, task)
+    }
+
+    #[test]
+    fn bind_mount_parent_aliases_overlap_in_both_directions() {
+        // /alias/profile is a bind-mounted /private/runtime, while
+        // /private/runtime/plan is a distinct root inode below it.
+        let alias = DirectoryAncestry {
+            root: (1, 20),
+            ancestors: vec![(1, 9), (1, 1)],
+        };
+        let work = DirectoryAncestry {
+            root: (1, 31),
+            ancestors: vec![(1, 20), (1, 2), (1, 1)],
+        };
+        assert!(ancestry_overlap(&alias, &work));
+        assert!(ancestry_overlap(&work, &alias));
+        let sibling = DirectoryAncestry {
+            root: (1, 32),
+            ancestors: vec![(1, 20), (1, 2), (1, 1)],
+        };
+        assert!(!ancestry_overlap(&work, &sibling));
+        assert!(ancestry_overlap(&work, &work));
     }
 
     #[test]
