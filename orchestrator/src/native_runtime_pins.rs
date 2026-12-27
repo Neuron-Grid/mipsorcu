@@ -1889,6 +1889,10 @@ pub(crate) mod tests {
             ),
             ("/binaries/nsenter/sha3_256", json!("09".repeat(32))),
             ("/roles/plan/template/sha3_256", json!("09".repeat(32))),
+            (
+                "/roles/validation/template/sha3_256",
+                json!("09".repeat(32)),
+            ),
             ("/roles/review/seccomp/sha3_256", json!("09".repeat(32))),
             (
                 "/roles/inference/worker_executable_sha3",
@@ -2323,6 +2327,22 @@ pub(crate) mod tests {
                     .is_err()
             );
         }
+        // Re-pin a template containing a different validation script. A
+        // valid independent file digest must not authorize obsolete checks.
+        let mut changed = manifest.clone();
+        let mut stale = specs["validation"].clone();
+        let current = CandidateCheckProfile::RustChecks.bootstrap();
+        let obsolete = current.replace("fmt --verbose", "fmt");
+        assert_ne!(current, obsolete);
+        stale["process"]["args"][6] = json!(obsolete);
+        changed["roles"]["validation"]["template"] = write("stale-validation.json", &stale);
+        let stale_pins = parse(&changed, &bundle, task).unwrap();
+        assert_ne!(
+            pins.static_compatibility_profile_digest().unwrap(),
+            stale_pins.static_compatibility_profile_digest().unwrap()
+        );
+        assert!(stale_pins.verify_static_files().is_err());
+
         let mut changed = manifest.clone();
         changed["roles"]["review"]["template"] = write("wrong-role.json", &specs["plan"]);
         assert!(

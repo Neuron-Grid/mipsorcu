@@ -25,7 +25,19 @@ class OfflineContainerPolicyTest < Minitest::Test
     assert_includes CANDIDATE_RUST_CHECKS, '/source/orchestrator/Cargo.toml'
     assert_includes CANDIDATE_RUST_CHECKS, '/source/orchestrator/Cargo.lock'
 
-    assert_equal 2, CANDIDATE_RUST_CHECKS.scan('cargo +1.95.0 fmt').length
+    # The pinned cargo-fmt command lives in one shared guarded function.
+    # Check both actual call sites (including root-only --all) and the
+    # underlying command instead of counting duplicate command literals.
+    assert_equal 1, CANDIDATE_RUST_CHECKS.scan('cargo +1.95.0 fmt').length
+    assert_includes CANDIDATE_RUST_CHECKS, 'cargo +1.95.0 fmt --verbose "$@" -- --check'
+    expected_fmt_calls = [
+      'checked_fmt root --all --manifest-path /source/Cargo.toml || exit "$?"',
+      'checked_fmt orchestrator --manifest-path /source/orchestrator/Cargo.toml || exit "$?"'
+    ]
+    assert_equal expected_fmt_calls, CANDIDATE_RUST_CHECKS.lines.grep(/^checked_fmt /).map(&:strip)
+    assert_operator CANDIDATE_RUST_CHECKS.index(expected_fmt_calls.last), :<,
+                    CANDIDATE_RUST_CHECKS.index('cargo +1.95.0 clippy')
+    assert_includes CANDIDATE_RUST_CHECKS, 'RUSTFMT="$fmt_root/guard"'
     assert_equal 2, CANDIDATE_RUST_CHECKS.scan('cargo +1.95.0 clippy').length
     assert_equal 2, CANDIDATE_RUST_CHECKS.scan('cargo +1.95.0 test').length
     ['/source/Cargo.toml', '/source/orchestrator/Cargo.toml'].each do |manifest|
