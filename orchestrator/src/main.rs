@@ -1211,6 +1211,7 @@ async fn check_native_static_preflight(
         "local_target_and_images_observed": observation == StaticPreflightObservation::LiveTarget,
         "live_operator_path_views_checked": observation == StaticPreflightObservation::LiveTarget,
         "qualification_image_chain_claims_live_matched": observation == StaticPreflightObservation::LiveTarget,
+        "qualification_rootless_observation_live_matched": observation == StaticPreflightObservation::LiveTarget,
         "qualification_platform_live_verified": false,
         "runtime_qualified": false,
         "execution_authorized": false

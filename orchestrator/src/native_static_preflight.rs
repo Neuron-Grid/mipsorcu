@@ -406,12 +406,18 @@ impl CheckedStaticNativePreflight {
         self.check_binding(prepared.binding(), context.mode)?;
         self.recheck_documents()?;
         let target = prepared.runtimes().plan.target();
+        self.qualification
+            .check_rootless_observation(&target.rootless_platform_observation_digest())
+            .map_err(|_| LiveBindingMismatch)?;
         let paths: Vec<PathBuf> = paths.into_iter().map(Path::to_path_buf).collect();
         target
             .verify_operator_path_view(&paths)
             .await
             .map_err(|_| InvalidBoundary)?;
         target.recheck().await.map_err(|_| LiveBindingMismatch)?;
+        self.qualification
+            .check_rootless_observation(&target.rootless_platform_observation_digest())
+            .map_err(|_| LiveBindingMismatch)?;
         self.recheck_documents()?;
         Ok(())
     }

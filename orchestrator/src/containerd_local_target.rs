@@ -93,12 +93,13 @@ impl ObservedLocalContainerdTarget {
         ContainerdTargetFingerprint(digest.finalize().into())
     }
 
-    /// Test-only, scope-independent *observation* of the same rootless
-    /// runtime identities used by the target fingerprint. This deliberately
-    /// is not the full platform qualification (kernel/build/image/security
+    /// Scope-independent *observation* of the same rootless runtime
+    /// identities used by the target fingerprint. Preserve the existing
+    /// closed-gate evidence digest domain and bytes so independently
+    /// captured trial records can be compared. This deliberately is not
+    /// the full platform qualification (kernel/build/image/security
     /// contract and independently reviewed evidence are still required).
-    #[cfg(test)]
-    pub(crate) fn fixture_platform_observation_digest(&self) -> [u8; 32] {
+    pub(crate) fn rootless_platform_observation_digest(&self) -> [u8; 32] {
         fixture_platform_digest_from_observations(
             self.daemon,
             self.host_uid,
@@ -333,7 +334,6 @@ fn matches_peer(uid: u32, pid: Option<i32>, expected_uid: u32, expected_pid: u32
         && pid.and_then(|value| u32::try_from(value).ok()) == Some(expected_pid)
 }
 
-#[cfg(test)]
 fn fixture_platform_digest_from_observations(
     daemon: ContainerdDaemonIdentity,
     host_uid: u32,

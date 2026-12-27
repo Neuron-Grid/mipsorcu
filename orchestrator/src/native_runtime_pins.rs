@@ -869,6 +869,14 @@ impl NativeRuntimePins {
         if target.fingerprint().bytes() != &self.target_fingerprint {
             return Err(UnavailableTarget);
         }
+        // Compare the scope-independent rootless trial observation before
+        // inspecting image metadata for this role. This is not a full
+        // platform identity check or execution authorization.
+        if let Some(qualification) = qualification {
+            qualification
+                .check_rootless_observation(&target.rootless_platform_observation_digest())
+                .map_err(|_| UnavailableTarget)?;
+        }
         let recipe = NerdctlReadRecipe::new(
             binaries.nerdctl.path.clone(),
             role.work_root.clone(),

@@ -25,6 +25,9 @@ const MAX_RECORD_BYTES: usize = 64 * 1024;
 const PURPOSE: &str = "native_runtime_qualification_record";
 const PROOF_CLASS: &str = "closed_gate_test_only_v1";
 const PIN_PURPOSE: &str = "native_runtime_qualification_expected_pins";
+// V2 also requires the independently captured scope-independent rootless
+// observation. A V1 record cannot silently claim this missing evidence.
+const VERSION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -61,6 +64,7 @@ pub struct RoleEvidencePin {
     pub role: QualificationRole,
     pub trial_deployment: Uuid,
     pub trial_target_fingerprint: [u8; 32],
+    pub rootless_platform_observation_sha3: [u8; 32],
     pub operation_id: Uuid,
     pub image_manifest_sha256: [u8; 32],
     pub image_chain_id_sha256: [u8; 32],
@@ -172,6 +176,7 @@ struct RoleManifest {
     proof_class: String,
     trial_deployment: String,
     trial_target_fingerprint: String,
+    rootless_platform_observation_sha3: String,
     operation_id: String,
     platform_identity_sha3: String,
     image_manifest_sha256: String,
@@ -217,6 +222,7 @@ struct ExpectedRolePin {
     role: QualificationRole,
     trial_deployment: String,
     trial_target_fingerprint: String,
+    rootless_platform_observation_sha3: String,
     operation_id: String,
     image_manifest_sha256: String,
     image_chain_id_sha256: String,
@@ -249,6 +255,9 @@ impl ExpectedRolePin {
             role: self.role,
             trial_deployment: canonical_uuid(&self.trial_deployment)?,
             trial_target_fingerprint: nonzero_digest(&self.trial_target_fingerprint)?,
+            rootless_platform_observation_sha3: nonzero_digest(
+                &self.rootless_platform_observation_sha3,
+            )?,
             operation_id: canonical_uuid(&self.operation_id)?,
             image_manifest_sha256: nonzero_digest(&self.image_manifest_sha256)?,
             image_chain_id_sha256: nonzero_digest(&self.image_chain_id_sha256)?,
@@ -296,7 +305,7 @@ fn parse_independent_pins(
         return Err(InvalidRecord);
     }
     let pins: ExpectedPinManifest = serde_json::from_slice(bytes).map_err(|_| InvalidRecord)?;
-    if pins.version != 1
+    if pins.version != VERSION
         || pins.purpose != PIN_PURPOSE
         || !matches_digest(&pins.record_sha3, &expected_record_sha3)
         || !valid_owner(owner)
@@ -362,6 +371,7 @@ pub struct StaticQualificationRecord {
     static_profile: [u8; 32],
     production_target: [u8; 32],
     role_image_chains: [[u8; 32]; 5],
+    rootless_platform_observation: [u8; 32],
 }
 
 impl StaticQualificationRecord {
@@ -438,7 +448,7 @@ impl StaticQualificationRecord {
             return Err(InvalidRecord);
         }
         let manifest: Manifest = serde_json::from_slice(bytes).map_err(|_| InvalidRecord)?;
-        if manifest.version != 1 || manifest.purpose != PURPOSE {
+        if manifest.version != VERSION || manifest.purpose != PURPOSE {
             return Err(InvalidRecord);
         }
         if !valid_owner(context.owner)
@@ -474,6 +484,16 @@ impl StaticQualificationRecord {
         let mut deployments = BTreeMap::new();
         let mut targets = BTreeMap::new();
         let mut image_chains = BTreeMap::new();
+        // Require the same rootless daemon/process lifetime across the
+        // five test-only role records. Restart or boot change needs new
+        // evidence, not a rebinding of the old partial observations.
+        let rootless_observation = context.expected_roles[0].rootless_platform_observation_sha3;
+        if rootless_observation == [0; 32]
+            || rootless_observation == context.platform_identity_sha3
+            || rootless_observation == context.production_target_fingerprint
+        {
+            return Err(InvalidBinding);
+        }
         for ((claim, expected), role) in
             manifest.roles.iter().zip(context.expected_roles).zip(ROLES)
         {
@@ -483,6 +503,9 @@ impl StaticQualificationRecord {
                 || expected.role != role
                 || expected.trial_deployment == context.production_deployment
                 || expected.trial_target_fingerprint == context.production_target_fingerprint
+                || expected.trial_target_fingerprint == rootless_observation
+                || expected.rootless_platform_observation_sha3 != rootless_observation
+                || !matches_digest(&claim.rootless_platform_observation_sha3, &rootless_observation)
                 || !matches_uuid(&claim.trial_deployment, expected.trial_deployment)
                 || !matches_digest(
                     &claim.trial_target_fingerprint,
@@ -548,6 +571,7 @@ impl StaticQualificationRecord {
             role_image_chains: std::array::from_fn(|i| {
                 context.expected_roles[i].image_chain_id_sha256
             }),
+            rootless_platform_observation: rootless_observation,
         })
     }
 
@@ -567,6 +591,18 @@ impl StaticQualificationRecord {
             .strip_prefix("sha256:")
             .is_some_and(|value| matches_digest(value, &self.role_image_chains[index]))
         {
+            return Err(NativeQualificationRecordError::InvalidBinding);
+        }
+        Ok(())
+    }
+
+    /// Partial rootless daemon/socket/namespace lifetime match only. Does
+    /// not establish full platform identity or qualification authority.
+    pub(crate) fn check_rootless_observation(
+        &self,
+        observed: &[u8; 32],
+    ) -> Result<(), NativeQualificationRecordError> {
+        if observed != &self.rootless_platform_observation {
             return Err(NativeQualificationRecordError::InvalidBinding);
         }
         Ok(())
@@ -602,6 +638,7 @@ pub(crate) mod tests {
                 role: ROLES[index],
                 trial_deployment: Uuid::from_u128(if separate_validation { 12 } else { 11 }),
                 trial_target_fingerprint: [if separate_validation { 12 } else { 11 }; 32],
+                rootless_platform_observation_sha3: [13; 32],
                 operation_id: Uuid::from_u128(100 + index as u128),
                 image_manifest_sha256: [30 + n; 32],
                 image_chain_id_sha256: [40 + n; 32],
@@ -629,6 +666,7 @@ pub(crate) mod tests {
                     "role": role_name(pin.role), "proof_class": PROOF_CLASS,
                     "trial_deployment":pin.trial_deployment.to_string(),
                     "trial_target_fingerprint":hex(&pin.trial_target_fingerprint),
+                    "rootless_platform_observation_sha3":hex(&pin.rootless_platform_observation_sha3),
                     "operation_id":pin.operation_id.to_string(),
                     "platform_identity_sha3":hex(&[2;32]),
                     "image_manifest_sha256":hex(&pin.image_manifest_sha256),
@@ -646,7 +684,7 @@ pub(crate) mod tests {
             })
             .collect();
         json!({
-            "version":1,"purpose":PURPOSE,
+            "version":VERSION,"purpose":PURPOSE,
             "static_compatibility_profile_sha3":hex(&[1;32]),
             "platform_identity_sha3":hex(&[2;32]),
             "authority_descriptor_sha3":hex(&[3;32]),
@@ -704,6 +742,7 @@ pub(crate) mod tests {
                     "role": role_name(pin.role),
                     "trial_deployment": pin.trial_deployment.to_string(),
                     "trial_target_fingerprint": hex(&pin.trial_target_fingerprint),
+                    "rootless_platform_observation_sha3": hex(&pin.rootless_platform_observation_sha3),
                     "operation_id": pin.operation_id.to_string(),
                     "image_manifest_sha256": hex(&pin.image_manifest_sha256),
                     "image_chain_id_sha256": hex(&pin.image_chain_id_sha256),
@@ -715,7 +754,7 @@ pub(crate) mod tests {
             })
             .collect();
         let expected_pins = json!({
-            "version":1,
+            "version":VERSION,
             "purpose": PIN_PURPOSE,
             "record_sha3": hex(&Sha3_256::digest(serde_json::to_vec(&record).unwrap()).into()),
             "static_compatibility_profile_sha3": record["static_compatibility_profile_sha3"],
@@ -762,7 +801,7 @@ pub(crate) mod tests {
         };
         assert!(check(&pins).is_ok());
         for (field, wrong) in [
-            ("version", json!(2)),
+            ("version", json!(1)),
             ("purpose", json!(PURPOSE)),
             ("record_sha3", json!(hex(&[9; 32]))),
             ("static_compatibility_profile_sha3", json!(hex(&[9; 32]))),
@@ -787,6 +826,7 @@ pub(crate) mod tests {
             ("image_manifest_sha256", json!(hex(&[9; 32]))),
             ("image_chain_id_sha256", json!(hex(&[9; 32]))),
             ("trial_target_fingerprint", json!(hex(&[9; 32]))),
+            ("rootless_platform_observation_sha3", json!(hex(&[9; 32]))),
             ("rendered_oci_sha3", json!(hex(&[9; 32]))),
             ("evidence_sha3", json!(hex(&[9; 32]))),
             ("observer_sha256", json!(hex(&[9; 32]))),
@@ -904,6 +944,39 @@ pub(crate) mod tests {
         context.expected_record_sha3 = Sha3_256::digest(&bytes).into();
         context.authority_descriptor_sha3 = [99; 32];
         assert!(StaticQualificationRecord::parse(&bytes, &context).is_err());
+    }
+
+    #[test]
+    fn v2_role_observations_bind_same_rootless_lifetime_and_reject_v1() {
+        let expected = pins();
+        let value = fixture(&expected);
+        let record = parse_fixture(&value, &expected).unwrap();
+        assert!(record.check_rootless_observation(&[13; 32]).is_ok());
+        for changed in [[0; 32], [14; 32], [11; 32], [9; 32], [2; 32]] {
+            assert!(record.check_rootless_observation(&changed).is_err());
+        }
+        let mut old = value.clone();
+        old["version"] = json!(1);
+        assert!(parse_fixture(&old, &expected).is_err());
+        let mut missing = value.clone();
+        missing["roles"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("rootless_platform_observation_sha3");
+        assert!(parse_fixture(&missing, &expected).is_err());
+        let mut contradictory = pins();
+        contradictory[4].rootless_platform_observation_sha3 = [14; 32];
+        assert!(parse_fixture(&fixture(&contradictory), &contradictory).is_err());
+        for invalid in [[0; 32], [11; 32], [9; 32], [2; 32]] {
+            let mut aliased = pins();
+            for pin in &mut aliased {
+                pin.rootless_platform_observation_sha3 = invalid;
+            }
+            assert!(parse_fixture(&fixture(&aliased), &aliased).is_err());
+        }
+        let mut wrong = value;
+        wrong["roles"][4]["rootless_platform_observation_sha3"] = json!(hex(&[14; 32]));
+        assert!(parse_fixture(&wrong, &expected).is_err());
     }
 
     #[test]

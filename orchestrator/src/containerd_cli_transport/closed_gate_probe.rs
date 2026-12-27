@@ -780,7 +780,7 @@ async fn native_closed_gate_isolation_and_held_stop_observer() {
             "probe_manifest_sha3":hex(&expected),
             "rendered_oci_sha3":hex(&spec_sha),
             "target_fingerprint":hex(target.fingerprint().bytes()),
-            "rootless_platform_observation_sha3":hex(&target.fixture_platform_observation_digest()),
+            "rootless_platform_observation_sha3":hex(&target.rootless_platform_observation_digest()),
         }))
         .unwrap()
     };
