@@ -360,6 +360,103 @@ impl NativeRuntimePins {
     pub fn digest(&self) -> &[u8; 32] {
         &self.digest
     }
+
+    /// Scope-independent identity of the static runtime compatibility
+    /// profile. This is NOT the production target fingerprint or actual
+    /// qualification evidence. The qualification record must independently
+    /// bind this profile, the observed platform and every distinct synthetic
+    /// fixture target, while the runtime checks its own task/scope separately.
+    pub fn static_compatibility_profile_digest(&self) -> Result<[u8; 32], NativeRuntimePinError> {
+        use crate::supervisor::{
+            VALIDATION_CPU_NANOS, VALIDATION_CPU_PERIOD_MICROS, VALIDATION_PIDS_LIMIT,
+        };
+        let invalid = NativeRuntimePinError::InvalidPin;
+        let mut hash = Sha3_256::new();
+        hash.update(b"mipsorcu:native-runtime-static-compatibility-profile:v1:");
+        let mut field = |tag: &[u8], bytes: &[u8]| -> Result<(), NativeRuntimePinError> {
+            let tag_len = u32::try_from(tag.len()).map_err(|_| invalid)?;
+            let len = u64::try_from(bytes.len()).map_err(|_| invalid)?;
+            hash.update(tag_len.to_be_bytes());
+            hash.update(tag);
+            hash.update(len.to_be_bytes());
+            hash.update(bytes);
+            Ok(())
+        };
+        field(b"architecture", self.pins.architecture.as_bytes())?;
+        field(b"host-uid", &self.pins.host.uid.to_be_bytes())?;
+        field(b"host-gid", &self.pins.host.gid.to_be_bytes())?;
+        field(b"gateway-ipv4", &self.pins.host.gateway.octets())?;
+        field(b"snapshotter", self.scope.snapshotter().as_bytes())?;
+        for (name, pin) in [
+            (b"nerdctl".as_slice(), &self.pins.binaries.nerdctl),
+            (b"ctr".as_slice(), &self.pins.binaries.ctr),
+            (b"tini".as_slice(), &self.pins.binaries.tini),
+        ] {
+            field(name, &pin.digest()?)?;
+        }
+        // The known role order and explicit name tags prevent substitution
+        // between roles even if two images or profiles have identical bytes.
+        let names = ["plan", "review", "inference", "apply", "validation"];
+        for (name, role) in names.into_iter().zip(self.pins.roles.all()) {
+            field(b"role", name.as_bytes())?;
+            field(b"image", role.image.as_bytes())?;
+            field(b"oci-template", &role.template.digest()?)?;
+            field(b"seccomp", &role.seccomp.digest()?)?;
+            match &role.worker_executable_sha3 {
+                Some(value) => field(b"worker-sha3", &digest_field(value)?)?,
+                None => field(b"worker-sha3-absent", &[])?,
+            }
+            let limits = match role.limits {
+                Some(limits) if name != "validation" => limits.checked()?,
+                None if name == "validation" => NativeResourceLimits {
+                    memory_bytes: CandidateCheckProfile::RustChecks.memory_bytes(),
+                    cpu_quota_micros: VALIDATION_CPU_NANOS * VALIDATION_CPU_PERIOD_MICROS
+                        / 1_000_000_000,
+                    cpu_period_micros: VALIDATION_CPU_PERIOD_MICROS,
+                    pids_limit: VALIDATION_PIDS_LIMIT,
+                },
+                _ => return Err(invalid),
+            };
+            field(b"memory-bytes", &limits.memory_bytes.to_be_bytes())?;
+            field(b"cpu-quota-micros", &limits.cpu_quota_micros.to_be_bytes())?;
+            field(
+                b"cpu-period-micros",
+                &limits.cpu_period_micros.to_be_bytes(),
+            )?;
+            field(b"pids-limit", &limits.pids_limit.to_be_bytes())?;
+        }
+        Ok(hash.finalize().into())
+    }
+    /// Static role manifest identities in the qualification record's
+    /// explicit order (apply, inference, plan, review, validation). This
+    /// does not observe a daemon or claim the referenced image is present.
+    pub(crate) fn qualification_image_manifest_digests(
+        &self,
+    ) -> Result<[[u8; 32]; 5], NativeRuntimePinError> {
+        let mut output = [[0; 32]; 5];
+        for (slot, role) in output.iter_mut().zip([
+            &self.pins.roles.apply,
+            &self.pins.roles.inference,
+            &self.pins.roles.plan,
+            &self.pins.roles.review,
+            &self.pins.roles.validation,
+        ]) {
+            let (_, digest) = role
+                .image
+                .rsplit_once("@sha256:")
+                .ok_or(NativeRuntimePinError::InvalidPin)?;
+            *slot = digest_field(digest)?;
+            if *slot == [0; 32] {
+                return Err(NativeRuntimePinError::InvalidPin);
+            }
+        }
+        Ok(output)
+    }
+
+    pub(crate) fn qualification_deployment_id(&self) -> Uuid {
+        self.pins.host.deployment_id
+    }
+
     pub(crate) fn pinned_target_fingerprint(&self) -> &[u8; 32] {
         &self.target_fingerprint
     }
@@ -1186,6 +1283,57 @@ pub(crate) mod tests {
     ) -> Result<NativeRuntimePins, NativeRuntimePinError> {
         let bytes = serde_json::to_vec(value).unwrap();
         NativeRuntimePins::parse(&bytes, Sha3_256::digest(&bytes).into(), bundle, task)
+    }
+
+    #[test]
+    fn static_compatibility_profile_binds_role_contract_not_task_or_scope() {
+        let bundle = policy();
+        let task = Uuid::from_u128(50);
+        let baseline = fixture(&bundle, task);
+        let pins = parse(&baseline, &bundle, task).unwrap();
+        let profile = pins.static_compatibility_profile_digest().unwrap();
+        let another = Uuid::from_u128(51);
+        let mut other_scope = fixture(&bundle, another);
+        other_scope["host"]["deployment_id"] = json!(Uuid::from_u128(9));
+        other_scope["host"]["target_fingerprint"] = json!("aa".repeat(32));
+        for name in ["plan", "review", "inference", "apply", "validation"] {
+            other_scope["roles"][name]["work_root"] = json!(format!("/another-runtime/{name}"));
+        }
+        let alternate = parse(&other_scope, &bundle, another).unwrap();
+        assert_eq!(
+            profile,
+            alternate.static_compatibility_profile_digest().unwrap()
+        );
+        assert_ne!(pins.digest(), alternate.digest());
+        assert_ne!(
+            pins.pinned_target_fingerprint(),
+            alternate.pinned_target_fingerprint()
+        );
+        for (pointer, value) in [
+            ("/architecture", json!("amd64")),
+            ("/host/gateway", json!("192.0.2.2")),
+            ("/binaries/tini/sha3_256", json!("09".repeat(32))),
+            ("/roles/plan/template/sha3_256", json!("09".repeat(32))),
+            ("/roles/review/seccomp/sha3_256", json!("09".repeat(32))),
+            (
+                "/roles/inference/worker_executable_sha3",
+                json!("09".repeat(32)),
+            ),
+            ("/roles/apply/limits/memory_bytes", json!(268435456)),
+            (
+                "/roles/validation/image",
+                json!(format!("example/worker@sha256:{}", "b".repeat(64))),
+            ),
+        ] {
+            let mut changed = baseline.clone();
+            *changed.pointer_mut(pointer).unwrap() = value;
+            let changed = parse(&changed, &bundle, task).unwrap();
+            assert_ne!(
+                profile,
+                changed.static_compatibility_profile_digest().unwrap(),
+                "{pointer}"
+            );
+        }
     }
 
     #[test]

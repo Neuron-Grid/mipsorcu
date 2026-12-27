@@ -1,0 +1,590 @@
+//! Conservative clock-window arithmetic for an independently attested UTC
+//! interval. This module does not select or authenticate a time authority.
+//! A caller-supplied attestation remains a statement, not proof of its
+//! provenance, a runtime qualification, or permission to run a worker.
+
+use std::time::Duration;
+
+use serde::Deserialize;
+use sha3::{Digest, Sha3_256};
+use uuid::Uuid;
+
+use crate::{provider_task_input::decode_disclosure_hash, run_preflight::RunMode};
+
+const NANO: u64 = 1_000_000_000;
+const PPM: u128 = 1_000_000;
+// Qualification must independently establish this rate bound for BOTH
+// clocks against elapsed real time. A bound cannot be inferred from a
+// comparison of two clocks sharing the same oscillator.
+const RATE_MARGIN_PPM: u128 = 10_000;
+const MAX_AGE_NS: u64 = 3600 * NANO;
+const MAX_UTC_WIDTH_NS: u64 = 5 * NANO;
+const MAX_SAMPLE_SPAN_NS: u64 = 250_000_000;
+const MAX_RECORD_BYTES: usize = 8 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NativeClockAnchorError {
+    InvalidPin,
+    InvalidClock,
+    InvalidWindow,
+}
+impl std::fmt::Display for NativeClockAnchorError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::InvalidPin => "native operator clock anchor pin is invalid",
+            Self::InvalidClock => "native operator clock anchor is stale or inconsistent",
+            Self::InvalidWindow => {
+                "native operator attested UTC window does not cover the policy runtime"
+            }
+        })
+    }
+}
+impl std::error::Error for NativeClockAnchorError {}
+
+/// Independently selected bindings. `authority_sha3` is the expected
+/// provenance descriptor identity, NOT proof that the descriptor is trusted.
+pub struct NativeClockAnchorBinding<'a> {
+    pub task_id: Uuid,
+    pub mode: RunMode,
+    pub intent_sha3: [u8; 32],
+    pub target_sha3: [u8; 32],
+    pub authority_sha3: [u8; 32],
+    pub owner: &'a str,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct MonotonicSample {
+    boot_id: Uuid,
+    time_namespace_device: u64,
+    time_namespace_inode: u64,
+    boottime_before_ns: u64,
+    monotonic_raw_ns: u64,
+    boottime_after_ns: u64,
+}
+
+impl MonotonicSample {
+    fn valid(self) -> bool {
+        !self.boot_id.is_nil()
+            && self.time_namespace_inode != 0
+            && self.boottime_before_ns <= self.boottime_after_ns
+            && self.boottime_after_ns - self.boottime_before_ns <= MAX_SAMPLE_SPAN_NS
+    }
+    fn same_clock(self, other: Self) -> bool {
+        self.boot_id == other.boot_id
+            && self.time_namespace_device == other.time_namespace_device
+            && self.time_namespace_inode == other.time_namespace_inode
+    }
+}
+
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Mode {
+    Run,
+    Resume,
+}
+impl From<RunMode> for Mode {
+    fn from(value: RunMode) -> Self {
+        match value {
+            RunMode::Run => Self::Run,
+            RunMode::Resume => Self::Resume,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Record {
+    version: u32,
+    purpose: String,
+    task_id: String,
+    mode: Mode,
+    intent_sha3: String,
+    target_sha3: String,
+    authority_sha3: String,
+    owner: String,
+    sample: MonotonicSample,
+    utc_lower_unix_ns: u64,
+    utc_upper_unix_ns: u64,
+}
+
+/// A statement with an independently matched digest and bindings; it grants
+/// no authority and is never named `TrustedUtc`. Only an independently
+/// verified real time source and clock-rate qualification could make its
+/// interval suitable for production execution.
+pub struct OperatorClockAnchor {
+    digest: [u8; 32],
+    record: Record,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OperatorUtcInterval {
+    pub earliest_unix_ns: u64,
+    pub latest_unix_ns: u64,
+}
+
+/// Rechecks are tied to the original attestation and deadline. Neither wall
+/// time nor a replacement pin may mint a fresh authorization window.
+pub struct CheckedOperatorClockWindow {
+    anchor: OperatorClockAnchor,
+    not_before_ns: u64,
+    expires_ns: u64,
+    runtime_ns: u64,
+    original_deadline_ns: u64,
+    initial: MonotonicSample,
+}
+
+fn ceil_div(n: u128, d: u128) -> Option<u128> {
+    n.checked_add(d.checked_sub(1)?)?.checked_div(d)
+}
+fn advance_lower(n: u64) -> Option<u64> {
+    u64::try_from(
+        u128::from(n)
+            .checked_mul(PPM)?
+            .checked_div(PPM + RATE_MARGIN_PPM)?,
+    )
+    .ok()
+}
+fn advance_upper(n: u64) -> Option<u64> {
+    u64::try_from(ceil_div(
+        u128::from(n).checked_mul(PPM)?,
+        PPM - RATE_MARGIN_PPM,
+    )?)
+    .ok()
+}
+fn conservative_boot_duration(real_ns: u64) -> Option<u64> {
+    u64::try_from(
+        u128::from(real_ns)
+            .checked_mul(PPM - RATE_MARGIN_PPM)?
+            .checked_div(PPM)?,
+    )
+    .ok()
+}
+
+impl OperatorClockAnchor {
+    /// Validate exact, independently pinned bytes without using local wall
+    /// time or any network service. Caller must separately enforce private
+    /// operator-file boundaries and verify actual provenance before use.
+    pub fn parse(
+        bytes: &[u8],
+        expected: [u8; 32],
+        binding: &NativeClockAnchorBinding<'_>,
+    ) -> Result<Self, NativeClockAnchorError> {
+        let invalid = NativeClockAnchorError::InvalidPin;
+        if bytes.is_empty()
+            || bytes.len() > MAX_RECORD_BYTES
+            || expected == [0; 32]
+            || <[u8; 32]>::from(Sha3_256::digest(bytes)) != expected
+            || binding.task_id.is_nil()
+            || binding.owner.is_empty()
+            || binding.owner.len() > 64
+            || !binding
+                .owner
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(invalid);
+        }
+        let record: Record = serde_json::from_slice(bytes).map_err(|_| invalid)?;
+        let digest = |text: &str, pin: [u8; 32]| {
+            pin != [0; 32] && decode_disclosure_hash(text).ok() == Some(pin)
+        };
+        if record.version != 1
+            || record.purpose != "native_operator_utc_anchor"
+            || record.task_id != binding.task_id.to_string()
+            || record.mode != binding.mode.into()
+            || !digest(&record.intent_sha3, binding.intent_sha3)
+            || !digest(&record.target_sha3, binding.target_sha3)
+            || !digest(&record.authority_sha3, binding.authority_sha3)
+            || record.owner != binding.owner
+            || !record.sample.valid()
+            || record.utc_lower_unix_ns == 0
+            || record
+                .utc_upper_unix_ns
+                .checked_sub(record.utc_lower_unix_ns)
+                .is_none_or(|w| w > MAX_UTC_WIDTH_NS)
+        {
+            return Err(invalid);
+        }
+        Ok(Self {
+            digest: expected,
+            record,
+        })
+    }
+    pub fn digest(&self) -> &[u8; 32] {
+        &self.digest
+    }
+    fn interval_at(
+        &self,
+        now: MonotonicSample,
+    ) -> Result<(OperatorUtcInterval, u64), NativeClockAnchorError> {
+        let error = NativeClockAnchorError::InvalidClock;
+        let earlier = self.record.sample;
+        if !now.valid() || !earlier.same_clock(now) {
+            return Err(error);
+        }
+        let raw_elapsed = now
+            .monotonic_raw_ns
+            .checked_sub(earlier.monotonic_raw_ns)
+            .ok_or(error)?;
+        let boot_min = now
+            .boottime_before_ns
+            .checked_sub(earlier.boottime_after_ns)
+            .ok_or(error)?;
+        let boot_max = now
+            .boottime_after_ns
+            .checked_sub(earlier.boottime_before_ns)
+            .ok_or(error)?;
+        let raw_lower = advance_lower(raw_elapsed).ok_or(error)?;
+        let raw_upper = advance_upper(raw_elapsed).ok_or(error)?;
+        let lower = advance_lower(boot_min).ok_or(error)?;
+        let upper = advance_upper(boot_max).ok_or(error)?;
+        // CLOCK_MONOTONIC_RAW excludes suspend. Even a small suspend may
+        // fit within the overlapping rate intervals, so never use RAW's
+        // upper bound to propagate UTC or the age of an attestation.
+        // BOOTTIME includes suspend; RAW is an independent anomaly check,
+        // not a replacement for the conservative BOOTTIME interval.
+        if upper > MAX_AGE_NS || raw_lower > upper || raw_upper < lower {
+            return Err(error);
+        }
+        let interval = OperatorUtcInterval {
+            earliest_unix_ns: self
+                .record
+                .utc_lower_unix_ns
+                .checked_add(lower)
+                .ok_or(error)?,
+            latest_unix_ns: self
+                .record
+                .utc_upper_unix_ns
+                .checked_add(upper)
+                .ok_or(error)?,
+        };
+        Ok((interval, upper))
+    }
+    fn window_at(
+        &self,
+        now: MonotonicSample,
+        not_before: u64,
+        expires: u64,
+        runtime: u64,
+    ) -> Result<(OperatorUtcInterval, u64), NativeClockAnchorError> {
+        let error = NativeClockAnchorError::InvalidWindow;
+        let (interval, age_upper) = self.interval_at(now)?;
+        let needed = advance_upper(runtime).ok_or(error)?;
+        if not_before >= expires
+            || runtime == 0
+            || interval.earliest_unix_ns < not_before
+            || interval
+                .latest_unix_ns
+                .checked_add(needed)
+                .is_none_or(|end| end >= expires)
+            || age_upper
+                .checked_add(needed)
+                .is_none_or(|end| end > MAX_AGE_NS)
+        {
+            return Err(error);
+        }
+        let remaining = expires
+            .checked_sub(interval.latest_unix_ns)
+            .and_then(|n| n.checked_sub(1))
+            .ok_or(error)?;
+        let deadline = now
+            .boottime_before_ns
+            .checked_add(
+                conservative_boot_duration(remaining.min(MAX_AGE_NS - age_upper)).ok_or(error)?,
+            )
+            .ok_or(error)?;
+        if now
+            .boottime_after_ns
+            .checked_add(runtime)
+            .is_none_or(|end| end > deadline)
+        {
+            return Err(error);
+        }
+        Ok((interval, deadline))
+    }
+    fn check_at(
+        self,
+        now: MonotonicSample,
+        not_before_unix_s: u64,
+        expires_unix_s: u64,
+        max_runtime: Duration,
+    ) -> Result<CheckedOperatorClockWindow, NativeClockAnchorError> {
+        let error = NativeClockAnchorError::InvalidWindow;
+        let not_before_ns = not_before_unix_s.checked_mul(NANO).ok_or(error)?;
+        let expires_ns = expires_unix_s.checked_mul(NANO).ok_or(error)?;
+        let runtime_ns = u64::try_from(max_runtime.as_nanos()).map_err(|_| error)?;
+        let (_, deadline) = self.window_at(now, not_before_ns, expires_ns, runtime_ns)?;
+        Ok(CheckedOperatorClockWindow {
+            anchor: self,
+            not_before_ns,
+            expires_ns,
+            runtime_ns,
+            original_deadline_ns: deadline,
+            initial: now,
+        })
+    }
+    /// Local metadata/monotonic observation only; no local realtime read.
+    pub fn check_window(
+        self,
+        not_before_unix_s: u64,
+        expires_unix_s: u64,
+        max_runtime: Duration,
+    ) -> Result<CheckedOperatorClockWindow, NativeClockAnchorError> {
+        self.check_at(
+            observe_monotonic()?,
+            not_before_unix_s,
+            expires_unix_s,
+            max_runtime,
+        )
+    }
+}
+
+impl CheckedOperatorClockWindow {
+    fn recheck_at(
+        &self,
+        now: MonotonicSample,
+    ) -> Result<OperatorUtcInterval, NativeClockAnchorError> {
+        let error = NativeClockAnchorError::InvalidWindow;
+        if !self.initial.same_clock(now)
+            || now.boottime_before_ns < self.initial.boottime_before_ns
+            || now.monotonic_raw_ns < self.initial.monotonic_raw_ns
+            || now
+                .boottime_after_ns
+                .checked_add(self.runtime_ns)
+                .is_none_or(|end| end > self.original_deadline_ns)
+        {
+            return Err(error);
+        }
+        self.anchor
+            .window_at(now, self.not_before_ns, self.expires_ns, self.runtime_ns)
+            .map(|(interval, _)| interval)
+    }
+    /// Recheck against the same boot and immutable initial deadline.
+    pub fn recheck(&self) -> Result<OperatorUtcInterval, NativeClockAnchorError> {
+        self.recheck_at(observe_monotonic()?)
+    }
+    pub fn anchor_digest(&self) -> &[u8; 32] {
+        self.anchor.digest()
+    }
+}
+
+fn observe_monotonic() -> Result<MonotonicSample, NativeClockAnchorError> {
+    use rustix::time::{ClockId, clock_gettime};
+    use std::{fs, io::Read, os::unix::fs::MetadataExt};
+    let error = NativeClockAnchorError::InvalidClock;
+    let clock = |id: ClockId| -> Result<u64, NativeClockAnchorError> {
+        let t = clock_gettime(id);
+        let seconds = u64::try_from(t.tv_sec).map_err(|_| error)?;
+        let nanos = u64::try_from(t.tv_nsec).map_err(|_| error)?;
+        if nanos >= NANO {
+            return Err(error);
+        }
+        seconds
+            .checked_mul(NANO)
+            .and_then(|v| v.checked_add(nanos))
+            .ok_or(error)
+    };
+    let identity = || -> Result<(Uuid, u64, u64), NativeClockAnchorError> {
+        let mut buf = Vec::new();
+        fs::File::open("/proc/sys/kernel/random/boot_id")
+            .map_err(|_| error)?
+            .take(65)
+            .read_to_end(&mut buf)
+            .map_err(|_| error)?;
+        let text = std::str::from_utf8(&buf)
+            .map_err(|_| error)?
+            .strip_suffix('\n')
+            .ok_or(error)?;
+        let boot_id = Uuid::parse_str(text).map_err(|_| error)?;
+        if boot_id.to_string() != text || boot_id.is_nil() {
+            return Err(error);
+        }
+        let ns = fs::metadata("/proc/self/ns/time").map_err(|_| error)?;
+        if ns.ino() == 0 {
+            return Err(error);
+        }
+        Ok((boot_id, ns.dev(), ns.ino()))
+    };
+    let (boot_id, time_namespace_device, time_namespace_inode) = identity()?;
+    let sample = MonotonicSample {
+        boot_id,
+        time_namespace_device,
+        time_namespace_inode,
+        boottime_before_ns: clock(ClockId::Boottime)?,
+        monotonic_raw_ns: clock(ClockId::MonotonicRaw)?,
+        boottime_after_ns: clock(ClockId::Boottime)?,
+    };
+    if !sample.valid() || identity()? != (boot_id, time_namespace_device, time_namespace_inode) {
+        return Err(error);
+    }
+    Ok(sample)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+    const UTC: u64 = 1_800_000_000;
+    fn binding() -> NativeClockAnchorBinding<'static> {
+        NativeClockAnchorBinding {
+            task_id: Uuid::from_u128(1),
+            mode: RunMode::Run,
+            intent_sha3: [1; 32],
+            target_sha3: [2; 32],
+            authority_sha3: [3; 32],
+            owner: "operator",
+        }
+    }
+    fn fixture() -> Value {
+        json!({
+            "version":1,"purpose":"native_operator_utc_anchor","task_id":Uuid::from_u128(1).to_string(),"mode":"run",
+            "intent_sha3":"01".repeat(32),"target_sha3":"02".repeat(32),"authority_sha3":"03".repeat(32),"owner":"operator",
+            "sample":{"boot_id":Uuid::from_u128(2),"time_namespace_device":1,"time_namespace_inode":2,"boottime_before_ns":100*NANO,"monotonic_raw_ns":90*NANO,"boottime_after_ns":100*NANO+1_000_000},
+            "utc_lower_unix_ns":UTC*NANO,"utc_upper_unix_ns":(UTC+2)*NANO
+        })
+    }
+    fn parse(v: &Value) -> Result<OperatorClockAnchor, NativeClockAnchorError> {
+        let bytes = serde_json::to_vec(v).unwrap();
+        OperatorClockAnchor::parse(&bytes, Sha3_256::digest(&bytes).into(), &binding())
+    }
+    fn sample(boot: u64, raw: u64) -> MonotonicSample {
+        MonotonicSample {
+            boot_id: Uuid::from_u128(2),
+            time_namespace_device: 1,
+            time_namespace_inode: 2,
+            boottime_before_ns: boot * NANO,
+            monotonic_raw_ns: raw * NANO,
+            boottime_after_ns: boot * NANO + 1_000_000,
+        }
+    }
+    #[test]
+    fn pinned_statement_requires_exact_intent_target_authority_and_mode() {
+        let value = fixture();
+        let bytes = serde_json::to_vec(&value).unwrap();
+        assert!(OperatorClockAnchor::parse(&bytes, [0; 32], &binding()).is_err());
+        assert!(OperatorClockAnchor::parse(&bytes, [4; 32], &binding()).is_err());
+        assert!(parse(&value).is_ok());
+        for (field, substitution) in [
+            ("task_id", json!(Uuid::from_u128(7))),
+            ("mode", json!("resume")),
+            ("intent_sha3", json!("09".repeat(32))),
+            ("target_sha3", json!("09".repeat(32))),
+            ("authority_sha3", json!("09".repeat(32))),
+            ("owner", json!("another")),
+            ("purpose", json!("execution_authorized")),
+            ("version", json!(2)),
+        ] {
+            let mut wrong = value.clone();
+            wrong[field] = substitution;
+            assert!(parse(&wrong).is_err(), "{field}");
+        }
+        let mut wrong = value.clone();
+        wrong["trusted_initial_utc_verified"] = json!(true);
+        assert!(parse(&wrong).is_err());
+        let mut wrong = value;
+        wrong["utc_upper_unix_ns"] = json!((UTC + 6) * NANO);
+        assert!(parse(&wrong).is_err());
+    }
+    #[test]
+    fn attested_window_contains_entire_runtime_with_margin() {
+        let a = parse(&fixture()).unwrap();
+        let (interval, _) = a.interval_at(sample(110, 100)).unwrap();
+        assert!(interval.earliest_unix_ns < (UTC + 10) * NANO);
+        assert!(interval.latest_unix_ns > (UTC + 12) * NANO);
+        let max = Duration::from_secs(600);
+        assert!(
+            a.window_at(sample(110, 100), UTC * NANO, (UTC + 610) * NANO, 600 * NANO)
+                .is_err()
+        );
+        assert!(
+            a.window_at(
+                sample(110, 100),
+                (UTC + 10) * NANO,
+                (UTC + 1000) * NANO,
+                600 * NANO
+            )
+            .is_err()
+        );
+        let window = a.check_at(sample(110, 100), UTC, UTC + 1000, max).unwrap();
+        assert!(window.recheck_at(sample(120, 110)).is_ok());
+        assert!(window.recheck_at(sample(109, 99)).is_err());
+        assert!(window.recheck_at(sample(600, 590)).is_err());
+    }
+    #[test]
+    fn small_overlapping_suspend_never_uses_raw_to_extend_utc_deadline() {
+        let a = parse(&fixture()).unwrap();
+        let mut recent = sample(110, 100);
+        recent.boottime_before_ns += 100_000_000;
+        recent.boottime_after_ns += 100_000_000;
+        let (interval, age_upper) = a.interval_at(recent).unwrap();
+        let raw_upper = advance_upper(10 * NANO).unwrap();
+        let boot_upper = advance_upper(10 * NANO + 101_000_000).unwrap();
+        assert!(age_upper > raw_upper);
+        assert_eq!(age_upper, boot_upper);
+        assert_eq!(interval.latest_unix_ns, (UTC + 2) * NANO + boot_upper);
+    }
+
+    #[test]
+    fn boot_namespace_future_suspend_stale_and_divergent_samples_fail_closed() {
+        let a = parse(&fixture()).unwrap();
+        for now in [
+            MonotonicSample {
+                boot_id: Uuid::from_u128(3),
+                ..sample(110, 100)
+            },
+            MonotonicSample {
+                time_namespace_inode: 9,
+                ..sample(110, 100)
+            },
+            MonotonicSample {
+                time_namespace_device: 9,
+                ..sample(110, 100)
+            },
+            sample(99, 89),
+            sample(600, 100),
+            sample(110, 300),
+            sample(3800, 3790),
+            MonotonicSample {
+                boottime_after_ns: 111 * NANO,
+                ..sample(110, 100)
+            },
+        ] {
+            assert!(a.interval_at(now).is_err(), "{now:?}");
+        }
+    }
+    #[test]
+    fn arithmetic_overflow_or_window_beyond_anchor_age_is_rejected() {
+        let mut v = fixture();
+        v["utc_lower_unix_ns"] = json!(u64::MAX - 1);
+        v["utc_upper_unix_ns"] = json!(u64::MAX);
+        let a = parse(&v).unwrap();
+        assert!(a.interval_at(sample(110, 100)).is_err());
+        let a = parse(&fixture()).unwrap();
+        assert!(
+            a.check_at(sample(110, 100), UTC, u64::MAX, Duration::from_secs(600))
+                .is_err()
+        );
+        let a = parse(&fixture()).unwrap();
+        assert!(
+            a.check_at(
+                sample(110, 100),
+                UTC,
+                UTC + 10_000,
+                Duration::from_secs(3600)
+            )
+            .is_err()
+        );
+    }
+    #[test]
+    #[ignore = "metadata-only local Linux boot and time namespace observations; no UTC trust is asserted"]
+    fn actual_monotonic_sample_only_has_local_identity() {
+        let a = observe_monotonic().unwrap();
+        let b = observe_monotonic().unwrap();
+        assert!(a.valid() && b.valid() && a.same_clock(b));
+        assert!(
+            b.boottime_before_ns >= a.boottime_before_ns
+                && b.monotonic_raw_ns >= a.monotonic_raw_ns
+        );
+    }
+}

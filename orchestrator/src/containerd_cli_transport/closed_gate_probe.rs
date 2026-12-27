@@ -762,6 +762,34 @@ async fn native_closed_gate_isolation_and_held_stop_observer() {
     require_no_start_marker(&role_root);
     eprintln!("closed-gate-probe: acquiring OOM guard");
     let oom = NativeValidationOomGuard::acquire(manifest.host_uid).expect("pre-start OOM guard");
+    // Bind the exact original observed target to this independently pinned
+    // probe, before any start. This test-only record is not a qualifying
+    // production target, authority statement, or a substitute for held stop.
+    let target_record = || {
+        let hex = |value: &[u8; 32]| value.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        serde_json::to_vec(&serde_json::json!({
+            "version":1,
+            "test_only":true,
+            "execution_authorized":false,
+            "role":manifest.role.name(),
+            "cid":manifest.cid,
+            "namespace":format!("mipsorcu-{}", manifest.deployment),
+            "image":image,
+            "chain_id":leaf,
+            "parent_chain_id":parent,
+            "probe_manifest_sha3":hex(&expected),
+            "rendered_oci_sha3":hex(&spec_sha),
+            "target_fingerprint":hex(target.fingerprint().bytes()),
+            "rootless_platform_observation_sha3":hex(&target.fixture_platform_observation_digest()),
+        }))
+        .unwrap()
+    };
+    target.recheck().await.expect("target before ready");
+    let initial_target_record = target_record();
+    write_new(
+        &role_root.join("closed-gate-target-observed.json"),
+        &initial_target_record,
+    );
     // This file means OBSERVER READY only. It is not a start permit; the
     // separate operator-approved fixture controller owns any start action.
     write_new(
@@ -988,6 +1016,16 @@ async fn native_closed_gate_isolation_and_held_stop_observer() {
         .unwrap();
     assert_eq!(gate_identity(&gate, manifest.host_uid), gate_before);
     verify_fixture_inputs(&manifest, &role_root, &spec_value, intent);
+    target.recheck().await.expect("same target after held stop");
+    let final_target_record = target_record();
+    assert_eq!(
+        final_target_record, initial_target_record,
+        "test target changed"
+    );
+    write_new(
+        &role_root.join("closed-gate-target-rechecked.json"),
+        &final_target_record,
+    );
     write_new(
         &role_root.join("closed-gate-stop-observed.json"),
         &serde_json::to_vec(&serde_json::json!({

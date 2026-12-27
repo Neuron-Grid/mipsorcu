@@ -76,7 +76,11 @@ pub mod mock_github;
 #[cfg(target_os = "linux")]
 pub mod native_claude_channel_worker;
 #[cfg(target_os = "linux")]
+pub mod native_clock_anchor;
+#[cfg(target_os = "linux")]
 pub mod native_execution_layout;
+#[cfg(target_os = "linux")]
+pub mod native_qualification_record;
 #[cfg(target_os = "linux")]
 pub mod native_run_intent;
 #[cfg(target_os = "linux")]

@@ -93,6 +93,22 @@ impl ObservedLocalContainerdTarget {
         ContainerdTargetFingerprint(digest.finalize().into())
     }
 
+    /// Test-only, scope-independent *observation* of the same rootless
+    /// runtime identities used by the target fingerprint. This deliberately
+    /// is not the full platform qualification (kernel/build/image/security
+    /// contract and independently reviewed evidence are still required).
+    #[cfg(test)]
+    pub(crate) fn fixture_platform_observation_digest(&self) -> [u8; 32] {
+        fixture_platform_digest_from_observations(
+            self.daemon,
+            self.host_uid,
+            &self.state.fingerprint(),
+            &self.daemon_process.fingerprint(),
+            &self.rootlesskit_parent.fingerprint(),
+            self.scope.snapshotter(),
+        )
+    }
+
     pub(crate) fn validation_reference_pids(&self) -> [u32; 2] {
         [self.state.child().pid(), self.daemon.pid]
     }
@@ -318,8 +334,105 @@ fn matches_peer(uid: u32, pid: Option<i32>, expected_uid: u32, expected_pid: u32
 }
 
 #[cfg(test)]
+fn fixture_platform_digest_from_observations(
+    daemon: ContainerdDaemonIdentity,
+    host_uid: u32,
+    state: &[u8; 32],
+    daemon_process: &[u8; 32],
+    rootlesskit_parent: &[u8; 32],
+    snapshotter: &str,
+) -> [u8; 32] {
+    use sha3::{Digest, Sha3_256};
+    let mut digest = Sha3_256::new();
+    digest.update(b"mipsorcu:rootless-fixture-platform-observation:v1:");
+    digest.update(daemon.uuid.as_bytes());
+    digest.update(daemon.pid.to_be_bytes());
+    digest.update(daemon.pid_namespace_inode.to_be_bytes());
+    digest.update(host_uid.to_be_bytes());
+    digest.update(state);
+    digest.update(daemon_process);
+    digest.update(rootlesskit_parent);
+    digest.update(snapshotter.as_bytes());
+    digest.finalize().into()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixture_platform_observation_binds_rootless_identity_not_scope() {
+        let daemon = ContainerdDaemonIdentity {
+            uuid: uuid::Uuid::from_u128(1),
+            pid: 10,
+            pid_namespace_inode: 20,
+        };
+        let first = fixture_platform_digest_from_observations(
+            daemon,
+            1000,
+            &[1; 32],
+            &[2; 32],
+            &[3; 32],
+            "overlayfs",
+        );
+        let same = fixture_platform_digest_from_observations(
+            daemon,
+            1000,
+            &[1; 32],
+            &[2; 32],
+            &[3; 32],
+            "overlayfs",
+        );
+        assert_eq!(first, same);
+        assert_ne!(first, [0; 32]);
+        for changed in [
+            fixture_platform_digest_from_observations(
+                ContainerdDaemonIdentity { pid: 11, ..daemon },
+                1000,
+                &[1; 32],
+                &[2; 32],
+                &[3; 32],
+                "overlayfs",
+            ),
+            fixture_platform_digest_from_observations(
+                daemon,
+                1001,
+                &[1; 32],
+                &[2; 32],
+                &[3; 32],
+                "overlayfs",
+            ),
+            fixture_platform_digest_from_observations(
+                daemon,
+                1000,
+                &[9; 32],
+                &[2; 32],
+                &[3; 32],
+                "overlayfs",
+            ),
+            fixture_platform_digest_from_observations(
+                daemon,
+                1000,
+                &[1; 32],
+                &[9; 32],
+                &[3; 32],
+                "overlayfs",
+            ),
+            fixture_platform_digest_from_observations(
+                daemon,
+                1000,
+                &[1; 32],
+                &[2; 32],
+                &[9; 32],
+                "overlayfs",
+            ),
+            fixture_platform_digest_from_observations(
+                daemon, 1000, &[1; 32], &[2; 32], &[3; 32], "native",
+            ),
+        ] {
+            assert_ne!(first, changed);
+        }
+    }
 
     #[test]
     fn rootlesskit_report_requires_exact_child_and_state_with_complete_framing() {
