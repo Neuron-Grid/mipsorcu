@@ -4729,14 +4729,7 @@ impl NativeSyntheticCreateTransport {
         if let Some(error) = execution_error {
             return Err(error);
         }
-        if exit_status != 0
-            || validation_memory != Some(crate::containerd_cgroup::NativeMemoryOutcome::Clean)
-        {
-            return Err(SupervisorError::OutputInvalid);
-        }
-        let bytes = cli_result
-            .and_then(Result::ok)
-            .ok_or(SupervisorError::OutputInvalid)?;
+        let bytes = native_patch_apply_output(exit_status, cli_result, validation_memory)?;
         authorization
             .scope
             .job
@@ -4964,9 +4957,10 @@ impl NativeSyntheticCreateTransport {
                     }
                 }
             }
-            if response.as_ref().is_some_and(|value| {
-                value.exit_code != 0 || !value.stderr.is_empty() || value.stdout.is_empty()
-            }) {
+            if response
+                .as_ref()
+                .is_some_and(|value| !native_read_response_valid(value))
+            {
                 error = Some(SupervisorError::OutputInvalid);
             }
             if error.is_none() {
@@ -5086,21 +5080,13 @@ impl NativeSyntheticCreateTransport {
         if let Some(error) = error {
             return Err(error);
         }
-        if !normal
-            || exit_status != 0
-            || validation_memory != Some(crate::containerd_cgroup::NativeMemoryOutcome::Clean)
-            || !matches!(cli, Some(Ok(bytes)) if bytes.is_empty())
-        {
-            return Err(SupervisorError::OutputInvalid);
-        }
+        native_read_exit_verdict(exit_status, cli.as_ref(), validation_memory, normal)?;
         authorization
             .verify_live(intent)
             .await
             .map_err(|_| SupervisorError::LeaseUnavailable)?;
         response
-            .filter(|value| {
-                value.exit_code == 0 && value.stderr.is_empty() && !value.stdout.is_empty()
-            })
+            .filter(native_read_response_valid)
             .map(|value| value.stdout)
             .ok_or(SupervisorError::OutputInvalid)
     }
@@ -5295,9 +5281,49 @@ impl NativeSyntheticCreateTransport {
     }
 }
 
-/// The worker's attached CLI and independently stopped task must agree,
-/// and clean memory evidence must cover the full lifetime. No output from
-/// a cancelled or unresolved execution reaches this classifier.
+/// Pure exit predicates, called only after independent stop proof,
+/// reconciliation and error checks. They do not prove stop, verify receipts,
+/// validate provider frames or authorize execution.
+fn native_patch_apply_output(
+    exit_status: u32,
+    cli_result: Option<Result<Vec<u8>, ReadTransportError>>,
+    memory: Option<crate::containerd_cgroup::NativeMemoryOutcome>,
+) -> Result<Vec<u8>, crate::supervisor::SupervisorError> {
+    use crate::supervisor::SupervisorError;
+    if exit_status != 0 || memory != Some(crate::containerd_cgroup::NativeMemoryOutcome::Clean) {
+        return Err(SupervisorError::OutputInvalid);
+    }
+    cli_result
+        .and_then(Result::ok)
+        .ok_or(SupervisorError::OutputInvalid)
+}
+
+fn native_read_exit_verdict(
+    exit_status: u32,
+    cli_result: Option<&Result<Vec<u8>, ReadTransportError>>,
+    memory: Option<crate::containerd_cgroup::NativeMemoryOutcome>,
+    gateway_normal: bool,
+) -> Result<(), crate::supervisor::SupervisorError> {
+    if !gateway_normal
+        || exit_status != 0
+        || memory != Some(crate::containerd_cgroup::NativeMemoryOutcome::Clean)
+        || !matches!(cli_result, Some(Ok(bytes)) if bytes.is_empty())
+    {
+        return Err(crate::supervisor::SupervisorError::OutputInvalid);
+    }
+    Ok(())
+}
+
+/// Response shape alone is never a task-stop or provider-frame proof.
+fn native_read_response_valid(value: &crate::containerd_channel::NativeWorkerResponse) -> bool {
+    value.exit_code == 0 && value.stderr.is_empty() && !value.stdout.is_empty()
+}
+
+/// The exact status is from the independently stopped task, not the CLI.
+/// nerdctl start --attach collapses nonzero exits into CommandFailed; this
+/// only corroborates failure, not a particular exit code. Clean memory
+/// evidence must cover the full lifetime. No output from a cancelled or
+/// unresolved execution reaches this classifier.
 fn native_validation_exit_verdict(
     exit_status: u32,
     cli_result: Option<&Result<Vec<u8>, ReadTransportError>>,
@@ -5542,12 +5568,87 @@ mod synthetic_file_tests {
         assert!(native_validation_exit_verdict(0, None, clean).is_err());
         assert!(native_validation_exit_verdict(0, Some(&failed), clean).is_err());
         assert!(native_validation_exit_verdict(101, Some(&success), clean).is_err());
-        assert!(native_validation_exit_verdict(137, Some(&failed), clean).is_err());
+        for status in [1, 125, 137, 255, u32::MAX] {
+            assert!(native_validation_exit_verdict(status, Some(&failed), clean).is_err());
+            assert!(native_validation_exit_verdict(status, Some(&success), clean).is_err());
+        }
         assert!(native_validation_exit_verdict(0, Some(&Ok(vec![1])), clean).is_err());
         assert!(
             native_validation_exit_verdict(101, Some(&Err(ReadTransportError::Deadline)), clean)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn native_apply_and_read_exit_verdicts_require_exact_success() {
+        use crate::containerd_cgroup::NativeMemoryOutcome;
+        use crate::supervisor::SupervisorError;
+        let success = Ok(vec![]);
+        let output = Ok(vec![1]);
+        let failure = Err(ReadTransportError::CommandFailed);
+        let timeout = Err(ReadTransportError::Deadline);
+        let disconnected = Err(ReadTransportError::ReadFailed);
+        for status in [0, 1, 101, 125, 137, 255, u32::MAX] {
+            for memory in [
+                None,
+                Some(NativeMemoryOutcome::Clean),
+                Some(NativeMemoryOutcome::Unknown),
+                Some(NativeMemoryOutcome::EventObserved),
+            ] {
+                for cli in [
+                    None,
+                    Some(&success),
+                    Some(&output),
+                    Some(&failure),
+                    Some(&timeout),
+                    Some(&disconnected),
+                ] {
+                    let stopped_clean = status == 0 && memory == Some(NativeMemoryOutcome::Clean);
+                    let expected_apply = match cli {
+                        Some(Ok(bytes)) if stopped_clean => Ok(bytes.clone()),
+                        _ => Err(SupervisorError::OutputInvalid),
+                    };
+                    assert_eq!(
+                        native_patch_apply_output(status, cli.cloned(), memory),
+                        expected_apply
+                    );
+                    for gateway_normal in [false, true] {
+                        assert_eq!(
+                            native_read_exit_verdict(status, cli, memory, gateway_normal),
+                            if stopped_clean
+                                && gateway_normal
+                                && matches!(cli, Some(Ok(bytes)) if bytes.is_empty())
+                            {
+                                Ok(())
+                            } else {
+                                Err(SupervisorError::OutputInvalid)
+                            }
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_read_response_rejects_unknown_exit_and_incomplete_or_error_output() {
+        for exit_code in [0, 1, 101, 125, 137, 255] {
+            for stdout in [vec![], vec![1]] {
+                for stderr in [vec![], vec![1]] {
+                    let expected = exit_code == 0 && !stdout.is_empty() && stderr.is_empty();
+                    assert_eq!(
+                        native_read_response_valid(
+                            &crate::containerd_channel::NativeWorkerResponse {
+                                exit_code,
+                                stdout: stdout.clone(),
+                                stderr,
+                            }
+                        ),
+                        expected
+                    );
+                }
+            }
+        }
     }
 
     #[test]

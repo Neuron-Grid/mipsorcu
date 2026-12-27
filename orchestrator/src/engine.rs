@@ -8158,6 +8158,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unavailable_provider_blocks_and_explicit_resume_does_not_dispatch_again() {
+        use std::sync::atomic::AtomicUsize;
+        struct UnavailableRunner {
+            calls: Arc<AtomicUsize>,
+        }
+        impl StageRunner for UnavailableRunner {
+            in_memory_cancellation!();
+            fn validate_configuration(&self) -> Result<(), crate::agent::ConfigError> {
+                Ok(())
+            }
+            fn agent_roles(&self) -> (Provider, Provider) {
+                (Provider::Codex, Provider::Claude)
+            }
+            async fn execute(
+                &self,
+                _: &Lease,
+                _: Uuid,
+                _: Stage,
+                _: &TaskRecord,
+                _: &TrustedPolicy,
+                _: ExecutionBudget,
+            ) -> Result<StageOutput, StageFailure> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Err(StageFailure::Agent(Failure::Unavailable))
+            }
+            async fn stop_and_verify(&self, _: &Lease, _: Uuid) -> Result<(), ()> {
+                Ok(())
+            }
+        }
+
+        let (base, db, id, _) = fixture();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let engine = Engine {
+            store: base.store,
+            policies: base.policies,
+            evidence: base.evidence,
+            runner: UnavailableRunner {
+                calls: calls.clone(),
+            },
+            recovery: base.recovery,
+            mock_github: None,
+            lease_ttl: base.lease_ttl,
+        };
+        assert_eq!(
+            engine.run_one(id, "worker").await.unwrap(),
+            StepResult::BlockedStageFailure(StageFailure::Agent(Failure::Unavailable))
+        );
+        {
+            let db = db.lock().unwrap();
+            assert_eq!(db.task.state, State::Blocked);
+            assert_eq!(db.task.checkpoint, Some(State::Planning));
+            assert_eq!(db.task.model_tokens, 0);
+            assert_eq!(db.ops.len(), 1);
+            assert!(matches!(
+                db.ops.values().next(),
+                Some(OperationLookup::Ambiguous)
+            ));
+        }
+        // Missing reported usage is not evidence for zero actual provider
+        // usage. A new fence does not make the ambiguous call dispatchable.
+        assert_eq!(
+            engine.resume(id, "resume-worker").await.unwrap(),
+            StepResult::BlockedAmbiguousOperation
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let db = db.lock().unwrap();
+        assert_eq!(db.task.state, State::Blocked);
+        assert_eq!(db.task.model_tokens, 0);
+        assert_eq!(db.ops.len(), 1);
+    }
+
+    #[tokio::test]
     async fn unresolved_pull_request_creation_blocks_before_validation_is_prepared() {
         let (engine, db, id, _) = fixture();
         {

@@ -1196,6 +1196,22 @@ mod tests {
             )
         };
         assert_eq!(check_validation(&validation), Ok(()));
+        // A real attach error can leave a nonempty runtime label. Never
+        // interpret it as an allowed cleanup metadata mutation.
+        for (label, annotation) in [(true, false), (false, true), (true, true)] {
+            let mut changed = validation.clone();
+            if label {
+                changed[0]["Labels"]["nerdctl/error"] = json!("synthetic transport error");
+            }
+            if annotation {
+                changed[0]["Spec"]["annotations"]["nerdctl/error"] =
+                    json!("synthetic transport error");
+            }
+            assert_eq!(
+                check_validation(&changed),
+                Err(ContainerdObservationError::IdentityMismatch)
+            );
+        }
         for wrong in ["nerdctl/mounts.3", "nerdctl/mounts.01", "nerdctl/mounts.99"] {
             let mut changed = validation.clone();
             changed[0]["Labels"][wrong] = json!("extra");
