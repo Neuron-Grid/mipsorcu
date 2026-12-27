@@ -21,12 +21,15 @@ const MAX_AGE_NS: u64 = 3600 * NANO;
 const MAX_UTC_WIDTH_NS: u64 = 5 * NANO;
 const MAX_SAMPLE_SPAN_NS: u64 = 250_000_000;
 const MAX_RECORD_BYTES: usize = 8 * 1024;
+const MAX_QUORUM_BYTES: usize = 32 * 1024;
+const MAX_QUORUM_COLLECTION_NS: u64 = 10 * NANO;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NativeClockAnchorError {
     InvalidPin,
     InvalidClock,
     InvalidWindow,
+    InvalidQuorum,
 }
 impl std::fmt::Display for NativeClockAnchorError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -36,6 +39,7 @@ impl std::fmt::Display for NativeClockAnchorError {
             Self::InvalidWindow => {
                 "native operator attested UTC window does not cover the policy runtime"
             }
+            Self::InvalidQuorum => "native operator UTC quorum claims are inconsistent",
         })
     }
 }
@@ -108,6 +112,33 @@ struct Record {
     utc_upper_unix_ns: u64,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QuorumManifest {
+    version: u32,
+    purpose: String,
+    task_id: String,
+    mode: Mode,
+    intent_sha3: String,
+    target_sha3: String,
+    authority_sha3: String,
+    anchor_sha3: String,
+    owner: String,
+    sources: [QuorumSourceClaim; 3],
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QuorumSourceClaim {
+    operator_id: String,
+    public_key_sha3: String,
+    nonce_sha3: String,
+    packet_evidence_sha3: String,
+    sent: MonotonicSample,
+    received: MonotonicSample,
+    midpoint_unix_ns: u64,
+    radius_ns: u64,
+}
+
 /// A statement with an independently matched digest and bindings; it grants
 /// no authority and is never named `TrustedUtc`. Only an independently
 /// verified real time source and clock-rate qualification could make its
@@ -159,6 +190,43 @@ fn conservative_boot_duration(real_ns: u64) -> Option<u64> {
             .checked_div(PPM)?,
     )
     .ok()
+}
+
+// Conservative elapsed time bounds under the independently required rate
+// qualification. RAW is an anomaly check only, not a tighter UTC upper bound.
+fn elapsed_clock_bounds(
+    earlier: MonotonicSample,
+    now: MonotonicSample,
+) -> Result<(u64, u64), NativeClockAnchorError> {
+    let error = NativeClockAnchorError::InvalidClock;
+    if !earlier.valid() || !now.valid() || !earlier.same_clock(now) {
+        return Err(error);
+    }
+    let raw_elapsed = now
+        .monotonic_raw_ns
+        .checked_sub(earlier.monotonic_raw_ns)
+        .ok_or(error)?;
+    let boot_min = now
+        .boottime_before_ns
+        .checked_sub(earlier.boottime_after_ns)
+        .ok_or(error)?;
+    let boot_max = now
+        .boottime_after_ns
+        .checked_sub(earlier.boottime_before_ns)
+        .ok_or(error)?;
+    let raw_lower = advance_lower(raw_elapsed).ok_or(error)?;
+    let raw_upper = advance_upper(raw_elapsed).ok_or(error)?;
+    let lower = advance_lower(boot_min).ok_or(error)?;
+    let upper = advance_upper(boot_max).ok_or(error)?;
+    // CLOCK_MONOTONIC_RAW excludes suspend. Even a small suspend may
+    // fit within the overlapping rate intervals, so never use RAW's
+    // upper bound to propagate UTC or the age of an attestation.
+    // BOOTTIME includes suspend; RAW is an independent anomaly check,
+    // not a replacement for the conservative BOOTTIME interval.
+    if upper > MAX_AGE_NS || raw_lower > upper || raw_upper < lower {
+        return Err(error);
+    }
+    Ok((lower, upper))
 }
 
 impl OperatorClockAnchor {
@@ -214,39 +282,120 @@ impl OperatorClockAnchor {
     pub fn digest(&self) -> &[u8; 32] {
         &self.digest
     }
+    /// Check the exact arithmetic of a separately pinned three-source UTC
+    /// quorum claim at this anchor's original sample. Does not authenticate
+    /// any packet, operator, nonce, clock-rate qualification or clock
+    /// observation. In particular this is NOT a trusted UTC authorization.
+    /// The median interval contains the true instant only if at least two
+    /// independently authenticated sources' intervals actually contain it.
+    pub fn check_quorum_claims(
+        &self,
+        raw: &[u8],
+        expected_sha3: [u8; 32],
+    ) -> Result<OperatorUtcInterval, NativeClockAnchorError> {
+        use NativeClockAnchorError::{InvalidPin, InvalidQuorum};
+        use std::collections::BTreeSet;
+        if raw.is_empty()
+            || raw.len() > MAX_QUORUM_BYTES
+            || expected_sha3 == [0; 32]
+            || expected_sha3 == self.digest
+            || <[u8; 32]>::from(Sha3_256::digest(raw)) != expected_sha3
+        {
+            return Err(InvalidPin);
+        }
+        let q: QuorumManifest = serde_json::from_slice(raw).map_err(|_| InvalidPin)?;
+        let pin = |value: &str| {
+            decode_disclosure_hash(value)
+                .ok()
+                .filter(|v| *v != [0; 32])
+                .ok_or(InvalidPin)
+        };
+        let authority = pin(&self.record.authority_sha3)?;
+        let intent = pin(&self.record.intent_sha3)?;
+        let target = pin(&self.record.target_sha3)?;
+        if q.version != 1
+            || q.purpose != "native_operator_utc_quorum_claims"
+            || q.task_id != self.record.task_id
+            || q.mode != self.record.mode
+            || q.owner != self.record.owner
+            || pin(&q.intent_sha3)? != intent
+            || pin(&q.target_sha3)? != target
+            || pin(&q.authority_sha3)? != authority
+            || pin(&q.anchor_sha3)? != self.digest
+        {
+            return Err(InvalidPin);
+        }
+        let mut operators = BTreeSet::new();
+        let mut seen = BTreeSet::from([self.digest, expected_sha3, intent, target, authority]);
+        if seen.len() != 5 {
+            return Err(InvalidPin);
+        }
+        let mut intervals = [(0, 0); 3];
+        for (slot, source) in intervals.iter_mut().zip(q.sources) {
+            if source.operator_id.is_empty()
+                || source.operator_id.len() > 64
+                || !source
+                    .operator_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                || !operators.insert(source.operator_id)
+                || !seen.insert(pin(&source.public_key_sha3)?)
+                || !seen.insert(pin(&source.nonce_sha3)?)
+                || !seen.insert(pin(&source.packet_evidence_sha3)?)
+                || source.midpoint_unix_ns == 0
+                || source.radius_ns == 0
+            {
+                return Err(InvalidQuorum);
+            }
+            elapsed_clock_bounds(source.sent, source.received)?;
+            elapsed_clock_bounds(source.received, self.record.sample)?;
+            let (_, upper) = elapsed_clock_bounds(source.sent, self.record.sample)?;
+            if upper > MAX_QUORUM_COLLECTION_NS {
+                return Err(InvalidQuorum);
+            }
+            let lower = source
+                .midpoint_unix_ns
+                .checked_sub(source.radius_ns)
+                .ok_or(InvalidQuorum)?;
+            let upper = source
+                .midpoint_unix_ns
+                .checked_add(source.radius_ns)
+                .and_then(|v| v.checked_add(upper))
+                .ok_or(InvalidQuorum)?;
+            *slot = (lower, upper);
+        }
+        if !(0..3).any(|i| {
+            (i + 1..3)
+                .any(|j| intervals[i].0.max(intervals[j].0) <= intervals[i].1.min(intervals[j].1))
+        }) {
+            return Err(InvalidQuorum);
+        }
+        let mut lows = intervals.map(|v| v.0);
+        let mut highs = intervals.map(|v| v.1);
+        lows.sort_unstable();
+        highs.sort_unstable();
+        let (earliest, latest) = (lows[1], highs[1]);
+        if earliest == 0
+            || latest
+                .checked_sub(earliest)
+                .is_none_or(|width| width > MAX_UTC_WIDTH_NS)
+            || earliest != self.record.utc_lower_unix_ns
+            || latest != self.record.utc_upper_unix_ns
+        {
+            return Err(InvalidQuorum);
+        }
+        Ok(OperatorUtcInterval {
+            earliest_unix_ns: earliest,
+            latest_unix_ns: latest,
+        })
+    }
+
     fn interval_at(
         &self,
         now: MonotonicSample,
     ) -> Result<(OperatorUtcInterval, u64), NativeClockAnchorError> {
         let error = NativeClockAnchorError::InvalidClock;
-        let earlier = self.record.sample;
-        if !now.valid() || !earlier.same_clock(now) {
-            return Err(error);
-        }
-        let raw_elapsed = now
-            .monotonic_raw_ns
-            .checked_sub(earlier.monotonic_raw_ns)
-            .ok_or(error)?;
-        let boot_min = now
-            .boottime_before_ns
-            .checked_sub(earlier.boottime_after_ns)
-            .ok_or(error)?;
-        let boot_max = now
-            .boottime_after_ns
-            .checked_sub(earlier.boottime_before_ns)
-            .ok_or(error)?;
-        let raw_lower = advance_lower(raw_elapsed).ok_or(error)?;
-        let raw_upper = advance_upper(raw_elapsed).ok_or(error)?;
-        let lower = advance_lower(boot_min).ok_or(error)?;
-        let upper = advance_upper(boot_max).ok_or(error)?;
-        // CLOCK_MONOTONIC_RAW excludes suspend. Even a small suspend may
-        // fit within the overlapping rate intervals, so never use RAW's
-        // upper bound to propagate UTC or the age of an attestation.
-        // BOOTTIME includes suspend; RAW is an independent anomaly check,
-        // not a replacement for the conservative BOOTTIME interval.
-        if upper > MAX_AGE_NS || raw_lower > upper || raw_upper < lower {
-            return Err(error);
-        }
+        let (lower, upper) = elapsed_clock_bounds(self.record.sample, now)?;
         let interval = OperatorUtcInterval {
             earliest_unix_ns: self
                 .record
@@ -486,6 +635,101 @@ mod tests {
         wrong["utc_upper_unix_ns"] = json!((UTC + 6) * NANO);
         assert!(parse(&wrong).is_err());
     }
+    #[test]
+    fn three_source_quorum_claim_is_exact_arithmetic_not_authenticated_time() {
+        let mut value = fixture();
+        // Two sources cover the same synthetic instant; third is signed
+        // only in a separate offline prototype, here deliberately a claim.
+        let anchor_sample = sample(100, 90);
+        let sent = MonotonicSample {
+            boottime_before_ns: 99 * NANO + 900_000_000,
+            boottime_after_ns: 99 * NANO + 901_000_000,
+            monotonic_raw_ns: 89 * NANO + 900_000_000,
+            ..anchor_sample
+        };
+        let recv = MonotonicSample {
+            boottime_before_ns: 99 * NANO + 950_000_000,
+            boottime_after_ns: 99 * NANO + 951_000_000,
+            monotonic_raw_ns: 89 * NANO + 950_000_000,
+            ..anchor_sample
+        };
+        let json_sample = |x: MonotonicSample| json!({"boot_id":x.boot_id,"time_namespace_device":x.time_namespace_device,"time_namespace_inode":x.time_namespace_inode,"boottime_before_ns":x.boottime_before_ns,"boottime_after_ns":x.boottime_after_ns,"monotonic_raw_ns":x.monotonic_raw_ns});
+        let (_, upper) = elapsed_clock_bounds(sent, anchor_sample).unwrap();
+        let mid = UTC * NANO;
+        let lower = mid - NANO;
+        let latest = mid + NANO + upper;
+        value["sample"] = json_sample(anchor_sample);
+        value["utc_lower_unix_ns"] = json!(lower);
+        value["utc_upper_unix_ns"] = json!(latest);
+        let a = parse(&value).unwrap();
+        let digest = |v: u8| format!("{v:02x}").repeat(32);
+        let sources=(0..3).map(|i|json!({"operator_id":format!("synthetic-{i}"),"public_key_sha3":digest(40+i),"nonce_sha3":digest(50+i),"packet_evidence_sha3":digest(60+i),"sent":json_sample(sent),"received":json_sample(recv),"midpoint_unix_ns":mid+if i==2{20*NANO}else{0},"radius_ns":NANO})).collect::<Vec<_>>();
+        let q = json!({"version":1,"purpose":"native_operator_utc_quorum_claims","task_id":value["task_id"],"mode":value["mode"],"intent_sha3":value["intent_sha3"],"target_sha3":value["target_sha3"],"authority_sha3":value["authority_sha3"],"anchor_sha3":a.digest().iter().map(|v|format!("{v:02x}")).collect::<String>(),"owner":value["owner"],"sources":sources});
+        let checked = |value: &serde_json::Value| {
+            let raw = serde_json::to_vec(value).unwrap();
+            a.check_quorum_claims(&raw, Sha3_256::digest(&raw).into())
+        };
+        let result = checked(&q).unwrap();
+        assert_eq!(
+            result,
+            OperatorUtcInterval {
+                earliest_unix_ns: lower,
+                latest_unix_ns: latest
+            }
+        );
+        assert!(result.earliest_unix_ns <= mid && mid <= result.latest_unix_ns);
+        for (field, wrong) in [
+            ("purpose", json!("execution")),
+            ("mode", json!("resume")),
+            ("anchor_sha3", json!(digest(90))),
+            ("owner", json!("wrong")),
+            ("authority_authenticated", json!(true)),
+        ] {
+            let mut bad = q.clone();
+            bad[field] = wrong;
+            assert!(checked(&bad).is_err(), "{field}");
+        }
+        for (field, wrong) in [
+            ("operator_id", q["sources"][0]["operator_id"].clone()),
+            (
+                "public_key_sha3",
+                q["sources"][0]["public_key_sha3"].clone(),
+            ),
+            ("nonce_sha3", q["sources"][0]["nonce_sha3"].clone()),
+            (
+                "packet_evidence_sha3",
+                q["sources"][0]["packet_evidence_sha3"].clone(),
+            ),
+            ("radius_ns", json!(0)),
+            ("midpoint_unix_ns", json!(u64::MAX)),
+            ("signature_verified", json!(true)),
+        ] {
+            let mut bad = q.clone();
+            bad["sources"][1][field] = wrong;
+            assert!(checked(&bad).is_err(), "{field}");
+        }
+        let mut bad = q.clone();
+        bad["sources"][0]["sent"]["boot_id"] = json!(Uuid::from_u128(900));
+        assert!(checked(&bad).is_err());
+        let mut bad = q.clone();
+        bad["sources"][0]["received"]["monotonic_raw_ns"] = json!(0);
+        assert!(checked(&bad).is_err());
+        let mut bad = q.clone();
+        bad["sources"][1]["midpoint_unix_ns"] = json!(mid + 40 * NANO);
+        assert!(checked(&bad).is_err());
+        let mut bad = q.clone();
+        for source in bad["sources"].as_array_mut().unwrap() {
+            source["radius_ns"] = json!(3 * NANO);
+        }
+        assert!(checked(&bad).is_err());
+        let mut bad = q.clone();
+        bad["sources"][1]["midpoint_unix_ns"] = json!(mid + 1);
+        assert!(checked(&bad).is_err()); // not exact anchor
+        let raw = serde_json::to_vec(&q).unwrap();
+        assert!(a.check_quorum_claims(&raw, [0; 32]).is_err());
+        assert!(a.check_quorum_claims(&raw, *a.digest()).is_err());
+    }
+
     #[test]
     fn attested_window_contains_entire_runtime_with_margin() {
         let a = parse(&fixture()).unwrap();

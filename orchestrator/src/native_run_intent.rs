@@ -19,7 +19,7 @@ use uuid::Uuid;
 use crate::{
     native_clock_anchor::{
         CheckedOperatorClockWindow, NativeClockAnchorBinding, NativeClockAnchorError,
-        OperatorClockAnchor,
+        OperatorClockAnchor, OperatorUtcInterval,
     },
     native_execution_layout::{
         NativeExecutionLayout, PreparedNativeBinding, PreparedNativeExecutionInputs,
@@ -40,6 +40,7 @@ pub enum NativeRunIntentError {
     InvalidBoundary,
     InvalidWindow,
     InvalidClockAnchor,
+    InvalidClockQuorum,
 }
 
 impl std::fmt::Display for NativeRunIntentError {
@@ -51,6 +52,7 @@ impl std::fmt::Display for NativeRunIntentError {
                 "native task execution intent is not valid for the policy runtime"
             }
             Self::InvalidClockAnchor => "native task execution clock anchor statement is invalid",
+            Self::InvalidClockQuorum => "native task execution UTC quorum claims are invalid",
         })
     }
 }
@@ -421,6 +423,68 @@ impl NativeRunIntent {
         }
         boundary()?;
         Ok(checked)
+    }
+
+    /// Independently pinned arithmetic claim diagnostic. No packet
+    /// authentication or trusted initial UTC is implied, and the anchor is
+    /// not replaced or extended by this operation. No local clock is read.
+    pub fn load_operator_clock_quorum_claims(
+        intent_path: &Path,
+        anchor_path: &Path,
+        quorum_path: &Path,
+        pins: &NativeClockStatementFilePins,
+        quorum_sha3: [u8; 32],
+        context: &NativeRunIntentContext<'_>,
+    ) -> Result<OperatorUtcInterval, NativeRunIntentError> {
+        use NativeRunIntentError::{InvalidBoundary, InvalidClockQuorum, InvalidPin};
+        let paths = [intent_path, anchor_path, quorum_path];
+        let digests = [
+            pins.intent_sha3,
+            pins.anchor_sha3,
+            quorum_sha3,
+            pins.clock_authority_sha3,
+            context.expected_qualification_sha3,
+        ];
+        if paths
+            .iter()
+            .enumerate()
+            .any(|(i, path)| !path.is_absolute() || paths[..i].contains(path))
+            || digests
+                .iter()
+                .enumerate()
+                .any(|(i, pin)| *pin == [0; 32] || digests[..i].contains(pin))
+        {
+            return Err(InvalidPin);
+        }
+        let boundary = || {
+            context
+                .layout
+                .verify_additional_operator_files(
+                    context.bundle,
+                    context.runtime,
+                    context.task_pins,
+                    context.task_id,
+                    &paths,
+                )
+                .map_err(|_| InvalidBoundary)
+        };
+        boundary()?;
+        let statement =
+            Self::load_operator_clock_statement(intent_path, anchor_path, pins, context)?;
+        let raw = read_private_operator_file(quorum_path).map_err(|_| InvalidPin)?;
+        let interval = statement
+            .anchor
+            .check_quorum_claims(&raw, quorum_sha3)
+            .map_err(|_| InvalidClockQuorum)?;
+        boundary()?;
+        for (path, expected) in paths.into_iter().zip(digests) {
+            let bytes = read_private_operator_file(path).map_err(|_| InvalidPin)?;
+            if <[u8; 32]>::from(Sha3_256::digest(&bytes)) != expected {
+                return Err(InvalidPin);
+            }
+        }
+        boundary()?;
+        Ok(interval)
     }
 
     fn parse(
