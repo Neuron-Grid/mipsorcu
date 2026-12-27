@@ -364,7 +364,16 @@ pub struct GatewayHandle {
     identity: GatewaySocketIdentity,
     provider: Provider,
     cancellation: Cancellation,
-    task: Option<tokio::task::JoinHandle<Result<(), EgressError>>>,
+    task: Option<tokio::task::JoinHandle<GatewayRunObservation>>,
+}
+
+/// Joined gateway outcome and a deliberately coarse local observation.
+/// An accepted Unix connection may fail before any upstream transmission;
+/// this does not measure provider requests, tokens, billing or success.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct GatewayRunObservation {
+    outcome: Result<(), EgressError>,
+    accepted_connection: bool,
 }
 
 impl GatewayHandle {
@@ -405,7 +414,7 @@ impl GatewayHandle {
         identity.verify()?;
         let cancellation = Cancellation::default();
         let provider = policy.provider();
-        let task = executor.spawn(serve_provider_gateway(
+        let task = executor.spawn(serve_provider_gateway_observed(
             listener,
             policy,
             runtime,
@@ -437,7 +446,13 @@ impl GatewayHandle {
     /// Returns the observed gateway outcome only after every bounded
     /// connection and its owner have joined. An error may prove that the
     /// gateway exited, but is never a successful inference result.
-    pub async fn stop(mut self) -> Result<Result<(), EgressError>, EgressError> {
+    pub async fn stop(self) -> Result<Result<(), EgressError>, EgressError> {
+        self.stop_observed()
+            .await
+            .map(|observation| observation.outcome)
+    }
+
+    async fn stop_observed(mut self) -> Result<GatewayRunObservation, EgressError> {
         self.cancellation.cancel();
         let task = self.task.take().ok_or(EgressError::Io)?;
         let result = task.await.map_err(|_| EgressError::Io)?;
@@ -475,7 +490,7 @@ impl GatewayStartedProof {
 pub(crate) struct GatewayStoppedProof {
     registration: GatewayRegistration,
     socket: GatewaySocketIdentity,
-    outcome: Result<(), EgressError>,
+    observation: GatewayRunObservation,
 }
 impl GatewayStoppedProof {
     pub(crate) fn registration(&self) -> GatewayRegistration {
@@ -488,7 +503,11 @@ impl GatewayStoppedProof {
         self.socket.verify_removed()
     }
     pub(crate) fn normal_shutdown(&self) -> bool {
-        self.outcome == Err(EgressError::Cancelled)
+        self.observation.outcome == Err(EgressError::Cancelled)
+    }
+    /// Local accept only; even false must not be treated as a provider usage receipt.
+    pub(crate) fn accepted_connection(&self) -> bool {
+        self.observation.accepted_connection
     }
 }
 
@@ -535,11 +554,11 @@ impl RegisteredGatewayHandle {
 
     pub(crate) async fn stop(self) -> Result<GatewayStoppedProof, EgressError> {
         let socket = self.handle.identity().clone();
-        let outcome = self.handle.stop().await?;
+        let observation = self.handle.stop_observed().await?;
         Ok(GatewayStoppedProof {
             registration: self.registration,
             socket,
-            outcome,
+            observation,
         })
     }
 }
@@ -666,8 +685,22 @@ pub async fn serve_provider_gateway(
     runtime: Duration,
     cancellation: Cancellation,
 ) -> Result<(), EgressError> {
+    serve_provider_gateway_observed(listener, policy, runtime, cancellation)
+        .await
+        .outcome
+}
+
+async fn serve_provider_gateway_observed(
+    listener: UnixListener,
+    policy: ProviderEgressPolicy,
+    runtime: Duration,
+    cancellation: Cancellation,
+) -> GatewayRunObservation {
     if runtime.is_zero() || runtime > MAX_GATEWAY_RUNTIME {
-        return Err(EgressError::InvalidPolicy);
+        return GatewayRunObservation {
+            outcome: Err(EgressError::InvalidPolicy),
+            accepted_connection: false,
+        };
     }
     let deadline = Instant::now() + runtime;
     let mut active = JoinSet::new();
@@ -705,7 +738,10 @@ pub async fn serve_provider_gateway(
     };
     active.abort_all();
     while active.join_next().await.is_some() {}
-    result
+    GatewayRunObservation {
+        outcome: result,
+        accepted_connection: accepted > 0,
+    }
 }
 
 #[cfg(test)]
@@ -909,7 +945,13 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(gateway.stop().await, Ok(Err(EgressError::Denied)));
+        assert_eq!(
+            gateway.stop_observed().await,
+            Ok(GatewayRunObservation {
+                outcome: Err(EgressError::Denied),
+                accepted_connection: true,
+            })
+        );
         identity.verify_removed().unwrap();
         fs::remove_dir(&root).unwrap();
     }
@@ -929,7 +971,13 @@ mod tests {
         .unwrap();
         let identity = gateway.identity().clone();
         gateway.verify_live().unwrap();
-        assert_eq!(gateway.stop().await, Ok(Err(EgressError::Cancelled)));
+        assert_eq!(
+            gateway.stop_observed().await,
+            Ok(GatewayRunObservation {
+                outcome: Err(EgressError::Cancelled),
+                accepted_connection: false,
+            })
+        );
         identity.verify_removed().unwrap();
         assert!(UnixStream::connect(identity.path()).await.is_err());
         fs::remove_dir(&root).unwrap();

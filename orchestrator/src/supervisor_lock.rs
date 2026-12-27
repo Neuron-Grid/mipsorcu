@@ -241,6 +241,11 @@ struct GatewaySocketRecord {
 struct GatewayStoppedRecord {
     socket: GatewaySocketRecord,
     normal_shutdown: bool,
+    // Legacy records omit this field: absence is unknown, never false.
+    // This reports a local Unix accept, not upstream delivery or usage.
+    // In particular no value authorizes completing an ambiguous operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    accepted_connection: Option<bool>,
 }
 
 /// Opaque evidence of a durable observation of the stopped container and its empty cgroup.
@@ -2481,6 +2486,7 @@ impl SupervisorLock {
             &GatewayStoppedRecord {
                 socket: record,
                 normal_shutdown: proof.normal_shutdown(),
+                accepted_connection: Some(proof.accepted_connection()),
             },
         )
     }
@@ -5552,11 +5558,96 @@ pub(crate) mod tests {
             &GatewayStoppedRecord {
                 socket: wrong,
                 normal_shutdown: true,
+                accepted_connection: None,
             },
         )
         .unwrap();
         assert!(lock.verify_gateway_stopped(&lease, intent).is_err());
         assert!(lock.verify_resolved_worker_intent(&lease, intent).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gateway_accept_observation_preserves_unknown_and_does_not_imply_usage() {
+        let directory = TempDir::new();
+        let lease = Lease {
+            task_id: Uuid::from_u128(10),
+            owner: "worker".into(),
+            fencing_token: 4,
+        };
+        let intent = SupervisorIntent {
+            task_id: lease.task_id,
+            operation_id: Uuid::from_u128(31),
+            attempt: 0,
+            fencing_token: 4,
+        };
+        let lock = acquire(directory.path()).unwrap();
+        lock.bind_worker_lease(&lease).unwrap();
+        let registration = lock
+            .register_gateway(
+                &lease,
+                intent,
+                &crate::inference_egress::ProviderEgressPolicy::new(
+                    crate::agent::Provider::Codex,
+                    &["chatgpt.com".into()],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let socket = GatewaySocketRecord {
+            registration,
+            socket_digest: [7; 32],
+        };
+        lock.write_gateway_record(
+            &lock.gateway_record_path(GATEWAY_STARTED_PREFIX, intent.operation_id),
+            &socket,
+        )
+        .unwrap();
+        // Legacy absence, a negative local observation, and a positive local
+        // observation are distinct; none is itself a usage receipt, and an
+        // abnormal stop must not become a normal result for any of them.
+        for accepted_connection in [None, Some(false), Some(true)] {
+            let record = GatewayStoppedRecord {
+                socket,
+                normal_shutdown: false,
+                accepted_connection,
+            };
+            let bytes = serde_json::to_vec(&record).unwrap();
+            let decoded: GatewayStoppedRecord = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(decoded, record);
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                value
+                    .get("accepted_connection")
+                    .and_then(serde_json::Value::as_bool),
+                accepted_connection
+            );
+        }
+        let record = GatewayStoppedRecord {
+            socket,
+            normal_shutdown: false,
+            accepted_connection: Some(true),
+        };
+        let mut malformed = serde_json::to_value(record).unwrap();
+        malformed["accepted_connection"] = serde_json::json!(1);
+        assert!(serde_json::from_value::<GatewayStoppedRecord>(malformed).is_err());
+        lock.write_gateway_record(
+            &lock.gateway_record_path(GATEWAY_STOPPED_PREFIX, intent.operation_id),
+            &record,
+        )
+        .unwrap();
+        drop(lock);
+        let lock = acquire(directory.path()).unwrap();
+        assert_eq!(
+            lock.read_gateway_record::<GatewayStoppedRecord>(
+                GATEWAY_STOPPED_PREFIX,
+                intent.operation_id
+            )
+            .unwrap(),
+            Some(record)
+        );
+        lock.verify_gateway_stopped(&lease, intent).unwrap();
+        assert!(lock.verify_gateway_normal_shutdown(&lease, intent).is_err());
     }
 
     #[cfg(target_os = "linux")]
@@ -5607,6 +5698,7 @@ pub(crate) mod tests {
             &GatewayStoppedRecord {
                 socket,
                 normal_shutdown: false,
+                accepted_connection: None,
             },
         )
         .unwrap();
@@ -5805,6 +5897,7 @@ pub(crate) mod tests {
                 &GatewayStoppedRecord {
                     socket,
                     normal_shutdown: normal,
+                    accepted_connection: None,
                 },
             )
             .unwrap();
