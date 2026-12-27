@@ -253,6 +253,20 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         [command, ..] if matches!(command.as_str(), "check-native-clock-statement" | "check-native-clock-window") => Err(
             format!("usage: {command} <private-policy-file> <private-runtime-pin-file> <runtime-sha3> <private-task-pin-file> <task-sha3> <private-layout-pin-file> <layout-sha3> <task-uuid> <private-intent-file> <intent-sha3> <expected-qualification-sha3> <run|resume> <private-clock-anchor-file> <anchor-sha3> <expected-clock-authority-sha3>"),
         ),
+
+        #[cfg(target_os = "linux")]
+        [command, policy_path, runtime_path, runtime_digest, task_path, task_digest, layout_path, layout_digest, task_id, manifest_path, manifest_digest, mode]
+            if matches!(command.as_str(), "check-native-static-preflight" | "check-native-static-preflight-window") =>
+        {
+            check_native_static_preflight(
+                [policy_path, runtime_path, runtime_digest, task_path, task_digest, layout_path, layout_digest, task_id],
+                manifest_path, manifest_digest, mode, command == "check-native-static-preflight-window",
+            ).await
+        }
+        #[cfg(target_os = "linux")]
+        [command, ..] if matches!(command.as_str(), "check-native-static-preflight" | "check-native-static-preflight-window") => Err(
+            format!("usage: {command} <private-policy-file> <private-runtime-pin-file> <runtime-sha3> <private-task-pin-file> <task-sha3> <private-layout-pin-file> <layout-sha3> <task-uuid> <private-static-preflight-file> <manifest-sha3> <run|resume>"),
+        ),
         [command, policy_path, task_id] if matches!(command.as_str(), "run" | "resume") => {
             run_or_resume(command, policy_path, task_id).await
         }
@@ -284,6 +298,10 @@ fn print_help() {
     #[cfg(target_os = "linux")]
     println!(
         "  check-native-clock-statement <...layout pins...> <private-intent-file> <intent-sha3> <expected-qualification-sha3> <run|resume> <private-clock-anchor-file> <anchor-sha3> <expected-clock-authority-sha3>  Match the separate private clock statement to the exact intent with no wall clock, network or daemon.\n  check-native-clock-window <same arguments>  Additionally check the local boot/time namespace and conservative monotonic window for the full policy runtime. Neither command authenticates the clock authority, establishes trusted UTC or authorizes execution."
+    );
+    #[cfg(target_os = "linux")]
+    println!(
+        "  check-native-static-preflight <private-policy-file> <private-runtime-pin-file> <runtime-sha3> <private-task-pin-file> <task-sha3> <private-layout-pin-file> <layout-sha3> <task-uuid> <private-static-preflight-file> <manifest-sha3> <run|resume>  Match qualification claims, separately pinned intent and clock statement in one immutable local context.\n  check-native-static-preflight-window <same arguments>  Additionally check the local monotonic clock window. Neither authenticates evidence or authority, qualifies the runtime, accesses credentials, or authorizes execution."
     );
     #[cfg(unix)]
     println!(
@@ -1090,6 +1108,77 @@ async fn check_native_clock_statement(
     }))
 }
 
+#[cfg(target_os = "linux")]
+async fn check_native_static_preflight(
+    args: [&str; 8],
+    path: &str,
+    digest: &str,
+    mode: &str,
+    observe_window: bool,
+) -> Result<(), String> {
+    use mipsorcu_orchestrator::{
+        native_static_preflight::{CheckedStaticNativePreflight, StaticNativePreflightContext},
+        provider_task_input::decode_disclosure_hash,
+        run_preflight::RunMode,
+    };
+    let mode = match mode {
+        "run" => RunMode::Run,
+        "resume" => RunMode::Resume,
+        _ => return Err("static preflight mode must be run or resume".to_owned()),
+    };
+    let expected = decode_disclosure_hash(digest)
+        .ok()
+        .filter(|d| *d != [0; 32])
+        .ok_or("static preflight digest must be canonical nonzero lowercase SHA3-256 hex")?;
+    let path = PathBuf::from(path);
+    if !path.is_absolute() {
+        return Err("static preflight path must be absolute".to_owned());
+    }
+    let checked = load_native_layout_pins(args).await?;
+    tokio::task::spawn_blocking(move || {
+        let context = StaticNativePreflightContext {
+            bundle: &checked.bundle,
+            runtime: &checked.runtime,
+            task_pins: &checked.task_pins,
+            layout: &checked.layout,
+            task_id: checked.task_id,
+            mode,
+        };
+        let preflight = CheckedStaticNativePreflight::load_operator_file(&path, expected, &context)
+            .map_err(|error| error.to_string())?;
+        if observe_window {
+            preflight
+                .check_local_clock_window()
+                .map_err(|error| error.to_string())?
+                .recheck()
+                .map_err(|error| error.to_string())?;
+        }
+        Ok::<_, String>(())
+    })
+    .await
+    .map_err(|_| "native static preflight loader task failed".to_owned())??;
+    print_account_observation(&serde_json::json!({
+        "static_oci_and_seccomp_pins_verified": true,
+        "static_task_disclosure_and_route_internal_boundaries_verified": true,
+        "local_engine_layout_verified": true,
+        "static_preflight_manifest_pin_matched": true,
+        "qualification_record_and_independent_pins_matched": true,
+        "five_test_only_role_claims_matched": true,
+        "operator_intent_and_clock_statement_pins_matched": true,
+        "all_preflight_file_boundaries_verified": true,
+        "full_policy_runtime_bound": true,
+        "local_monotonic_window_checked": observe_window,
+        "evidence_provenance_verified": false,
+        "qualification_authority_authenticated": false,
+        "clock_authority_authenticated": false,
+        "clock_rate_bound_verified": false,
+        "trusted_initial_utc_verified": false,
+        "local_target_and_images_observed": false,
+        "runtime_qualified": false,
+        "execution_authorized": false
+    }))
+}
+
 /// `run` and `resume` stop at the preflight until a production provider
 /// supervisor exists. Arguments and the operator policy are checked first; no
 /// environment variable, database, GitHub, or provider is touched.
@@ -1684,6 +1773,73 @@ mod tests {
                     path.into(),
                     b.into(),
                     c.into(),
+                ])
+                .await;
+                assert_eq!(result.unwrap_err(), error);
+            }
+            assert!(
+                super::run(vec![command.into()])
+                    .await
+                    .unwrap_err()
+                    .starts_with(&format!("usage: {command} "))
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn native_static_preflight_cli_rejects_bad_inputs_before_any_setup_or_observation() {
+        let valid = "01".repeat(32);
+        let zero = "00".repeat(32);
+        for command in [
+            "check-native-static-preflight",
+            "check-native-static-preflight-window",
+        ] {
+            for (path, pin, mode, error) in [
+                (
+                    "/unread/preflight",
+                    valid.as_str(),
+                    "execute",
+                    "static preflight mode must be run or resume",
+                ),
+                (
+                    "/unread/preflight",
+                    "bad",
+                    "run",
+                    "static preflight digest must be canonical nonzero lowercase SHA3-256 hex",
+                ),
+                (
+                    "/unread/preflight",
+                    zero.as_str(),
+                    "resume",
+                    "static preflight digest must be canonical nonzero lowercase SHA3-256 hex",
+                ),
+                (
+                    "relative/preflight",
+                    valid.as_str(),
+                    "run",
+                    "static preflight path must be absolute",
+                ),
+                (
+                    "/unread/preflight",
+                    valid.as_str(),
+                    "resume",
+                    "could not load the operator policy file",
+                ),
+            ] {
+                let result = super::run(vec![
+                    command.into(),
+                    "/unread/policy".into(),
+                    "/unread/runtime".into(),
+                    valid.clone(),
+                    "/unread/task".into(),
+                    valid.clone(),
+                    "/unread/layout".into(),
+                    valid.clone(),
+                    "00000000-0000-0000-0000-000000000001".into(),
+                    path.into(),
+                    pin.into(),
+                    mode.into(),
                 ])
                 .await;
                 assert_eq!(result.unwrap_err(), error);

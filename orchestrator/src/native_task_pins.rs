@@ -1289,6 +1289,100 @@ mod tests {
                 "{root}"
             );
         }
+
+        use crate::native_static_preflight::{
+            CheckedStaticNativePreflight, StaticNativePreflightContext, StaticNativePreflightError,
+        };
+        // Bind the SAME checked qualification digest to the SAME immutable
+        // intent and clock statement, not four individually valid documents
+        // from unrelated deployments.
+        let mut composed_intent = intent_value.clone();
+        composed_intent["runtime_qualification_sha3"] = json!(hex(&record_sha3));
+        let composed_intent_path = fixture.root.join("composed-intent.json");
+        let composed_intent_pin = write_pin(&composed_intent_path, &composed_intent);
+        let mut composed_anchor = anchor_value.clone();
+        composed_anchor["intent_sha3"] = composed_intent_pin["sha3_256"].clone();
+        let composed_anchor_path = fixture.root.join("composed-clock-anchor.json");
+        let composed_anchor_pin = write_pin(&composed_anchor_path, &composed_anchor);
+        let preflight = json!({
+            "version":1,"purpose":"native_static_preflight_manifest",
+            "task_id":fixture.task.to_string(),"mode":"run",
+            "configuration_fingerprint":hex(&fixture.bundle.operator_configuration_fingerprint()),
+            "runtime_pin_sha3":hex(fixture.runtime.digest()),
+            "task_pin_sha3":hex(task_pins.digest()),
+            "layout_pin_sha3":hex(layout.digest()),
+            "native_target_fingerprint":hex(fixture.runtime.pinned_target_fingerprint()),
+            "owner":layout.owner(),
+            "qualification_record":record_file,
+            "qualification_expected_pins":pins_file,
+            "intent":composed_intent_pin,
+            "clock_statement":composed_anchor_pin,
+            "clock_authority_sha3":hex(&[7;32]),
+        });
+        let preflight_path = fixture.root.join("static-preflight.json");
+        let preflight_context = StaticNativePreflightContext {
+            bundle: &fixture.bundle,
+            runtime: &fixture.runtime,
+            task_pins: &task_pins,
+            layout: &layout,
+            task_id: fixture.task,
+            mode: RunMode::Run,
+        };
+        let load = |value: &Value| {
+            let pin = write_pin(&preflight_path, value);
+            let sha3 = decode_disclosure_hash(pin["sha3_256"].as_str().unwrap()).unwrap();
+            CheckedStaticNativePreflight::load_operator_file(
+                &preflight_path,
+                sha3,
+                &preflight_context,
+            )
+        };
+        let composed = load(&preflight).unwrap();
+        assert_eq!(composed.qualification_digest(), &record_sha3);
+        let expected_anchor =
+            decode_disclosure_hash(preflight["clock_statement"]["sha3_256"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(composed.clock_statement_digest(), &expected_anchor);
+        let preflight_sha3: [u8; 32] =
+            Sha3_256::digest(serde_json::to_vec(&preflight).unwrap()).into();
+        assert_eq!(composed.digest(), &preflight_sha3);
+        for (key, wrong) in [
+            ("task_id", json!(Uuid::from_u128(100))),
+            ("mode", json!("resume")),
+            ("owner", json!("another-owner")),
+            ("native_target_fingerprint", json!(hex(&[8; 32]))),
+            ("configuration_fingerprint", json!(hex(&[8; 32]))),
+            ("runtime_pin_sha3", json!(hex(&[8; 32]))),
+            ("task_pin_sha3", json!(hex(&[8; 32]))),
+            ("layout_pin_sha3", json!(hex(&[8; 32]))),
+            ("execution_authorized", json!(true)),
+        ] {
+            let mut bad = preflight.clone();
+            bad[key] = wrong;
+            assert!(
+                matches!(load(&bad), Err(StaticNativePreflightError::InvalidManifest)),
+                "{key}"
+            );
+        }
+        let mut bad = preflight.clone();
+        bad["clock_statement"]["path"] = bad["intent"]["path"].clone();
+        assert!(matches!(
+            load(&bad),
+            Err(StaticNativePreflightError::InvalidBoundary)
+        ));
+        let mut bad = preflight.clone();
+        bad["clock_statement"]["sha3_256"] = bad["intent"]["sha3_256"].clone();
+        assert!(matches!(
+            load(&bad),
+            Err(StaticNativePreflightError::InvalidManifest)
+        ));
+        let mut bad = preflight.clone();
+        bad["intent"] = intent_pin.clone();
+        assert!(matches!(
+            load(&bad),
+            Err(StaticNativePreflightError::ClockStatementMismatch)
+        ));
+
         fs::set_permissions(&evidence_pins_path, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(
             StaticQualificationRecord::load_operator_files(
