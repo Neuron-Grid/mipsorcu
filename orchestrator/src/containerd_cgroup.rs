@@ -35,6 +35,29 @@ enum NativeKernelProfile {
     PatchApply,
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) struct ClosedGateFixtureKernelProfile {
+    pub(crate) reference_pids: [u32; 2],
+    pub(crate) role: Option<crate::native_claude_channel_worker::NativeReadRole>,
+}
+
+/// Test-only diagnostic for the fixed observer; the production error contract
+/// stays unchanged and no observed paths, metadata or process contents are
+/// printed. All caller-supplied stage names are static program labels.
+fn kernel_check<T>(
+    stage: &'static str,
+    result: Result<T, NativeCgroupError>,
+) -> Result<T, NativeCgroupError> {
+    #[cfg(test)]
+    if let Err(error) = &result {
+        eprintln!("native-kernel-check: {stage}: {error:?}");
+    }
+    #[cfg(not(test))]
+    let _ = stage;
+    result
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NativeResourceLimits {
     pub memory_bytes: u64,
@@ -373,7 +396,7 @@ impl NativeHeldCgroup {
             }
             Ok(())
         };
-        live()?;
+        kernel_check("init-liveness-before", live())?;
         if host_uid == 0
             || host_gid == 0
             || reference_pids
@@ -381,18 +404,49 @@ impl NativeHeldCgroup {
                 .any(|pid| *pid == 0 || *pid == self.pid)
             || reference_pids[0] == reference_pids[1]
         {
-            return Err(mismatch);
+            return kernel_check("reference-identities", Err(mismatch));
         }
         let proc = PathBuf::from(format!("/proc/{}", self.pid));
-        check_validation_status(&read_small(&proc.join("status"))?, host_uid, host_gid)?;
-        check_validation_network(&read_small(&proc.join("net/dev"))?)?;
-        let mounts = read_small(&proc.join("mountinfo"))?;
+        kernel_check(
+            "status",
+            read_small(&proc.join("status"))
+                .and_then(|status| check_validation_status(&status, host_uid, host_gid)),
+        )?;
+        kernel_check(
+            "network",
+            read_small(&proc.join("net/dev"))
+                .and_then(|devices| check_validation_network(&devices)),
+        )?;
+        let raw_mounts = kernel_check("mountinfo-read", read_small(&proc.join("mountinfo")))?;
+        let mounts = kernel_check(
+            "runtime-device-mount-identity",
+            crate::containerd_runtime_device_mounts::ordinary_mounts(
+                self.pid,
+                reference_pids,
+                &raw_mounts,
+            ),
+        )?;
         match profile {
-            NativeKernelProfile::Validation => check_validation_mountinfo(&mounts)?,
-            NativeKernelProfile::Read(role) => check_review_mountinfo(role, &mounts)?,
-            NativeKernelProfile::PatchApply => check_patch_apply_mountinfo(&mounts)?,
+            NativeKernelProfile::Validation => kernel_check(
+                "validation-mount-policy",
+                check_validation_mountinfo(&mounts),
+            ),
+            NativeKernelProfile::Read(role) => {
+                kernel_check("review-mount-policy", check_review_mountinfo(role, &mounts))
+            }
+            NativeKernelProfile::PatchApply => {
+                kernel_check("apply-mount-policy", check_patch_apply_mountinfo(&mounts))
+            }
+        }?;
+        // Reject a changed mount table, not merely a snapshot of a device
+        // inode from an earlier mount namespace state.
+        if kernel_check("mountinfo-recheck", read_small(&proc.join("mountinfo")))? != raw_mounts {
+            return kernel_check("mountinfo-changed", Err(mismatch));
         }
-        check_validation_rlimits(&read_small(&proc.join("limits"))?)?;
+        kernel_check(
+            "rlimits",
+            read_small(&proc.join("limits")).and_then(|limits| check_validation_rlimits(&limits)),
+        )?;
         let identity = |path: &Path| -> Result<(u64, u64), NativeCgroupError> {
             let meta = fs::metadata(path).map_err(|_| unavailable)?;
             if meta.ino() == 0 {
@@ -401,22 +455,27 @@ impl NativeHeldCgroup {
             Ok((meta.dev(), meta.ino()))
         };
         for kind in ["pid", "mnt", "ipc", "uts", "net", "cgroup", "user"] {
-            let guest = identity(&proc.join("ns").join(kind))?;
-            let host = identity(&Path::new("/proc/self/ns").join(kind))?;
+            let guest = kernel_check(kind, identity(&proc.join("ns").join(kind)))?;
+            let host = kernel_check(kind, identity(&Path::new("/proc/self/ns").join(kind)))?;
             if guest == host {
-                return Err(mismatch);
+                return kernel_check(kind, Err(mismatch));
             }
             for pid in reference_pids {
-                let reference = identity(Path::new(&format!("/proc/{pid}/ns/{kind}")))?;
+                let reference =
+                    kernel_check(kind, identity(Path::new(&format!("/proc/{pid}/ns/{kind}"))))?;
                 if (guest == reference) != (kind == "user") {
-                    return Err(mismatch);
+                    return kernel_check(kind, Err(mismatch));
                 }
             }
         }
         let scope = binding_path(&self.binding)?;
         let parent = scope.parent().ok_or(mismatch)?;
-        check_controllers(&read_small(&parent.join("cgroup.subtree_control"))?)?;
-        live()
+        kernel_check(
+            "parent-controllers",
+            read_small(&parent.join("cgroup.subtree_control"))
+                .and_then(|controllers| check_controllers(&controllers)),
+        )?;
+        kernel_check("init-liveness-after", live())
     }
 
     /// Test-only independent check of the actual wrapper child while the
@@ -430,7 +489,7 @@ impl NativeHeldCgroup {
         id: &NativeContainerId,
         intent: SupervisorIntent,
         limits: NativeResourceLimits,
-        role: Option<crate::native_claude_channel_worker::NativeReadRole>,
+        profile: ClosedGateFixtureKernelProfile,
     ) -> Result<u32, NativeCgroupError> {
         use rustix::process::{Pid, PidfdFlags, pidfd_open};
         let invalid = NativeCgroupError::CgroupMismatch;
@@ -467,10 +526,21 @@ impl NativeHeldCgroup {
             return Err(invalid);
         }
         check_validation_network(&read_small(&child_proc.join("net/dev"))?)?;
-        let mounts = read_small(&child_proc.join("mountinfo"))?;
-        match role {
+        let raw_mounts = read_small(&child_proc.join("mountinfo"))?;
+        let mounts = kernel_check(
+            "child-runtime-device-mount-identity",
+            crate::containerd_runtime_device_mounts::ordinary_mounts(
+                child,
+                profile.reference_pids,
+                &raw_mounts,
+            ),
+        )?;
+        match profile.role {
             Some(role) => check_review_mountinfo(role, &mounts)?,
             None => check_patch_apply_mountinfo(&mounts)?,
+        }
+        if read_small(&child_proc.join("mountinfo"))? != raw_mounts {
+            return Err(invalid);
         }
         check_validation_rlimits(&read_small(&child_proc.join("limits"))?)?;
         for ns in ["pid", "mnt", "ipc", "uts", "net", "cgroup", "user"] {
@@ -1549,6 +1619,45 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn native_apply_ordinary_mounts_reject_unverified_devices_and_masks() {
+        let mut good = String::new();
+        for target in [
+            "/",
+            "/sbin/tini",
+            "/sys",
+            "/sys/fs/cgroup",
+            "/run/mipsorcu/start-gate",
+            crate::patch_apply_worker::NATIVE_PATCH_INPUT,
+        ] {
+            good.push_str(&format!("1 0 0:1 / {target} ro - overlay overlay rw\n"));
+        }
+        good.push_str("/invalid"); // a malformed line must not be ignored
+        assert!(check_patch_apply_mountinfo(&good).is_err());
+        good.truncate(good.len() - "/invalid".len());
+        good.push_str("2 1 0:2 / /workspace rw - ext4 /dev/none rw\n");
+        good.push_str(&format!(
+            "3 1 0:3 / {} rw,nosuid,nodev,noexec - tmpfs tmpfs rw\n",
+            crate::containerd_patch_apply_recipe::PATCH_RUNTIME
+        ));
+        assert!(check_patch_apply_mountinfo(&good).is_ok());
+        for target in [
+            "/dev/null",
+            "/dev/sda",
+            "/proc/kcore",
+            "/proc/sys",
+            "/workspace/extra",
+        ] {
+            assert!(
+                check_patch_apply_mountinfo(&format!(
+                    "{good}4 1 0:4 / {target} rw - ext4 /dev/none rw\n"
+                ))
+                .is_err(),
+                "{target} must have independent proof or be refused"
+            );
+        }
     }
 
     #[test]

@@ -5,7 +5,8 @@
 use super::*;
 use crate::{
     containerd_cgroup::{
-        NativeHeldCgroup, NativeMemoryOutcome, NativeResourceLimits, NativeValidationOomGuard,
+        ClosedGateFixtureKernelProfile, NativeHeldCgroup, NativeMemoryOutcome,
+        NativeResourceLimits, NativeValidationOomGuard,
     },
     containerd_preflight::{ContainerdDaemonIdentity, ContainerdScope},
     native_claude_channel_worker::NativeReadRole,
@@ -726,6 +727,10 @@ async fn native_closed_gate_isolation_and_held_stop_observer() {
             .unwrap(),
     };
     eprintln!("closed-gate-probe: verifying child isolation");
+    let child_profile = ClosedGateFixtureKernelProfile {
+        reference_pids: target.validation_reference_pids(),
+        role: manifest.role.read_role(),
+    };
     let child = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             assert_eq!(gate_identity(&gate, manifest.host_uid), gate_before);
@@ -735,7 +740,7 @@ async fn native_closed_gate_isolation_and_held_stop_observer() {
                 &cid,
                 intent,
                 limits,
-                manifest.role.read_role(),
+                child_profile,
             ) {
                 break child;
             }
@@ -760,7 +765,7 @@ async fn native_closed_gate_isolation_and_held_stop_observer() {
             &cid,
             intent,
             limits,
-            manifest.role.read_role()
+            child_profile
         )
         .unwrap(),
         child

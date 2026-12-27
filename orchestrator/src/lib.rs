@@ -42,6 +42,8 @@ pub mod containerd_review_recipe;
 #[cfg(target_os = "linux")]
 pub mod containerd_rootless_state;
 #[cfg(target_os = "linux")]
+mod containerd_runtime_device_mounts;
+#[cfg(target_os = "linux")]
 pub mod containerd_stream;
 #[cfg(target_os = "linux")]
 pub mod containerd_synthetic_recipe;
