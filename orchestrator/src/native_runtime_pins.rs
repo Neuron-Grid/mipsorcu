@@ -254,6 +254,361 @@ struct PinFile {
     roles: Roles,
 }
 
+/// A separate operator-selected request to acquire initial target observation
+/// bytes before composing a task-specific runtime pin. No task, provider,
+/// credential, qualification or execution authorization enters this schema.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TargetObservationFile {
+    version: u32,
+    purpose: String,
+    request_id: Uuid,
+    architecture: String,
+    host_uid: u32,
+    host_gid: u32,
+    deployment_id: Uuid,
+    daemon_uuid: Uuid,
+    daemon_pid: u32,
+    daemon_pid_namespace_inode: u64,
+    work_root: PathBuf,
+    binaries: BinaryPins,
+}
+
+pub struct NativeTargetObservationRequest {
+    pins: TargetObservationFile,
+    scope: ContainerdScope,
+    digest: [u8; 32],
+    path: PathBuf,
+}
+
+#[derive(serde::Serialize)]
+pub struct NativeTargetObservationResult {
+    pub observed_target_fingerprint: String,
+    pub observed_rootless_platform_observation_sha3: String,
+    pub observation_request_sha3: String,
+    pub target_metadata_observed: bool,
+    pub local_host_runtime_binary_files_matched: bool,
+    pub local_containerd_rootlesskit_executable_identities_matched: bool,
+    pub live_runc_shim_selection_verified: bool,
+    pub namespace_existence_verified: bool,
+    pub runtime_qualified: bool,
+    pub execution_authorized: bool,
+}
+
+impl NativeTargetObservationRequest {
+    /// Checks the externally pinned request bytes only, without any live
+    /// observation, CLI, or runtime operation. A digest calculated by this
+    /// code is never substituted for the independently provided expected pin.
+    pub fn load_operator_file(
+        path: &Path,
+        expected: [u8; 32],
+    ) -> Result<Self, NativeRuntimePinError> {
+        let raw =
+            read_private_operator_file(path).map_err(|_| NativeRuntimePinError::InvalidFile)?;
+        Self::parse(&raw, path, expected)
+    }
+    fn parse(raw: &[u8], path: &Path, expected: [u8; 32]) -> Result<Self, NativeRuntimePinError> {
+        use NativeRuntimePinError::InvalidPin;
+        if raw.is_empty()
+            || raw.len() > MAX_PIN_BYTES
+            || expected == [0; 32]
+            || <[u8; 32]>::from(Sha3_256::digest(raw)) != expected
+            || !absolute_clean(path)
+        {
+            return Err(InvalidPin);
+        }
+        let pins: TargetObservationFile = serde_json::from_slice(raw).map_err(|_| InvalidPin)?;
+        let user_runtime = PathBuf::from(format!("/run/user/{}", pins.host_uid));
+        if pins.version != 1
+            || pins.purpose != "native_target_observation_only"
+            || pins.request_id.is_nil()
+            || pins.host_uid == 0
+            || pins.host_uid != pins.host_gid
+            || !matches!(pins.architecture.as_str(), "amd64" | "arm64")
+            || !absolute_clean(&pins.work_root)
+            || overlap(path, &pins.work_root)
+            || pins.work_root.file_name().and_then(|v| v.to_str())
+                != Some(&format!("mipsorcu-target-observation-{}", pins.request_id))
+            || overlap(&pins.work_root, &user_runtime.join("containerd"))
+            || overlap(&pins.work_root, &user_runtime.join("containerd-rootless"))
+        {
+            return Err(InvalidPin);
+        }
+        let all = pins.binaries.all();
+        for (i, (pin, name)) in all.iter().enumerate() {
+            pin.digest()?;
+            if pin.path.file_name().and_then(|v| v.to_str()) != Some(*name)
+                || overlap(&pin.path, path)
+                || overlap(&pin.path, &pins.work_root)
+                || all[..i]
+                    .iter()
+                    .any(|(other, _)| overlap(&other.path, &pin.path))
+            {
+                return Err(InvalidPin);
+            }
+        }
+        let scope = ContainerdScope::new(
+            pins.deployment_id,
+            ContainerdDaemonIdentity {
+                uuid: pins.daemon_uuid,
+                pid: pins.daemon_pid,
+                pid_namespace_inode: pins.daemon_pid_namespace_inode,
+            },
+            "overlayfs",
+        )
+        .map_err(|_| InvalidPin)?;
+        Ok(Self {
+            pins,
+            scope,
+            digest: expected,
+            path: path.to_owned(),
+        })
+    }
+    fn protected_paths(&self) -> Vec<&Path> {
+        let mut paths: Vec<_> = self
+            .pins
+            .binaries
+            .all()
+            .into_iter()
+            .map(|(pin, _)| pin.path.as_path())
+            .collect();
+        paths.push(&self.path);
+        paths.push(Path::new("/usr/bin/nsenter"));
+        paths
+    }
+    fn validate_work_boundary(
+        &self,
+        initially_empty: bool,
+    ) -> Result<Vec<DirectoryIdentity>, NativeRuntimePinError> {
+        use NativeRuntimePinError::UnavailableTarget;
+        use std::os::unix::fs::MetadataExt;
+        let root = &self.pins.work_root;
+        let uid = self.pins.host_uid;
+        crate::containerd_cli_transport::validate_private_layout(root, uid)
+            .map_err(|_| UnavailableTarget)?;
+        let mut entries = Vec::new();
+        for path in [
+            root.clone(),
+            root.join("home"),
+            root.join("config"),
+            root.join("data"),
+            root.join("nerdctl-data"),
+        ] {
+            let m = std::fs::symlink_metadata(&path).map_err(|_| UnavailableTarget)?;
+            entries.push((path, (m.dev(), m.ino())));
+        }
+        if !distinct_directory_identities(&entries)
+            || unexpected_runtime_aliases(&entries)?
+            || !protected_files_outside_directory_roots(&self.protected_paths(), &entries)?
+        {
+            return Err(UnavailableTarget);
+        }
+        let mut scope_roots = entries.clone();
+        // Existing rootless state may legitimately contain its detached
+        // netns mount. Compare its root/ancestor identity against the
+        // strict no-nested-mount work roots, without requiring the existing
+        // daemon's own state tree to have no nested mounts.
+        let runtime = PathBuf::from(format!("/run/user/{uid}"));
+        let state_paths = [
+            runtime.join("containerd"),
+            runtime.join("containerd-rootless"),
+        ];
+        let work_observations = entries
+            .iter()
+            .map(observe_directory_ancestry)
+            .collect::<Result<Vec<_>, _>>()?;
+        let observe_state = |path: &Path| {
+            let m = std::fs::symlink_metadata(path).map_err(|_| UnavailableTarget)?;
+            if !m.is_dir() || m.uid() != uid || m.mode() & 0o022 != 0 {
+                return Err(UnavailableTarget);
+            }
+            let root = (m.dev(), m.ino());
+            let mount = boundary_mount(path, &m)?;
+            let ancestors = crate::provider_task_input::operator_ancestor_identities(path, uid)
+                .map_err(|_| UnavailableTarget)?;
+            Ok(DirectoryAncestry {
+                root,
+                mount,
+                ancestors: ancestors
+                    .into_iter()
+                    .map(|(dev, ino, _, _)| (dev, ino))
+                    .collect(),
+            })
+        };
+        for path in state_paths {
+            let state = observe_state(&path)?;
+            if entries
+                .iter()
+                .zip(&work_observations)
+                .any(|(entry, obs)| overlap(&path, &entry.0) || ancestry_overlap(&state, obs))
+            {
+                return Err(UnavailableTarget);
+            }
+            for file in self.protected_paths() {
+                let m = std::fs::symlink_metadata(file).map_err(|_| UnavailableTarget)?;
+                if !m.is_file() {
+                    return Err(UnavailableTarget);
+                }
+                let mount = boundary_mount(file, &m)?;
+                let ancestors = crate::provider_task_input::operator_ancestor_identities(file, uid)
+                    .map_err(|_| UnavailableTarget)?;
+                if overlap(file, &path)
+                    || mount_alias_possible(mount, state.mount)
+                    || ancestors
+                        .iter()
+                        .any(|(dev, ino, _, _)| state.root == (*dev, *ino))
+                {
+                    return Err(UnavailableTarget);
+                }
+            }
+            if observe_state(&path)? != state {
+                return Err(UnavailableTarget);
+            }
+            scope_roots.push((path, state.root));
+        }
+        if entries
+            .iter()
+            .map(observe_directory_ancestry)
+            .collect::<Result<Vec<_>, _>>()?
+            != work_observations
+        {
+            return Err(UnavailableTarget);
+        }
+        if initially_empty {
+            let expected = std::collections::BTreeSet::from([
+                "home".to_owned(),
+                "config".to_owned(),
+                "data".to_owned(),
+                "nerdctl-data".to_owned(),
+                "nerdctl.toml".to_owned(),
+            ]);
+            let mut observed = std::collections::BTreeSet::new();
+            for entry in std::fs::read_dir(root).map_err(|_| UnavailableTarget)? {
+                let entry = entry.map_err(|_| UnavailableTarget)?;
+                observed.insert(
+                    entry
+                        .file_name()
+                        .into_string()
+                        .map_err(|_| UnavailableTarget)?,
+                );
+            }
+            if observed != expected {
+                return Err(UnavailableTarget);
+            }
+            for (directory, _) in &entries[1..] {
+                if std::fs::read_dir(directory)
+                    .map_err(|_| UnavailableTarget)?
+                    .next()
+                    .is_some()
+                {
+                    return Err(UnavailableTarget);
+                }
+            }
+        }
+        let now = read_private_operator_file(&self.path).map_err(|_| UnavailableTarget)?;
+        if <[u8; 32]>::from(Sha3_256::digest(now)) != self.digest {
+            return Err(UnavailableTarget);
+        }
+        Ok(scope_roots)
+    }
+    /// Explicit daemon-read-only observation using exactly the operator's
+    /// selected namespace and the fixed nerdctl info recipe. The isolated
+    /// new work root may receive CLI-local state. Nothing claims that this
+    /// namespace already exists, or that the observation authorizes it.
+    pub async fn observe_read_only(
+        &self,
+    ) -> Result<NativeTargetObservationResult, NativeRuntimePinError> {
+        use NativeRuntimePinError::{InvalidPin, UnavailableTarget};
+        if crate::supervisor_lock::current_uid().map_err(|_| InvalidPin)? != self.pins.host_uid
+            || rustix::process::getegid().as_raw() != self.pins.host_gid
+            || self.pins.architecture
+                != match std::env::consts::ARCH {
+                    "aarch64" => "arm64",
+                    "x86_64" => "amd64",
+                    _ => return Err(InvalidPin),
+                }
+        {
+            return Err(InvalidPin);
+        }
+        let before = self.validate_work_boundary(true)?;
+        let binaries = &self.pins.binaries;
+        let uid = self.pins.host_uid;
+        let platform = binaries.hold_platform(uid)?;
+        platform.recheck()?;
+        for pin in [&binaries.nerdctl, &binaries.ctr, &binaries.tini] {
+            crate::containerd_cli_transport::verify_binary(&pin.path, uid, pin.digest()?)
+                .map_err(|_| UnavailableTarget)?;
+        }
+        let target = ObservedLocalContainerdTarget::observe(self.scope.clone(), uid)
+            .await
+            .map_err(|_| UnavailableTarget)?;
+        target
+            .verify_pinned_rootless_executables(&platform.containerd, &platform.rootlesskit)
+            .await
+            .map_err(|_| UnavailableTarget)?;
+        let mut views: Vec<PathBuf> = self
+            .protected_paths()
+            .into_iter()
+            .map(Path::to_path_buf)
+            .collect();
+        views.extend(
+            before
+                .iter()
+                .filter(|(path, _)| path.starts_with(&self.pins.work_root))
+                .map(|(path, _)| path.clone()),
+        );
+        views.push(self.pins.work_root.join("nerdctl.toml"));
+        target
+            .verify_operator_path_view(&views)
+            .await
+            .map_err(|_| UnavailableTarget)?;
+        let recipe = NerdctlReadRecipe::new(
+            binaries.nerdctl.path.clone(),
+            self.pins.work_root.clone(),
+            uid,
+            self.scope.clone(),
+        )
+        .map_err(|_| InvalidPin)?;
+        let read = NerdctlReadTransport::new(recipe, binaries.nerdctl.digest()?);
+        // Native info cross-checks the operator-selected daemon UUID/PID/ns,
+        // scope, snapshotter, rootless and systemd manager; no pull/create.
+        read.check_native_info(&target)
+            .await
+            .map_err(|_| UnavailableTarget)?;
+        platform.recheck()?;
+        for pin in [&binaries.nerdctl, &binaries.ctr, &binaries.tini] {
+            crate::containerd_cli_transport::verify_binary(&pin.path, uid, pin.digest()?)
+                .map_err(|_| UnavailableTarget)?;
+        }
+        target
+            .verify_pinned_rootless_executables(&platform.containerd, &platform.rootlesskit)
+            .await
+            .map_err(|_| UnavailableTarget)?;
+        target
+            .verify_operator_path_view(&views)
+            .await
+            .map_err(|_| UnavailableTarget)?;
+        if self.validate_work_boundary(false)? != before {
+            return Err(UnavailableTarget);
+        }
+        let hex = |value: &[u8; 32]| value.iter().map(|b| format!("{b:02x}")).collect();
+        Ok(NativeTargetObservationResult {
+            observed_target_fingerprint: hex(target.fingerprint().bytes()),
+            observed_rootless_platform_observation_sha3: hex(
+                &target.rootless_platform_observation_digest()
+            ),
+            observation_request_sha3: hex(&self.digest),
+            target_metadata_observed: true,
+            local_host_runtime_binary_files_matched: true,
+            local_containerd_rootlesskit_executable_identities_matched: true,
+            live_runc_shim_selection_verified: false,
+            namespace_existence_verified: false,
+            runtime_qualified: false,
+            execution_authorized: false,
+        })
+    }
+}
+
 /// Verified manifest identity and the five role-specific expected file pins.
 /// Referenced bytes are checked separately; the manifest alone never grants
 /// a model route or certifies runtime behavior.
@@ -1411,6 +1766,44 @@ pub(crate) mod tests {
     ) -> Result<NativeRuntimePins, NativeRuntimePinError> {
         let bytes = serde_json::to_vec(value).unwrap();
         NativeRuntimePins::parse(&bytes, Sha3_256::digest(&bytes).into(), bundle, task)
+    }
+
+    #[test]
+    fn target_observation_request_is_independent_static_only_and_exact_scope() {
+        let bundle = policy();
+        let req_id = Uuid::from_u128(52);
+        let original = fixture(&bundle, Uuid::from_u128(51));
+        let value = json!({"version":1,"purpose":"native_target_observation_only","request_id":req_id,"architecture":"arm64","host_uid":1000,"host_gid":1000,"deployment_id":Uuid::from_u128(2),"daemon_uuid":Uuid::from_u128(3),"daemon_pid":42,"daemon_pid_namespace_inode":123,"work_root":format!("/private/mipsorcu-target-observation-{req_id}"),"binaries":original["binaries"]});
+        let path = Path::new("/private/operator/target.json");
+        let parse = |v: &Value| {
+            let bytes = serde_json::to_vec(v).unwrap();
+            NativeTargetObservationRequest::parse(&bytes, path, Sha3_256::digest(&bytes).into())
+        };
+        assert!(parse(&value).is_ok());
+        for (field, changed) in [
+            ("purpose", json!("execution")),
+            ("version", json!(2)),
+            ("request_id", json!(Uuid::nil())),
+            ("host_uid", json!(0)),
+            ("host_gid", json!(1001)),
+            ("architecture", json!("x86")),
+            ("daemon_pid", json!(0)),
+            ("deployment_id", json!(Uuid::nil())),
+            ("work_root", json!("/private/other")),
+            ("target_fingerprint", json!("aa".repeat(32))),
+            ("execution_authorized", json!(true)),
+        ] {
+            let mut bad = value.clone();
+            bad[field] = changed;
+            assert!(parse(&bad).is_err(), "{field}");
+        }
+        let mut bad = value.clone();
+        bad["binaries"]["rootlesskit"]["path"] = json!(format!(
+            "/private/mipsorcu-target-observation-{req_id}/rootlesskit"
+        ));
+        assert!(parse(&bad).is_err());
+        let raw = serde_json::to_vec(&value).unwrap();
+        assert!(NativeTargetObservationRequest::parse(&raw, path, [8; 32]).is_err());
     }
 
     #[test]

@@ -185,6 +185,12 @@ async fn run(args: Vec<String>) -> Result<(), String> {
             "usage: check-disclosure-registry <policy-file> <absolute-private-registry-file> <sha3-256>".into(),
         ),
         #[cfg(target_os = "linux")]
+        [command, request_path, digest] if matches!(command.as_str(), "check-native-target-observation-request" | "observe-native-target") => {
+            check_native_target_observation(request_path,digest,command=="observe-native-target").await
+        }
+        #[cfg(target_os = "linux")]
+        [command, ..] if matches!(command.as_str(), "check-native-target-observation-request" | "observe-native-target") => Err(format!("usage: {command} <private-target-observation-request> <request-sha3>")),
+        #[cfg(target_os = "linux")]
         [command, policy_path, pins_path, digest, task_id] if command == "check-native-runtime-pins" => {
             check_native_runtime_pins(policy_path, pins_path, digest, task_id).await
         }
@@ -290,6 +296,10 @@ fn print_help() {
     #[cfg(target_os = "linux")]
     println!(
         "\n  check-disclosure-registry <policy-file> <absolute-private-registry-file> <sha3-256>  Validate a locally pinned operator disclosure registry without accessing the database, GitHub, credentials or a provider. This is not an execution permit.\n  check-native-runtime-pins <private-policy-file> <private-pin-file> <sha3-256> <task-uuid>  Check the independent five-role OCI and seccomp pins. No daemon, credentials, provider or execution authorization.\n  check-native-task-pins <private-policy-file> <private-runtime-pin-file> <runtime-sha3> <private-task-pin-file> <task-sha3> <task-uuid>  Check matching task-specific source and issue disclosure pins and private gateway/profile boundaries. No gateway start, credentials, daemon, or execution authorization.\n  check-native-layout-pins <private-policy-file> <private-runtime-pin-file> <runtime-sha3> <private-task-pin-file> <task-sha3> <private-layout-pin-file> <layout-sha3> <task-uuid>  Check the three independent manifests and existing private Engine roots. No runtime qualification, DB, credentials, gateway, or execution authorization.\n  check-native-live-pins <private-policy-file> <private-runtime-pin-file> <runtime-sha3> <private-task-pin-file> <task-sha3> <private-layout-pin-file> <layout-sha3> <task-uuid>  Explicit bounded read-only local target/image observations and native composition inputs. No pulls, creates, starts, runtime qualification, DB, credentials, gateway, or execution authorization."
+    );
+    #[cfg(target_os = "linux")]
+    println!(
+        "  check-native-target-observation-request <private-target-observation-request> <request-sha3>  Match an independent target request only; no daemon observation.\n  observe-native-target <same arguments>  Explicit read-only daemon metadata observation in a separately provisioned fresh private work root (CLI-local files may be created). Reports the target and rootless observation digests only; no namespace existence, runtime qualification, credentials, or execution authorization."
     );
     #[cfg(target_os = "linux")]
     println!(
@@ -861,6 +871,38 @@ async fn check_native_layout_pins(args: [&str; 8], observe_live: bool) -> Result
         "runtime_qualified": false,
         "execution_authorized": false
     }))
+}
+
+#[cfg(target_os = "linux")]
+async fn check_native_target_observation(
+    path: &str,
+    digest: &str,
+    observe: bool,
+) -> Result<(), String> {
+    use mipsorcu_orchestrator::{
+        native_runtime_pins::NativeTargetObservationRequest,
+        provider_task_input::decode_disclosure_hash,
+    };
+    let expected = decode_disclosure_hash(digest).map_err(
+        |_| "target observation request digest must be canonical lowercase SHA3-256 hex",
+    )?;
+    let path = PathBuf::from(path);
+    let request = tokio::task::spawn_blocking(move || {
+        NativeTargetObservationRequest::load_operator_file(&path, expected)
+    })
+    .await
+    .map_err(|_| "target observation request loader failed")?
+    .map_err(|err| err.to_string())?;
+    if observe {
+        let result = request
+            .observe_read_only()
+            .await
+            .map_err(|err| err.to_string())?;
+        return print_account_observation(&result);
+    }
+    print_account_observation(
+        &serde_json::json!({"target_observation_request_pin_matched":true,"target_metadata_observed":false,"namespace_existence_verified":false,"runtime_qualified":false,"execution_authorized":false}),
+    )
 }
 
 #[cfg(target_os = "linux")]
