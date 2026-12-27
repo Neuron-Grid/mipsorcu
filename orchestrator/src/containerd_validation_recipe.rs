@@ -655,6 +655,8 @@ mod tests {
             "linux":{"cgroupsPath":marker,
                 "seccomp":seccomp_json,
                 "namespaces":(["mount","pid","network","ipc","uts","cgroup"].map(|kind|json!({"type":kind}))),
+                "maskedPaths":crate::containerd_runtime_device_mounts::MASKED_PATHS,
+                "readonlyPaths":crate::containerd_runtime_device_mounts::READONLY_PATHS,
                 "resources":{"memory":{"limit":4294967296u64,"swap":4294967296u64},"cpu":{"quota":100000,"period":100000},"pids":{"limit":128}}},
             "mounts":mounts,
             "hooks":{"createRuntime":[{"path":"/usr/bin/nsenter","args":marker,"env":marker}],

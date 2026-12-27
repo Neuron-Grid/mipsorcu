@@ -1051,6 +1051,14 @@ pub(crate) fn verify_fixed_native_static(expected: &Value) -> Result<(), OciCont
                 {"type":"RLIMIT_CORE","hard":0,"soft":0},
                 {"type":"RLIMIT_NOFILE","hard":4096,"soft":4096}
             ]))
+        || expected.pointer("/linux/maskedPaths")
+            != Some(&json!(
+                crate::containerd_runtime_device_mounts::MASKED_PATHS
+            ))
+        || expected.pointer("/linux/readonlyPaths")
+            != Some(&json!(
+                crate::containerd_runtime_device_mounts::READONLY_PATHS
+            ))
     {
         return Err(invalid);
     }
@@ -1354,6 +1362,40 @@ pub(crate) fn canonical_seccomp_digest(bytes: &[u8]) -> Result<[u8; 32], OciCont
 mod validation_seccomp_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn fixed_native_static_requires_exact_masked_and_readonly_path_lists() {
+        let expected = json!({
+            "hooks": {
+                "createRuntime": [{"path":"/usr/bin/nsenter"}],
+                "poststop": [{"path":"/usr/bin/nsenter"}]
+            },
+            "process": {"rlimits":[
+                {"type":"RLIMIT_CORE","hard":0,"soft":0},
+                {"type":"RLIMIT_NOFILE","hard":4096,"soft":4096}
+            ]},
+            "linux": {
+                "namespaces": (["mount","pid","network","ipc","uts","cgroup"].map(|kind|json!({"type":kind}))),
+                "maskedPaths": crate::containerd_runtime_device_mounts::MASKED_PATHS,
+                "readonlyPaths": crate::containerd_runtime_device_mounts::READONLY_PATHS
+            }
+        });
+        assert!(verify_fixed_native_static(&expected).is_ok());
+        for key in ["maskedPaths", "readonlyPaths"] {
+            let mut missing = expected.clone();
+            missing["linux"].as_object_mut().unwrap().remove(key);
+            assert!(verify_fixed_native_static(&missing).is_err());
+            let mut added = expected.clone();
+            added["linux"][key]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("/unexpected"));
+            assert!(verify_fixed_native_static(&added).is_err());
+            let mut unordered = expected.clone();
+            unordered["linux"][key].as_array_mut().unwrap().swap(0, 1);
+            assert!(verify_fixed_native_static(&unordered).is_err());
+        }
+    }
 
     #[test]
     fn only_native_abi_and_bounded_local_socket_families() {

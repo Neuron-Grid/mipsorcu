@@ -422,6 +422,7 @@ impl NativeHeldCgroup {
             "runtime-device-mount-identity",
             crate::containerd_runtime_device_mounts::ordinary_mounts(
                 self.pid,
+                self.pid,
                 reference_pids,
                 &raw_mounts,
             ),
@@ -531,6 +532,7 @@ impl NativeHeldCgroup {
             "child-runtime-device-mount-identity",
             crate::containerd_runtime_device_mounts::ordinary_mounts(
                 child,
+                self.pid,
                 profile.reference_pids,
                 &raw_mounts,
             ),

@@ -212,6 +212,19 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         [command, ..] if matches!(command.as_str(), "check-native-layout-pins" | "check-native-live-pins") => Err(
             format!("usage: {command} <private-policy-file> <private-runtime-pin-file> <runtime-sha3> <private-task-pin-file> <task-sha3> <private-layout-pin-file> <layout-sha3> <task-uuid>"),
         ),
+        #[cfg(target_os = "linux")]
+        [command, policy_path, runtime_path, runtime_digest, task_path, task_digest, layout_path, layout_digest, task_id, intent_path, intent_digest, qualification_digest, mode]
+            if command == "check-native-run-intent" =>
+        {
+            check_native_run_intent(
+                [policy_path, runtime_path, runtime_digest, task_path, task_digest, layout_path, layout_digest, task_id],
+                intent_path, intent_digest, qualification_digest, mode,
+            ).await
+        }
+        #[cfg(target_os = "linux")]
+        [command, ..] if command == "check-native-run-intent" => Err(
+            "usage: check-native-run-intent <private-policy-file> <private-runtime-pin-file> <runtime-sha3> <private-task-pin-file> <task-sha3> <private-layout-pin-file> <layout-sha3> <task-uuid> <private-intent-file> <intent-sha3> <expected-qualification-sha3> <run|resume>".into(),
+        ),
         [command, policy_path, task_id] if matches!(command.as_str(), "run" | "resume") => {
             run_or_resume(command, policy_path, task_id).await
         }
@@ -231,6 +244,10 @@ fn print_help() {
     #[cfg(target_os = "linux")]
     println!(
         "\n  check-disclosure-registry <policy-file> <absolute-private-registry-file> <sha3-256>  Validate a locally pinned operator disclosure registry without accessing the database, GitHub, credentials or a provider. This is not an execution permit.\n  check-native-runtime-pins <private-policy-file> <private-pin-file> <sha3-256> <task-uuid>  Check the independent five-role OCI and seccomp pins. No daemon, credentials, provider or execution authorization.\n  check-native-task-pins <private-policy-file> <private-runtime-pin-file> <runtime-sha3> <private-task-pin-file> <task-sha3> <task-uuid>  Check matching task-specific source and issue disclosure pins and private gateway/profile boundaries. No gateway start, credentials, daemon, or execution authorization.\n  check-native-layout-pins <private-policy-file> <private-runtime-pin-file> <runtime-sha3> <private-task-pin-file> <task-sha3> <private-layout-pin-file> <layout-sha3> <task-uuid>  Check the three independent manifests and existing private Engine roots. No runtime qualification, DB, credentials, gateway, or execution authorization.\n  check-native-live-pins <private-policy-file> <private-runtime-pin-file> <runtime-sha3> <private-task-pin-file> <task-sha3> <private-layout-pin-file> <layout-sha3> <task-uuid>  Explicit bounded read-only local target/image observations and native composition inputs. No pulls, creates, starts, runtime qualification, DB, credentials, gateway, or execution authorization."
+    );
+    #[cfg(target_os = "linux")]
+    println!(
+        "  check-native-run-intent <private-policy-file> <private-runtime-pin-file> <runtime-sha3> <private-task-pin-file> <task-sha3> <private-layout-pin-file> <layout-sha3> <task-uuid> <private-intent-file> <intent-sha3> <expected-qualification-sha3> <run|resume>  Check the separately pinned local intent, disclosure/layout boundaries and observed clock window. Does not verify runtime qualification or trusted UTC, contact a daemon, use credentials, or authorize execution."
     );
     #[cfg(unix)]
     println!(
@@ -677,7 +694,18 @@ async fn check_native_task_pins(
 }
 
 #[cfg(target_os = "linux")]
-async fn check_native_layout_pins(args: [&str; 8], observe_live: bool) -> Result<(), String> {
+struct CheckedNativeLayoutPins {
+    bundle: PolicyBundle,
+    runtime: mipsorcu_orchestrator::native_runtime_pins::NativeRuntimePins,
+    task_pins: mipsorcu_orchestrator::native_task_pins::NativeTaskPins,
+    layout: mipsorcu_orchestrator::native_execution_layout::NativeExecutionLayout,
+    task_id: Uuid,
+}
+
+/// Shared local-only manifest loader. It does not construct an execution
+/// permit, observe the daemon, or open a credential or task store.
+#[cfg(target_os = "linux")]
+async fn load_native_layout_pins(args: [&str; 8]) -> Result<CheckedNativeLayoutPins, String> {
     use mipsorcu_orchestrator::{
         native_execution_layout::NativeExecutionLayout, native_runtime_pins::NativeRuntimePins,
         native_task_pins::NativeTaskPins, provider_task_input::decode_disclosure_hash,
@@ -704,7 +732,7 @@ async fn check_native_layout_pins(args: [&str; 8], observe_live: bool) -> Result
         .map_err(|_| "layout pin digest must be canonical lowercase SHA3-256 hex")?;
     let [policy_path, runtime_path, task_path, layout_path] =
         [policy_path, runtime_path, task_path, layout_path].map(PathBuf::from);
-    let (bundle, runtime, task_pins, layout) = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let bundle = PolicyBundle::load_private_for_execution(&policy_path)
             .map_err(|_| "could not load the operator policy file".to_owned())?;
         let runtime =
@@ -731,10 +759,27 @@ async fn check_native_layout_pins(args: [&str; 8], observe_live: bool) -> Result
             task_id,
         )
         .map_err(|err| err.to_string())?;
-        Ok::<_, String>((bundle, runtime, task_pins, layout))
+        Ok(CheckedNativeLayoutPins {
+            bundle,
+            runtime,
+            task_pins,
+            layout,
+            task_id,
+        })
     })
     .await
-    .map_err(|_| "native execution layout loader task failed".to_owned())??;
+    .map_err(|_| "native execution layout loader task failed".to_owned())?
+}
+
+#[cfg(target_os = "linux")]
+async fn check_native_layout_pins(args: [&str; 8], observe_live: bool) -> Result<(), String> {
+    let CheckedNativeLayoutPins {
+        bundle,
+        runtime,
+        task_pins,
+        layout,
+        task_id,
+    } = load_native_layout_pins(args).await?;
     if observe_live {
         // This explicitly selected command still cannot prepare credentials,
         // a task store, gateway or execution. Static success alone must not
@@ -755,6 +800,76 @@ async fn check_native_layout_pins(args: [&str; 8], observe_live: bool) -> Result
         "native_composition_inputs_prepared": observe_live,
         "live_issue_verified": false,
         "gateway_started": false,
+        "runtime_qualified": false,
+        "execution_authorized": false
+    }))
+}
+
+#[cfg(target_os = "linux")]
+async fn check_native_run_intent(
+    args: [&str; 8],
+    intent_path: &str,
+    intent_digest: &str,
+    qualification_digest: &str,
+    mode: &str,
+) -> Result<(), String> {
+    use mipsorcu_orchestrator::{
+        native_run_intent::{NativeRunIntent, NativeRunIntentContext},
+        provider_task_input::decode_disclosure_hash,
+        run_preflight::RunMode,
+    };
+    // Reject malformed independent bindings and mode before reading any files.
+    let mode = match mode {
+        "run" => RunMode::Run,
+        "resume" => RunMode::Resume,
+        _ => return Err("intent mode must be run or resume".to_owned()),
+    };
+    let digest = |value: &str, error: &str| match decode_disclosure_hash(value) {
+        Ok(decoded) if decoded != [0; 32] => Ok(decoded),
+        _ => Err(error.to_owned()),
+    };
+    let intent_digest = digest(
+        intent_digest,
+        "intent digest must be canonical nonzero lowercase SHA3-256 hex",
+    )?;
+    let qualification_digest = digest(
+        qualification_digest,
+        "qualification digest must be canonical nonzero lowercase SHA3-256 hex",
+    )?;
+    let intent_path = PathBuf::from(intent_path);
+    if !intent_path.is_absolute() {
+        return Err("intent path must be absolute".to_owned());
+    }
+    let checked = load_native_layout_pins(args).await?;
+    tokio::task::spawn_blocking(move || {
+        let context = NativeRunIntentContext {
+            bundle: &checked.bundle,
+            runtime: &checked.runtime,
+            task_pins: &checked.task_pins,
+            layout: &checked.layout,
+            task_id: checked.task_id,
+            mode,
+            expected_qualification_sha3: qualification_digest,
+        };
+        NativeRunIntent::load_operator_file(&intent_path, intent_digest, &context)
+            .map_err(|error| error.to_string())?;
+        Ok::<_, String>(())
+    })
+    .await
+    .map_err(|_| "native run intent loader task failed".to_owned())??;
+    // Qualification is only a separately supplied expected digest binding.
+    // Observed local clock and matching pins do not prove a trusted UTC
+    // source, a live target, runtime qualification or execution authority.
+    print_account_observation(&serde_json::json!({
+        "static_oci_and_seccomp_pins_verified": true,
+        "static_task_disclosure_and_route_internal_boundaries_verified": true,
+        "local_engine_layout_verified": true,
+        "operator_intent_pin_verified": true,
+        "operator_intent_file_boundaries_verified": true,
+        "operator_intent_local_clock_window_verified": true,
+        "expected_qualification_digest_bound": true,
+        "trusted_initial_utc_verified": false,
+        "local_target_and_images_observed": false,
         "runtime_qualified": false,
         "execution_authorized": false
     }))
@@ -1030,6 +1145,113 @@ mod tests {
                 assert_eq!(result.unwrap_err(), error);
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn native_run_intent_cli_rejects_bad_independent_bindings_before_setup() {
+        let valid = "01".repeat(32);
+        let other = "02".repeat(32);
+        let zero = "00".repeat(32);
+        let id = "00000000-0000-0000-0000-000000000001";
+        for (intent, qualification, mode, path, task, error) in [
+            (
+                "bad",
+                other.as_str(),
+                "run",
+                "/not/read/intent",
+                id,
+                "intent digest must be canonical nonzero lowercase SHA3-256 hex",
+            ),
+            (
+                zero.as_str(),
+                other.as_str(),
+                "resume",
+                "/not/read/intent",
+                id,
+                "intent digest must be canonical nonzero lowercase SHA3-256 hex",
+            ),
+            (
+                valid.as_str(),
+                "bad",
+                "run",
+                "/not/read/intent",
+                id,
+                "qualification digest must be canonical nonzero lowercase SHA3-256 hex",
+            ),
+            (
+                valid.as_str(),
+                zero.as_str(),
+                "run",
+                "/not/read/intent",
+                id,
+                "qualification digest must be canonical nonzero lowercase SHA3-256 hex",
+            ),
+            (
+                valid.as_str(),
+                other.as_str(),
+                "execute",
+                "/not/read/intent",
+                id,
+                "intent mode must be run or resume",
+            ),
+            (
+                valid.as_str(),
+                other.as_str(),
+                "run",
+                "relative/intent",
+                id,
+                "intent path must be absolute",
+            ),
+            (
+                valid.as_str(),
+                other.as_str(),
+                "run",
+                "/not/read/intent",
+                "bad",
+                "task id must be a canonical non-nil UUID",
+            ),
+            (
+                valid.as_str(),
+                other.as_str(),
+                "run",
+                "/not/read/intent",
+                id,
+                "could not load the operator policy file",
+            ),
+            (
+                valid.as_str(),
+                other.as_str(),
+                "resume",
+                "/not/read/intent",
+                id,
+                "could not load the operator policy file",
+            ),
+        ] {
+            let result = super::run(vec![
+                "check-native-run-intent".into(),
+                "/not/read/policy".into(),
+                "/not/read/runtime".into(),
+                valid.clone(),
+                "/not/read/task".into(),
+                valid.clone(),
+                "/not/read/layout".into(),
+                valid.clone(),
+                task.into(),
+                path.into(),
+                intent.into(),
+                qualification.into(),
+                mode.into(),
+            ])
+            .await;
+            assert_eq!(result.unwrap_err(), error);
+        }
+        assert!(
+            super::run(vec!["check-native-run-intent".into()])
+                .await
+                .unwrap_err()
+                .starts_with("usage: check-native-run-intent ")
+        );
     }
 
     #[tokio::test]

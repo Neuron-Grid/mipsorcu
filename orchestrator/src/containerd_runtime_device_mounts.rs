@@ -17,7 +17,7 @@ use std::{
 use rustix::{
     fs::{
         AtFlags, Dir, Mode, OFlags, ResolveFlags, StatxFlags, fstatfs, makedev, open, openat,
-        openat2, statx,
+        openat2, readlinkat, statx,
     },
     io::Errno,
 };
@@ -35,7 +35,7 @@ enum Special {
 }
 
 // Independent fixed OCI paths shared by the qualified worker recipes.
-const MASKED_PATHS: [&str; 11] = [
+pub(crate) const MASKED_PATHS: [&str; 11] = [
     "/proc/acpi",
     "/proc/asound",
     "/proc/kcore",
@@ -44,17 +44,19 @@ const MASKED_PATHS: [&str; 11] = [
     "/proc/timer_list",
     "/proc/timer_stats",
     "/proc/sched_debug",
-    "/proc/scsi",
     "/sys/firmware",
     "/sys/devices/virtual/powercap",
+    "/proc/scsi",
 ];
-const READONLY_PATHS: [&str; 5] = [
+pub(crate) const READONLY_PATHS: [&str; 5] = [
     "/proc/bus",
     "/proc/fs",
     "/proc/irq",
     "/proc/sys",
     "/proc/sysrq-trigger",
 ];
+const REQUIRED_READONLY_PATHS: [&str; 3] = ["/proc/bus", "/proc/fs", "/proc/sys"];
+const BASE_MOUNTS: [&str; 2] = ["/proc", "/dev"];
 
 fn special(target: &str) -> Option<Special> {
     // runc specconv AllowedDevices (the six named character devices).
@@ -255,6 +257,7 @@ struct FixedMount<'a> {
     readonly: bool,
     filesystem: &'a str,
     filesystem_readonly: bool,
+    filesystem_root: &'a str,
 }
 
 fn fixed_mounts(raw: &str) -> Result<BTreeMap<&str, FixedMount<'_>>, NativeCgroupError> {
@@ -268,7 +271,10 @@ fn fixed_mounts(raw: &str) -> Result<BTreeMap<&str, FixedMount<'_>>, NativeCgrou
             return Err(invalid);
         }
         let target = fields[4];
-        if !MASKED_PATHS.contains(&target) && !READONLY_PATHS.contains(&target) {
+        if !MASKED_PATHS.contains(&target)
+            && !READONLY_PATHS.contains(&target)
+            && !BASE_MOUNTS.contains(&target)
+        {
             continue;
         }
         let id = fields[0].parse::<u64>().map_err(|_| invalid)?;
@@ -288,6 +294,7 @@ fn fixed_mounts(raw: &str) -> Result<BTreeMap<&str, FixedMount<'_>>, NativeCgrou
                         readonly,
                         filesystem: fs[0],
                         filesystem_readonly,
+                        filesystem_root: fields[3],
                     },
                 )
                 .is_some()
@@ -304,7 +311,11 @@ fn require_fixed_mount<'a>(
     observed_id: Option<u64>,
 ) -> Result<Option<FixedMount<'a>>, NativeCgroupError> {
     match (entries.get(path).copied(), observed_id) {
-        (None, None) => Ok(None),
+        (None, None)
+            if !REQUIRED_READONLY_PATHS.contains(&path) && !BASE_MOUNTS.contains(&path) =>
+        {
+            Ok(None)
+        }
         (Some(entry), Some(id))
             if id == entry.id && (!READONLY_PATHS.contains(&path) || entry.readonly) =>
         {
@@ -312,6 +323,85 @@ fn require_fixed_mount<'a>(
         }
         _ => Err(NativeCgroupError::CgroupMismatch),
     }
+}
+
+fn check_base_mount(entry: FixedMount<'_>, filesystem: &str) -> Result<(), NativeCgroupError> {
+    if entry.filesystem != filesystem
+        || entry.filesystem_root != "/"
+        || entry.readonly
+        || entry.filesystem_readonly
+    {
+        return Err(NativeCgroupError::CgroupMismatch);
+    }
+    Ok(())
+}
+
+fn check_readonly_proc_mount(
+    entry: FixedMount<'_>,
+    proc_mount: FixedMount<'_>,
+    path: &str,
+) -> Result<(), NativeCgroupError> {
+    if !entry.readonly
+        || entry.filesystem != "proc"
+        || entry.device != proc_mount.device
+        || path.strip_prefix("/proc") != Some(entry.filesystem_root)
+    {
+        return Err(NativeCgroupError::CgroupMismatch);
+    }
+    Ok(())
+}
+
+fn check_directory_mask(entry: FixedMount<'_>, magic: u64) -> Result<(), NativeCgroupError> {
+    if !entry.readonly
+        || !entry.filesystem_readonly
+        || entry.filesystem != "tmpfs"
+        || magic != 0x01021994
+    {
+        return Err(NativeCgroupError::CgroupMismatch);
+    }
+    Ok(())
+}
+
+fn require_empty_directory(file: &File) -> Result<(), NativeCgroupError> {
+    let unavailable = NativeCgroupError::Unavailable;
+    let directory = openat(
+        file,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| unavailable)?;
+    for item in Dir::read_from(directory).map_err(|_| unavailable)? {
+        let item = item.map_err(|_| unavailable)?;
+        if !matches!(item.file_name().to_bytes(), b"." | b"..") {
+            return Err(NativeCgroupError::CgroupMismatch);
+        }
+    }
+    Ok(())
+}
+
+/// The procfs and dev tmpfs must be unique, live base mounts. Checking only
+/// optional subpaths would allow a substitute empty parent to conceal them.
+fn verify_base_mount<'a>(
+    guest: &File,
+    entries: &BTreeMap<&str, FixedMount<'a>>,
+    path: &str,
+    filesystem: &str,
+    magic: u64,
+) -> Result<FixedMount<'a>, NativeCgroupError> {
+    let invalid = NativeCgroupError::CgroupMismatch;
+    let unavailable = NativeCgroupError::Unavailable;
+    let file = open_target(guest, path)?.ok_or(invalid)?;
+    let entry = require_fixed_mount(entries, path, Some(mount_id(&file)?))?.ok_or(invalid)?;
+    check_base_mount(entry, filesystem)?;
+    let meta = file.metadata().map_err(|_| unavailable)?;
+    if !meta.is_dir()
+        || meta.dev() != entry.device
+        || u64::try_from(fstatfs(&file).map_err(|_| unavailable)?.f_type).ok() != Some(magic)
+    {
+        return Err(invalid);
+    }
+    Ok(entry)
 }
 
 /// A masked or readonly path that actually exists cannot be left unmasked.
@@ -322,11 +412,14 @@ fn verify_fixed_paths(
     guest: &File,
     a: &File,
     b: &File,
+    host: &File,
     raw: &str,
 ) -> Result<(), NativeCgroupError> {
     let invalid = NativeCgroupError::CgroupMismatch;
     let unavailable = NativeCgroupError::Unavailable;
     let entries = fixed_mounts(raw)?;
+    let proc_mount = verify_base_mount(guest, &entries, "/proc", "proc", 0x9fa0)?;
+    verify_base_mount(guest, &entries, "/dev", "tmpfs", 0x01021994)?;
     for path in MASKED_PATHS.into_iter().chain(READONLY_PATHS) {
         let Some(file) = open_target(guest, path)? else {
             require_fixed_mount(&entries, path, None)?;
@@ -338,38 +431,23 @@ fn verify_fixed_paths(
             return Err(invalid);
         }
         if READONLY_PATHS.contains(&path) {
+            check_readonly_proc_mount(entry, proc_mount, path)?;
             continue;
         }
         if meta.is_dir() {
-            if !entry.readonly
-                || !entry.filesystem_readonly
-                || entry.filesystem != "tmpfs"
-                || u64::try_from(fstatfs(&file).map_err(|_| unavailable)?.f_type).ok()
-                    != Some(0x01021994)
-            {
-                return Err(invalid);
-            }
+            let magic = u64::try_from(fstatfs(&file).map_err(|_| unavailable)?.f_type)
+                .map_err(|_| invalid)?;
+            check_directory_mask(entry, magic)?;
             // This fd refers to the checked read-only tmpfs, never an
             // arbitrary host directory. Never read any entry contents.
-            let directory = openat(
-                &file,
-                ".",
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(|_| unavailable)?;
-            for item in Dir::read_from(directory).map_err(|_| unavailable)? {
-                let item = item.map_err(|_| unavailable)?;
-                if !matches!(item.file_name().to_bytes(), b"." | b"..") {
-                    return Err(invalid);
-                }
-            }
+            require_empty_directory(&file)?;
         } else {
             let node = observe(guest, path, 1, 3)?;
             check_identity(
                 node,
                 observe(a, "/dev/null", 1, 3)?,
                 observe(b, "/dev/null", 1, 3)?,
+                observe(host, "/dev/null", 1, 3)?,
                 entry.id,
             )?;
             if observe(guest, "/dev/null", 1, 3)?.identity != node.identity {
@@ -384,13 +462,115 @@ fn check_identity(
     guest: ObservedDevice,
     reference_a: ObservedDevice,
     reference_b: ObservedDevice,
+    reference_host: ObservedDevice,
     mount_id: u64,
 ) -> Result<(), NativeCgroupError> {
     if guest.mount_id != mount_id
         || guest.identity != reference_a.identity
         || guest.identity != reference_b.identity
+        || guest.identity != reference_host.identity
     {
         return Err(NativeCgroupError::CgroupMismatch);
+    }
+    Ok(())
+}
+
+// runc resolves the OCI destination through the image's usrmerge symlink.
+// Normalize only this single fixed read-only mount after proving the actual
+// mount, alias resolution and namespace-init executable identity. All OCI
+// specifications and the raw kernel mount table remain independently exact.
+fn normalize_tini_mount(
+    raw: &str,
+    mut verify: impl FnMut(&str, u64, u64) -> Result<(), NativeCgroupError>,
+) -> Result<String, NativeCgroupError> {
+    let invalid = NativeCgroupError::CgroupMismatch;
+    let mut result = String::with_capacity(raw.len());
+    let mut seen = false;
+    for line in raw.lines() {
+        let (left, right) = line.split_once(" - ").ok_or(invalid)?;
+        let mut fields = left.split_ascii_whitespace().collect::<Vec<_>>();
+        if fields.len() < 6 || right.split_ascii_whitespace().count() != 3 {
+            return Err(invalid);
+        }
+        if matches!(fields[4], "/sbin/tini" | "/usr/sbin/tini") {
+            let opts = fields[5].split(',').collect::<Vec<_>>();
+            let id = fields[0].parse::<u64>().map_err(|_| invalid)?;
+            if seen || id == 0 || !opts.contains(&"ro") || opts.contains(&"rw") {
+                return Err(invalid);
+            }
+            seen = true;
+            verify(fields[4], id, mount_device(fields[2])?)?;
+            fields[4] = "/sbin/tini";
+            result.push_str(&fields.join(" "));
+            result.push_str(" - ");
+            result.push_str(right);
+        } else {
+            result.push_str(line);
+        }
+        result.push('\n');
+    }
+    if !seen {
+        return Err(invalid);
+    }
+    Ok(result)
+}
+
+fn check_tini_alias_link(guest: &File) -> Result<(), NativeCgroupError> {
+    let link = readlinkat(guest, "sbin", Vec::new()).map_err(|_| NativeCgroupError::Unavailable)?;
+    if !matches!(link.to_bytes(), b"usr/sbin" | b"/usr/sbin") {
+        return Err(NativeCgroupError::CgroupMismatch);
+    }
+    Ok(())
+}
+
+fn verify_tini_mount(
+    guest: &File,
+    init_pid: u32,
+    target: &str,
+    expected_id: u64,
+    device: u64,
+) -> Result<(), NativeCgroupError> {
+    let invalid = NativeCgroupError::CgroupMismatch;
+    let unavailable = NativeCgroupError::Unavailable;
+    if init_pid == 0 {
+        return Err(invalid);
+    }
+    let sample = || -> Result<_, NativeCgroupError> {
+        if target == "/usr/sbin/tini" {
+            check_tini_alias_link(guest)?;
+        }
+        let canonical = open_target(guest, target)?.ok_or(invalid)?;
+        // The only permitted intermediate alias was explicitly observed above;
+        // openat2 still confines any resolution to the guest root and rejects
+        // magic links. The canonical path itself accepts no symlinks.
+        let logical = openat2(
+            guest,
+            "/sbin/tini",
+            OFlags::PATH | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS,
+        )
+        .map(File::from)
+        .map_err(|_| unavailable)?;
+        let meta = canonical.metadata().map_err(|_| unavailable)?;
+        let other = logical.metadata().map_err(|_| unavailable)?;
+        let exe = fs::metadata(format!("/proc/{init_pid}/exe")).map_err(|_| unavailable)?;
+        let identity = |m: &fs::Metadata| (m.dev(), m.ino(), m.mode());
+        if !meta.is_file()
+            || meta.ino() == 0
+            || meta.mode() & 0o111 == 0
+            || meta.dev() != device
+            || mount_id(&canonical)? != expected_id
+            || mount_id(&logical)? != expected_id
+            || identity(&meta) != identity(&other)
+            || identity(&meta) != identity(&exe)
+        {
+            return Err(invalid);
+        }
+        Ok(identity(&meta))
+    };
+    if sample()? != sample()? {
+        return Err(invalid);
     }
     Ok(())
 }
@@ -400,33 +580,52 @@ fn check_identity(
 /// process lifetimes around this function, including the mount namespace.
 pub(crate) fn ordinary_mounts(
     guest_pid: u32,
+    init_pid: u32,
     reference_pids: [u32; 2],
     raw: &str,
 ) -> Result<String, NativeCgroupError> {
     let invalid = NativeCgroupError::CgroupMismatch;
+    let host_pid = std::process::id();
     if reference_pids[0] == reference_pids[1]
         || reference_pids.contains(&guest_pid)
         || reference_pids.contains(&0)
+        || reference_pids.contains(&host_pid)
+        || reference_pids.contains(&init_pid)
+        || guest_pid == host_pid
+        || init_pid == host_pid
         || guest_pid == 0
+        || init_pid == 0
     {
         return Err(invalid);
     }
     let observe_lifetimes = || {
-        [guest_pid, reference_pids[0], reference_pids[1]]
-            .map(crate::containerd_host_identity::observe_process_lifetime)
+        [
+            guest_pid,
+            init_pid,
+            reference_pids[0],
+            reference_pids[1],
+            host_pid,
+        ]
+        .map(crate::containerd_host_identity::observe_process_lifetime)
     };
     let mount_namespaces = || -> Result<_, NativeCgroupError> {
-        [guest_pid, reference_pids[0], reference_pids[1]]
-            .into_iter()
-            .map(|pid| {
-                let metadata = fs::metadata(format!("/proc/{pid}/ns/mnt"))
-                    .map_err(|_| NativeCgroupError::Unavailable)?;
-                if metadata.ino() == 0 {
-                    return Err(invalid);
-                }
-                Ok((metadata.dev(), metadata.ino()))
-            })
-            .collect::<Result<Vec<_>, _>>()
+        [
+            guest_pid,
+            init_pid,
+            reference_pids[0],
+            reference_pids[1],
+            host_pid,
+        ]
+        .into_iter()
+        .map(|pid| {
+            let metadata = fs::metadata(format!("/proc/{pid}/ns/mnt"))
+                .map_err(|_| NativeCgroupError::Unavailable)?;
+            if metadata.ino() == 0 {
+                return Err(invalid);
+            }
+            Ok((metadata.dev(), metadata.ino()))
+        })
+        .collect::<Result<Vec<_>, _>>()
     };
     let before = observe_lifetimes();
     if before.iter().any(Result::is_err) {
@@ -436,6 +635,7 @@ pub(crate) fn ordinary_mounts(
     let guest = process_root(guest_pid)?;
     let a = process_root(reference_pids[0])?;
     let b = process_root(reference_pids[1])?;
+    let host = process_root(host_pid)?;
     let ordinary = partition(raw, |target, mount_id, device, kind| {
         let (source, major, minor) = match kind {
             Special::Device {
@@ -449,16 +649,17 @@ pub(crate) fn ordinary_mounts(
             let node = observe(&guest, target, major, minor)?;
             let ref_a = observe(&a, source, major, minor)?;
             let ref_b = observe(&b, source, major, minor)?;
+            let ref_host = observe(&host, source, major, minor)?;
             if node.identity.dev != device {
                 return Err(invalid);
             }
-            check_identity(node, ref_a, ref_b, mount_id)?;
+            check_identity(node, ref_a, ref_b, ref_host, mount_id)?;
             if kind == Special::NullMask
                 && observe(&guest, "/dev/null", 1, 3)?.identity != node.identity
             {
                 return Err(invalid);
             }
-            Ok((node, ref_a, ref_b))
+            Ok((node, ref_a, ref_b, ref_host))
         };
         let first = sample()?;
         if sample()? != first {
@@ -466,7 +667,10 @@ pub(crate) fn ordinary_mounts(
         }
         Ok(())
     })?;
-    verify_fixed_paths(&guest, &a, &b, raw)?;
+    verify_fixed_paths(&guest, &a, &b, &host, raw)?;
+    let ordinary = normalize_tini_mount(&ordinary, |target, id, dev| {
+        verify_tini_mount(&guest, init_pid, target, id, dev)
+    })?;
     if observe_lifetimes() != before || mount_namespaces()? != before_mounts {
         return Err(invalid);
     }
@@ -555,8 +759,12 @@ mod tests {
             identity: id,
             mount_id: 30,
         };
-        assert!(check_identity(g, a, b, 10).is_ok());
-        assert!(check_identity(g, a, b, 11).is_err());
+        let host = ObservedDevice {
+            identity: id,
+            mount_id: 40,
+        };
+        assert!(check_identity(g, a, b, host, 10).is_ok());
+        assert!(check_identity(g, a, b, host, 11).is_err());
         for bad in [
             DeviceIdentity { ino: 3, ..id },
             DeviceIdentity { dev: 2, ..id },
@@ -570,7 +778,21 @@ mod tests {
             },
             DeviceIdentity { uid: 1000, ..id },
         ] {
-            assert!(check_identity(g, a, ObservedDevice { identity: bad, ..b }, 10).is_err());
+            assert!(check_identity(g, a, ObservedDevice { identity: bad, ..b }, host, 10).is_err());
+            assert!(check_identity(g, ObservedDevice { identity: bad, ..a }, b, host, 10).is_err());
+            assert!(
+                check_identity(
+                    g,
+                    a,
+                    b,
+                    ObservedDevice {
+                        identity: bad,
+                        ..host
+                    },
+                    10
+                )
+                .is_err()
+            );
         }
     }
 
@@ -590,6 +812,12 @@ mod tests {
         assert!(require_fixed_mount(&rows, "/proc/timer_list", Some(9)).is_err());
         assert!(require_fixed_mount(&rows, "/proc/kcore", None).is_err());
         assert!(require_fixed_mount(&rows, "/proc/kcore", Some(6)).is_err());
+        assert!(require_fixed_mount(&rows, "/proc/bus", None).is_err());
+        assert!(require_fixed_mount(&rows, "/proc/fs", None).is_err());
+        assert!(require_fixed_mount(&BTreeMap::new(), "/proc/sys", None).is_err());
+        assert!(require_fixed_mount(&BTreeMap::new(), "/proc", None).is_err());
+        assert!(require_fixed_mount(&BTreeMap::new(), "/dev", None).is_err());
+        assert_eq!(require_fixed_mount(&rows, "/proc/irq", None), Ok(None));
         assert!(
             require_fixed_mount(&rows, "/proc/sys", Some(5))
                 .unwrap()
@@ -607,6 +835,177 @@ mod tests {
     }
 
     #[test]
+    fn base_proc_and_dev_mounts_and_readonly_source_must_be_exact() {
+        let raw = "1 0 0:4 / /proc rw - proc proc rw\n2 0 0:5 / /dev rw - tmpfs tmpfs rw\n3 1 0:4 /sys /proc/sys ro - proc proc rw\n";
+        let rows = fixed_mounts(raw).unwrap();
+        let proc = rows["/proc"];
+        assert!(check_base_mount(proc, "proc").is_ok());
+        assert!(check_base_mount(rows["/dev"], "tmpfs").is_ok());
+        assert!(check_readonly_proc_mount(rows["/proc/sys"], proc, "/proc/sys").is_ok());
+        assert!(
+            check_readonly_proc_mount(
+                FixedMount {
+                    device: 999,
+                    ..rows["/proc/sys"]
+                },
+                proc,
+                "/proc/sys"
+            )
+            .is_err()
+        );
+        assert!(
+            check_readonly_proc_mount(
+                FixedMount {
+                    filesystem: "tmpfs",
+                    ..rows["/proc/sys"]
+                },
+                proc,
+                "/proc/sys"
+            )
+            .is_err()
+        );
+        assert!(
+            check_readonly_proc_mount(
+                FixedMount {
+                    filesystem_root: "/version",
+                    ..rows["/proc/sys"]
+                },
+                proc,
+                "/proc/sys"
+            )
+            .is_err()
+        );
+        assert!(
+            check_base_mount(
+                FixedMount {
+                    filesystem: "tmpfs",
+                    ..proc
+                },
+                "proc"
+            )
+            .is_err()
+        );
+        assert!(
+            check_base_mount(
+                FixedMount {
+                    filesystem_root: "/other",
+                    ..proc
+                },
+                "proc"
+            )
+            .is_err()
+        );
+        assert!(fixed_mounts(&format!("{raw}4 0 0:8 / /dev rw - tmpfs tmpfs rw\n")).is_err());
+        assert!(fixed_mounts(&format!("{raw}4 0 0:8 / /proc rw - proc proc rw\n")).is_err());
+    }
+
+    #[test]
+    fn directory_mask_must_be_readonly_tmpfs_and_empty() {
+        let rows = fixed_mounts("4 1 0:3 / /proc/acpi ro - tmpfs tmpfs ro\n").unwrap();
+        let correct = rows["/proc/acpi"];
+        assert!(check_directory_mask(correct, 0x01021994).is_ok());
+        assert!(
+            check_directory_mask(
+                FixedMount {
+                    filesystem_readonly: false,
+                    ..correct
+                },
+                0x01021994
+            )
+            .is_err()
+        );
+        assert!(
+            check_directory_mask(
+                FixedMount {
+                    readonly: false,
+                    ..correct
+                },
+                0x01021994
+            )
+            .is_err()
+        );
+        assert!(
+            check_directory_mask(
+                FixedMount {
+                    filesystem: "ext4",
+                    ..correct
+                },
+                0x01021994
+            )
+            .is_err()
+        );
+        assert!(check_directory_mask(correct, 0xef53).is_err());
+
+        // Only the helper's empty-directory predicate is tested here; this
+        // temporary directory is not claimed to be a runtime tmpfs.
+        let root =
+            std::env::temp_dir().join(format!("mipsorcu-mask-empty-{}", uuid::Uuid::new_v4()));
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let file = File::open(&root).unwrap();
+        let empty = require_empty_directory(&file);
+        fs::write(root.join("synthetic"), b"x").unwrap();
+        let populated = require_empty_directory(&file);
+        fs::remove_dir_all(&root).unwrap();
+        assert!(empty.is_ok());
+        assert!(populated.is_err());
+    }
+
+    #[test]
+    fn tini_mount_normalizes_only_the_exact_readonly_usrmerge_alias() {
+        let canonical = "5 1 179:2 /fixture/bin/tini /usr/sbin/tini ro,noatime master:1 - ext4 /dev/fixture rw\n";
+        let check = |path: &str, id, device| {
+            if path == "/usr/sbin/tini" && id == 5 && device == makedev(179, 2) {
+                Ok(())
+            } else {
+                Err(NativeCgroupError::CgroupMismatch)
+            }
+        };
+        assert_eq!(
+            normalize_tini_mount(canonical, check).unwrap(),
+            canonical.replace("/usr/sbin/tini", "/sbin/tini")
+        );
+        for wrong in [
+            canonical.replace(" ro,", " rw,"),
+            canonical.replace("/usr/sbin/tini", "/opt/tini"),
+            canonical.replace("179:2", "179:3"),
+            format!(
+                "{canonical}{}",
+                canonical.replace("/usr/sbin/tini", "/sbin/tini")
+            ),
+            format!("{canonical}{canonical}"),
+        ] {
+            assert!(normalize_tini_mount(&wrong, check).is_err());
+        }
+        assert!(
+            normalize_tini_mount(canonical, |_, _, _| Err(NativeCgroupError::Unavailable)).is_err()
+        );
+    }
+
+    #[test]
+    fn tini_alias_link_is_exact_not_an_arbitrary_symlink() {
+        use std::os::unix::fs::{DirBuilderExt, symlink};
+        let root =
+            std::env::temp_dir().join(format!("mipsorcu-tini-alias-{}", uuid::Uuid::new_v4()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let file = File::open(&root).unwrap();
+        let mut results = Vec::new();
+        for link in [
+            "usr/sbin",
+            "/usr/sbin",
+            "../../usr/sbin",
+            "usr/bin",
+            "/proc/self/fd/1",
+        ] {
+            symlink(link, root.join("sbin")).unwrap();
+            results.push(check_tini_alias_link(&file).is_ok());
+            fs::remove_file(root.join("sbin")).unwrap();
+        }
+        fs::remove_dir(&root).unwrap();
+        assert_eq!(results, [true, true, false, false, false]);
+    }
+
+    #[test]
     #[ignore = "requires Linux proc-root, openat2 and statx; metadata only, no device I/O"]
     fn actual_null_device_metadata_is_exact() {
         let pid = std::process::id();
@@ -616,7 +1015,7 @@ mod tests {
         assert!(node.mount_id > 0);
         assert!(observe(&root, "/dev/null", 1, 5).is_err());
         let other = observe(&root, "/dev/urandom", 1, 9).unwrap();
-        assert!(check_identity(node, other, node, node.mount_id).is_err());
+        assert!(check_identity(node, other, node, node, node.mount_id).is_err());
         assert!(matches!(
             observe(&root, "/proc/version", 1, 3),
             Err(NativeCgroupError::CgroupMismatch)

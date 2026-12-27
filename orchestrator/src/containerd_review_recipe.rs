@@ -675,6 +675,8 @@ mod tests {
             "root":{"readonly":true},
             "linux":{"cgroupsPath":marker,"seccomp":seccomp,
                 "namespaces":(["mount","pid","network","ipc","uts","cgroup"].map(|kind|json!({"type":kind}))),
+                "maskedPaths":crate::containerd_runtime_device_mounts::MASKED_PATHS,
+                "readonlyPaths":crate::containerd_runtime_device_mounts::READONLY_PATHS,
                 "resources":{"memory":{"limit":limits.memory_bytes,"swap":limits.memory_bytes},"cpu":{"quota":limits.cpu_quota_micros,"period":limits.cpu_period_micros},"pids":{"limit":limits.pids_limit}}},
             "mounts":mounts,
             "hooks":{"createRuntime":[{"path":"/usr/bin/nsenter","args":marker,"env":marker}],

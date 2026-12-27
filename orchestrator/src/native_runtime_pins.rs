@@ -1575,6 +1575,8 @@ pub(crate) mod tests {
                     "rlimits":[{"type":"RLIMIT_CORE","hard":0,"soft":0},{"type":"RLIMIT_NOFILE","hard":4096,"soft":4096}]},
                 "root":{"readonly":true},
                 "linux":{"cgroupsPath":slot,"seccomp":seccomp,
+                    "maskedPaths":["/proc/acpi","/proc/asound","/proc/kcore","/proc/keys","/proc/latency_stats","/proc/timer_list","/proc/timer_stats","/proc/sched_debug","/sys/firmware","/sys/devices/virtual/powercap","/proc/scsi"],
+                    "readonlyPaths":["/proc/bus","/proc/fs","/proc/irq","/proc/sys","/proc/sysrq-trigger"],
                     "namespaces":(["mount","pid","network","ipc","uts","cgroup"].map(|kind|json!({"type":kind}))),
                     "resources":{"memory":{"limit":mem,"swap":mem},"cpu":{"quota":quota,"period":100000},"pids":{"limit":pids}}},
                 "mounts":destinations.iter().map(|d|json!({"destination":d,"source":"fixture"})).collect::<Vec<_>>(),
