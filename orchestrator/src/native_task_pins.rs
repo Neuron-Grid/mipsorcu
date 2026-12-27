@@ -1018,7 +1018,16 @@ mod tests {
         runtime_manifest["host"]["gid"] = json!(uid);
         let pin_root = fixture.root.join("operator-runtime-pins");
         private_dir(&pin_root);
-        for name in ["nerdctl", "ctr", "tini"] {
+        for name in [
+            "nerdctl",
+            "ctr",
+            "tini",
+            "containerd",
+            "rootlesskit",
+            "runc",
+            "containerd-shim-runc-v2",
+            "nsenter",
+        ] {
             runtime_manifest["binaries"][name] =
                 write_pin(&pin_root.join(name), &json!("not an executable"));
         }

@@ -1212,6 +1212,9 @@ async fn check_native_static_preflight(
         "live_operator_path_views_checked": observation == StaticPreflightObservation::LiveTarget,
         "qualification_image_chain_claims_live_matched": observation == StaticPreflightObservation::LiveTarget,
         "qualification_rootless_observation_live_matched": observation == StaticPreflightObservation::LiveTarget,
+        "local_host_runtime_binary_files_matched": observation == StaticPreflightObservation::LiveTarget,
+        "local_containerd_rootlesskit_executable_identities_matched": observation == StaticPreflightObservation::LiveTarget,
+        "live_runc_shim_selection_verified": false,
         "qualification_platform_live_verified": false,
         "runtime_qualified": false,
         "execution_authorized": false

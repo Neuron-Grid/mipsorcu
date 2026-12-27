@@ -25,6 +25,7 @@ pub enum LocalTargetError {
     InvalidNativeReport(ContainerdObservationError),
     RootlessKitReportMismatch,
     OperatorPathViewMismatch,
+    RuntimeExecutableMismatch,
 }
 
 /// Immutable opaque fingerprint of the observed target. It can be recorded
@@ -108,6 +109,29 @@ impl ObservedLocalContainerdTarget {
             &self.rootlesskit_parent.fingerprint(),
             self.scope.snapshotter(),
         )
+    }
+
+    /// Scope-independent runtime executable observation. Exact selected
+    /// containerd and RootlessKit parent/child executables are compared to
+    /// held, independently hash-verified host files. A matching observation
+    /// does not prove a full platform qualification or authorize dispatch.
+    pub(crate) async fn verify_pinned_rootless_executables(
+        &self,
+        containerd: &crate::containerd_cli_transport::VerifiedPinnedBinary,
+        rootlesskit: &crate::containerd_cli_transport::VerifiedPinnedBinary,
+    ) -> Result<(), LocalTargetError> {
+        let sample = || {
+            containerd
+                .verify_proc_executable(self.daemon_process.pid())
+                .and_then(|_| rootlesskit.verify_proc_executable(self.state.child().pid()))
+                .and_then(|_| rootlesskit.verify_proc_executable(self.rootlesskit_parent.pid()))
+                .map_err(|_| LocalTargetError::RuntimeExecutableMismatch)
+        };
+        self.recheck().await?;
+        sample()?;
+        self.recheck().await?;
+        sample()?;
+        self.recheck().await
     }
 
     pub(crate) fn validation_reference_pids(&self) -> [u32; 2] {

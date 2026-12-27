@@ -913,6 +913,36 @@ pub(crate) struct VerifiedPinnedBinary {
 }
 
 impl VerifiedPinnedBinary {
+    /// Require the still-held file and the independently selected pathname
+    /// to remain identical without hashing a large immutable binary again.
+    pub(crate) fn recheck(&self) -> Result<(), ReadTransportError> {
+        let observed = self
+            .file
+            .metadata()
+            .map_err(|_| ReadTransportError::InvalidConfiguration)?;
+        self.verify_observed_metadata(&observed)
+    }
+
+    /// Intentional procfs magic-link follow for an independently bound live
+    /// PID. O_PATH obtains the executable's exact metadata without executing
+    /// it or reading an unselected executable. The caller must bracket this
+    /// observation with process-lifetime and namespace checks.
+    pub(crate) fn verify_proc_executable(&self, pid: u32) -> Result<(), ReadTransportError> {
+        let invalid = ReadTransportError::InvalidConfiguration;
+        if pid == 0 {
+            return Err(invalid);
+        }
+        let path = std::path::PathBuf::from(format!("/proc/{pid}/exe"));
+        let fd = rustix::fs::open(
+            &path,
+            rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(|_| invalid)?;
+        let exe = File::from(fd);
+        self.verify_observed_metadata(&exe.metadata().map_err(|_| invalid)?)
+    }
+
     pub(crate) fn verify_observed_metadata(
         &self,
         observed: &Metadata,
@@ -1112,6 +1142,79 @@ mod tests {
         assert!(exact.is_ok());
         assert!(different_inode.is_err());
         assert!(replaced.is_err());
+    }
+
+    #[test]
+    fn pinned_proc_executable_matches_only_live_selected_inode() {
+        use sha3::{Digest, Sha3_256};
+        use std::{
+            os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+            path::Path,
+            process::{Command, Stdio},
+        };
+        let uid = crate::supervisor_lock::current_uid().unwrap();
+        // Some Cloud sandbox system files are mapped to uid 65534. Do not
+        // relax production ancestry checks for that fixture environment.
+        let parent = [
+            Some(std::env::temp_dir()),
+            Some(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))),
+            std::env::var_os("HOME").map(std::path::PathBuf::from),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .find(|p| {
+            p.ancestors().all(|a| {
+                std::fs::symlink_metadata(a).is_ok_and(|m| {
+                    m.is_dir() && (m.uid() == 0 || m.uid() == uid) && m.mode() & 0o022 == 0
+                })
+            })
+        })
+        .expect("private test ancestry");
+        let root = parent.join(format!("mipsorcu-pinned-proc-exe-{}", uuid::Uuid::new_v4()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let sleep = root.join("sleep");
+        let false_exe = root.join("same-bytes-other-inode");
+        for path in [&sleep, &false_exe] {
+            std::fs::copy("/usr/bin/sleep", path).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let pinned = |path: &Path| {
+            super::verify_binary_hold(
+                path,
+                uid,
+                Sha3_256::digest(std::fs::read(path).unwrap()).into(),
+            )
+            .unwrap()
+        };
+        let correct = pinned(&sleep);
+        let wrong = pinned(&false_exe);
+        let mut child = Command::new(&sleep)
+            .arg("30")
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let before = crate::containerd_host_identity::observe_process_lifetime(pid).unwrap();
+        let matches = correct.verify_proc_executable(pid);
+        let rejects = wrong.verify_proc_executable(pid);
+        let after = crate::containerd_host_identity::observe_process_lifetime(pid).unwrap();
+        let killed = child.kill();
+        let stopped = child.wait();
+        assert!(killed.is_ok() && stopped.is_ok());
+        assert_eq!(before, after);
+        assert!(matches.is_ok());
+        assert!(rejects.is_err());
+        assert!(correct.verify_proc_executable(0).is_err());
+        drop(correct);
+        drop(wrong);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

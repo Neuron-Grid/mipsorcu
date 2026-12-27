@@ -17,7 +17,7 @@ use crate::{
     containerd_cli::NerdctlReadRecipe,
     containerd_cli_transport::{
         NativePatchApplyRuntime, NativeReviewRuntime, NativeSyntheticCreateTransport,
-        NativeValidationRuntime, NerdctlReadTransport,
+        NativeValidationRuntime, NerdctlReadTransport, VerifiedPinnedBinary, verify_binary_hold,
     },
     containerd_local_target::ObservedLocalContainerdTarget,
     containerd_oci_contract::{
@@ -99,6 +99,72 @@ struct BinaryPins {
     nerdctl: FilePin,
     ctr: FilePin,
     tini: FilePin,
+    containerd: FilePin,
+    rootlesskit: FilePin,
+    runc: FilePin,
+    #[serde(rename = "containerd-shim-runc-v2")]
+    shim: FilePin,
+    nsenter: FilePin,
+}
+impl BinaryPins {
+    fn all(&self) -> [(&FilePin, &'static str); 8] {
+        [
+            (&self.nerdctl, "nerdctl"),
+            (&self.ctr, "ctr"),
+            (&self.tini, "tini"),
+            (&self.containerd, "containerd"),
+            (&self.rootlesskit, "rootlesskit"),
+            (&self.runc, "runc"),
+            (&self.shim, "containerd-shim-runc-v2"),
+            (&self.nsenter, "nsenter"),
+        ]
+    }
+    fn hold_platform(&self, uid: u32) -> Result<PinnedPlatformBinaryFiles, NativeRuntimePinError> {
+        let hold = |pin: &FilePin| {
+            verify_binary_hold(&pin.path, uid, pin.digest()?)
+                .map_err(|_| NativeRuntimePinError::UnavailableTarget)
+        };
+        Ok(PinnedPlatformBinaryFiles {
+            containerd: hold(&self.containerd)?,
+            rootlesskit: hold(&self.rootlesskit)?,
+            runc: hold(&self.runc)?,
+            shim: hold(&self.shim)?,
+            nsenter: hold(&self.nsenter)?,
+        })
+    }
+}
+
+/// Hash-checked host binary files, not proof of actual runc/shim selection.
+/// The live process association is checked separately for containerd and
+/// RootlessKit. An actual platform qualification remains independent.
+struct PinnedPlatformBinaryFiles {
+    containerd: VerifiedPinnedBinary,
+    rootlesskit: VerifiedPinnedBinary,
+    runc: VerifiedPinnedBinary,
+    shim: VerifiedPinnedBinary,
+    nsenter: VerifiedPinnedBinary,
+}
+impl PinnedPlatformBinaryFiles {
+    fn recheck(&self) -> Result<(), NativeRuntimePinError> {
+        for pin in [
+            &self.containerd,
+            &self.rootlesskit,
+            &self.runc,
+            &self.shim,
+            &self.nsenter,
+        ] {
+            pin.recheck()
+                .map_err(|_| NativeRuntimePinError::UnavailableTarget)?;
+        }
+        // The independently rendered nerdctl rootless OCI hook calls this
+        // exact fixed path. Verify its identity, not merely the name.
+        let hook = std::fs::metadata("/usr/bin/nsenter")
+            .map_err(|_| NativeRuntimePinError::UnavailableTarget)?;
+        self.nsenter
+            .verify_observed_metadata(&hook)
+            .map_err(|_| NativeRuntimePinError::UnavailableTarget)?;
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -263,7 +329,7 @@ impl NativeRuntimePins {
             || autonomy.implementer != crate::agent::Provider::Codex
             || autonomy.reviewer != crate::agent::Provider::Claude
             || bundle.allowed_assignee_id().is_none()
-            || pins.version != 1
+            || pins.version != 2
             || task_id.is_nil()
             || pins.task_id != task_id
             || digest_field(&pins.configuration_fingerprint)?
@@ -288,14 +354,14 @@ impl NativeRuntimePins {
         )
         .map_err(|_| InvalidPin)?;
         let target_fingerprint = digest_field(&host.target_fingerprint)?;
-        let binary_pins = [
-            (&pins.binaries.nerdctl, "nerdctl"),
-            (&pins.binaries.ctr, "ctr"),
-            (&pins.binaries.tini, "tini"),
-        ];
-        for (file, name) in binary_pins {
+        let binary_pins = pins.binaries.all();
+        for (index, (file, name)) in binary_pins.iter().enumerate() {
             file.digest()?;
-            if file.path.file_name().and_then(|v| v.to_str()) != Some(name) {
+            if file.path.file_name().and_then(|v| v.to_str()) != Some(*name)
+                || binary_pins[..index]
+                    .iter()
+                    .any(|(other, _)| overlap(&other.path, &file.path))
+            {
                 return Err(InvalidPin);
             }
         }
@@ -373,7 +439,7 @@ impl NativeRuntimePins {
         };
         let invalid = NativeRuntimePinError::InvalidPin;
         let mut hash = Sha3_256::new();
-        hash.update(b"mipsorcu:native-runtime-static-compatibility-profile:v1:");
+        hash.update(b"mipsorcu:native-runtime-static-compatibility-profile:v2:");
         let mut field = |tag: &[u8], bytes: &[u8]| -> Result<(), NativeRuntimePinError> {
             let tag_len = u32::try_from(tag.len()).map_err(|_| invalid)?;
             let len = u64::try_from(bytes.len()).map_err(|_| invalid)?;
@@ -388,12 +454,8 @@ impl NativeRuntimePins {
         field(b"host-gid", &self.pins.host.gid.to_be_bytes())?;
         field(b"gateway-ipv4", &self.pins.host.gateway.octets())?;
         field(b"snapshotter", self.scope.snapshotter().as_bytes())?;
-        for (name, pin) in [
-            (b"nerdctl".as_slice(), &self.pins.binaries.nerdctl),
-            (b"ctr".as_slice(), &self.pins.binaries.ctr),
-            (b"tini".as_slice(), &self.pins.binaries.tini),
-        ] {
-            field(name, &pin.digest()?)?;
+        for (pin, name) in self.pins.binaries.all() {
+            field(name.as_bytes(), &pin.digest()?)?;
         }
         // The known role order and explicit name tags prevent substitution
         // between roles even if two images or profiles have identical bytes.
@@ -484,11 +546,13 @@ impl NativeRuntimePins {
     }
 
     pub(crate) fn pinned_file_paths(&self) -> Vec<&Path> {
-        let mut result = vec![
-            self.pins.binaries.nerdctl.path.as_path(),
-            self.pins.binaries.ctr.path.as_path(),
-            self.pins.binaries.tini.path.as_path(),
-        ];
+        let mut result: Vec<&Path> = self
+            .pins
+            .binaries
+            .all()
+            .into_iter()
+            .map(|(pin, _)| pin.path.as_path())
+            .collect();
         for role in self.pins.roles.all() {
             result.push(role.template.path.as_path());
             result.push(role.seccomp.path.as_path());
@@ -504,11 +568,7 @@ impl NativeRuntimePins {
     /// This is a path preflight; dispatch still checks the live identities.
     pub(crate) fn disjoint_from_task_paths(&self, paths: &[&Path]) -> bool {
         let binaries = &self.pins.binaries;
-        let binary_paths = [
-            &binaries.nerdctl.path,
-            &binaries.ctr.path,
-            &binaries.tini.path,
-        ];
+        let binary_paths = binaries.all().map(|(pin, _)| &pin.path);
         let runtime_root = PathBuf::from(format!("/run/user/{}", self.pins.host.uid));
         let daemon_directory = runtime_root.join("containerd");
         let rootless_directory = runtime_root.join("containerd-rootless");
@@ -768,14 +828,16 @@ impl NativeRuntimePins {
             return Err(InvalidPin);
         }
         let directories = self.directory_identities()?;
+        let platform = self.pins.binaries.hold_platform(self.pins.host.uid)?;
+        platform.recheck()?;
         let plan = self
-            .prepare_read(&self.pins.roles.plan, 0, qualification)
+            .prepare_read(&self.pins.roles.plan, 0, qualification, &platform)
             .await?;
         let review = self
-            .prepare_read(&self.pins.roles.review, 1, qualification)
+            .prepare_read(&self.pins.roles.review, 1, qualification, &platform)
             .await?;
         let inference = self
-            .prepare_read(&self.pins.roles.inference, 2, qualification)
+            .prepare_read(&self.pins.roles.inference, 2, qualification, &platform)
             .await?;
         let role = &self.pins.roles.apply;
         let bytes = role.template.read()?;
@@ -790,7 +852,7 @@ impl NativeRuntimePins {
             seccomp_digest: self.seccomp_digest(role, &bytes)?,
         };
         let (transport, target) = self
-            .prepare_transport(role, QualificationRole::Apply, qualification)
+            .prepare_transport(role, QualificationRole::Apply, qualification, &platform)
             .await?;
         let apply = Arc::new(
             NativePatchApplyRuntime::new(
@@ -815,7 +877,12 @@ impl NativeRuntimePins {
         .map_err(|_| InvalidFile)?;
         self.seccomp_digest(role, &bytes)?;
         let (transport, target) = self
-            .prepare_transport(role, QualificationRole::Validation, qualification)
+            .prepare_transport(
+                role,
+                QualificationRole::Validation,
+                qualification,
+                &platform,
+            )
             .await?;
         let validation = Arc::new(
             NativeValidationRuntime::new(
@@ -830,6 +897,11 @@ impl NativeRuntimePins {
             )
             .map_err(|_| UnavailableTarget)?,
         );
+        platform.recheck()?;
+        plan.target()
+            .verify_pinned_rootless_executables(&platform.containerd, &platform.rootlesskit)
+            .await
+            .map_err(|_| UnavailableTarget)?;
         if self.directory_identities()? != directories {
             return Err(UnavailableTarget);
         }
@@ -847,6 +919,7 @@ impl NativeRuntimePins {
         role: &RolePin,
         qualification_role: QualificationRole,
         qualification: Option<&StaticQualificationRecord>,
+        platform: &PinnedPlatformBinaryFiles,
     ) -> Result<
         (
             NativeSyntheticCreateTransport,
@@ -877,6 +950,15 @@ impl NativeRuntimePins {
                 .check_rootless_observation(&target.rootless_platform_observation_digest())
                 .map_err(|_| UnavailableTarget)?;
         }
+        platform.recheck()?;
+        target
+            .verify_pinned_rootless_executables(&platform.containerd, &platform.rootlesskit)
+            .await
+            .map_err(|_| UnavailableTarget)?;
+        target
+            .verify_operator_path_view(&[PathBuf::from("/usr/bin/nsenter")])
+            .await
+            .map_err(|_| UnavailableTarget)?;
         let recipe = NerdctlReadRecipe::new(
             binaries.nerdctl.path.clone(),
             role.work_root.clone(),
@@ -911,6 +993,7 @@ impl NativeRuntimePins {
         role: &RolePin,
         index: usize,
         qualification: Option<&StaticQualificationRecord>,
+        platform: &PinnedPlatformBinaryFiles,
     ) -> Result<Arc<NativeReviewRuntime>, NativeRuntimePinError> {
         use NativeRuntimePinError::{InvalidFile, InvalidPin, UnavailableTarget};
         let bytes = role.template.read()?;
@@ -939,7 +1022,7 @@ impl NativeRuntimePins {
             _ => return Err(InvalidPin),
         };
         let (transport, target) = self
-            .prepare_transport(role, qualification_role, qualification)
+            .prepare_transport(role, qualification_role, qualification, platform)
             .await?;
         let channel = role.channel_parent.clone().ok_or(InvalidPin)?;
         let limits = role.limits.ok_or(InvalidPin)?.checked()?;
@@ -1312,11 +1395,11 @@ pub(crate) mod tests {
             role
         };
         json!({
-            "version":1,"task_id":task,"configuration_fingerprint":bundle.operator_configuration_fingerprint().iter().map(|b|format!("{b:02x}")).collect::<String>(),
+            "version":2,"task_id":task,"configuration_fingerprint":bundle.operator_configuration_fingerprint().iter().map(|b|format!("{b:02x}")).collect::<String>(),
             "architecture":"arm64",
             "host":{"uid":1000,"gid":1000,"gateway":"192.0.2.1","deployment_id":Uuid::from_u128(1),
               "daemon_uuid":Uuid::from_u128(2),"daemon_pid":42,"daemon_pid_namespace_inode":123,"target_fingerprint":"03".repeat(32)},
-            "binaries":{"nerdctl":file("/private/bin/nerdctl".into()),"ctr":file("/private/bin/ctr".into()),"tini":file("/private/bin/tini".into())},
+            "binaries":{"nerdctl":file("/private/bin/nerdctl".into()),"ctr":file("/private/bin/ctr".into()),"tini":file("/private/bin/tini".into()),"containerd":file("/private/bin/containerd".into()),"rootlesskit":file("/private/bin/rootlesskit".into()),"runc":file("/private/bin/runc".into()),"containerd-shim-runc-v2":file("/private/bin/containerd-shim-runc-v2".into()),"nsenter":file("/private/bin/nsenter".into())},
             "roles":{"plan":make_role("plan"),"review":make_role("review"),"inference":make_role("inference"),"apply":make_role("apply"),"validation":make_role("validation")}
         })
     }
@@ -1328,6 +1411,40 @@ pub(crate) mod tests {
     ) -> Result<NativeRuntimePins, NativeRuntimePinError> {
         let bytes = serde_json::to_vec(value).unwrap();
         NativeRuntimePins::parse(&bytes, Sha3_256::digest(&bytes).into(), bundle, task)
+    }
+
+    #[test]
+    fn extended_binary_pins_require_v2_and_disjoint_operator_boundaries() {
+        let bundle = policy();
+        let task = Uuid::from_u128(51);
+        let original = fixture(&bundle, task);
+        let pins = parse(&original, &bundle, task).unwrap();
+        for name in [
+            "containerd",
+            "rootlesskit",
+            "runc",
+            "containerd-shim-runc-v2",
+            "nsenter",
+        ] {
+            assert!(!pins.disjoint_from_task_paths(&[Path::new(&format!("/private/bin/{name}"))]));
+            assert!(
+                pins.pinned_file_paths()
+                    .contains(&Path::new(&format!("/private/bin/{name}")))
+            );
+            let mut missing = original.clone();
+            missing["binaries"].as_object_mut().unwrap().remove(name);
+            assert!(parse(&missing, &bundle, task).is_err());
+            let mut zero = original.clone();
+            zero["binaries"][name]["sha3_256"] = json!("00".repeat(32));
+            assert!(parse(&zero, &bundle, task).is_err());
+            let mut overlap_path = original.clone();
+            overlap_path["binaries"][name]["path"] =
+                json!(format!("/private/runtime/apply/{name}"));
+            assert!(parse(&overlap_path, &bundle, task).is_err());
+        }
+        let mut old = original;
+        old["version"] = json!(1);
+        assert!(parse(&old, &bundle, task).is_err());
     }
 
     #[test]
@@ -1358,6 +1475,14 @@ pub(crate) mod tests {
             ("/architecture", json!("amd64")),
             ("/host/gateway", json!("192.0.2.2")),
             ("/binaries/tini/sha3_256", json!("09".repeat(32))),
+            ("/binaries/containerd/sha3_256", json!("09".repeat(32))),
+            ("/binaries/rootlesskit/sha3_256", json!("09".repeat(32))),
+            ("/binaries/runc/sha3_256", json!("09".repeat(32))),
+            (
+                "/binaries/containerd-shim-runc-v2/sha3_256",
+                json!("09".repeat(32)),
+            ),
+            ("/binaries/nsenter/sha3_256", json!("09".repeat(32))),
             ("/roles/plan/template/sha3_256", json!("09".repeat(32))),
             ("/roles/review/seccomp/sha3_256", json!("09".repeat(32))),
             (
