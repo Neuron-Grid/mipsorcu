@@ -17,6 +17,10 @@ use sha3::{Digest, Sha3_256};
 use uuid::Uuid;
 
 use crate::{
+    native_clock_anchor::{
+        CheckedOperatorClockWindow, NativeClockAnchorBinding, NativeClockAnchorError,
+        OperatorClockAnchor,
+    },
     native_execution_layout::{
         NativeExecutionLayout, PreparedNativeBinding, PreparedNativeExecutionInputs,
     },
@@ -35,6 +39,7 @@ pub enum NativeRunIntentError {
     InvalidPin,
     InvalidBoundary,
     InvalidWindow,
+    InvalidClockAnchor,
 }
 
 impl std::fmt::Display for NativeRunIntentError {
@@ -45,6 +50,7 @@ impl std::fmt::Display for NativeRunIntentError {
             Self::InvalidWindow => {
                 "native task execution intent is not valid for the policy runtime"
             }
+            Self::InvalidClockAnchor => "native task execution clock anchor statement is invalid",
         })
     }
 }
@@ -156,6 +162,148 @@ impl Binding<'_> {
     }
 }
 
+/// An independently pinned intent's immutable binding, before any UTC
+/// observation. This type is not an execution permit, and deliberately
+/// cannot be converted to one. A separate clock statement and authority
+/// check are required for future actual execution.
+struct StaticNativeRunIntent {
+    digest: [u8; 32],
+    binding: PreparedNativeBinding,
+    mode: RunMode,
+    qualification_digest: [u8; 32],
+    not_before: u64,
+    expires: u64,
+}
+
+/// Immutable operator clock statement bound to the exact task intent and
+/// full policy runtime. No authenticated UTC, qualification or execution
+/// authority is implied. Only the bound window can be checked.
+pub struct BoundOperatorClockStatement {
+    anchor: OperatorClockAnchor,
+    not_before: u64,
+    expires: u64,
+    runtime: Duration,
+}
+
+impl BoundOperatorClockStatement {
+    /// Local boot/time-namespace observations and conservative propagation
+    /// only. The attestation's actual provenance and clock rate bounds
+    /// still require independent verification.
+    pub fn check_window(self) -> Result<CheckedOperatorClockWindow, NativeClockAnchorError> {
+        self.anchor
+            .check_window(self.not_before, self.expires, self.runtime)
+    }
+
+    pub fn anchor_digest(&self) -> &[u8; 32] {
+        self.anchor.digest()
+    }
+}
+
+/// Independent SHA3 pins for a clock statement and its separately selected
+/// authority identity. A descriptor hash is not authentication.
+pub struct NativeClockStatementFilePins {
+    pub intent_sha3: [u8; 32],
+    pub anchor_sha3: [u8; 32],
+    pub clock_authority_sha3: [u8; 32],
+}
+
+impl StaticNativeRunIntent {
+    fn parse(
+        bytes: &[u8],
+        expected_sha3: [u8; 32],
+        binding: &Binding<'_>,
+    ) -> Result<Self, NativeRunIntentError> {
+        use NativeRunIntentError::InvalidPin;
+        if bytes.is_empty()
+            || bytes.len() > MAX_INTENT_BYTES
+            || expected_sha3 == [0; 32]
+            || <[u8; 32]>::from(Sha3_256::digest(bytes)) != expected_sha3
+            || binding.task_id.is_nil()
+        {
+            return Err(InvalidPin);
+        }
+        let manifest: Manifest = serde_json::from_slice(bytes).map_err(|_| InvalidPin)?;
+        let matches_digest = |text: &str, expected: [u8; 32]| {
+            expected != [0; 32] && decode_disclosure_hash(text).ok() == Some(expected)
+        };
+        if manifest.version != 1
+            || manifest.purpose != INTENT_PURPOSE
+            || manifest.task_id != binding.task_id.to_string()
+            || manifest.mode != binding.mode.into()
+            || !matches_digest(
+                &manifest.configuration_fingerprint,
+                binding.configuration_fingerprint,
+            )
+            || !matches_digest(&manifest.runtime_pin_sha3, binding.runtime_pin_sha3)
+            || !matches_digest(&manifest.task_pin_sha3, binding.task_pin_sha3)
+            || !matches_digest(&manifest.layout_pin_sha3, binding.layout_pin_sha3)
+            || !matches_digest(&manifest.native_target_fingerprint, binding.target)
+            || !matches_digest(&manifest.runtime_qualification_sha3, binding.qualification)
+            || manifest.owner != binding.owner
+            || binding.owner.is_empty()
+            || Duration::from_secs(manifest.lease_ttl_seconds) != binding.lease_ttl
+            || manifest.max_attempts != binding.max_attempts
+            || Duration::from_secs(manifest.max_runtime_seconds) != binding.max_runtime
+            || manifest.max_model_tokens != binding.max_model_tokens
+        {
+            return Err(InvalidPin);
+        }
+        let needed = binding
+            .max_runtime
+            .as_secs()
+            .checked_add(u64::from(binding.max_runtime.subsec_nanos() != 0))
+            .ok_or(NativeRunIntentError::InvalidWindow)?;
+        if needed == 0
+            || manifest
+                .expires_unix_seconds
+                .checked_sub(manifest.not_before_unix_seconds)
+                .is_none_or(|window| window <= needed)
+        {
+            return Err(NativeRunIntentError::InvalidWindow);
+        }
+        Ok(Self {
+            digest: expected_sha3,
+            binding: binding.prepared_binding(),
+            mode: binding.mode,
+            qualification_digest: binding.qualification,
+            not_before: manifest.not_before_unix_seconds,
+            expires: manifest.expires_unix_seconds,
+        })
+    }
+
+    fn bind_operator_clock_statement(
+        &self,
+        bytes: &[u8],
+        expected_anchor: [u8; 32],
+        clock_authority: [u8; 32],
+    ) -> Result<BoundOperatorClockStatement, NativeRunIntentError> {
+        if expected_anchor == self.digest
+            || expected_anchor == self.qualification_digest
+            || clock_authority == self.digest
+            || clock_authority == self.qualification_digest
+            || clock_authority == expected_anchor
+        {
+            return Err(NativeRunIntentError::InvalidClockAnchor);
+        }
+        let expected = NativeClockAnchorBinding {
+            task_id: self.binding.task_id,
+            mode: self.mode,
+            intent_sha3: self.digest,
+            target_sha3: self.binding.target_fingerprint,
+            authority_sha3: clock_authority,
+            owner: &self.binding.owner,
+        };
+        let anchor = OperatorClockAnchor::parse(bytes, expected_anchor, &expected)
+            .map_err(|_| NativeRunIntentError::InvalidClockAnchor)?;
+        Ok(BoundOperatorClockStatement {
+            anchor,
+            not_before: self.not_before,
+            expires: self.expires,
+            runtime: self.binding.max_runtime,
+        })
+    }
+}
+
 /// An exact local operator intent, deliberately not named or usable as an
 /// execution permit. Future production composition must independently check
 /// qualification, synchronized/trusted initial wall time, live target/image,
@@ -214,54 +362,81 @@ impl NativeRunIntent {
         Ok(checked)
     }
 
+    /// Read two independently pinned private documents and bind their exact
+    /// task, mode, owner, target and full runtime. Unlike the local wall-clock
+    /// intent diagnostic, this does not read SystemTime or any network
+    /// service. It does not authenticate the UTC statement's provenance.
+    pub fn load_operator_clock_statement(
+        intent_path: &Path,
+        anchor_path: &Path,
+        pins: &NativeClockStatementFilePins,
+        context: &NativeRunIntentContext<'_>,
+    ) -> Result<BoundOperatorClockStatement, NativeRunIntentError> {
+        use NativeRunIntentError::{InvalidBoundary, InvalidPin};
+        if intent_path == anchor_path
+            || !intent_path.is_absolute()
+            || !anchor_path.is_absolute()
+            || [
+                pins.intent_sha3,
+                pins.anchor_sha3,
+                pins.clock_authority_sha3,
+                context.expected_qualification_sha3,
+            ]
+            .contains(&[0; 32])
+            || pins.intent_sha3 == pins.anchor_sha3
+            || pins.anchor_sha3 == context.expected_qualification_sha3
+            || pins.clock_authority_sha3 == pins.intent_sha3
+            || pins.clock_authority_sha3 == pins.anchor_sha3
+            || pins.clock_authority_sha3 == context.expected_qualification_sha3
+            || pins.intent_sha3 == context.expected_qualification_sha3
+        {
+            return Err(InvalidPin);
+        }
+        let boundary = || {
+            context
+                .layout
+                .verify_additional_operator_files(
+                    context.bundle,
+                    context.runtime,
+                    context.task_pins,
+                    context.task_id,
+                    &[intent_path, anchor_path],
+                )
+                .map_err(|_| InvalidBoundary)
+        };
+        let read = |path| read_private_operator_file(path).map_err(|_| InvalidPin);
+        boundary()?;
+        let intent_raw = read(intent_path)?;
+        let anchor_raw = read(anchor_path)?;
+        let binding = Binding::from(context);
+        let intent = StaticNativeRunIntent::parse(&intent_raw, pins.intent_sha3, &binding)?;
+        let checked = intent.bind_operator_clock_statement(
+            &anchor_raw,
+            pins.anchor_sha3,
+            pins.clock_authority_sha3,
+        )?;
+        boundary()?;
+        if read(intent_path)? != intent_raw || read(anchor_path)? != anchor_raw {
+            return Err(InvalidPin);
+        }
+        boundary()?;
+        Ok(checked)
+    }
+
     fn parse(
         bytes: &[u8],
         expected_sha3: [u8; 32],
         binding: &Binding<'_>,
         clock: ClockObservation,
     ) -> Result<Self, NativeRunIntentError> {
-        use NativeRunIntentError::InvalidPin;
-        if bytes.is_empty()
-            || bytes.len() > MAX_INTENT_BYTES
-            || expected_sha3 == [0; 32]
-            || <[u8; 32]>::from(Sha3_256::digest(bytes)) != expected_sha3
-            || binding.task_id.is_nil()
-        {
-            return Err(InvalidPin);
-        }
-        let manifest: Manifest = serde_json::from_slice(bytes).map_err(|_| InvalidPin)?;
-        let matches_digest = |text: &str, expected: [u8; 32]| {
-            expected != [0; 32] && decode_disclosure_hash(text).ok() == Some(expected)
-        };
-        if manifest.version != 1
-            || manifest.purpose != INTENT_PURPOSE
-            || manifest.task_id != binding.task_id.to_string()
-            || manifest.mode != binding.mode.into()
-            || !matches_digest(
-                &manifest.configuration_fingerprint,
-                binding.configuration_fingerprint,
-            )
-            || !matches_digest(&manifest.runtime_pin_sha3, binding.runtime_pin_sha3)
-            || !matches_digest(&manifest.task_pin_sha3, binding.task_pin_sha3)
-            || !matches_digest(&manifest.layout_pin_sha3, binding.layout_pin_sha3)
-            || !matches_digest(&manifest.native_target_fingerprint, binding.target)
-            || !matches_digest(&manifest.runtime_qualification_sha3, binding.qualification)
-            || manifest.owner != binding.owner
-            || binding.owner.is_empty()
-            || Duration::from_secs(manifest.lease_ttl_seconds) != binding.lease_ttl
-            || manifest.max_attempts != binding.max_attempts
-            || Duration::from_secs(manifest.max_runtime_seconds) != binding.max_runtime
-            || manifest.max_model_tokens != binding.max_model_tokens
-        {
-            return Err(InvalidPin);
-        }
+        let checked_intent = StaticNativeRunIntent::parse(bytes, expected_sha3, binding)?;
         // Capture a conservative boottime deadline from the earliest
         // monotonic sample and the remaining wall-clock window. Reserve
         // one second because the wall reading is truncated to seconds.
         // CLOCK_BOOTTIME includes suspend time; reverting the wall clock
         // cannot recover expired time in this in-memory intent.
-        let remaining = manifest
-            .expires_unix_seconds
+        let remaining = checked_intent
+            .expires
             .checked_sub(clock.unix)
             .and_then(|seconds| seconds.checked_sub(1))
             .ok_or(NativeRunIntentError::InvalidWindow)?;
@@ -270,12 +445,12 @@ impl NativeRunIntent {
             .checked_add(Duration::from_secs(remaining))
             .ok_or(NativeRunIntentError::InvalidWindow)?;
         let checked = Self {
-            digest: expected_sha3,
-            binding: binding.prepared_binding(),
-            mode: binding.mode,
-            qualification_digest: binding.qualification,
-            not_before: manifest.not_before_unix_seconds,
-            expires: manifest.expires_unix_seconds,
+            digest: checked_intent.digest,
+            binding: checked_intent.binding,
+            mode: checked_intent.mode,
+            qualification_digest: checked_intent.qualification_digest,
+            not_before: checked_intent.not_before,
+            expires: checked_intent.expires,
             loaded_at: clock,
             boottime_deadline,
         };
@@ -603,6 +778,81 @@ mod tests {
         let mut value = fixture();
         value["runtime_qualification_sha3"] = json!("00".repeat(32));
         assert!(parse(&value, &empty_qualification, 1200).is_err());
+    }
+
+    #[test]
+    fn clock_statement_binds_static_intent_without_local_wall_time_or_shorter_runtime() {
+        let context = binding(RunMode::Run);
+        let intent_raw = serde_json::to_vec(&fixture()).unwrap();
+        let intent_sha3: [u8; 32] = Sha3_256::digest(&intent_raw).into();
+        let checked = StaticNativeRunIntent::parse(&intent_raw, intent_sha3, &context).unwrap();
+        let digest = |value: &[u8; 32]| {
+            value
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        let anchor = json!({
+            "version":1,"purpose":"native_operator_utc_anchor",
+            "task_id":context.task_id.to_string(),"mode":"run",
+            "intent_sha3":digest(&intent_sha3),
+            "target_sha3":digest(&context.target),
+            "authority_sha3":digest(&[9;32]),"owner":context.owner,
+            "sample":{"boot_id":Uuid::from_u128(88),"time_namespace_device":4,
+                "time_namespace_inode":5,"boottime_before_ns":100_000_000_000u64,
+                "monotonic_raw_ns":99_000_000_000u64,"boottime_after_ns":100_000_000_001u64},
+            "utc_lower_unix_ns":1_200_000_000_000u64,"utc_upper_unix_ns":1_201_000_000_000u64,
+        });
+        let anchor_raw = serde_json::to_vec(&anchor).unwrap();
+        let anchor_sha3: [u8; 32] = Sha3_256::digest(&anchor_raw).into();
+        let statement = checked
+            .bind_operator_clock_statement(&anchor_raw, anchor_sha3, [9; 32])
+            .unwrap();
+        assert_eq!(statement.anchor_digest(), &anchor_sha3);
+        assert_eq!(statement.runtime, context.max_runtime);
+        assert_eq!(statement.not_before, 1000);
+        assert_eq!(statement.expires, 2000);
+        assert!(
+            checked
+                .bind_operator_clock_statement(&anchor_raw, [7; 32], [9; 32])
+                .is_err()
+        );
+        assert!(
+            checked
+                .bind_operator_clock_statement(&anchor_raw, anchor_sha3, [8; 32])
+                .is_err()
+        );
+        assert!(
+            checked
+                .bind_operator_clock_statement(&anchor_raw, anchor_sha3, intent_sha3)
+                .is_err()
+        );
+        for (field, wrong) in [
+            ("task_id", json!(Uuid::from_u128(81))),
+            ("purpose", json!("trusted_utc")),
+            ("mode", json!("resume")),
+            ("intent_sha3", json!(digest(&[8; 32]))),
+            ("target_sha3", json!(digest(&[8; 32]))),
+            ("authority_sha3", json!(digest(&[8; 32]))),
+            ("owner", json!("another-owner")),
+            ("execution_authorized", json!(true)),
+        ] {
+            let mut bad = anchor.clone();
+            bad[field] = wrong;
+            let bytes = serde_json::to_vec(&bad).unwrap();
+            assert!(
+                checked
+                    .bind_operator_clock_statement(&bytes, Sha3_256::digest(&bytes).into(), [9; 32])
+                    .is_err(),
+                "{field}"
+            );
+        }
+        let mut short = fixture();
+        short["expires_unix_seconds"] = json!(1600);
+        let raw = serde_json::to_vec(&short).unwrap();
+        assert!(
+            StaticNativeRunIntent::parse(&raw, Sha3_256::digest(&raw).into(), &context).is_err()
+        );
     }
 
     #[test]

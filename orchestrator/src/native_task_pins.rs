@@ -1160,6 +1160,71 @@ mod tests {
             );
         }
 
+        // A static clock statement binds the exact intent without reading
+        // wall time or treating the fixture boot identity as actual.
+        use crate::native_run_intent::NativeClockStatementFilePins;
+        let anchor_value = json!({
+            "version":1,"purpose":"native_operator_utc_anchor",
+            "task_id":fixture.task.to_string(),"mode":"run",
+            "intent_sha3":hex(&expected),
+            "target_sha3":hex(fixture.runtime.pinned_target_fingerprint()),
+            "authority_sha3":hex(&[7;32]),"owner":layout.owner(),
+            "sample":{"boot_id":Uuid::from_u128(88),"time_namespace_device":4,
+                "time_namespace_inode":5,"boottime_before_ns":100_000_000_000u64,
+                "monotonic_raw_ns":99_000_000_000u64,"boottime_after_ns":100_000_000_001u64},
+            "utc_lower_unix_ns":1_200_000_000_000u64,"utc_upper_unix_ns":1_201_000_000_000u64,
+        });
+        let anchor_path = fixture.root.join("operator-clock-statement.json");
+        let anchor_pin = write_pin(&anchor_path, &anchor_value);
+        let anchor_sha3 = decode_disclosure_hash(anchor_pin["sha3_256"].as_str().unwrap()).unwrap();
+        let clock_pins = NativeClockStatementFilePins {
+            intent_sha3: expected,
+            anchor_sha3,
+            clock_authority_sha3: [7; 32],
+        };
+        let statement = NativeRunIntent::load_operator_clock_statement(
+            &intent_path,
+            &anchor_path,
+            &clock_pins,
+            &context,
+        )
+        .unwrap();
+        assert_eq!(statement.anchor_digest(), &anchor_sha3);
+        assert!(
+            NativeRunIntent::load_operator_clock_statement(
+                &intent_path,
+                &intent_path,
+                &clock_pins,
+                &context,
+            )
+            .is_err()
+        );
+        let bad_anchor = fixture
+            .root
+            .join("workspace_root")
+            .join("operator-clock-statement.json");
+        write_pin(&bad_anchor, &anchor_value);
+        assert!(matches!(
+            NativeRunIntent::load_operator_clock_statement(
+                &intent_path,
+                &bad_anchor,
+                &clock_pins,
+                &context
+            ),
+            Err(NativeRunIntentError::InvalidBoundary)
+        ));
+        fs::set_permissions(&anchor_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            NativeRunIntent::load_operator_clock_statement(
+                &intent_path,
+                &anchor_path,
+                &clock_pins,
+                &context,
+            )
+            .is_err()
+        );
+        fs::set_permissions(&anchor_path, fs::Permissions::from_mode(0o600)).unwrap();
+
         // A separate pair of matching static documents is not evidence
         // provenance or authority. Both stay outside every disclosed root.
         use crate::native_qualification_record::{

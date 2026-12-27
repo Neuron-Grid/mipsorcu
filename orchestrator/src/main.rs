@@ -238,6 +238,21 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         [command, ..] if command == "check-native-qualification-record" => Err(
             "usage: check-native-qualification-record <private-policy-file> <private-runtime-pin-file> <runtime-sha3> <private-task-pin-file> <task-sha3> <private-layout-pin-file> <layout-sha3> <task-uuid> <private-record-file> <record-sha3> <private-expected-evidence-pins-file> <pins-sha3>".into(),
         ),
+
+        #[cfg(target_os = "linux")]
+        [command, policy_path, runtime_path, runtime_digest, task_path, task_digest, layout_path, layout_digest, task_id, intent_path, intent_digest, qualification_digest, mode, anchor_path, anchor_digest, clock_authority_digest]
+            if matches!(command.as_str(), "check-native-clock-statement" | "check-native-clock-window") =>
+        {
+            check_native_clock_statement(
+                [policy_path, runtime_path, runtime_digest, task_path, task_digest, layout_path, layout_digest, task_id],
+                [intent_path, intent_digest, qualification_digest, mode, anchor_path, anchor_digest, clock_authority_digest],
+                command == "check-native-clock-window",
+            ).await
+        }
+        #[cfg(target_os = "linux")]
+        [command, ..] if matches!(command.as_str(), "check-native-clock-statement" | "check-native-clock-window") => Err(
+            format!("usage: {command} <private-policy-file> <private-runtime-pin-file> <runtime-sha3> <private-task-pin-file> <task-sha3> <private-layout-pin-file> <layout-sha3> <task-uuid> <private-intent-file> <intent-sha3> <expected-qualification-sha3> <run|resume> <private-clock-anchor-file> <anchor-sha3> <expected-clock-authority-sha3>"),
+        ),
         [command, policy_path, task_id] if matches!(command.as_str(), "run" | "resume") => {
             run_or_resume(command, policy_path, task_id).await
         }
@@ -265,6 +280,10 @@ fn print_help() {
     #[cfg(target_os = "linux")]
     println!(
         "  check-native-qualification-record <private-policy-file> <private-runtime-pin-file> <runtime-sha3> <private-task-pin-file> <task-sha3> <private-layout-pin-file> <layout-sha3> <task-uuid> <private-record-file> <record-sha3> <private-expected-evidence-pins-file> <pins-sha3>  Check independently pinned qualification claims and the operator file boundaries only. Does not authenticate evidence, qualify the runtime or authorize execution."
+    );
+    #[cfg(target_os = "linux")]
+    println!(
+        "  check-native-clock-statement <...layout pins...> <private-intent-file> <intent-sha3> <expected-qualification-sha3> <run|resume> <private-clock-anchor-file> <anchor-sha3> <expected-clock-authority-sha3>  Match the separate private clock statement to the exact intent with no wall clock, network or daemon.\n  check-native-clock-window <same arguments>  Additionally check the local boot/time namespace and conservative monotonic window for the full policy runtime. Neither command authenticates the clock authority, establishes trusted UTC or authorizes execution."
     );
     #[cfg(unix)]
     println!(
@@ -958,6 +977,119 @@ async fn check_native_qualification_record(
     }))
 }
 
+#[cfg(target_os = "linux")]
+async fn check_native_clock_statement(
+    args: [&str; 8],
+    clock_args: [&str; 7],
+    observe_window: bool,
+) -> Result<(), String> {
+    use mipsorcu_orchestrator::{
+        native_run_intent::{
+            NativeClockStatementFilePins, NativeRunIntent, NativeRunIntentContext,
+        },
+        provider_task_input::decode_disclosure_hash,
+        run_preflight::RunMode,
+    };
+    let [
+        intent_path,
+        intent_digest,
+        qualification_digest,
+        mode,
+        anchor_path,
+        anchor_digest,
+        clock_authority_digest,
+    ] = clock_args;
+    let mode = match mode {
+        "run" => RunMode::Run,
+        "resume" => RunMode::Resume,
+        _ => return Err("intent mode must be run or resume".to_owned()),
+    };
+    let digest = |value: &str, error: &str| match decode_disclosure_hash(value) {
+        Ok(decoded) if decoded != [0; 32] => Ok(decoded),
+        _ => Err(error.to_owned()),
+    };
+    let pins = NativeClockStatementFilePins {
+        intent_sha3: digest(
+            intent_digest,
+            "intent digest must be canonical nonzero lowercase SHA3-256 hex",
+        )?,
+        anchor_sha3: digest(
+            anchor_digest,
+            "clock anchor digest must be canonical nonzero lowercase SHA3-256 hex",
+        )?,
+        clock_authority_sha3: digest(
+            clock_authority_digest,
+            "clock authority digest must be canonical nonzero lowercase SHA3-256 hex",
+        )?,
+    };
+    let qualification_sha3 = digest(
+        qualification_digest,
+        "qualification digest must be canonical nonzero lowercase SHA3-256 hex",
+    )?;
+    let intent_path = PathBuf::from(intent_path);
+    let anchor_path = PathBuf::from(anchor_path);
+    let selected = [
+        pins.intent_sha3,
+        pins.anchor_sha3,
+        pins.clock_authority_sha3,
+        qualification_sha3,
+    ];
+    if !intent_path.is_absolute()
+        || !anchor_path.is_absolute()
+        || intent_path == anchor_path
+        || selected
+            .iter()
+            .enumerate()
+            .any(|(i, pin)| selected[..i].contains(pin))
+    {
+        return Err("intent, clock anchor, qualification and clock authority pins must be distinct; file paths must be distinct and absolute".to_owned());
+    }
+    let checked = load_native_layout_pins(args).await?;
+    tokio::task::spawn_blocking(move || {
+        let context = NativeRunIntentContext {
+            bundle: &checked.bundle,
+            runtime: &checked.runtime,
+            task_pins: &checked.task_pins,
+            layout: &checked.layout,
+            task_id: checked.task_id,
+            mode,
+            expected_qualification_sha3: qualification_sha3,
+        };
+        let statement = NativeRunIntent::load_operator_clock_statement(
+            &intent_path,
+            &anchor_path,
+            &pins,
+            &context,
+        )
+        .map_err(|error| error.to_string())?;
+        if observe_window {
+            statement
+                .check_window()
+                .map_err(|error| error.to_string())?
+                .recheck()
+                .map_err(|error| error.to_string())?;
+        }
+        Ok::<_, String>(())
+    })
+    .await
+    .map_err(|_| "native clock statement loader task failed".to_owned())??;
+    print_account_observation(&serde_json::json!({
+        "static_oci_and_seccomp_pins_verified": true,
+        "static_task_disclosure_and_route_internal_boundaries_verified": true,
+        "local_engine_layout_verified": true,
+        "operator_intent_and_clock_statement_pins_matched": true,
+        "intent_and_clock_statement_file_boundaries_verified": true,
+        "full_policy_runtime_bound": true,
+        "local_monotonic_window_checked": observe_window,
+        "clock_authority_authenticated": false,
+        "clock_rate_bound_verified": false,
+        "trusted_initial_utc_verified": false,
+        "local_target_and_images_observed": false,
+        "runtime_qualified": false,
+        "execution_authorized": false
+    }))
+}
+
 /// `run` and `resume` stop at the preflight until a production provider
 /// supervisor exists. Arguments and the operator policy are checked first; no
 /// environment variable, database, GitHub, or provider is touched.
@@ -1432,6 +1564,137 @@ mod tests {
                 .unwrap_err()
                 .starts_with("usage: check-native-qualification-record ")
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn native_clock_statement_cli_rejects_bad_pins_before_any_setup_or_observation() {
+        let intent = "01".repeat(32);
+        let qualification = "02".repeat(32);
+        let anchor = "03".repeat(32);
+        let authority = "04".repeat(32);
+        let zero = "00".repeat(32);
+        for command in ["check-native-clock-statement", "check-native-clock-window"] {
+            for (a, q, m, b, c, path, error) in [
+                (
+                    "bad",
+                    qualification.as_str(),
+                    "run",
+                    anchor.as_str(),
+                    authority.as_str(),
+                    "/unread/anchor",
+                    "intent digest must be canonical nonzero lowercase SHA3-256 hex",
+                ),
+                (
+                    intent.as_str(),
+                    "bad",
+                    "run",
+                    anchor.as_str(),
+                    authority.as_str(),
+                    "/unread/anchor",
+                    "qualification digest must be canonical nonzero lowercase SHA3-256 hex",
+                ),
+                (
+                    intent.as_str(),
+                    qualification.as_str(),
+                    "execute",
+                    anchor.as_str(),
+                    authority.as_str(),
+                    "/unread/anchor",
+                    "intent mode must be run or resume",
+                ),
+                (
+                    intent.as_str(),
+                    qualification.as_str(),
+                    "run",
+                    zero.as_str(),
+                    authority.as_str(),
+                    "/unread/anchor",
+                    "clock anchor digest must be canonical nonzero lowercase SHA3-256 hex",
+                ),
+                (
+                    intent.as_str(),
+                    qualification.as_str(),
+                    "run",
+                    anchor.as_str(),
+                    zero.as_str(),
+                    "/unread/anchor",
+                    "clock authority digest must be canonical nonzero lowercase SHA3-256 hex",
+                ),
+                (
+                    intent.as_str(),
+                    qualification.as_str(),
+                    "run",
+                    intent.as_str(),
+                    authority.as_str(),
+                    "/unread/anchor",
+                    "intent, clock anchor, qualification and clock authority pins must be distinct; file paths must be distinct and absolute",
+                ),
+                (
+                    intent.as_str(),
+                    qualification.as_str(),
+                    "run",
+                    anchor.as_str(),
+                    qualification.as_str(),
+                    "/unread/anchor",
+                    "intent, clock anchor, qualification and clock authority pins must be distinct; file paths must be distinct and absolute",
+                ),
+                (
+                    intent.as_str(),
+                    qualification.as_str(),
+                    "run",
+                    anchor.as_str(),
+                    authority.as_str(),
+                    "/unread/intent",
+                    "intent, clock anchor, qualification and clock authority pins must be distinct; file paths must be distinct and absolute",
+                ),
+                (
+                    intent.as_str(),
+                    qualification.as_str(),
+                    "run",
+                    anchor.as_str(),
+                    authority.as_str(),
+                    "relative/anchor",
+                    "intent, clock anchor, qualification and clock authority pins must be distinct; file paths must be distinct and absolute",
+                ),
+                (
+                    intent.as_str(),
+                    qualification.as_str(),
+                    "resume",
+                    anchor.as_str(),
+                    authority.as_str(),
+                    "/unread/anchor",
+                    "could not load the operator policy file",
+                ),
+            ] {
+                let result = super::run(vec![
+                    command.into(),
+                    "/unread/policy".into(),
+                    "/unread/runtime".into(),
+                    intent.clone(),
+                    "/unread/task".into(),
+                    intent.clone(),
+                    "/unread/layout".into(),
+                    intent.clone(),
+                    "00000000-0000-0000-0000-000000000001".into(),
+                    "/unread/intent".into(),
+                    a.into(),
+                    q.into(),
+                    m.into(),
+                    path.into(),
+                    b.into(),
+                    c.into(),
+                ])
+                .await;
+                assert_eq!(result.unwrap_err(), error);
+            }
+            assert!(
+                super::run(vec![command.into()])
+                    .await
+                    .unwrap_err()
+                    .starts_with(&format!("usage: {command} "))
+            );
+        }
     }
 
     #[tokio::test]
