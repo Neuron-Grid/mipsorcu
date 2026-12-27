@@ -18,6 +18,9 @@ use crate::{
     supervisor_lock::{SupervisorBinding, SupervisorIntent},
 };
 
+#[cfg(test)]
+mod validation_fixture_model;
+
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 const MAX_CGROUP_FILE: usize = 64 * 1024;
 
