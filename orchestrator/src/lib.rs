@@ -32,6 +32,8 @@ pub mod containerd_oci_contract;
 #[cfg(target_os = "linux")]
 pub mod containerd_patch_apply_recipe;
 #[cfg(target_os = "linux")]
+mod containerd_path_view;
+#[cfg(target_os = "linux")]
 pub mod containerd_preflight;
 #[cfg(target_os = "linux")]
 pub mod containerd_reconcile;

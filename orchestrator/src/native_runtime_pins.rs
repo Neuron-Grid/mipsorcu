@@ -826,10 +826,10 @@ impl NativeRuntimePins {
 /// Btrfs subvolumes can have different device numbers within one filesystem;
 /// conservatively reject cross-mount Btrfs pairs too.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct BoundaryMount {
-    device: u64,
-    mount_id: u64,
-    filesystem: u64,
+pub(crate) struct BoundaryMount {
+    pub(crate) device: u64,
+    pub(crate) mount_id: u64,
+    pub(crate) filesystem: u64,
 }
 
 fn boundary_mount(
@@ -864,7 +864,7 @@ fn boundary_mount(
     })
 }
 
-fn mount_alias_possible(left: BoundaryMount, right: BoundaryMount) -> bool {
+pub(crate) fn mount_alias_possible(left: BoundaryMount, right: BoundaryMount) -> bool {
     left.mount_id != right.mount_id
         && (left.device == right.device
             || (left.filesystem == 0x9123683E && right.filesystem == 0x9123683E))
@@ -903,7 +903,7 @@ fn mountinfo_path(encoded: &[u8]) -> Option<PathBuf> {
     .then_some(path)
 }
 
-fn has_nested_mount(info: &[u8], root: &Path, mount_id: u64) -> Option<bool> {
+pub(crate) fn has_nested_mount(info: &[u8], root: &Path, mount_id: u64) -> Option<bool> {
     let mut found_root_mount = false;
     let mut nested = false;
     for line in info

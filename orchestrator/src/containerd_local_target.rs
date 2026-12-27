@@ -24,6 +24,7 @@ pub enum LocalTargetError {
     Changed,
     InvalidNativeReport(ContainerdObservationError),
     RootlessKitReportMismatch,
+    OperatorPathViewMismatch,
 }
 
 /// Immutable opaque fingerprint of the observed target. It can be recorded
@@ -177,6 +178,28 @@ impl ObservedLocalContainerdTarget {
         .await
         .map_err(|_| LocalTargetError::SocketUnavailable)??;
         check_rootlesskit_response(&reply, self.host_uid, self.state.child().pid())
+    }
+
+    /// Observe operator path metadata through the pinned child and daemon
+    /// roots using openat2(RESOLVE_IN_ROOT). No setns, file contents,
+    /// credentials, daemon RPC other than the normal target rechecks, or
+    /// mutable operation is involved. This is not a proof of future use:
+    /// dispatch must independently recheck its own actual mounted sources.
+    pub(crate) async fn verify_operator_path_view(
+        &self,
+        paths: &[std::path::PathBuf],
+    ) -> Result<(), LocalTargetError> {
+        self.recheck().await?;
+        let child = self.state.child().pid();
+        let daemon = self.daemon.pid;
+        let paths = paths.to_vec();
+        tokio::task::spawn_blocking(move || {
+            crate::containerd_path_view::verify_path_views(child, daemon, &paths)
+        })
+        .await
+        .map_err(|_| LocalTargetError::OperatorPathViewMismatch)?
+        .map_err(|_| LocalTargetError::OperatorPathViewMismatch)?;
+        self.recheck().await
     }
 
     /// Cross-check a native CLI info report with the already pinned daemon.

@@ -454,6 +454,27 @@ impl NativeTaskPins {
         Ok(())
     }
 
+    /// Paths whose metadata must resolve to the same objects in the
+    /// RootlessKit child/daemon mount view. No profile contents are read.
+    pub(crate) fn operator_path_view_inputs(&self) -> Result<Vec<PathBuf>, NativeTaskPinError> {
+        let mut paths = self.protected_files.clone();
+        for route in [
+            &self.inference_route,
+            &self.read_roles[0].route,
+            &self.read_roles[1].route,
+        ] {
+            paths.push(route.profile().to_path_buf());
+            paths.push(
+                route
+                    .gateway()
+                    .ok_or(NativeTaskPinError::InvalidBoundary)?
+                    .parent
+                    .clone(),
+            );
+        }
+        Ok(paths)
+    }
+
     /// Check additional private operator records against both native work
     /// roots and provider-accessible route roots. This is a read-only boundary
     /// check and does not make the records execution authority.
@@ -619,7 +640,44 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
-            let root = std::env::temp_dir().join(format!("mipsorcu-task-pin-{}", Uuid::new_v4()));
+            Self::new_in(&std::env::temp_dir())
+        }
+
+        /// Runtime work roots deliberately reject every group/other writable
+        /// ancestor, even a root-owned sticky /tmp. Use a real eligible
+        /// filesystem for positive runtime-boundary fixtures instead of
+        /// weakening the production check to accommodate a CI temp path.
+        fn new_strict_runtime() -> Self {
+            use std::os::unix::fs::MetadataExt;
+            let uid = crate::supervisor_lock::current_uid().unwrap();
+            let candidates = [
+                Some(std::env::temp_dir()),
+                Some(PathBuf::from(env!("CARGO_MANIFEST_DIR"))),
+                std::env::var_os("HOME").map(PathBuf::from),
+            ];
+            let parent = candidates
+                .into_iter()
+                .flatten()
+                .filter_map(|path| fs::canonicalize(path).ok())
+                .find(|path| {
+                    path.ancestors().all(|ancestor| {
+                        fs::symlink_metadata(ancestor).is_ok_and(|meta| {
+                            meta.is_dir()
+                                && (meta.uid() == 0 || meta.uid() == uid)
+                                && meta.mode() & 0o022 == 0
+                                && crate::provider_task_input::verify_operator_filesystem(ancestor)
+                                    .is_ok()
+                        })
+                    })
+                })
+                .expect(
+                    "positive runtime fixture requires an operator-owned, non-writable ancestry",
+                );
+            Self::new_in(&parent)
+        }
+
+        fn new_in(parent: &Path) -> Self {
+            let root = parent.join(format!("mipsorcu-task-pin-{}", Uuid::new_v4()));
             fs::create_dir(&root).unwrap();
             fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
             for name in [
@@ -947,7 +1005,7 @@ mod tests {
             run_preflight::RunMode,
         };
         use std::time::{SystemTime, UNIX_EPOCH};
-        let mut fixture = Fixture::new();
+        let mut fixture = Fixture::new_strict_runtime();
         let uid = crate::supervisor_lock::current_uid().unwrap();
         let private_dir = |path: &Path| {
             fs::create_dir(path).unwrap();
@@ -1065,6 +1123,21 @@ mod tests {
         let intent = NativeRunIntent::load_operator_file(&intent_path, expected, &context).unwrap();
         assert_eq!(intent.task_id(), fixture.task);
         assert_eq!(intent.qualification_digest(), &[9; 32]);
+        // A synthetic sticky ancestor reproduces the usual Linux /tmp
+        // layout. Only our own fixture is chmod'ed; the production runtime
+        // rule must refuse it and the actual host /tmp is never changed.
+        fs::set_permissions(&fixture.root, fs::Permissions::from_mode(0o1777)).unwrap();
+        let sticky_ancestor = crate::containerd_cli_transport::validate_private_layout(
+            &fixture.root.join("runtime-plan"),
+            uid,
+        );
+        let sticky_intent = NativeRunIntent::load_operator_file(&intent_path, expected, &context);
+        fs::set_permissions(&fixture.root, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(sticky_ancestor.is_err());
+        assert!(matches!(
+            sticky_intent,
+            Err(NativeRunIntentError::InvalidBoundary)
+        ));
         assert!(matches!(
             NativeRunIntent::load_operator_file(&intent_path, [5; 32], &context),
             Err(NativeRunIntentError::InvalidPin)

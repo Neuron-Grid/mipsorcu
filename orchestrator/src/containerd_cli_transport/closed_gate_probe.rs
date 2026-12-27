@@ -298,6 +298,18 @@ fn fixture_metadata_without_task(
     let Some(object) = record.as_object() else {
         return false;
     };
+    let Some(labels) = record["Labels"].as_object() else {
+        return false;
+    };
+    // A closed-gate qualification expects a fresh, never-restarted
+    // metadata record. An implicit restart could defeat the natural-stop
+    // fixture even when the original CID has no current task.
+    if labels
+        .keys()
+        .any(|key| key.starts_with("containerd.io/restart.") || key == "nerdctl/error")
+    {
+        return false;
+    }
     if object.contains_key("Process")
         || record["ID"].as_str() != Some(cid.as_str())
         || record["SnapshotKey"].as_str() != Some(cid.as_str())
@@ -333,13 +345,41 @@ fn closed_gate_metadata_only_requires_independent_no_task_observations() {
         id: cid.clone(),
         task_reported: false,
     };
-    let native = serde_json::json!([{"ID": cid.as_str(), "SnapshotKey": cid.as_str()}]);
+    let native =
+        serde_json::json!([{"ID": cid.as_str(), "SnapshotKey": cid.as_str(), "Labels":{}}]);
     let bytes = serde_json::to_vec(&native).unwrap();
     let metadata = format!("{}\n", cid.as_str());
     let check = |observation: &NativeCreateObservation, inspect: &[u8], md: &[u8], tasks: &[u8]| {
         fixture_metadata_without_task(&cid, observation, inspect, md, tasks)
     };
     assert!(check(&matching, &bytes, metadata.as_bytes(), b""));
+    let duplicate = serde_json::json!([native[0].clone(), native[0].clone()]);
+    assert!(!check(
+        &matching,
+        &serde_json::to_vec(&duplicate).unwrap(),
+        metadata.as_bytes(),
+        b""
+    ));
+    for label in [
+        "containerd.io/restart.policy",
+        "containerd.io/restart.explicitly-stopped",
+        "nerdctl/error",
+    ] {
+        let mut unexpected = native.clone();
+        unexpected[0]["Labels"][label] = serde_json::json!("test");
+        assert!(!check(
+            &matching,
+            &serde_json::to_vec(&unexpected).unwrap(),
+            metadata.as_bytes(),
+            b""
+        ));
+    }
+    assert!(!check(
+        &matching,
+        &bytes,
+        format!("{metadata}\n").as_bytes(),
+        b""
+    ));
     // StateUnknown from the ordinary inspect parser is not a substitute
     // for this predicate: any present Process, even null, is rejected.
     for process in [
@@ -774,6 +814,11 @@ async fn native_closed_gate_isolation_and_held_stop_observer() {
             .as_ref()
             .is_some_and(|value| value.outcome == NativeMemoryOutcome::Clean)
     );
+    // Read the actual stopped metadata against the original pinned OCI
+    // after acquiring held-stop/OOM evidence, not instead of that evidence.
+    read.check_full_oci_contract(&target, cid.as_str(), &intent, image, &policy, &spec)
+        .await
+        .unwrap();
     assert_eq!(gate_identity(&gate, manifest.host_uid), gate_before);
     verify_fixture_inputs(&manifest, &role_root, &spec_value, intent);
     write_new(

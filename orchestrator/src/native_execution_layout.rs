@@ -252,6 +252,15 @@ impl NativeExecutionLayout {
             .prepare_runtime_set()
             .await
             .map_err(|_| InvalidDirectory)?;
+        let target = runtimes.plan.target().fingerprint();
+        if target.bytes() != runtime.pinned_target_fingerprint()
+            || runtimes.review.target().fingerprint() != target
+            || runtimes.inference.target().fingerprint() != target
+            || runtimes.apply.target().fingerprint() != target
+            || runtimes.validation.target().fingerprint() != target
+        {
+            return Err(InvalidDirectory);
+        }
         if runtime
             .directory_identities()
             .map_err(|_| InvalidDirectory)?
@@ -263,15 +272,49 @@ impl NativeExecutionLayout {
         task_pins
             .verify_host_runtime_boundary(runtime, bundle, task_id)
             .map_err(|_| InvalidDirectory)?;
+        let mut path_view = task_pins
+            .operator_path_view_inputs()
+            .map_err(|_| InvalidDirectory)?;
+        path_view.extend(runtime_directories.iter().map(|(path, _)| path.clone()));
+        path_view.extend(self.identities.iter().map(|(path, _)| path.clone()));
+        path_view.extend(
+            runtime
+                .pinned_file_paths()
+                .into_iter()
+                .map(Path::to_path_buf),
+        );
+        path_view.push(self.path.clone());
+        // The prepared runtimes already bind the independently pinned
+        // target; read only the operator path metadata through that target's
+        // actual child and daemon roots. Do not trust host-only path views.
+        runtimes
+            .plan
+            .target()
+            .verify_operator_path_view(&path_view)
+            .await
+            .map_err(|_| InvalidDirectory)?;
+        self.verify_live_local_boundaries(bundle, runtime, &task_pins, task_id)?;
+        task_pins
+            .verify_host_runtime_boundary(runtime, bundle, task_id)
+            .map_err(|_| InvalidDirectory)?;
         let routes = task_pins
             .into_connected_inputs(runtime, bundle, task_id)
             .map_err(|_| InvalidDirectory)?;
+        let policy = bundle.task_policy();
         Ok(PreparedNativeExecutionInputs {
-            task_id,
-            configuration_fingerprint: bundle.operator_configuration_fingerprint(),
-            runtime_pin_digest: *runtime.digest(),
-            task_pin_digest,
-            layout_pin_digest: *self.digest(),
+            binding: PreparedNativeBinding {
+                task_id,
+                configuration_fingerprint: bundle.operator_configuration_fingerprint(),
+                runtime_pin_digest: *runtime.digest(),
+                task_pin_digest,
+                layout_pin_digest: *self.digest(),
+                target_fingerprint: *target.bytes(),
+                owner: self.owner().to_owned(),
+                lease_ttl: self.lease_ttl(),
+                max_attempts: policy.max_attempts,
+                max_runtime: policy.max_runtime,
+                max_model_tokens: policy.max_model_tokens,
+            },
             layout,
             runtimes,
             routes,
@@ -333,32 +376,61 @@ impl NativeExecutionLayout {
 
 /// Operator-selected native composition inputs without a connected store,
 /// shared lock, credentials or runtime-qualification authorization.
+/// Retain the exact observed binding with its components; a caller cannot
+/// replace a runtime, route or layout through this prepared value.
 pub struct PreparedNativeExecutionInputs {
-    task_id: Uuid,
-    configuration_fingerprint: [u8; 32],
-    runtime_pin_digest: [u8; 32],
-    task_pin_digest: [u8; 32],
-    layout_pin_digest: [u8; 32],
-    pub layout: NativeLayoutInputs,
-    pub runtimes: crate::run_preflight::NativeToolFreeRuntimeSet,
-    pub routes: crate::native_task_pins::NativeTaskRouteInputs,
+    binding: PreparedNativeBinding,
+    layout: NativeLayoutInputs,
+    runtimes: crate::run_preflight::NativeToolFreeRuntimeSet,
+    routes: crate::native_task_pins::NativeTaskRouteInputs,
+}
+
+/// Comparable binding, not a qualification record or execution permit.
+#[derive(Clone, Eq, PartialEq)]
+pub(crate) struct PreparedNativeBinding {
+    pub task_id: Uuid,
+    pub configuration_fingerprint: [u8; 32],
+    pub runtime_pin_digest: [u8; 32],
+    pub task_pin_digest: [u8; 32],
+    pub layout_pin_digest: [u8; 32],
+    pub target_fingerprint: [u8; 32],
+    pub owner: String,
+    pub lease_ttl: Duration,
+    pub max_attempts: u32,
+    pub max_runtime: Duration,
+    pub max_model_tokens: u64,
 }
 
 impl PreparedNativeExecutionInputs {
     pub fn task_id(&self) -> Uuid {
-        self.task_id
+        self.binding.task_id
     }
     pub fn configuration_fingerprint(&self) -> &[u8; 32] {
-        &self.configuration_fingerprint
+        &self.binding.configuration_fingerprint
     }
     pub fn runtime_pin_digest(&self) -> &[u8; 32] {
-        &self.runtime_pin_digest
+        &self.binding.runtime_pin_digest
     }
     pub fn task_pin_digest(&self) -> &[u8; 32] {
-        &self.task_pin_digest
+        &self.binding.task_pin_digest
     }
     pub fn layout_pin_digest(&self) -> &[u8; 32] {
-        &self.layout_pin_digest
+        &self.binding.layout_pin_digest
+    }
+    pub fn target_fingerprint(&self) -> &[u8; 32] {
+        &self.binding.target_fingerprint
+    }
+    pub fn layout(&self) -> &NativeLayoutInputs {
+        &self.layout
+    }
+    pub fn runtimes(&self) -> &crate::run_preflight::NativeToolFreeRuntimeSet {
+        &self.runtimes
+    }
+    pub fn routes(&self) -> &crate::native_task_pins::NativeTaskRouteInputs {
+        &self.routes
+    }
+    pub(crate) fn binding(&self) -> &PreparedNativeBinding {
+        &self.binding
     }
 }
 

@@ -751,6 +751,7 @@ async fn check_native_layout_pins(args: [&str; 8], observe_live: bool) -> Result
         "local_engine_layout_verified": true,
         "live_runtime_boundaries_verified": observe_live,
         "local_target_and_images_observed": observe_live,
+        "child_and_daemon_path_views_verified": observe_live,
         "native_composition_inputs_prepared": observe_live,
         "live_issue_verified": false,
         "gateway_started": false,

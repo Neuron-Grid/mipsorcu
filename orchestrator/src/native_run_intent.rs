@@ -17,7 +17,9 @@ use sha3::{Digest, Sha3_256};
 use uuid::Uuid;
 
 use crate::{
-    native_execution_layout::NativeExecutionLayout,
+    native_execution_layout::{
+        NativeExecutionLayout, PreparedNativeBinding, PreparedNativeExecutionInputs,
+    },
     native_runtime_pins::NativeRuntimePins,
     native_task_pins::NativeTaskPins,
     policy::PolicyBundle,
@@ -136,16 +138,38 @@ impl<'a> From<&'a NativeRunIntentContext<'a>> for Binding<'a> {
     }
 }
 
+impl Binding<'_> {
+    fn prepared_binding(&self) -> PreparedNativeBinding {
+        PreparedNativeBinding {
+            task_id: self.task_id,
+            configuration_fingerprint: self.configuration_fingerprint,
+            runtime_pin_digest: self.runtime_pin_sha3,
+            task_pin_digest: self.task_pin_sha3,
+            layout_pin_digest: self.layout_pin_sha3,
+            target_fingerprint: self.target,
+            owner: self.owner.to_owned(),
+            lease_ttl: self.lease_ttl,
+            max_attempts: self.max_attempts,
+            max_runtime: self.max_runtime,
+            max_model_tokens: self.max_model_tokens,
+        }
+    }
+}
+
 /// An exact local operator intent, deliberately not named or usable as an
-/// execution permit. Future production composition must check qualification,
-/// live target/image, scope and credentials independently before any action.
+/// execution permit. Future production composition must independently check
+/// qualification, synchronized/trusted initial wall time, live target/image,
+/// scope and credentials before any action. A local wall clock alone does not
+/// establish trusted UTC after a reboot on hosts without an RTC.
 pub struct NativeRunIntent {
     digest: [u8; 32],
-    task_id: Uuid,
+    binding: PreparedNativeBinding,
     mode: RunMode,
     qualification_digest: [u8; 32],
     not_before: u64,
     expires: u64,
+    loaded_at: ClockObservation,
+    boottime_deadline: Duration,
 }
 
 impl NativeRunIntent {
@@ -175,8 +199,8 @@ impl NativeRunIntent {
         boundary()?;
         let raw = read_private_operator_file(path).map_err(|_| NativeRunIntentError::InvalidPin)?;
         let binding = Binding::from(context);
-        let now = unix_now()?;
-        let checked = Self::parse(&raw, expected_sha3, &binding, now)?;
+        let observed_clock = observe_clock()?;
+        let checked = Self::parse(&raw, expected_sha3, &binding, observed_clock)?;
         boundary()?;
         // The file must not change while the independent boundary checks
         // run. Check the same pinned bytes again before returning.
@@ -186,7 +210,7 @@ impl NativeRunIntent {
             return Err(NativeRunIntentError::InvalidPin);
         }
         boundary()?;
-        checked.check_window(unix_now()?, binding.max_runtime)?;
+        checked.recheck_window()?;
         Ok(checked)
     }
 
@@ -194,7 +218,7 @@ impl NativeRunIntent {
         bytes: &[u8],
         expected_sha3: [u8; 32],
         binding: &Binding<'_>,
-        now: u64,
+        clock: ClockObservation,
     ) -> Result<Self, NativeRunIntentError> {
         use NativeRunIntentError::InvalidPin;
         if bytes.is_empty()
@@ -231,34 +255,96 @@ impl NativeRunIntent {
         {
             return Err(InvalidPin);
         }
+        // Capture a conservative boottime deadline from the earliest
+        // monotonic sample and the remaining wall-clock window. Reserve
+        // one second because the wall reading is truncated to seconds.
+        // CLOCK_BOOTTIME includes suspend time; reverting the wall clock
+        // cannot recover expired time in this in-memory intent.
+        let remaining = manifest
+            .expires_unix_seconds
+            .checked_sub(clock.unix)
+            .and_then(|seconds| seconds.checked_sub(1))
+            .ok_or(NativeRunIntentError::InvalidWindow)?;
+        let boottime_deadline = clock
+            .boottime
+            .checked_add(Duration::from_secs(remaining))
+            .ok_or(NativeRunIntentError::InvalidWindow)?;
         let checked = Self {
             digest: expected_sha3,
-            task_id: binding.task_id,
+            binding: binding.prepared_binding(),
             mode: binding.mode,
             qualification_digest: binding.qualification,
             not_before: manifest.not_before_unix_seconds,
             expires: manifest.expires_unix_seconds,
+            loaded_at: clock,
+            boottime_deadline,
         };
-        checked.check_window(now, binding.max_runtime)?;
+        checked.check_window(clock)?;
         Ok(checked)
     }
 
-    fn check_window(&self, now: u64, max_runtime: Duration) -> Result<(), NativeRunIntentError> {
-        // The remaining intent window must cover the full policy runtime:
-        // no betting on an early task completion or extending the window.
-        let needed = max_runtime
+    fn check_window(&self, clock: ClockObservation) -> Result<(), NativeRunIntentError> {
+        // The remaining intent window must cover the full bound policy
+        // runtime in BOTH clocks, never a caller-selected shorter duration.
+        let needed = self
+            .binding
+            .max_runtime
             .as_secs()
-            .checked_add(u64::from(max_runtime.subsec_nanos() != 0))
+            .checked_add(u64::from(self.binding.max_runtime.subsec_nanos() != 0))
             .ok_or(NativeRunIntentError::InvalidWindow)?;
         if self.not_before >= self.expires
-            || now < self.not_before
-            || now >= self.expires
+            || clock.unix < self.not_before
+            || clock.unix < self.loaded_at.unix
+            || clock.unix >= self.expires
+            || clock.boottime < self.loaded_at.boottime
             || needed == 0
-            // now is the floor of wall-clock seconds. Requiring a strict
-            // remainder avoids spending the fractional current second twice.
-            || now.checked_add(needed).is_none_or(|end| end >= self.expires)
+            // Unix seconds were rounded down at observation. Preserve a
+            // strict remainder to avoid spending the fractional second twice.
+            || clock.unix.checked_add(needed).is_none_or(|end| end >= self.expires)
+            || clock.boottime.checked_add(self.binding.max_runtime)
+                .is_none_or(|end| end > self.boottime_deadline)
         {
             return Err(NativeRunIntentError::InvalidWindow);
+        }
+        Ok(())
+    }
+
+    /// Recheck the original in-memory window immediately before any future
+    /// separately authorized use. Re-reading the intent to mint a new
+    /// deadline after wall-clock rollback is not a trusted-time check.
+    /// The caller still needs independent initial time synchronization and
+    /// runtime qualification; this method grants neither.
+    pub fn recheck_window(&self) -> Result<(), NativeRunIntentError> {
+        self.check_window(observe_clock()?)
+    }
+
+    /// Cross-check the sealed local preparation with this independently
+    /// pinned intent without granting authority. The caller must still
+    /// independently verify the qualification's actual contents, trusted
+    /// initial UTC, current target/paths, source disclosure and credentials.
+    /// A matching digest alone is not a qualification.
+    pub fn check_prepared_inputs(
+        &self,
+        prepared: &PreparedNativeExecutionInputs,
+        mode: RunMode,
+        expected_qualification_sha3: &[u8; 32],
+    ) -> Result<(), NativeRunIntentError> {
+        self.check_prepared_binding(prepared.binding(), mode, expected_qualification_sha3)?;
+        self.recheck_window()
+    }
+
+    fn check_prepared_binding(
+        &self,
+        binding: &PreparedNativeBinding,
+        mode: RunMode,
+        expected_qualification_sha3: &[u8; 32],
+    ) -> Result<(), NativeRunIntentError> {
+        if binding != &self.binding
+            || mode != self.mode
+            || expected_qualification_sha3 == &[0; 32]
+            || expected_qualification_sha3 != &self.qualification_digest
+        {
+            return Err(NativeRunIntentError::InvalidPin);
         }
         Ok(())
     }
@@ -268,7 +354,7 @@ impl NativeRunIntent {
     }
 
     pub fn task_id(&self) -> Uuid {
-        self.task_id
+        self.binding.task_id
     }
 
     pub fn mode(&self) -> RunMode {
@@ -284,11 +370,29 @@ impl NativeRunIntent {
     }
 }
 
-fn unix_now() -> Result<u64, NativeRunIntentError> {
-    SystemTime::now()
+#[derive(Clone, Copy)]
+struct ClockObservation {
+    unix: u64,
+    boottime: Duration,
+}
+
+fn observe_clock() -> Result<ClockObservation, NativeRunIntentError> {
+    // Observe the monotonic sample first. Using a sample earlier than the
+    // wall reading can only shorten, never extend, the relative window.
+    let boot = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+    let seconds = u64::try_from(boot.tv_sec).map_err(|_| NativeRunIntentError::InvalidWindow)?;
+    let nanos = u32::try_from(boot.tv_nsec).map_err(|_| NativeRunIntentError::InvalidWindow)?;
+    if nanos >= 1_000_000_000 {
+        return Err(NativeRunIntentError::InvalidWindow);
+    }
+    let unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs())
-        .map_err(|_| NativeRunIntentError::InvalidWindow)
+        .map_err(|_| NativeRunIntentError::InvalidWindow)?
+        .as_secs();
+    Ok(ClockObservation {
+        unix,
+        boottime: Duration::new(seconds, nanos),
+    })
 }
 
 #[cfg(test)]
@@ -336,7 +440,19 @@ mod tests {
         now: u64,
     ) -> Result<NativeRunIntent, NativeRunIntentError> {
         let bytes = serde_json::to_vec(value).unwrap();
-        NativeRunIntent::parse(&bytes, Sha3_256::digest(&bytes).into(), binding, now)
+        NativeRunIntent::parse(
+            &bytes,
+            Sha3_256::digest(&bytes).into(),
+            binding,
+            sample(now, 100),
+        )
+    }
+
+    fn sample(unix: u64, boot: u64) -> ClockObservation {
+        ClockObservation {
+            unix,
+            boottime: Duration::from_secs(boot),
+        }
     }
 
     #[test]
@@ -355,7 +471,7 @@ mod tests {
         other.qualification = [9; 32];
         assert!(parse(&fixture(), &other, 1200).is_err());
         let bytes = serde_json::to_vec(&fixture()).unwrap();
-        assert!(NativeRunIntent::parse(&bytes, [9; 32], &context, 1200).is_err());
+        assert!(NativeRunIntent::parse(&bytes, [9; 32], &context, sample(1200, 100)).is_err());
     }
 
     #[test]
@@ -388,6 +504,78 @@ mod tests {
     }
 
     #[test]
+    fn prepared_handoff_does_not_accept_another_binding_or_qualification() {
+        let context = binding(RunMode::Run);
+        let intent = parse(&fixture(), &context, 1200).unwrap();
+        let expected = context.prepared_binding();
+        assert_eq!(
+            intent.check_prepared_binding(&expected, RunMode::Run, &context.qualification),
+            Ok(())
+        );
+        for substitute in [
+            PreparedNativeBinding {
+                task_id: Uuid::from_u128(8),
+                ..expected.clone()
+            },
+            PreparedNativeBinding {
+                configuration_fingerprint: [9; 32],
+                ..expected.clone()
+            },
+            PreparedNativeBinding {
+                runtime_pin_digest: [9; 32],
+                ..expected.clone()
+            },
+            PreparedNativeBinding {
+                task_pin_digest: [9; 32],
+                ..expected.clone()
+            },
+            PreparedNativeBinding {
+                layout_pin_digest: [9; 32],
+                ..expected.clone()
+            },
+            PreparedNativeBinding {
+                target_fingerprint: [9; 32],
+                ..expected.clone()
+            },
+            PreparedNativeBinding {
+                owner: "different-owner".to_owned(),
+                ..expected.clone()
+            },
+            PreparedNativeBinding {
+                lease_ttl: Duration::from_secs(61),
+                ..expected.clone()
+            },
+            PreparedNativeBinding {
+                max_attempts: 4,
+                ..expected.clone()
+            },
+            PreparedNativeBinding {
+                max_runtime: Duration::from_secs(601),
+                ..expected.clone()
+            },
+            PreparedNativeBinding {
+                max_model_tokens: 10001,
+                ..expected.clone()
+            },
+        ] {
+            assert_eq!(
+                intent.check_prepared_binding(&substitute, RunMode::Run, &context.qualification),
+                Err(NativeRunIntentError::InvalidPin),
+            );
+        }
+        assert_eq!(
+            intent.check_prepared_binding(&expected, RunMode::Resume, &context.qualification),
+            Err(NativeRunIntentError::InvalidPin)
+        );
+        for qualification in [[0; 32], [9; 32]] {
+            assert_eq!(
+                intent.check_prepared_binding(&expected, RunMode::Run, &qualification),
+                Err(NativeRunIntentError::InvalidPin)
+            );
+        }
+    }
+
+    #[test]
     fn malformed_and_ambiguous_records_do_not_become_intent() {
         let context = binding(RunMode::Run);
         let bytes = serde_json::to_vec(&fixture()).unwrap();
@@ -401,8 +589,13 @@ mod tests {
             vec![0xff],
         ] {
             assert!(
-                NativeRunIntent::parse(&input, Sha3_256::digest(&input).into(), &context, 1200)
-                    .is_err()
+                NativeRunIntent::parse(
+                    &input,
+                    Sha3_256::digest(&input).into(),
+                    &context,
+                    sample(1200, 100)
+                )
+                .is_err()
             );
         }
         let mut empty_qualification = binding(RunMode::Run);
@@ -410,6 +603,20 @@ mod tests {
         let mut value = fixture();
         value["runtime_qualification_sha3"] = json!("00".repeat(32));
         assert!(parse(&value, &empty_qualification, 1200).is_err());
+    }
+
+    #[test]
+    fn wall_clock_rollback_cannot_extend_the_original_boottime_window() {
+        let context = binding(RunMode::Run);
+        let intent = parse(&fixture(), &context, 1200).unwrap();
+        // expires at wall 2000; observed boot 100, conservative boot
+        // deadline 899. A full 600-second policy runtime can begin at
+        // boot 299, but not at boot 300 even if wall time is unchanged.
+        assert!(intent.check_window(sample(1200, 299)).is_ok());
+        assert!(intent.check_window(sample(1200, 300)).is_err());
+        assert!(intent.check_window(sample(1199, 101)).is_err());
+        assert!(intent.check_window(sample(1201, 99)).is_err());
+        assert!(intent.check_window(sample(1400, 101)).is_err());
     }
 
     #[test]
