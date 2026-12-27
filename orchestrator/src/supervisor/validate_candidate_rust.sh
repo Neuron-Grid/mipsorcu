@@ -35,9 +35,18 @@ export CARGO_INCREMENTAL=0
 export CARGO_PROFILE_DEV_DEBUG=0
 export CARGO_PROFILE_TEST_DEBUG=0
 
+# Finish formatting both crates before any build script, proc-macro or
+# test from the candidate can execute. The later checks still run arbitrary
+# candidate code; their success is not independent proof of correctness.
 if ! /usr/local/cargo/bin/cargo +1.95.0 fmt \
     --all \
     --manifest-path /source/Cargo.toml \
+    -- --check >/dev/null 2>&1; then
+    exit 101
+fi
+
+if ! /usr/local/cargo/bin/cargo +1.95.0 fmt \
+    --manifest-path /source/orchestrator/Cargo.toml \
     -- --check >/dev/null 2>&1; then
     exit 101
 fi
@@ -46,6 +55,17 @@ if ! /usr/local/cargo/bin/cargo +1.95.0 clippy \
     --offline \
     --locked \
     --manifest-path /source/Cargo.toml \
+    --all-targets \
+    --all-features \
+    --jobs 1 \
+    -- -D warnings >/dev/null 2>&1; then
+    exit 101
+fi
+
+if ! /usr/local/cargo/bin/cargo +1.95.0 clippy \
+    --offline \
+    --locked \
+    --manifest-path /source/orchestrator/Cargo.toml \
     --all-targets \
     --all-features \
     --jobs 1 \
@@ -59,23 +79,6 @@ if ! RUST_TEST_THREADS=1 /usr/local/cargo/bin/cargo +1.95.0 test \
     --manifest-path /source/Cargo.toml \
     --jobs 1 \
     --quiet >/dev/null 2>&1; then
-    exit 101
-fi
-
-if ! /usr/local/cargo/bin/cargo +1.95.0 fmt \
-    --manifest-path /source/orchestrator/Cargo.toml \
-    -- --check >/dev/null 2>&1; then
-    exit 101
-fi
-
-if ! /usr/local/cargo/bin/cargo +1.95.0 clippy \
-    --offline \
-    --locked \
-    --manifest-path /source/orchestrator/Cargo.toml \
-    --all-targets \
-    --all-features \
-    --jobs 1 \
-    -- -D warnings >/dev/null 2>&1; then
     exit 101
 fi
 

@@ -1526,7 +1526,7 @@ impl CandidateCheckProfile {
     fn identifier(self) -> &'static str {
         match self {
             Self::Compile => "offline-cargo-check-v1",
-            Self::RustChecks => "offline-rust-checks-v2",
+            Self::RustChecks => "offline-rust-checks-v3",
         }
     }
 
@@ -6565,17 +6565,115 @@ mod tests {
     fn rust_checks_profile_version_tracks_root_and_orchestrator_validation() {
         assert_eq!(
             CandidateCheckProfile::RustChecks.identifier(),
-            "offline-rust-checks-v2"
+            "offline-rust-checks-v3"
         );
         assert_ne!(
             CandidateCheckProfile::Compile.identifier(),
             CandidateCheckProfile::RustChecks.identifier()
         );
+        let commands = CandidateCheckProfile::RustChecks
+            .bootstrap()
+            .lines()
+            .filter_map(|line| line.split_once("cargo +1.95.0 ").map(|(_, rest)| rest))
+            .map(|rest| rest.split_whitespace().next().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(commands, ["fmt", "fmt", "clippy", "clippy", "test", "test"]);
         assert!(
             CandidateCheckProfile::RustChecks
                 .bootstrap()
                 .contains("/source/orchestrator/Cargo.toml")
         );
+    }
+
+    #[test]
+    fn rust_checks_runs_both_formatters_before_candidate_execution_and_stops_on_failure() {
+        // Transform only fixed paths in a COPY of the pinned script. Every
+        // command that could reach Cargo or Git is a synthetic local shell
+        // fixture, never an actual source repository or provider.
+        let script = CandidateCheckProfile::RustChecks
+            .bootstrap()
+            .replace("/run/mipsorcu/start-gate", "./gate")
+            .replace("/usr/local/cargo/bin/cargo", "/bin/sh ./fake-cargo")
+            .replace("git --no-lazy-fetch", "/bin/sh ./fake-git --no-lazy-fetch")
+            .replace("rustup component", "/bin/sh ./fake-rustup component")
+            .replace("/source/", "./source/")
+            .replace("/tmp/cargo", "./tmp/cargo")
+            .replace("/opt/mipsorcu/registry", "./absent-registry");
+        let expected = [
+            "fmt ./source/Cargo.toml",
+            "fmt ./source/orchestrator/Cargo.toml",
+            "clippy ./source/Cargo.toml",
+            "clippy ./source/orchestrator/Cargo.toml",
+            "test ./source/Cargo.toml",
+            "test ./source/orchestrator/Cargo.toml",
+        ];
+        // A successful run, then each stage's nonzero and direct signal
+        // failure. This does not model cargo-fmt swallowing a rustfmt signal.
+        for failed in 0..=expected.len() {
+            for signal in [false, true] {
+                let root = std::env::temp_dir()
+                    .join(format!("mipsorcu-validation-order-{}", Uuid::new_v4()));
+                fs::create_dir(&root).unwrap();
+                let _root = TempDirectory(root.clone());
+                fs::create_dir_all(root.join("source/orchestrator")).unwrap();
+                fs::create_dir(root.join("tmp")).unwrap();
+                for name in [
+                    "source/Cargo.toml",
+                    "source/Cargo.lock",
+                    "source/orchestrator/Cargo.toml",
+                    "source/orchestrator/Cargo.lock",
+                    "calls",
+                ] {
+                    fs::write(root.join(name), b"").unwrap();
+                }
+                fs::write(root.join("gate"), b"1").unwrap();
+                fs::write(root.join("fake-git"), b"exit 0\n").unwrap();
+                fs::write(
+                    root.join("fake-rustup"),
+                    b"printf 'rustfmt-fixture\\nclippy-fixture\\n'\n",
+                )
+                .unwrap();
+                fs::write(
+                    root.join("fake-cargo"),
+                    br#"stage=$2
+shift 2
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--manifest-path" ]; then
+        manifest=$2
+        break
+    fi
+    shift
+done
+printf '%s %s
+' "$stage" "$manifest" >> calls
+step=$(wc -l < calls)
+if [ "$step" = "$FAIL_STEP" ]; then
+    if [ "$FAIL_SIGNAL" = 1 ]; then
+        kill -TERM "$$"
+    fi
+    exit 7
+fi
+exit 0
+"#,
+                )
+                .unwrap();
+                let status = std::process::Command::new("/bin/sh")
+                    .args(["-ec", &script])
+                    .current_dir(&root)
+                    .env_clear()
+                    .env("PATH", "/usr/bin:/bin")
+                    .env("FAIL_STEP", failed.to_string())
+                    .env("FAIL_SIGNAL", if signal { "1" } else { "0" })
+                    .status()
+                    .unwrap();
+                assert_eq!(status.code(), Some(if failed == 0 { 0 } else { 101 }));
+                let calls = fs::read_to_string(root.join("calls")).unwrap();
+                assert_eq!(
+                    calls.lines().collect::<Vec<_>>(),
+                    expected[..if failed == 0 { expected.len() } else { failed }]
+                );
+            }
+        }
     }
 
     use crate::{
