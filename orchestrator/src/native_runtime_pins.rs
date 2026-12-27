@@ -32,6 +32,7 @@ use crate::{
     },
     containerd_review_recipe::NativeReviewImage,
     native_claude_channel_worker::NativeReadRole,
+    native_qualification_record::{QualificationRole, StaticQualificationRecord},
     policy::PolicyBundle,
     provider_task_input::{decode_disclosure_hash, read_private_operator_file},
     run_preflight::NativeToolFreeRuntimeSet,
@@ -743,6 +744,16 @@ impl NativeRuntimePins {
     pub async fn prepare_runtime_set(
         &self,
     ) -> Result<NativeToolFreeRuntimeSet, NativeRuntimePinError> {
+        self.prepare_runtime_set_with_qualification_claims(None)
+            .await
+    }
+
+    /// Only a diagnostic comparison of live metadata with independently
+    /// pinned static role claims. Does not authenticate or issue qualification.
+    pub(crate) async fn prepare_runtime_set_with_qualification_claims(
+        &self,
+        qualification: Option<&StaticQualificationRecord>,
+    ) -> Result<NativeToolFreeRuntimeSet, NativeRuntimePinError> {
         use NativeRuntimePinError::{InvalidFile, InvalidPin, UnavailableTarget};
         self.verify_static_files()?;
         let architecture = match std::env::consts::ARCH {
@@ -757,9 +768,15 @@ impl NativeRuntimePins {
             return Err(InvalidPin);
         }
         let directories = self.directory_identities()?;
-        let plan = self.prepare_read(&self.pins.roles.plan, 0).await?;
-        let review = self.prepare_read(&self.pins.roles.review, 1).await?;
-        let inference = self.prepare_read(&self.pins.roles.inference, 2).await?;
+        let plan = self
+            .prepare_read(&self.pins.roles.plan, 0, qualification)
+            .await?;
+        let review = self
+            .prepare_read(&self.pins.roles.review, 1, qualification)
+            .await?;
+        let inference = self
+            .prepare_read(&self.pins.roles.inference, 2, qualification)
+            .await?;
         let role = &self.pins.roles.apply;
         let bytes = role.template.read()?;
         let template =
@@ -772,7 +789,9 @@ impl NativeRuntimePins {
             seccomp_profile: role.seccomp.path.clone(),
             seccomp_digest: self.seccomp_digest(role, &bytes)?,
         };
-        let (transport, target) = self.prepare_transport(role).await?;
+        let (transport, target) = self
+            .prepare_transport(role, QualificationRole::Apply, qualification)
+            .await?;
         let apply = Arc::new(
             NativePatchApplyRuntime::new(
                 transport,
@@ -795,7 +814,9 @@ impl NativeRuntimePins {
         )
         .map_err(|_| InvalidFile)?;
         self.seccomp_digest(role, &bytes)?;
-        let (transport, target) = self.prepare_transport(role).await?;
+        let (transport, target) = self
+            .prepare_transport(role, QualificationRole::Validation, qualification)
+            .await?;
         let validation = Arc::new(
             NativeValidationRuntime::new(
                 transport,
@@ -824,6 +845,8 @@ impl NativeRuntimePins {
     async fn prepare_transport(
         &self,
         role: &RolePin,
+        qualification_role: QualificationRole,
+        qualification: Option<&StaticQualificationRecord>,
     ) -> Result<
         (
             NativeSyntheticCreateTransport,
@@ -863,10 +886,15 @@ impl NativeRuntimePins {
             binaries.ctr.digest()?,
             binaries.tini.digest()?,
         );
-        transport
+        let chain = transport
             .check_preunpacked_image(&target, &role.image, &self.pins.architecture)
             .await
             .map_err(|_| UnavailableTarget)?;
+        if let Some(qualification) = qualification {
+            qualification
+                .check_observed_image_chain(qualification_role, &chain)
+                .map_err(|_| UnavailableTarget)?;
+        }
         Ok((transport, target))
     }
 
@@ -874,6 +902,7 @@ impl NativeRuntimePins {
         &self,
         role: &RolePin,
         index: usize,
+        qualification: Option<&StaticQualificationRecord>,
     ) -> Result<Arc<NativeReviewRuntime>, NativeRuntimePinError> {
         use NativeRuntimePinError::{InvalidFile, InvalidPin, UnavailableTarget};
         let bytes = role.template.read()?;
@@ -895,7 +924,15 @@ impl NativeRuntimePins {
                 role.worker_executable_sha3.as_deref().ok_or(InvalidPin)?,
             )?,
         };
-        let (transport, target) = self.prepare_transport(role).await?;
+        let qualification_role = match index {
+            0 => QualificationRole::Plan,
+            1 => QualificationRole::Review,
+            2 => QualificationRole::Inference,
+            _ => return Err(InvalidPin),
+        };
+        let (transport, target) = self
+            .prepare_transport(role, qualification_role, qualification)
+            .await?;
         let channel = role.channel_parent.clone().ok_or(InvalidPin)?;
         let limits = role.limits.ok_or(InvalidPin)?.checked()?;
         let gid = self.pins.host.gid;

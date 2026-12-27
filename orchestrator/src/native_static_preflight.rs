@@ -399,6 +399,7 @@ impl CheckedStaticNativePreflight {
                 context.task_pins,
                 context.task_id,
                 &paths,
+                Some(&self.qualification),
             )
             .await
             .map_err(|_| LiveBindingMismatch)?;

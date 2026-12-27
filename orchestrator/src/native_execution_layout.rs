@@ -239,7 +239,7 @@ impl NativeExecutionLayout {
         task_pins: NativeTaskPins,
         task_id: Uuid,
     ) -> Result<PreparedNativeExecutionInputs, NativeExecutionLayoutError> {
-        self.prepare_full_native_with_operator_files(bundle, runtime, task_pins, task_id, &[])
+        self.prepare_full_native_with_operator_files(bundle, runtime, task_pins, task_id, &[], None)
             .await
     }
 
@@ -253,6 +253,7 @@ impl NativeExecutionLayout {
         task_pins: NativeTaskPins,
         task_id: Uuid,
         additional_files: &[&Path],
+        qualification: Option<&crate::native_qualification_record::StaticQualificationRecord>,
     ) -> Result<PreparedNativeExecutionInputs, NativeExecutionLayoutError> {
         use NativeExecutionLayoutError::InvalidDirectory;
         if !additional_files.is_empty() {
@@ -273,7 +274,7 @@ impl NativeExecutionLayout {
             .verify_host_runtime_boundary(runtime, bundle, task_id)
             .map_err(|_| InvalidDirectory)?;
         let runtimes = runtime
-            .prepare_runtime_set()
+            .prepare_runtime_set_with_qualification_claims(qualification)
             .await
             .map_err(|_| InvalidDirectory)?;
         let target = runtimes.plan.target().fingerprint();

@@ -361,6 +361,7 @@ pub struct StaticQualificationRecord {
     digest: [u8; 32],
     static_profile: [u8; 32],
     production_target: [u8; 32],
+    role_image_chains: [[u8; 32]; 5],
 }
 
 impl StaticQualificationRecord {
@@ -472,6 +473,7 @@ impl StaticQualificationRecord {
         let mut operation_ids = BTreeSet::new();
         let mut deployments = BTreeMap::new();
         let mut targets = BTreeMap::new();
+        let mut image_chains = BTreeMap::new();
         for ((claim, expected), role) in
             manifest.roles.iter().zip(context.expected_roles).zip(ROLES)
         {
@@ -506,6 +508,11 @@ impl StaticQualificationRecord {
                 || claim.source_tree_oid != expected.source_tree_oid
                 || !evidence_digests.insert(expected.evidence_sha3)
                 || !operation_ids.insert(expected.operation_id)
+                // The pinned platform manifest includes the image config
+                // digest; equal manifests cannot have different ChainIDs.
+                || image_chains
+                    .insert(expected.image_manifest_sha256, expected.image_chain_id_sha256)
+                    .is_some_and(|old| old != expected.image_chain_id_sha256)
                 || deployments
                     .insert(expected.trial_deployment, expected.trial_target_fingerprint)
                     .is_some_and(|old| old != expected.trial_target_fingerprint)
@@ -538,7 +545,31 @@ impl StaticQualificationRecord {
             digest: context.expected_record_sha3,
             static_profile: context.static_compatibility_profile_sha3,
             production_target: context.production_target_fingerprint,
+            role_image_chains: std::array::from_fn(|i| {
+                context.expected_roles[i].image_chain_id_sha256
+            }),
         })
+    }
+
+    /// Independently pinned claim compared with a live read-only image
+    /// observation. This does not authenticate the image bytes or evidence.
+    pub(crate) fn check_observed_image_chain(
+        &self,
+        role: QualificationRole,
+        chain: &crate::containerd_image::NativeImageChain,
+    ) -> Result<(), NativeQualificationRecordError> {
+        let index = ROLES
+            .iter()
+            .position(|candidate| *candidate == role)
+            .ok_or(NativeQualificationRecordError::InvalidBinding)?;
+        if !chain
+            .leaf
+            .strip_prefix("sha256:")
+            .is_some_and(|value| matches_digest(value, &self.role_image_chains[index]))
+        {
+            return Err(NativeQualificationRecordError::InvalidBinding);
+        }
+        Ok(())
     }
 
     pub fn digest(&self) -> &[u8; 32] {
@@ -652,11 +683,13 @@ pub(crate) mod tests {
         owner: &str,
     ) -> (Value, Value) {
         let mut expected = pins();
+        let mut chains = BTreeMap::new();
         for (pin, image) in expected
             .iter_mut()
             .zip(runtime.qualification_image_manifest_digests().unwrap())
         {
             pin.image_manifest_sha256 = image;
+            pin.image_chain_id_sha256 = *chains.entry(image).or_insert(pin.image_chain_id_sha256);
         }
         let mut record = fixture(&expected);
         record["static_compatibility_profile_sha3"] =
@@ -802,11 +835,13 @@ pub(crate) mod tests {
         let runtime =
             NativeRuntimePins::parse(&raw, Sha3_256::digest(&raw).into(), &bundle, task).unwrap();
         let mut expected = pins();
+        let mut chains = BTreeMap::new();
         for (pin, image) in expected
             .iter_mut()
             .zip(runtime.qualification_image_manifest_digests().unwrap())
         {
             pin.image_manifest_sha256 = image;
+            pin.image_chain_id_sha256 = *chains.entry(image).or_insert(pin.image_chain_id_sha256);
         }
         let context = NativeQualificationContext::for_runtime(
             &runtime,
@@ -869,6 +904,50 @@ pub(crate) mod tests {
         context.expected_record_sha3 = Sha3_256::digest(&bytes).into();
         context.authority_descriptor_sha3 = [99; 32];
         assert!(StaticQualificationRecord::parse(&bytes, &context).is_err());
+    }
+
+    #[test]
+    fn role_image_chain_claims_reject_conflicting_manifest_and_live_observations() {
+        use crate::containerd_image::NativeImageChain;
+        let mut expected = pins();
+        expected[2].image_manifest_sha256 = expected[1].image_manifest_sha256;
+        assert!(parse_fixture(&fixture(&expected), &expected).is_err());
+        expected[2].image_chain_id_sha256 = expected[1].image_chain_id_sha256;
+        let record = parse_fixture(&fixture(&expected), &expected).unwrap();
+        for pin in &expected {
+            let matching = NativeImageChain {
+                leaf: format!("sha256:{}", hex(&pin.image_chain_id_sha256)),
+                parent: None,
+            };
+            assert!(
+                record
+                    .check_observed_image_chain(pin.role, &matching)
+                    .is_ok()
+            );
+            for wrong in [
+                format!("sha256:{}", hex(&[255; 32])),
+                format!("sha3:{}", hex(&pin.image_chain_id_sha256)),
+                hex(&pin.image_chain_id_sha256),
+            ] {
+                let wrong = NativeImageChain {
+                    leaf: wrong,
+                    parent: None,
+                };
+                assert!(record.check_observed_image_chain(pin.role, &wrong).is_err());
+            }
+        }
+        let apply = NativeImageChain {
+            leaf: format!("sha256:{}", hex(&expected[0].image_chain_id_sha256)),
+            parent: None,
+        };
+        assert!(
+            record
+                .check_observed_image_chain(QualificationRole::Validation, &apply)
+                .is_err()
+        );
+        // Different manifests may validly reference identical ordered DiffIDs.
+        expected[3].image_chain_id_sha256 = expected[0].image_chain_id_sha256;
+        assert!(parse_fixture(&fixture(&expected), &expected).is_ok());
     }
 
     #[test]
