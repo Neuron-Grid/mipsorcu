@@ -600,6 +600,90 @@ impl ConditionalNtsInterval {
     }
 }
 
+/// Captured stdout from the exact fixed eight-command chronyc -m invocation.
+/// The live runner must independently establish the executable, arguments,
+/// child identity and stop, deadline, complete streams and original socket.
+/// This pure data type proves none of those facts.
+#[derive(Clone, Copy)]
+pub struct NtsBatchOutput<'a> {
+    pub outcome: NtsMonitorOutcome,
+    pub streams_complete: bool,
+    pub stdout: &'a [u8],
+    pub stderr: &'a [u8],
+}
+
+fn split_batch(batch: NtsBatchOutput<'_>) -> Result<[&[u8]; 8], InvalidNtsReport> {
+    if batch.outcome != NtsMonitorOutcome::Exited(0)
+        || !batch.streams_complete
+        || !batch.stderr.is_empty()
+        || batch.stdout.is_empty()
+        || batch.stdout.len() > MAX_REPORT_BYTES
+        || batch.stdout.last() != Some(&b'\n')
+    {
+        return Err(InvalidNtsReport);
+    }
+    // chrony 4.9 CSV emits no per-command delimiters. Exactly three rows
+    // per peer report and one per tracking report, no extra/partial row.
+    let mut remaining = batch.stdout;
+    let mut groups = [b"".as_slice(); 8];
+    for (index, count) in [1usize, 3, 3, 3, 3, 3, 3, 1].into_iter().enumerate() {
+        let mut end = 0usize;
+        for _ in 0..count {
+            let tail = remaining.get(end..).ok_or(InvalidNtsReport)?;
+            let line = tail
+                .iter()
+                .position(|&b| b == b'\n')
+                .ok_or(InvalidNtsReport)?;
+            if line == 0 || !tail[..line].iter().all(|b| (0x20..=0x7e).contains(b)) {
+                return Err(InvalidNtsReport);
+            }
+            end = end.checked_add(line + 1).ok_or(InvalidNtsReport)?;
+        }
+        (groups[index], remaining) = remaining.split_at(end);
+    }
+    if !remaining.is_empty() {
+        return Err(InvalidNtsReport);
+    }
+    Ok(groups)
+}
+
+/// Decode one complete batch in the fixed command order and independently
+/// validate each report with the existing strict conditional interval parser.
+/// A successful early command followed by quit can make chronyc -m exit 0;
+/// exact count, schema, peer identity and coherence checks still reject.
+/// No live authority or time-source authentication is issued.
+pub fn check_conditional_batch(
+    authority: &PinnedNtsCollector,
+    first_clock: NtsClockObservation,
+    last_clock: NtsClockObservation,
+    batch: NtsBatchOutput<'_>,
+) -> Result<ConditionalNtsInterval, InvalidNtsReport> {
+    let groups = split_batch(batch)?;
+    let output = |index: usize, query| NtsCommandOutput {
+        query,
+        outcome: batch.outcome,
+        streams_complete: batch.streams_complete,
+        stdout: groups[index],
+        stderr: batch.stderr,
+    };
+    let reports = |start| NtsReportBytes {
+        ntpdata: output(start, NtsMonitorQuery::NtpData),
+        authdata: output(start + 1, NtsMonitorQuery::AuthData),
+        sources: output(start + 2, NtsMonitorQuery::Sources),
+    };
+    check_conditional_interval(
+        authority,
+        NtsIntervalEvidence {
+            first_clock,
+            first_tracking: output(0, NtsMonitorQuery::Tracking),
+            first_reports: reports(1),
+            last_reports: reports(4),
+            last_tracking: output(7, NtsMonitorQuery::Tracking),
+            last_clock,
+        },
+    )
+}
+
 fn ceil_ratio(n: u128, d: u128) -> Result<u64, InvalidNtsReport> {
     u64::try_from(n.div_ceil(d)).map_err(|_| InvalidNtsReport)
 }
@@ -1132,6 +1216,71 @@ mod tests {
         assert!(interval(&a, &f, TRACK, TRACK, other).is_err());
         assert!(interval(&a, &f, TRACK, TRACK, clock(NANO + 50_000_000, WALL + NANO)).is_err());
         assert!(interval(&a, &f, TRACK, TRACK, clock(5 * NANO, WALL + 4 * NANO)).is_err());
+    }
+
+    #[test]
+    fn multi_batch_requires_all_twenty_rows_exact_order_and_clean_exit() {
+        let a = authority();
+        let f = Fixture::new();
+        let first = clock(NANO, WALL);
+        let last = clock(NANO + 50_000_000, WALL + 50_000_000);
+        let good = format!(
+            "{TRACK}{}{}{}{}{}{}{TRACK}",
+            f.ntpdata, f.authdata, f.sources, f.ntpdata, f.authdata, f.sources
+        );
+        let run = |bytes: &[u8], outcome, complete, stderr: &[u8]| {
+            check_conditional_batch(
+                &a,
+                first,
+                last,
+                NtsBatchOutput {
+                    outcome,
+                    streams_complete: complete,
+                    stdout: bytes,
+                    stderr,
+                },
+            )
+        };
+        assert_eq!(good.lines().count(), 20);
+        let expected = interval(&a, &f, TRACK, TRACK, last).unwrap();
+        assert_eq!(
+            run(good.as_bytes(), NtsMonitorOutcome::Exited(0), true, b"").unwrap(),
+            expected
+        );
+        for outcome in [
+            NtsMonitorOutcome::Exited(1),
+            NtsMonitorOutcome::Signalled(15),
+            NtsMonitorOutcome::Aborted,
+            NtsMonitorOutcome::Unknown,
+        ] {
+            assert!(run(good.as_bytes(), outcome, true, b"").is_err());
+        }
+        assert!(run(good.as_bytes(), NtsMonitorOutcome::Exited(0), false, b"").is_err());
+        assert!(
+            run(
+                good.as_bytes(),
+                NtsMonitorOutcome::Exited(0),
+                true,
+                b"warning"
+            )
+            .is_err()
+        );
+        for bad in [
+            TRACK.to_owned(),
+            good.trim_end().to_owned(),
+            format!("{good}\n"),
+            format!("{good}506 Cannot talk to daemon\n"),
+            good.replacen(TRACK, "506 Cannot talk to daemon\n", 1),
+            good.replacen(&f.ntpdata, &f.authdata, 1),
+            format!(
+                "{TRACK}{}{}{}{}{}{}{TRACK}",
+                f.ntpdata, f.sources, f.authdata, f.ntpdata, f.authdata, f.sources
+            ),
+        ] {
+            assert!(run(bad.as_bytes(), NtsMonitorOutcome::Exited(0), true, b"").is_err());
+        }
+        let oversized = vec![b'a'; MAX_REPORT_BYTES + 1];
+        assert!(run(&oversized, NtsMonitorOutcome::Exited(0), true, b"").is_err());
     }
 
     #[test]

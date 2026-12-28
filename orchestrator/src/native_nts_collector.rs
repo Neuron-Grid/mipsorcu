@@ -578,6 +578,34 @@ impl NtsCollectorPlan {
     /// remains a separate live qualification. chrony's Unix command
     /// socket is full-access, not a read-only ACL. These four fixed
     /// requests must be issued only by the trusted, pinned monitor.
+    /// One chronyc process and one explicit Unix destination for the complete
+    /// report bracket. Each command is a single argv item in -m mode.
+    /// Output is not framed by chronyc; the separate strict batch parser
+    /// must require every expected row and the complete child outcome.
+    pub fn monitor_batch_args(&self) -> Vec<String> {
+        let mut args = vec![
+            "-n".to_owned(),
+            "-c".to_owned(),
+            "-h".to_owned(),
+            self.command_socket.clone(),
+            "-m".to_owned(),
+        ];
+        args.extend(
+            [
+                "tracking",
+                "ntpdata",
+                "authdata -a",
+                "sources -a",
+                "ntpdata",
+                "authdata -a",
+                "sources -a",
+                "tracking",
+            ]
+            .map(str::to_owned),
+        );
+        args
+    }
+
     pub fn monitor_args(&self, query: NtsMonitorQuery) -> Vec<String> {
         let mut args = vec![
             "-n".to_owned(),
@@ -698,6 +726,25 @@ mod tests {
         assert_eq!(NTS_CHILD_UMASK, 0o077);
         assert_eq!(plan.command_dir(), "/private/nts/cmd");
         assert_eq!(plan.command_socket, "/private/nts/cmd/chronyd.sock");
+        assert_eq!(
+            plan.monitor_batch_args(),
+            [
+                "-n",
+                "-c",
+                "-h",
+                "/private/nts/cmd/chronyd.sock",
+                "-m",
+                "tracking",
+                "ntpdata",
+                "authdata -a",
+                "sources -a",
+                "ntpdata",
+                "authdata -a",
+                "sources -a",
+                "tracking"
+            ]
+        );
+
         assert_eq!(
             plan.monitor_args(NtsMonitorQuery::NtpData),
             ["-n", "-c", "-h", "/private/nts/cmd/chronyd.sock", "ntpdata"]

@@ -424,3 +424,33 @@ libraries or qualify a static executable, prove the process/FD
 scope, and ensure monitor exit and exact cookie/idle checks before
 and after each fixed command. No live artifact/chrony execution or
 actual host operation is performed by synthetic tests.
+
+### Fixed multi-command report batch (no live runner)
+
+chrony 4.9 client.c process_args executes each argv item as a command in
+-m mode using the same connected Unix datagram socket. The fixed path
+is the only -h destination. Output in -c mode has no command separators.
+A successful command followed by quit may leave process_args with ret=1
+and main exit 0 even though subsequent commands were skipped. Therefore
+the pure batch parser requires clean exit0 with complete streams and no
+stderr, a bounded entire stdout, and precisely 20 nonempty ASCII
+newline-terminated rows: 1 tracking, 3 ntpdata, 3 authdata -a, 3 sources -a,
+3 ntpdata, 3 authdata -a, 3 sources -a, 1 tracking. Each group is separately
+validated using the original strict schema and peer/coherence/time checks.
+No partial results are adopted. The actual runner must independently
+prove exact argv, held executable, child, cookie, scope and stop; timeout
+remains Aborted even if chronyc subsequently returns 0.
+
+The temporary client socket is chronyc.PID/16-alnum/sock under cmd; clean
+exit removes the pathname before the child is reaped. The initial profile
+can avoid an idle-directory observation while the child runs and require
+complete idle checks and nlink2 before and after. A bounded stop may need
+SIGKILL after SIGTERM; leftover names or incomplete stop invalidate the
+batch, never authorize automatic removal. Never infer elapsed time from
+chronyc retry counts: one 1s retry can still complete before a 2s
+deadline; independent bounded local monotonic observations control.
+The daemon's single command socket persists across commands, unlike
+ordinary NTP/NTS/resolver FD churn. Do not interpret differing unrelated
+FDs between independent stable samples as proof of replacement; any future
+relaxation must preserve unique target association and cookie, original
+scope and complete before/after idle observations.
