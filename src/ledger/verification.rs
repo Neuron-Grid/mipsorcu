@@ -59,11 +59,19 @@ fn find_verification_key_with_seq(
     key_version: LedgerSignatureKeyVersion,
     sequence_no: u64,
 ) -> Result<&LedgerVerifyingKey, LedgerError> {
-    verification_keys
+    let mut matching_keys = verification_keys
         .iter()
-        .find(|key| key.key_version() == key_version)
+        .filter(|key| key.key_version() == key_version);
+    let key = matching_keys
+        .next()
         .ok_or_else(|| LedgerError::UnknownSignatureKey {
             key_version: key_version.get(),
             sequence_no,
-        })
+        })?;
+    // A key version identifies one public key. The order of a caller's key
+    // list must not select one of two contradictory keys.
+    if matching_keys.any(|other| other.as_bytes() != key.as_bytes()) {
+        return Err(LedgerError::InvalidVerificationKey);
+    }
+    Ok(key)
 }

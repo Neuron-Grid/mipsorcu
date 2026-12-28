@@ -790,6 +790,40 @@ fn ledger_signature_verification_fails_with_different_public_key() -> TestResult
 }
 
 #[test]
+fn ledger_chain_rejects_conflicting_public_keys_for_same_version() -> TestResult {
+    let signing_key = sample_signing_key(1)?;
+    let other_signing_key = sample_signing_key_with_seed(1, &[7u8; 32])?;
+    let first = signing_key.verification_key();
+    let other = other_signing_key.verification_key();
+    assert_ne!(first.as_bytes(), other.as_bytes());
+    let entry = sample_signed_entry(sample_payload_ordered()?, LedgerSequenceNo::new(1)?)?;
+    for keys in [[first.clone(), other.clone()], [other, first]] {
+        let result = verify_ledger_chain(
+            std::slice::from_ref(&entry),
+            LedgerChainHead::genesis(),
+            &keys,
+        );
+        assert!(
+            matches!(&result, Err(LedgerError::InvalidVerificationKey)),
+            "same key version with different public keys must fail, got {result:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn ledger_chain_accepts_repeated_identical_public_key() -> TestResult {
+    let signing_key = sample_signing_key(1)?;
+    let key = signing_key.verification_key();
+    let entry = sample_signed_entry(sample_payload_ordered()?, LedgerSequenceNo::new(1)?)?;
+    let expected_hash = entry.entry_hash();
+    let head = verify_ledger_chain(&[entry], LedgerChainHead::genesis(), &[key.clone(), key])?;
+    assert_eq!(head.last_sequence_no(), 1);
+    assert_eq!(head.last_entry_hash(), expected_hash);
+    Ok(())
+}
+
+#[test]
 fn ledger_key_rotation_keeps_old_signatures_verifiable_with_old_public_key() -> TestResult {
     let old_signing_key = sample_signing_key_with_seed(1, &[9u8; 32])?;
     let new_signing_key = sample_signing_key_with_seed(2, &[7u8; 32])?;
