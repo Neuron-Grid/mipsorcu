@@ -4027,6 +4027,288 @@ async fn prepared_write_failure_audit_preserves_original_error_when_both_fail()
     .await
 }
 
+#[derive(Clone, Copy, Debug)]
+enum WriteReceiptCase {
+    Exact,
+    WrongSecret,
+    WrongVersionId,
+    WrongVersion,
+    MultipleRows,
+    MissingPurge,
+    ExtraPurge,
+    DuplicatePurge,
+    InvalidPurge,
+    ReorderedPurgeAndUuidCase,
+}
+
+/// Synthetic metadata-only historical rows. Four retained versions are the normal
+/// rotate case; five historical rows exercise unordered multiple-purge receipts.
+fn write_receipt_history(count: usize) -> Result<(String, Value), Box<dyn std::error::Error>> {
+    let secret_id = SecretId::generate()?.as_canonical_string();
+    let current_id = mipsorcu::SecretVersionId::generate()?.as_canonical_string();
+    let mut rows = Vec::new();
+    for version in 1..=count {
+        let id = if version == count {
+            current_id.clone()
+        } else {
+            mipsorcu::SecretVersionId::generate()?.as_canonical_string()
+        };
+        rows.push(json!({
+            "id": id,
+            "secret_id": secret_id,
+            "version": version,
+            "key_version": 1,
+            "classification": CLASSIFICATION,
+            "created_by_user_id": OWNER_USER_ID,
+            "created_at": CREATED_AT,
+            "secrets": {"current_version_id": current_id, "owner_user_id": OWNER_USER_ID, "classification": CLASSIFICATION}
+        }));
+    }
+    Ok((secret_id, Value::Array(rows)))
+}
+
+async fn assert_write_receipt_correlation(
+    case: WriteReceiptCase,
+    historical_count: usize,
+    accepted: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    let upstream = MockServer::start().await;
+    let (secret_id, rows) = write_receipt_history(historical_count)?;
+    let rotate = historical_count > 0;
+    if rotate {
+        Mock::given(method("GET"))
+            .and(path("/rest/v1/secret_versions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(rows))
+            .mount(&upstream)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/rest/v1/ledger_chain_state"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(ledger_chain_head_body(), "application/json"),
+        )
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_write_secret_version"))
+        .respond_with(move |request: &Request| {
+            let body: Value = serde_json::from_slice(&request.body).expect("write request JSON");
+            let mut purges: Vec<Value> = body["p_ledger_entries"]
+                .as_array()
+                .expect("signed ledger entries")
+                .iter()
+                .filter(|e| e["p_entry_type"] == "secret_version_purged")
+                .map(|e| e["p_target_secret_version_id"].clone())
+                .collect();
+            let mut response = json!({
+                "secret_id": body["p_secret_id"],
+                "secret_version_id": body["p_secret_version_id"],
+                "version": body["p_version"],
+            });
+            match case {
+                WriteReceiptCase::Exact | WriteReceiptCase::MultipleRows => {}
+                WriteReceiptCase::WrongSecret => {
+                    response["secret_id"] = json!("550e8400-e29b-41d4-a716-446655440000")
+                }
+                WriteReceiptCase::WrongVersionId => {
+                    response["secret_version_id"] = json!("650e8400-e29b-41d4-a716-446655440000")
+                }
+                WriteReceiptCase::WrongVersion => {
+                    response["version"] = json!(body["p_version"].as_u64().expect("version") + 1)
+                }
+                WriteReceiptCase::MissingPurge => {
+                    assert!(purges.pop().is_some());
+                }
+                WriteReceiptCase::ExtraPurge => {
+                    purges.push(json!("750e8400-e29b-41d4-a716-446655440000"))
+                }
+                WriteReceiptCase::DuplicatePurge => {
+                    purges.push(purges.first().expect("purge target").clone())
+                }
+                WriteReceiptCase::InvalidPurge => purges.push(json!("not-a-uuid")),
+                WriteReceiptCase::ReorderedPurgeAndUuidCase => {
+                    assert!(purges.len() > 1);
+                    purges.reverse();
+                    for purge in &mut purges {
+                        *purge = json!(purge.as_str().expect("uuid").to_uppercase());
+                    }
+                    response["secret_id"] =
+                        json!(response["secret_id"].as_str().expect("uuid").to_uppercase());
+                    response["secret_version_id"] = json!(
+                        response["secret_version_id"]
+                            .as_str()
+                            .expect("uuid")
+                            .to_uppercase()
+                    );
+                }
+            }
+            response["purged_version_ids"] = json!(purges);
+            let rows = if matches!(case, WriteReceiptCase::MultipleRows) {
+                json!([response.clone(), response])
+            } else {
+                json!([response])
+            };
+            ResponseTemplate::new(200).set_body_json(rows)
+        })
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_append_audit_event"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"status": "synthetic"})))
+        .mount(&upstream)
+        .await;
+
+    let fallback_path = temp_path("write-receipt-correlation");
+    let state = test_app_state(&upstream.uri(), fallback_path.clone())?;
+    let readiness = state.readiness_state.clone();
+    let token = valid_token()?;
+    let log_buffer = SharedLogBuffer::default();
+    let _guard = tracing::subscriber::set_default(build_log_subscriber(log_buffer.clone()));
+    let (app_url, app_task) = spawn_app(state).await?;
+    let synthetic_plaintext_hex = hex::encode(b"synthetic write receipt data");
+    let (url, action, request_body) = if rotate {
+        (
+            format!("{app_url}/v1/secrets/{secret_id}/versions"),
+            "encrypt_rotate",
+            json!({"device_id": DEVICE_ID, "plaintext_hex": synthetic_plaintext_hex}),
+        )
+    } else {
+        (
+            format!("{app_url}/v1/secrets"),
+            "encrypt_create",
+            json!({"classification": CLASSIFICATION, "device_id": DEVICE_ID, "plaintext_hex": synthetic_plaintext_hex}),
+        )
+    };
+    let response = reqwest::Client::new()
+        .post(url)
+        .bearer_auth(&token)
+        .json(&request_body)
+        .send()
+        .await?;
+    let status = response.status();
+    let output: Value = response.json().await?;
+    app_task.abort();
+    let _ = app_task.await;
+    let requests = upstream.received_requests().await.expect("mock requests");
+    let mut writes = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_write_secret_version");
+    let write: Value = serde_json::from_slice(&writes.next().expect("one write request").body)?;
+    assert!(
+        writes.next().is_none(),
+        "the original write must not be retried"
+    );
+    let purges: Vec<_> = write["p_ledger_entries"]
+        .as_array()
+        .expect("ledger entries")
+        .iter()
+        .filter(|e| e["p_entry_type"] == "secret_version_purged")
+        .collect();
+    assert_eq!(purges.len(), (historical_count + 1).saturating_sub(4));
+    assert!(purges.iter().all(|e| {
+        e["p_signature"]
+            .as_str()
+            .is_some_and(|sig| sig.starts_with("\\x") && sig.len() == 130)
+    }));
+    let audit = requests
+        .iter()
+        .find(|r| r.url.path() == "/rest/v1/rpc/rpc_append_audit_event");
+    let response_id_differs =
+        output.get("secret_id").is_some() && output["secret_id"] != write["p_secret_id"];
+    let response_version_id_differs = output.get("secret_version_id").is_some()
+        && output["secret_version_id"] != write["p_secret_version_id"];
+    let response_version_differs =
+        output.get("version").is_some() && output["version"] != write["p_version"];
+    eprintln!(
+        "{case:?}: HTTP={}, audit_attempted={}, planned_purges={}, returned_wrong_secret_id={response_id_differs}, returned_wrong_version_id={response_version_id_differs}, returned_wrong_version={response_version_differs}, write_count=1",
+        status.as_u16(),
+        audit.is_some(),
+        purges.len()
+    );
+    assert!(!fallback_path.exists());
+    assert!(
+        readiness
+            .snapshot()
+            .failure_audit_both_failed_last_at
+            .is_none()
+    );
+    if accepted {
+        assert_eq!(status, reqwest::StatusCode::CREATED);
+        assert_eq!(output["secret_id"], write["p_secret_id"]);
+        assert_eq!(output["secret_version_id"], write["p_secret_version_id"]);
+        assert_eq!(output["version"], write["p_version"]);
+        assert!(audit.is_none());
+    } else {
+        assert_eq!(status, reqwest::StatusCode::BAD_GATEWAY);
+        assert_eq!(output["code"], "upstream_dependency_failed");
+        assert!(output.get("secret_id").is_none());
+        assert!(output.get("secret_version_id").is_none());
+        assert!(output.get("version").is_none());
+        let audit: Value =
+            serde_json::from_slice(&audit.expect("uncertain response failure audit").body)?;
+        assert_eq!(audit["p_action"], action);
+        assert_eq!(audit["p_result"], "failure");
+        assert_eq!(audit["p_request_id"], write["p_request_id"]);
+        assert_eq!(
+            audit["p_target_secret_id"],
+            if rotate {
+                json!(secret_id)
+            } else {
+                Value::Null
+            }
+        );
+        assert_eq!(
+            audit["p_metadata_json"]["secret_version_id"],
+            write["p_secret_version_id"]
+        );
+        assert_eq!(audit["p_metadata_json"]["version"], write["p_version"]);
+        assert!(!audit.to_string().contains(&token));
+        assert!(!audit.to_string().contains(&synthetic_plaintext_hex));
+    }
+    let logs = log_buffer.contents();
+    assert!(!logs.contains(&token));
+    assert!(!logs.contains(&synthetic_plaintext_hex));
+    Ok(())
+}
+
+macro_rules! write_receipt_case {
+    ($name:ident, $case:ident, $history:expr, $accepted:expr) => {
+        #[tokio::test(flavor = "current_thread")]
+        async fn $name() -> Result<(), Box<dyn std::error::Error>> {
+            assert_write_receipt_correlation(WriteReceiptCase::$case, $history, $accepted).await
+        }
+    };
+}
+write_receipt_case!(write_receipt_accepts_exact_create, Exact, 0, true);
+write_receipt_case!(write_receipt_accepts_exact_rotate_and_purge, Exact, 4, true);
+write_receipt_case!(
+    write_receipt_accepts_reordered_purges_and_uuid_case,
+    ReorderedPurgeAndUuidCase,
+    5,
+    true
+);
+write_receipt_case!(write_receipt_rejects_wrong_secret, WrongSecret, 0, false);
+write_receipt_case!(
+    write_receipt_rejects_wrong_version_id,
+    WrongVersionId,
+    4,
+    false
+);
+write_receipt_case!(write_receipt_rejects_wrong_version, WrongVersion, 0, false);
+write_receipt_case!(write_receipt_rejects_multiple_rows, MultipleRows, 0, false);
+write_receipt_case!(write_receipt_rejects_missing_purge, MissingPurge, 4, false);
+write_receipt_case!(write_receipt_rejects_extra_purge, ExtraPurge, 0, false);
+write_receipt_case!(
+    write_receipt_rejects_duplicate_purge,
+    DuplicatePurge,
+    4,
+    false
+);
+write_receipt_case!(write_receipt_rejects_invalid_purge, InvalidPurge, 4, false);
+
 #[tokio::test(flavor = "current_thread")]
 async fn create_endpoint_maps_upstream_401_to_502_with_request_id() {
     let (supabase_url, receiver, server_thread) = spawn_supabase_single_request_server(
