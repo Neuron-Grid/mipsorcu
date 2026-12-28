@@ -32,17 +32,19 @@ use rustix::{
     },
     process::getpid,
     time::{
-        ClockId, Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, Timespec,
-        clock_gettime, timerfd_create, timerfd_settime,
+        ClockId, DynamicClockId, Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags,
+        Timespec, clock_gettime, clock_gettime_dynamic, timerfd_create, timerfd_settime,
     },
 };
 
 use super::{
     BAD, Checked, HeldNode, NtsHeldKernelHandler, PROC_MAGIC, child, fs_kind, held_node, read_fixed,
 };
+use crate::native_clock_anchor::MonotonicSample;
 use crate::native_nts_collector::{NTS_RUN_GID, NTS_RUN_UID, NtsCollectorPlan};
 use crate::native_nts_command_scope::observer::NtsHeldIdleSocket;
 use crate::native_nts_proc_observer::{NtsHeldDaemonProc, NtsProcSocketSample};
+use crate::native_nts_reports::NtsClockObservation;
 use crate::native_nts_socket_identity::{
     NtsBoundSocket, NtsDiagDatagram, NtsNamespaceIdentity, NtsSocketCandidate, NtsUnixDiagRequest,
     qualification::{
@@ -578,6 +580,86 @@ pub struct NtsLiveSocketBinding<'target, 'directory> {
     port: u32,
 }
 
+/// A local clock sample obtained within the same retained live wire,
+/// daemon and time namespace. This is still a measurement, not UTC or
+/// execution authority. Later batch collection must keep the same binding.
+pub struct NtsLiveClockSample {
+    observation: NtsClockObservation,
+    time_namespace_id: u64,
+    target: NtsSocketCandidate,
+    target_cookie: [u32; 2],
+    plan_digest: [u8; 32],
+    diagnostic: SocketIdentity,
+    control: SocketIdentity,
+    port: u32,
+}
+impl NtsLiveClockSample {
+    pub fn observation(&self) -> NtsClockObservation {
+        self.observation
+    }
+
+    pub fn same_scope(&self, other: &Self) -> bool {
+        self.time_namespace_id == other.time_namespace_id
+            && self.target == other.target
+            && self.target_cookie == other.target_cookie
+            && self.plan_digest == other.plan_digest
+            && self.diagnostic == other.diagnostic
+            && self.control == other.control
+            && self.port == other.port
+            && self.observation.monotonic.boot_id == other.observation.monotonic.boot_id
+            && self.observation.monotonic.time_namespace_device
+                == other.observation.monotonic.time_namespace_device
+            && self.observation.monotonic.time_namespace_inode
+                == other.observation.monotonic.time_namespace_inode
+    }
+}
+
+fn sample_ns(value: Timespec) -> Checked<u64> {
+    if !(0..NANO as i64).contains(&value.tv_nsec) {
+        return Err(BAD);
+    }
+    let ns = u64::try_from(value.tv_sec)
+        .ok()
+        .and_then(|s| s.checked_mul(NANO))
+        .and_then(|s| s.checked_add(value.tv_nsec as u64))
+        .ok_or(BAD)?;
+    if ns == 0 {
+        return Err(BAD);
+    }
+    Ok(ns)
+}
+
+fn checked_clock_observation(
+    boot_id: [u8; 16],
+    time: NtsNamespaceIdentity,
+    time_id: u64,
+    readings: [u64; 4],
+    deadline: u64,
+) -> Checked<NtsClockObservation> {
+    let [before, raw, realtime, after] = readings;
+    let monotonic = MonotonicSample {
+        boot_id: uuid::Uuid::from_bytes(boot_id),
+        time_namespace_device: time.device,
+        time_namespace_inode: time.inode,
+        boottime_before_ns: before,
+        monotonic_raw_ns: raw,
+        boottime_after_ns: after,
+    };
+    if !monotonic.valid()
+        || matches!(time_id, 0 | u64::MAX)
+        || before == 0
+        || raw == 0
+        || realtime == 0
+        || after >= deadline
+    {
+        return Err(BAD);
+    }
+    Ok(NtsClockObservation {
+        monotonic,
+        realtime_unix_ns: realtime,
+    })
+}
+
 fn check_namespace_binding(
     expected_nodes: [NtsNamespaceIdentity; 5],
     expected_ids: [u64; 5],
@@ -674,6 +756,72 @@ impl NtsQualifiedDiagnosticWire<'_> {
         Ok((sample, candidate))
     }
 
+    /// Read the actual local clocks between retained target metadata
+    /// observations. No network/NTP query, clock set or scope issuance.
+    /// The caller must still recheck the exact cookie around every chronyc
+    /// invocation and keep the original binding through the entire batch.
+    pub fn sample_clock(
+        &mut self,
+        binding: &NtsLiveSocketBinding<'_, '_>,
+    ) -> Checked<NtsLiveClockSample> {
+        if self.invalid {
+            return Err(BAD);
+        }
+        self.invalid = true;
+        if binding.diagnostic != self.wire.diag_identity
+            || binding.control != self.wire.control_identity
+            || binding.port != self.wire.port
+        {
+            return Err(BAD);
+        }
+        let (before_sample, before_candidate) =
+            self.sample_held_target(binding.plan, binding.directory, binding.daemon)?;
+        binding.baseline.recheck_descriptors(&before_sample)?;
+        if binding.bound.candidate != before_candidate {
+            return Err(BAD);
+        }
+
+        let before = sample_ns(
+            clock_gettime_dynamic(DynamicClockId::Known(ClockId::Boottime)).map_err(|_| BAD)?,
+        )?;
+        let raw = sample_ns(
+            clock_gettime_dynamic(DynamicClockId::Known(ClockId::MonotonicRaw)).map_err(|_| BAD)?,
+        )?;
+        let realtime = sample_ns(
+            clock_gettime_dynamic(DynamicClockId::Known(ClockId::Realtime)).map_err(|_| BAD)?,
+        )?;
+        let after = sample_ns(
+            clock_gettime_dynamic(DynamicClockId::Known(ClockId::Boottime)).map_err(|_| BAD)?,
+        )?;
+        let scope = &self.wire.observer.scope;
+        let observation = checked_clock_observation(
+            self.wire.handler.expected.boot_id,
+            scope.namespaces[3],
+            scope.namespace_ids[3],
+            [before, raw, realtime, after],
+            scope.boottime_deadline_ns,
+        )?;
+        let time_namespace_id = scope.namespace_ids[3];
+        let (after_sample, after_candidate) =
+            self.sample_held_target(binding.plan, binding.directory, binding.daemon)?;
+        binding.baseline.recheck_descriptors(&after_sample)?;
+        if before_candidate != after_candidate {
+            return Err(BAD);
+        }
+        let result = NtsLiveClockSample {
+            observation,
+            time_namespace_id,
+            target: binding.bound.candidate.clone(),
+            target_cookie: binding.bound.cookie,
+            plan_digest: *binding.plan.authority_digest(),
+            diagnostic: self.wire.diag_identity,
+            control: self.wire.control_identity,
+            port: self.wire.port,
+        };
+        self.invalid = false;
+        Ok(result)
+    }
+
     pub fn confirm_target<'target, 'directory>(
         &mut self,
         plan: &'target NtsCollectorPlan,
@@ -762,6 +910,54 @@ impl NtsWireReply {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn actual_clock_sample_shapes_reject_invalid_times_ids_and_deadlines() {
+        let time = NtsNamespaceIdentity {
+            device: 4,
+            inode: 15,
+        };
+        let result = checked_clock_observation([1; 16], time, 99, [10, 20, 30, 11], 12).unwrap();
+        assert_eq!(result.realtime_unix_ns, 30);
+        assert_eq!(result.monotonic.monotonic_raw_ns, 20);
+        assert!(checked_clock_observation([0; 16], time, 99, [10, 20, 30, 11], 12).is_err());
+        assert!(checked_clock_observation([1; 16], time, 0, [10, 20, 30, 11], 12).is_err());
+        assert!(checked_clock_observation([1; 16], time, 99, [12, 20, 30, 11], 13).is_err());
+        assert!(checked_clock_observation([1; 16], time, 99, [10, 20, 30, 12], 12).is_err());
+        assert!(
+            checked_clock_observation([1; 16], time, 99, [10, 20, 30, 250_000_011], 250_000_012)
+                .is_err()
+        );
+        assert!(checked_clock_observation([1; 16], time, 99, [10, 0, 30, 11], 12).is_err());
+        assert!(
+            sample_ns(Timespec {
+                tv_sec: -1,
+                tv_nsec: 0
+            })
+            .is_err()
+        );
+        assert!(
+            sample_ns(Timespec {
+                tv_sec: 1,
+                tv_nsec: 1_000_000_000
+            })
+            .is_err()
+        );
+        assert!(
+            sample_ns(Timespec {
+                tv_sec: i64::MAX,
+                tv_nsec: 0
+            })
+            .is_err()
+        );
+        assert_eq!(
+            sample_ns(Timespec {
+                tv_sec: 1,
+                tv_nsec: 2
+            })
+            .unwrap(),
+            NANO + 2
+        );
+    }
     #[test]
     fn scope_binding_requires_all_five_distinct_64bit_ids_and_nodes() {
         let nodes = std::array::from_fn(|i| NtsNamespaceIdentity {

@@ -75,7 +75,7 @@ pub struct MonotonicSample {
 }
 
 impl MonotonicSample {
-    fn valid(self) -> bool {
+    pub(crate) fn valid(self) -> bool {
         !self.boot_id.is_nil()
             && self.time_namespace_inode != 0
             && self.boottime_before_ns <= self.boottime_after_ns

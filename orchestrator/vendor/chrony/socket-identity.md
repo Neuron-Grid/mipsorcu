@@ -377,3 +377,20 @@ replay or arbitrary caller-provided socket target is admitted.
 This is not a launch issuer or stop proof. Actual exclusive-process,
 mount, FD-table, kernel, time and watchdog qualification remain required.
 The pure parser still has synthetic tests and cannot mint a live binding.
+
+
+### Live local clock sample (no UTC authority)
+
+The retained wire can obtain a local BOOTTIME / MONOTONIC_RAW / REALTIME /
+BOOTTIME bracket from the same qualified observer and time namespace.
+It uses fallible fixed clock reads with checked nanosecond conversion
+and the existing MonotonicSample span contract, nonzero boot and namespace
+identity, exact 64-bit time namespace ID and outer BOOTTIME deadline.
+A retained daemon/directory sample and complete FD comparison occurs
+before and after the clock reads. The opaque live sample records the
+original two diagnostic/control socket identities, port, target cookie,
+exact target and plan digest, and time namespace ID to compare with later samples in the same batch. Any failure poisons the
+wire and produces no sample. This does not attest to absolute UTC or
+clock rate and does not replace the pinned target cookie check around
+each actual monitor command. No command, network request or clock change
+is performed by the sampler; tests only use synthetic clock values.
