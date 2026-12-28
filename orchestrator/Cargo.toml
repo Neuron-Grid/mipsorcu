@@ -19,4 +19,6 @@ uuid = { version = "1.29.2", features = ["serde", "v4"] }
 sha2 = "=0.11.1"
 # Reuse the existing locked signature implementation for offline RFC 10049 verification.
 ring = "=0.17.14"
+# Already locked transitively; narrow Linux read-only UAPI getters not exposed by rustix.
+libc = "=0.2.191"
 rustix = { version = "=1.1.6", default-features = false, features = ["std", "fs", "process", "event", "net", "time"] }

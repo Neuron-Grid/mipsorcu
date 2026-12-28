@@ -255,21 +255,45 @@ The wire creates both descriptors itself after retained kernel source and
 observer checks, instead of accepting a passed-in network socket. It
 checks the observer's own procfs PID and thread-self, singleton
 NSpid/NStgid, UID/GID and all held namespace identities before and after
-creation and each exchange. Rustix `SO_DOMAIN`, `SO_TYPE`, `SO_PROTOCOL`,
-SO_COOKIE, sockfs inode/device/mount IDs and local port ID are checked;
-control is unbound and no PASSCRED is enabled. No user FD sharing or
-other actor able to mutate the sockets may be permitted. Rustix 1.1.6
-does not expose a SO_NETNS_COOKIE or CAP_ACK/EXT_ACK getter. The creation
-namespace proof is the retained, same single-thread namespace before and
-after fresh creation (not the namespace of a passed FD); CAP_ACK/EXT_ACK
-are initialized off in this kernel and the fresh private descriptor never
-sets them. Full exact echoed ESTALE and all response flags are still
-checked. This is not an independent getsockopt of those flags. The scope issuer
-remains closed until a separately reviewed qualification can independently
-check SO_NETNS_COOKIE on both sockets against the pinned Linux 6.18
-network NS_GET_ID, SOL_NETLINK flags (including NO_ENOBUFS) and
-SO_PASSPIDFD; known fresh defaults are not a substitute for that evidence.
-No new unsafe wrapper or dependency is added here.
+creation and each exchange. Exact-length integer `SO_DOMAIN`, `SO_TYPE`,
+`SO_PROTOCOL`, SO_COOKIE, sockfs inode/device/mount IDs and local port ID are checked;
+control is unbound. No user FD sharing or other actor able to mutate
+the sockets may be permitted. Rustix 1.1.6 does not expose the necessary
+independent option getters. A narrow read-only Linux UAPI adapter reuses
+the already locked libc 0.2.191 as a direct dependency, without introducing
+a new resolved version or changing an option. Its fixed read-only FFI call
+sites check initialized writable buffers, exact return status and lengths,
+and reject unsupported architectures; only x86_64 and aarch64 are enabled.
+This follows Linux 6.18 include/uapi/asm-generic/{ioctl,socket}.h,
+include/uapi/linux/{netlink,nsfs}.h, fs/nsfs.c,
+net/core/{sock,net_namespace}.c and net/netlink/af_netlink.c.
+
+For both newly-created sockets, compare the actual SO_NETNS_COOKIE
+(native u64, exact 8 bytes) with the independently held network namespace
+NS_GET_ID (_IOR(0xb7, 13, __u64), 0x8008b70d). Every held and freshly
+opened PID/net/user/time namespace also has an exact non-sentinel 64-bit
+ID and exact NS_GET_NSTYPE (0xb703) rechecked alongside its existing dev/inode identity. The user namespace
+of the file credential still depends on the same single-threaded observer
+and creation-time scope; there is no independent socket getter for it.
+Both sockets have exact integer SO_PASSCRED=0; only AF_UNIX has
+SO_PASSPIDFD=0; AF_NETLINK must return precisely EOPNOTSUPP without
+modifying the initialized output or length. Other errors reject.
+The netlink socket has all seven independent option checks PKTINFO,
+BROADCAST_ERROR, NO_ENOBUFS, LISTEN_ALL_NSID, CAP_ACK, EXT_ACK and
+GET_STRICT_CHK. LIST_MEMBERSHIPS additionally must return length zero
+and leave the entire bounded initialized buffer unchanged. A previously
+subscribed then unsubscribed socket retains a nonzero bitmap capacity;
+such a socket is rejected even if all bits are zero. The peer name must
+also have canonical zero destination port and groups. This alone cannot
+prove never-connected; exclusive creation/no connect remains mandatory.
+None of these checks assumes the fresh defaults. LSM denial and privileged
+cgroup BPF may alter results; independently trust the qualified host.
+The fixed getters check returned lengths rather than rustix linux_raw
+length assertions. Tests exercise only pure result/length/bitmap/type
+acceptance predicates, not live syscalls.
+The scope issuer remains closed: actual kernel/boot, original launch,
+exclusive FD-table and target namespace binding, and watchdog authority
+are separately required.
 
 Only an exact 40-byte request to the canonical kernel netlink address is
 sent; no dump, multicast, arbitrary packet or raw-FD API. Exact

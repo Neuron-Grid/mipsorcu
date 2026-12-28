@@ -2,20 +2,21 @@
 //! The execution scope deliberately has no public or crate constructor: a
 //! future trusted launcher must bind it to the qualified helper and original
 //! held kernel/namespace/clock authority before any live invocation is possible.
-//! The missing independent option getters (SO_NETNS_COOKIE + NS_GET_ID,
-//! SOL_NETLINK flags, SO_PASSPIDFD) must be resolved in that qualification;
-//! known fresh defaults and packet tests are not independent getter evidence.
+//! Dedicated read-only option getters independently check the held sockets
+//! against the held NS_GET_ID scope, not the fresh default assumptions.
 //! No live socket or timer is created by these tests.
 //!
 //! Use fresh, exclusive FDs created inside the confirmed single-threaded
-//! observer. Linux 6.18 initializes CAP_ACK/EXT_ACK and credentials options
-//! off; Rustix 1.1.6 has no option getter for CAP_ACK/EXT_ACK/SO_NETNS_COOKIE.
+//! observer. A narrow Linux UAPI adapter supplies the missing read-only
+//! getters for rustix 1.1.6; no option is enabled or changed.
 //! The exact full-error echo and flags are revalidated by the pure parser;
 //! creation-time namespace identity is anchored before/after creation, not
 //! inferred from the namespace of a received FD. No descriptor is passed in.
 //! Kernel netlink unicast delivery can execute the handler synchronously in
 //! sendto; the BOOTTIME timer bounds poll/adoption, not an already blocked
 //! kernel syscall. A separately supervised helper/stop boundary remains mandatory.
+
+mod options;
 
 use std::io::IoSliceMut;
 
@@ -25,9 +26,9 @@ use rustix::{
     fs::{Mode, OFlags, fstat, openat, readlinkat},
     net::{
         AddressFamily, RecvAncillaryBuffer, RecvFlags, SendFlags, SocketAddrAny, SocketAddrUnix,
-        SocketFlags, SocketType, bind, getsockname,
+        SocketFlags, SocketType, bind, getpeername, getsockname,
         netlink::{self, SocketAddrNetlink},
-        recvmsg, sendto, socket_with, sockopt,
+        recvmsg, sendto, socket_with,
     },
     process::getpid,
     time::{
@@ -63,6 +64,7 @@ const NS_NAMES: [&str; 4] = ["pid", "net", "user", "time"];
 pub struct NtsDiagExecutionScope {
     observer_pid: u32,
     namespaces: [NtsNamespaceIdentity; 4],
+    namespace_ids: [u64; 4],
     boottime_deadline_ns: u64,
 }
 
@@ -139,7 +141,7 @@ fn namespace_fds(observer: &OwnedFd) -> Checked<Vec<OwnedFd>> {
         })
         .collect()
 }
-fn namespace_ids(fds: &[OwnedFd]) -> Checked<Vec<NtsNamespaceIdentity>> {
+fn namespace_nodes(fds: &[OwnedFd]) -> Checked<Vec<NtsNamespaceIdentity>> {
     fds.iter()
         .map(|fd| {
             fs_kind(fd, NSFS_MAGIC)?;
@@ -151,6 +153,25 @@ fn namespace_ids(fds: &[OwnedFd]) -> Checked<Vec<NtsNamespaceIdentity>> {
         })
         .collect()
 }
+fn namespace_ids(fds: &[OwnedFd]) -> Checked<Vec<u64>> {
+    let kinds = [
+        options::NamespaceKind::Pid,
+        options::NamespaceKind::Net,
+        options::NamespaceKind::User,
+        options::NamespaceKind::Time,
+    ];
+    if fds.len() != kinds.len() {
+        return Err(BAD);
+    }
+    fds.iter()
+        .zip(kinds)
+        .map(|(fd, kind)| {
+            fs_kind(fd, NSFS_MAGIC)?;
+            options::namespace_id(fd, kind)
+        })
+        .collect()
+}
+
 struct HeldObserver {
     scope: NtsDiagExecutionScope,
     proc_dir: OwnedFd,
@@ -187,8 +208,14 @@ impl HeldObserver {
                 OFlags::RDONLY | OFlags::DIRECTORY,
                 PROC_MAGIC,
             )?)? != self.proc_node
-            || namespace_ids(&self.namespaces)? != self.scope.namespaces
-            || namespace_ids(&namespace_fds(&self.proc_dir)?)? != self.scope.namespaces
+            || namespace_nodes(&self.namespaces)? != self.scope.namespaces
+            || namespace_ids(&self.namespaces)? != self.scope.namespace_ids
+        {
+            return Err(BAD);
+        }
+        let fresh = namespace_fds(&self.proc_dir)?;
+        if namespace_nodes(&fresh)? != self.scope.namespaces
+            || namespace_ids(&fresh)? != self.scope.namespace_ids
         {
             return Err(BAD);
         }
@@ -231,8 +258,9 @@ fn timespec(ns: u64) -> Checked<Timespec> {
 struct SocketIdentity {
     node: HeldNode,
     cookie: u64,
+    netns_cookie: u64,
 }
-fn socket_identity(fd: &OwnedFd) -> Checked<SocketIdentity> {
+fn socket_identity(fd: &OwnedFd, is_netlink: bool, expected_netns: u64) -> Checked<SocketIdentity> {
     fs_kind(fd, SOCKFS_MAGIC)?;
     if fstat(fd).map_err(|_| BAD)?.st_mode & 0o170000 != 0o140000 {
         return Err(BAD);
@@ -241,11 +269,15 @@ fn socket_identity(fd: &OwnedFd) -> Checked<SocketIdentity> {
     if u32::try_from(node.inode).ok().filter(|x| *x != 0).is_none() {
         return Err(BAD);
     }
-    let cookie = sockopt::socket_cookie(fd).map_err(|_| BAD)?;
-    if matches!(cookie, 0 | u64::MAX) {
+    let (cookie, netns_cookie) = options::check_socket(fd, is_netlink)?;
+    if netns_cookie != expected_netns {
         return Err(BAD);
     }
-    Ok(SocketIdentity { node, cookie })
+    Ok(SocketIdentity {
+        node,
+        cookie,
+        netns_cookie,
+    })
 }
 fn canonical_netlink(addr: SocketAddrAny, expected_port: Option<u32>) -> Checked<u32> {
     // Rustix's conversion asserts if the kernel address is too short; test
@@ -262,28 +294,20 @@ fn canonical_netlink(addr: SocketAddrAny, expected_port: Option<u32>) -> Checked
     }
     Ok(decoded.pid())
 }
-fn check_diag(fd: &OwnedFd) -> Checked<(SocketIdentity, u32)> {
-    if sockopt::socket_domain(fd).map_err(|_| BAD)? != AddressFamily::NETLINK
-        || sockopt::socket_type(fd).map_err(|_| BAD)? != SocketType::RAW
-        || sockopt::socket_protocol(fd).map_err(|_| BAD)? != Some(netlink::SOCK_DIAG)
-        || sockopt::socket_passcred(fd).map_err(|_| BAD)?
-    {
-        return Err(BAD);
-    }
+fn check_diag(fd: &OwnedFd, expected_netns: u64) -> Checked<(SocketIdentity, u32)> {
+    let identity = socket_identity(fd, true, expected_netns)?;
+    // Netlink reports zero dst port/groups on an unconnected socket.
+    // This is not proof of never-connected; exclusive creation prohibits
+    // connect and FD sharing independently.
+    canonical_netlink(getpeername(fd).map_err(|_| BAD)?.ok_or(BAD)?, Some(0))?;
     let port = canonical_netlink(getsockname(fd).map_err(|_| BAD)?, None)?;
     if port == 0 {
         return Err(BAD);
     }
-    Ok((socket_identity(fd)?, port))
+    Ok((identity, port))
 }
-fn check_control(fd: &OwnedFd) -> Checked<SocketIdentity> {
-    if sockopt::socket_domain(fd).map_err(|_| BAD)? != AddressFamily::UNIX
-        || sockopt::socket_type(fd).map_err(|_| BAD)? != SocketType::DGRAM
-        || sockopt::socket_protocol(fd).map_err(|_| BAD)?.is_some()
-        || sockopt::socket_passcred(fd).map_err(|_| BAD)?
-    {
-        return Err(BAD);
-    }
+fn check_control(fd: &OwnedFd, expected_netns: u64) -> Checked<SocketIdentity> {
+    let identity = socket_identity(fd, false, expected_netns)?;
     let address = getsockname(fd).map_err(|_| BAD)?;
     if address.addr_len() != 2
         || address.address_family() != AddressFamily::UNIX
@@ -293,7 +317,7 @@ fn check_control(fd: &OwnedFd) -> Checked<SocketIdentity> {
     {
         return Err(BAD);
     }
-    socket_identity(fd)
+    Ok(identity)
 }
 
 /// Owns both sockets. The only supported operation is an exact diagnostic
@@ -334,8 +358,8 @@ impl<'a> NtsDiagnosticWire<'a> {
             None,
         )
         .map_err(|_| BAD)?;
-        let (diag_identity, port) = check_diag(&diag)?;
-        let control_identity = check_control(&control)?;
+        let (diag_identity, port) = check_diag(&diag, observer.scope.namespace_ids[1])?;
+        let control_identity = check_control(&control, observer.scope.namespace_ids[1])?;
         if diag_identity.node.inode == control_identity.node.inode
             || diag_identity.cookie == control_identity.cookie
         {
@@ -358,8 +382,10 @@ impl<'a> NtsDiagnosticWire<'a> {
     fn recheck(&self) -> Checked<()> {
         self.handler.recheck()?;
         self.observer.recheck(self.handler)?;
-        if check_diag(&self.diag)? != (self.diag_identity, self.port)
-            || check_control(&self.control)? != self.control_identity
+        if check_diag(&self.diag, self.observer.scope.namespace_ids[1])?
+            != (self.diag_identity, self.port)
+            || check_control(&self.control, self.observer.scope.namespace_ids[1])?
+                != self.control_identity
         {
             return Err(BAD);
         }
