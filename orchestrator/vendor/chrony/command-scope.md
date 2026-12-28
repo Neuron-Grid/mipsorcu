@@ -41,9 +41,13 @@ it, their FDs or their mount/PID namespace with a provider or candidate.
   (including NOTIFY_SOCKET and LISTEN_FDS) except the fixed C locale
   and expected PWD; verify no unrelated inherited file descriptor.
 - chronyc uses an explicit single absolute Unix pathname and a closed
-  enum of four read-only requests (`tracking`, `sources`, `ntpdata`,
-  `authdata`). No command shell, extra argument, host, fallback or
-  parallel command. Its temporary pathname is
+  enum of four read-only requests (`tracking`, `sources -a`, `ntpdata`,
+  `authdata -a`). No command shell, arbitrary argument, host, fallback or
+  parallel command. The fixed command-level `-a` prevents chronyc's default
+  suppression of unresolved source IDs: a fourth unresolved source must
+  not disappear from the exact three-operator verification. `ntpdata`
+  itself suppresses non-IP sources; the full `sources -a` list is
+  independently required. Its temporary pathname is
   `cmd/chronyc.<PID>/<16 alphanumerics>/sock`. Bound the root length
   for this longest path, not just the shorter chronyd.sock pathname.
   chronyc creates 0711 directories, then explicitly sets the reply
@@ -76,7 +80,26 @@ client's temporary directory and FD lifecycle. Ensure the client is
 independently stopped before returning to idle. Verify both daemon and
 monitor remain pinned and no candidate can access their namespace,
 command socket or FD. Check all report and elapsed-time constraints
-independently.
+independently. The report parser requires each invocation's expected
+query, observed normal exit 0, complete bounded stdout and stderr
+capture, and empty stderr. A failure, signal, timeout, cancellation,
+incomplete stream, or other unknown outcome refuses even byte-perfect
+stdout; do not reconstruct or reuse a partial batch. An abort remains
+an abort even if chronyc catches a signal and returns zero.
+Chronyc 4.9 `process_args` joins command arguments; its top-level
+`getopt` uses a leading `+`, so the command options above follow the
+command name. `parse_sources_options`, `process_cmd_sources` and
+`process_cmd_authdata` include unresolved IDs only with `-a`.
+The fixed `-n -c -h <absolute-path>` avoids reverse DNS and the local
+UDP fallback. Each invocation may involve multiple non-atomic requests;
+the existing exact row-set and before/after checks still apply. It uses
+connected Unix datagrams, per-attempt random sequence, and minimum
+rather than exact response length. The kernel peer must be
+independently bound to the pathname before/after, not inferred from
+the printed path. The default 1+2+4 second retry timers use REALTIME;
+the trusted supervisor must enforce its own BOOTTIME deadline and
+reject all failed reads or residual state. Do not rely on the client's
+timeout or return code as a stop proof.
 
 The normal daemon exit path removes its socket; chronyc normal exit
 removes its temporary directories. SIGKILL or other abnormal exit may
@@ -92,7 +115,8 @@ Source: official [chrony 4.9 release](https://chrony-project.org/releases/chrony
 (SHA256 4924c6f530105bcd5b9e9e33c48a2ae1bfd889222c8480bc41601110efc864d0).
 `main.c` 505–600, 650–730, 99–195; `conf.c` 1693–1701,
 1985–1999; `cmdmon.c` 98–130, 189–219, 1632–1635; `client.c`
-247–330, 365–377; `socket.c` 611–640, 1300–1328;
+247–330, 365–377, 2095–2112, 2135–2185, 2366–2433,
+3525–3572, 3656; `socket.c` 611–640, 1300–1328;
 `util.c` 1287–1317; `nts_ke_server.c` 757–775. Fixed
 [bubblewrap 0.13.1 options](https://github.com/containers/bubblewrap/blob/v0.13.1/bwrap.xml)
 explicitly leave PWD under --clearenv; verify it rather than assuming an

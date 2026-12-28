@@ -550,14 +550,22 @@ impl NtsCollectorPlan {
     /// remains a separate live qualification. chrony's Unix command
     /// socket is full-access, not a read-only ACL. These four fixed
     /// requests must be issued only by the trusted, pinned monitor.
-    pub fn monitor_args(&self, query: NtsMonitorQuery) -> [String; 5] {
-        [
+    pub fn monitor_args(&self, query: NtsMonitorQuery) -> Vec<String> {
+        let mut args = vec![
             "-n".to_owned(),
             "-c".to_owned(),
             "-h".to_owned(),
             self.command_socket.clone(),
             query.command().to_owned(),
-        ]
+        ];
+        // chronyc normally hides unresolved IPADDR_ID sources. Ask for
+        // every source, including unresolved sources, so the report's
+        // exact three-peer check cannot silently omit a fourth source.
+        // This is a command option, not a top-level chronyc flag.
+        if matches!(query, NtsMonitorQuery::Sources | NtsMonitorQuery::AuthData) {
+            args.push("-a".to_owned());
+        }
+        args
     }
 }
 
@@ -655,9 +663,38 @@ mod tests {
             plan.monitor_args(NtsMonitorQuery::NtpData),
             ["-n", "-c", "-h", "/private/nts/cmd/chronyd.sock", "ntpdata"]
         );
-        assert_eq!(plan.monitor_args(NtsMonitorQuery::AuthData)[4], "authdata");
-        assert_eq!(plan.monitor_args(NtsMonitorQuery::Sources)[4], "sources");
-        assert_eq!(plan.monitor_args(NtsMonitorQuery::Tracking)[4], "tracking");
+        assert_eq!(
+            plan.monitor_args(NtsMonitorQuery::AuthData),
+            [
+                "-n",
+                "-c",
+                "-h",
+                "/private/nts/cmd/chronyd.sock",
+                "authdata",
+                "-a"
+            ]
+        );
+        assert_eq!(
+            plan.monitor_args(NtsMonitorQuery::Sources),
+            [
+                "-n",
+                "-c",
+                "-h",
+                "/private/nts/cmd/chronyd.sock",
+                "sources",
+                "-a"
+            ]
+        );
+        assert_eq!(
+            plan.monitor_args(NtsMonitorQuery::Tracking),
+            [
+                "-n",
+                "-c",
+                "-h",
+                "/private/nts/cmd/chronyd.sock",
+                "tracking"
+            ]
+        );
         assert_eq!(
             plan.config,
             concat!(

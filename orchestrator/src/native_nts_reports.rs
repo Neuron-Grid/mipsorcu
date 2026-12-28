@@ -9,7 +9,7 @@ use crate::{
     native_clock_anchor::{
         MonotonicSample, OperatorUtcInterval, advance_lower, advance_upper, elapsed_clock_bounds,
     },
-    native_nts_collector::{MAX_DRIFT_PPM, PinnedNtsCollector},
+    native_nts_collector::{MAX_DRIFT_PPM, NtsMonitorQuery, PinnedNtsCollector},
 };
 
 const MAX_REPORT_BYTES: usize = 16 * 1024;
@@ -31,11 +31,51 @@ impl std::fmt::Display for InvalidNtsReport {
 }
 impl std::error::Error for InvalidNtsReport {}
 
+/// Observed child outcome, not a proof of process identity or stop.
+/// A supervisor-initiated abort remains an abort even if the child
+/// handles the signal and happens to exit with status zero.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NtsMonitorOutcome {
+    Exited(i32),
+    Signalled(i32),
+    Aborted,
+    Unknown,
+}
+
+/// One pinned chronyc invocation. A trusted observer must independently
+/// obtain the query, outcome and full bounded stdout/stderr; these public
+/// data fields cannot authenticate a live child or an output channel.
+#[derive(Clone, Copy)]
+pub struct NtsCommandOutput<'a> {
+    pub query: NtsMonitorQuery,
+    pub outcome: NtsMonitorOutcome,
+    /// Both streams reached EOF without truncation, read error, overflow
+    /// or cancellation. An incomplete observation must be false.
+    pub streams_complete: bool,
+    pub stdout: &'a [u8],
+    pub stderr: &'a [u8],
+}
+
+impl<'a> NtsCommandOutput<'a> {
+    fn checked_stdout(self, expected: NtsMonitorQuery) -> Result<&'a [u8], InvalidNtsReport> {
+        if self.query != expected
+            || self.outcome != NtsMonitorOutcome::Exited(0)
+            || !self.streams_complete
+            || !self.stderr.is_empty()
+            || self.stdout.is_empty()
+            || self.stdout.len() > MAX_REPORT_BYTES
+        {
+            return Err(InvalidNtsReport);
+        }
+        Ok(self.stdout)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct NtsReportBytes<'a> {
-    pub ntpdata: &'a [u8],
-    pub authdata: &'a [u8],
-    pub sources: &'a [u8],
+    pub ntpdata: NtsCommandOutput<'a>,
+    pub authdata: NtsCommandOutput<'a>,
+    pub sources: NtsCommandOutput<'a>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -349,15 +389,15 @@ pub fn check_steady_reports(
     after: NtsReportBytes<'_>,
 ) -> Result<CheckedNtsReports, InvalidNtsReport> {
     let parse = |bytes: NtsReportBytes<'_>| -> Result<CheckedNtsReports, InvalidNtsReport> {
-        let packets = rows::<38>(bytes.ntpdata)?
+        let packets = rows::<38>(bytes.ntpdata.checked_stdout(NtsMonitorQuery::NtpData)?)?
             .map(packet)
             .into_iter()
             .collect::<Result<Vec<_>, _>>()?;
-        let auths = rows::<10>(bytes.authdata)?
+        let auths = rows::<10>(bytes.authdata.checked_stdout(NtsMonitorQuery::AuthData)?)?
             .map(auth)
             .into_iter()
             .collect::<Result<Vec<_>, _>>()?;
-        let sources = rows::<10>(bytes.sources)?
+        let sources = rows::<10>(bytes.sources.checked_stdout(NtsMonitorQuery::Sources)?)?
             .map(source)
             .into_iter()
             .collect::<Result<Vec<_>, _>>()?;
@@ -526,10 +566,10 @@ pub struct NtsClockObservation {
 /// command socket. This struct only represents the observations.
 pub struct NtsIntervalEvidence<'a> {
     pub first_clock: NtsClockObservation,
-    pub first_tracking: &'a [u8],
+    pub first_tracking: NtsCommandOutput<'a>,
     pub first_reports: NtsReportBytes<'a>,
     pub last_reports: NtsReportBytes<'a>,
-    pub last_tracking: &'a [u8],
+    pub last_tracking: NtsCommandOutput<'a>,
     pub last_clock: NtsClockObservation,
 }
 
@@ -600,8 +640,16 @@ pub fn check_conditional_interval(
 ) -> Result<ConditionalNtsInterval, InvalidNtsReport> {
     let bracket_ns = conditional_bracket(evidence.first_clock, evidence.last_clock)?;
     let reports = check_steady_reports(authority, evidence.first_reports, evidence.last_reports)?;
-    let first = tracking(evidence.first_tracking)?;
-    let last = tracking(evidence.last_tracking)?;
+    let first = tracking(
+        evidence
+            .first_tracking
+            .checked_stdout(NtsMonitorQuery::Tracking)?,
+    )?;
+    let last = tracking(
+        evidence
+            .last_tracking
+            .checked_stdout(NtsMonitorQuery::Tracking)?,
+    )?;
     let selected = reports
         .sources
         .iter()
@@ -762,6 +810,16 @@ mod tests {
         PinnedNtsCollector::parse(&raw, Sha3_256::digest(&raw).into(), enrollment).unwrap()
     }
 
+    fn completed(query: NtsMonitorQuery, stdout: &[u8]) -> NtsCommandOutput<'_> {
+        NtsCommandOutput {
+            query,
+            outcome: NtsMonitorOutcome::Exited(0),
+            streams_complete: true,
+            stdout,
+            stderr: b"",
+        }
+    }
+
     #[derive(Clone)]
     struct Fixture {
         ntpdata: String,
@@ -793,9 +851,9 @@ mod tests {
         }
         fn report(&self) -> NtsReportBytes<'_> {
             NtsReportBytes {
-                ntpdata: self.ntpdata.as_bytes(),
-                authdata: self.authdata.as_bytes(),
-                sources: self.sources.as_bytes(),
+                ntpdata: completed(NtsMonitorQuery::NtpData, self.ntpdata.as_bytes()),
+                authdata: completed(NtsMonitorQuery::AuthData, self.authdata.as_bytes()),
+                sources: completed(NtsMonitorQuery::Sources, self.sources.as_bytes()),
             }
         }
         fn change(&mut self, kind: usize, row: usize, column: usize, value: &str) {
@@ -878,6 +936,91 @@ mod tests {
     }
 
     #[test]
+    fn rejects_complete_stdout_when_any_observed_command_did_not_complete() {
+        let a = authority();
+        let f = Fixture::new();
+        let good = || NtsIntervalEvidence {
+            first_clock: clock(NANO, WALL),
+            first_tracking: completed(NtsMonitorQuery::Tracking, TRACK.as_bytes()),
+            first_reports: f.report(),
+            last_reports: f.report(),
+            last_tracking: completed(NtsMonitorQuery::Tracking, TRACK.as_bytes()),
+            last_clock: clock(NANO + 50_000_000, WALL + 50_000_000),
+        };
+        assert!(check_conditional_interval(&a, good()).is_ok());
+        for kind in 0..8 {
+            for failure in 0..7 {
+                let mut evidence = good();
+                let output = match kind {
+                    0 => &mut evidence.first_tracking,
+                    1 => &mut evidence.first_reports.ntpdata,
+                    2 => &mut evidence.first_reports.authdata,
+                    3 => &mut evidence.first_reports.sources,
+                    4 => &mut evidence.last_reports.ntpdata,
+                    5 => &mut evidence.last_reports.authdata,
+                    6 => &mut evidence.last_reports.sources,
+                    _ => &mut evidence.last_tracking,
+                };
+                match failure {
+                    0 => output.outcome = NtsMonitorOutcome::Exited(1),
+                    1 => output.outcome = NtsMonitorOutcome::Signalled(15),
+                    2 => output.outcome = NtsMonitorOutcome::Aborted,
+                    3 => output.outcome = NtsMonitorOutcome::Unknown,
+                    4 => output.streams_complete = false,
+                    5 => output.stderr = b"chronyc diagnostic\n",
+                    _ => {
+                        output.query = if output.query == NtsMonitorQuery::Tracking {
+                            NtsMonitorQuery::Sources
+                        } else {
+                            NtsMonitorQuery::Tracking
+                        }
+                    }
+                }
+                assert!(
+                    check_conditional_interval(&a, evidence).is_err(),
+                    "{kind}/{failure}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn refuses_partial_error_duplicate_or_unresolved_source_rows() {
+        let a = authority();
+        for kind in 0..3 {
+            for failure in 0..5 {
+                let mut f = Fixture::new();
+                let text = match kind {
+                    0 => &mut f.ntpdata,
+                    1 => &mut f.authdata,
+                    _ => &mut f.sources,
+                };
+                let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+                match failure {
+                    0 => lines.push("506 Cannot talk to daemon".to_owned()),
+                    1 => lines[2] = "503 No such source".to_owned(),
+                    2 => lines[2] = lines[1].clone(),
+                    3 => {
+                        let mut fields: Vec<&str> = lines[2].split(',').collect();
+                        fields[if kind == 2 { 2 } else { 0 }] = "ID#0000000004";
+                        lines[2] = fields.join(",");
+                    }
+                    _ => {
+                        let mut fields: Vec<&str> = lines[2].split(',').collect();
+                        fields[if kind == 2 { 2 } else { 0 }] = "ID#0000000004";
+                        lines.push(fields.join(","));
+                    }
+                }
+                *text = lines.join("\n") + "\n";
+                assert!(
+                    check_steady_reports(&a, f.report(), f.report()).is_err(),
+                    "{kind}/{failure}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn rejects_measurement_changes_or_age_rollback_between_observations() {
         let a = authority();
         let before = Fixture::new();
@@ -926,10 +1069,10 @@ mod tests {
             a,
             NtsIntervalEvidence {
                 first_clock: clock(NANO, WALL),
-                first_tracking: first.as_bytes(),
+                first_tracking: completed(NtsMonitorQuery::Tracking, first.as_bytes()),
                 first_reports: fixture.report(),
                 last_reports: fixture.report(),
-                last_tracking: last.as_bytes(),
+                last_tracking: completed(NtsMonitorQuery::Tracking, last.as_bytes()),
                 last_clock,
             },
         )
