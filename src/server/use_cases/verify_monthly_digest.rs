@@ -466,14 +466,21 @@ async fn detect_range_modification(
         .await
     {
         Ok(Some(current_range)) => {
-            if current_range.entry_count > materials.stored_entry_count
-                || current_range.end_sequence_no.get() > materials.end_sequence_no.get()
+            // 生成時に署名した対象月の集合の要約は、現在の要約と全項目で一致する必要がある。
+            // 対象月の件数は sequence 範囲内の全エントリ件数とは限らない。
+            if current_range.entry_count != materials.stored_entry_count
+                || current_range.start_sequence_no != materials.start_sequence_no
+                || current_range.end_sequence_no != materials.end_sequence_no
+                || current_range.start_entry_hash != materials.start_entry_hash
+                || current_range.end_entry_hash != materials.end_entry_hash
             {
                 tracing::warn!(
                     request_id = %input.request_id.as_canonical_string(),
                     period = period.as_str(),
                     stored_entry_count = materials.stored_entry_count,
                     current_entry_count = current_range.entry_count,
+                    stored_start_sequence_no = materials.start_sequence_no.get(),
+                    current_start_sequence_no = current_range.start_sequence_no.get(),
                     stored_end_sequence_no = materials.end_sequence_no.get(),
                     current_end_sequence_no = current_range.end_sequence_no.get(),
                     error_code = "monthly_digest_range_modified",
