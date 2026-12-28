@@ -86,6 +86,8 @@ pub mod native_nts_command_scope;
 #[cfg(target_os = "linux")]
 pub mod native_nts_reports;
 #[cfg(target_os = "linux")]
+pub mod native_nts_socket_identity;
+#[cfg(target_os = "linux")]
 pub mod native_nts_transport;
 #[cfg(target_os = "linux")]
 pub mod native_qualification_record;

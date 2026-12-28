@@ -169,6 +169,11 @@ impl EmptyCommandDirectory {
 }
 
 impl IdleCommandDirectory {
+    /// Only the observed pathname node, not the AF_UNIX socket inode.
+    pub(crate) fn pathname_node(&self) -> NtsCommandNode {
+        self.socket
+    }
+
     /// Recheck after each independently stopped chronyc invocation and before
     /// the next. Reject replacements and any surviving chronyc subtree.
     pub fn recheck(
