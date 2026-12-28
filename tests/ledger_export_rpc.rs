@@ -286,6 +286,19 @@ fn detect_invalid_bytea_public_key_hex() {
 }
 
 #[test]
+fn reject_small_order_public_key_from_verification_material() {
+    let (signed, _public_key_bytes) = test_signed_ledger_entry();
+    let mut identity = [0u8; 32];
+    identity[0] = 1;
+    let row = make_dto_row(&signed, &identity, Some("active"));
+    let result = row.try_restore_verifying_key();
+    assert!(
+        matches!(&result, Err(LedgerError::InvalidVerificationKey)),
+        "weak key from verification material must be rejected, got {result:?}"
+    );
+}
+
+#[test]
 fn reject_non_ed25519_algorithm() {
     let (signed, public_key_bytes) = test_signed_ledger_entry();
     let mut row = make_dto_row(&signed, &public_key_bytes, Some("active"));

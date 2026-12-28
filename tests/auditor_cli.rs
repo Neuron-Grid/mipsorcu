@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use mipsorcu::{
     LEDGER_ED25519_SECRET_KEY_LENGTH, LedgerEntryDraft, LedgerEntryDraftParts, LedgerEntryId,
     LedgerEntryType, LedgerHash, LedgerPayload, LedgerResult, LedgerSequenceNo,
-    LedgerSignatureKeyVersion, MASTER_KEY_LENGTH, RequestId, SourceEventAt,
+    LedgerSignatureKeyVersion, LedgerSigningKey, MASTER_KEY_LENGTH, RequestId, SourceEventAt,
 };
 use serde_json::{Value, json};
 
@@ -203,7 +203,7 @@ fn run_mipsorcu_args_without_server(
     })
 }
 
-fn valid_single_entry_body() -> &'static str {
+fn hash_mismatch_single_entry_body(public_key: [u8; 32]) -> &'static str {
     Box::leak(
         json!([{
             "ledger_entry_id": "00000000-0000-4000-8000-000000000000",
@@ -227,7 +227,7 @@ fn valid_single_entry_body() -> &'static str {
             "hash_algorithm": "sha3-256",
             "signature_algorithm": "ed25519",
             "pk_key_version": 1,
-            "pk_public_key": "\\x0000000000000000000000000000000000000000000000000000000000000000",
+            "pk_public_key": format!("\\x{}", hex::encode(public_key)),
             "pk_algorithm": "ed25519",
             "pk_status": "active",
             "pk_created_at": null,
@@ -433,7 +433,13 @@ fn auditor_verify_json_output_is_parseable() -> Result<(), Box<dyn std::error::E
 
 #[test]
 fn auditor_verify_no_secret_bearing_fields_in_output() -> Result<(), Box<dyn std::error::Error>> {
-    let body: &'static str = valid_single_entry_body();
+    // Keep the invalid entry hash/signature for the JSON error-report test,
+    // but provide a normal public key derived from the existing test signer.
+    let signing_key = LedgerSigningKey::from_secret_key_bytes(
+        LedgerSignatureKeyVersion::new(1)?,
+        &LEDGER_SIGNING_KEY_BYTES,
+    )?;
+    let body = hash_mismatch_single_entry_body(signing_key.verification_key().as_bytes());
     let (supabase_url, _receiver, server_thread) = spawn_auditor_server(200, body)?;
     let run = run_auditor_verify(&supabase_url, "no-secrets", 1, 1)?;
     server_thread
@@ -445,6 +451,9 @@ fn auditor_verify_no_secret_bearing_fields_in_output() -> Result<(), Box<dyn std
     let combined = format!("{stdout}{stderr}");
 
     let parsed: Value = serde_json::from_str(&stdout)?;
+    assert_eq!(run.output.status.code(), Some(2));
+    assert_eq!(parsed["valid"], false);
+    assert_eq!(parsed["first_error"]["code"], "entry_hash_mismatch");
     assert_no_secret_material(&parsed, "auditor verify output")?;
 
     let ledger_signing_key_hex = hex::encode(LEDGER_SIGNING_KEY_BYTES);
@@ -457,6 +466,52 @@ fn auditor_verify_no_secret_bearing_fields_in_output() -> Result<(), Box<dyn std
     assert!(!combined.contains(PUBLISHABLE_KEY));
     assert!(!combined.contains(&ledger_signing_key_hex));
 
+    fs::remove_dir_all(run.temp_dir)?;
+    Ok(())
+}
+
+#[test]
+fn auditor_verify_weak_key_fails_before_json_report_without_secret_material()
+-> Result<(), Box<dyn std::error::Error>> {
+    // The original no-secrets fixture used this all-zero, small-order key.
+    // Keep it as a dedicated negative control of the key restoration boundary.
+    let body = hash_mismatch_single_entry_body([0u8; 32]);
+    let (supabase_url, _receiver, server_thread) = spawn_auditor_server(200, body)?;
+    let run = run_auditor_verify(&supabase_url, "weak-key", 1, 1)?;
+    server_thread
+        .join()
+        .map_err(|_| std::io::Error::other("server thread panicked"))??;
+
+    let stdout = String::from_utf8_lossy(&run.output.stdout);
+    let stderr = String::from_utf8_lossy(&run.output.stderr);
+    assert_no_secret_material(
+        &Value::String(format!("{stdout}{stderr}")),
+        "weak key CLI output",
+    )?;
+    let parsed = serde_json::from_str::<Value>(&stdout).ok();
+    let export_failure =
+        stderr.contains("auditor export failure: ledger verification key is invalid");
+    // Non-sensitive diagnostic only: no raw output, key material, or input rows.
+    println!(
+        "weak-key CLI: exit={:?}, stdout_bytes={}, stderr_bytes={}, valid={:?}, first_error={:?}, invalid_key_export_failure={}",
+        run.output.status.code(),
+        run.output.stdout.len(),
+        run.output.stderr.len(),
+        parsed.as_ref().and_then(|value| value["valid"].as_bool()),
+        parsed
+            .as_ref()
+            .and_then(|value| value["first_error"]["code"].as_str()),
+        export_failure,
+    );
+    assert_eq!(run.output.status.code(), Some(2));
+    assert!(
+        stdout.is_empty(),
+        "invalid key must not produce a verification report"
+    );
+    assert!(
+        export_failure,
+        "weak verification key must fail during export restoration"
+    );
     fs::remove_dir_all(run.temp_dir)?;
     Ok(())
 }

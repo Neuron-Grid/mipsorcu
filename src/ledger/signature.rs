@@ -1,7 +1,7 @@
 use std::fmt;
 use std::num::NonZeroU32;
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 
@@ -202,6 +202,11 @@ impl LedgerVerifyingKey {
         bytes.copy_from_slice(public_key);
         let verifying_key =
             VerifyingKey::from_bytes(&bytes).map_err(|_| LedgerError::InvalidVerificationKey)?;
+        // Decompression alone accepts small-order Edwards points. They are not
+        // valid public keys for this ledger's signature verification boundary.
+        if verifying_key.is_weak() {
+            return Err(LedgerError::InvalidVerificationKey);
+        }
 
         Ok(Self {
             key_version,
@@ -238,7 +243,7 @@ impl LedgerVerifyingKey {
 
         let signature = Signature::from_bytes(signature.as_bytes());
         self.verifying_key
-            .verify(payload.as_bytes(), &signature)
+            .verify_strict(payload.as_bytes(), &signature)
             .map_err(|_| LedgerError::SignatureInvalid { sequence_no: 0 })
     }
 
@@ -249,7 +254,7 @@ impl LedgerVerifyingKey {
     ) -> Result<(), LedgerError> {
         let sig = Signature::from_bytes(signature.as_bytes());
         self.verifying_key
-            .verify(bytes, &sig)
+            .verify_strict(bytes, &sig)
             .map_err(|_| LedgerError::DigestSignatureInvalid)
     }
 }

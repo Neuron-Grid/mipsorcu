@@ -55,6 +55,118 @@ fn verifies_rfc8032_section_7_1_vector_2_and_rejects_changed_message() -> TestRe
 }
 
 #[test]
+fn ledger_verifying_key_rejects_small_order_points() -> TestResult {
+    let mut identity = [0u8; 32];
+    identity[0] = 1;
+    let version = LedgerSignatureKeyVersion::new(1)?;
+    for point in [identity, [0u8; 32]] {
+        let result = LedgerVerifyingKey::from_public_key_bytes(version, &point);
+        assert!(
+            matches!(&result, Err(LedgerError::InvalidVerificationKey)),
+            "small-order point must be rejected, got {result:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn ledger_identity_key_cannot_validate_a_synthetic_digest() -> TestResult {
+    let mut identity = [0u8; 32];
+    identity[0] = 1;
+    let mut signature_bytes = [0u8; 64];
+    signature_bytes[0] = 1;
+    let signature = mipsorcu::LedgerSignature::from_bytes(&signature_bytes)?;
+    // A low-order identity public key and identity R/zero scalar are not a
+    // signature made by a legitimate signing key. Ordinary verification used
+    // to accept this synthetic combination for arbitrary messages.
+    match LedgerVerifyingKey::from_public_key_bytes(LedgerSignatureKeyVersion::new(1)?, &identity) {
+        Err(LedgerError::InvalidVerificationKey) => Ok(()),
+        Ok(key) => {
+            let result = key.verify_digest_bytes(b"synthetic digest", &signature);
+            assert!(
+                matches!(&result, Err(LedgerError::DigestSignatureInvalid)),
+                "identity key must not authenticate a digest, got {result:?}"
+            );
+            panic!("small-order key was imported instead of rejected");
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn strict_test_verifying_key() -> Result<LedgerVerifyingKey, Box<dyn std::error::Error>> {
+    // RFC8032 section 7.1 vector 2: public test key, not deployed material.
+    let public_key =
+        hex::decode("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")?;
+    Ok(LedgerVerifyingKey::from_public_key_bytes(
+        LedgerSignatureKeyVersion::new(1)?,
+        &public_key,
+    )?)
+}
+
+#[test]
+fn ledger_digest_verification_rejects_small_order_signature_r_for_valid_key() -> TestResult {
+    // Synthetic negative vector for message 0x72 and the public RFC8032 test
+    // key above: a small-order R, with an otherwise valid scalar equation.
+    let signature = mipsorcu::LedgerSignature::from_lower_hex(concat!(
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "675d054595fa17cb6a44e3ada6ca385e55667e41a63fdab0ac22d10000354002"
+    ))?;
+    let result = strict_test_verifying_key()?.verify_digest_bytes(&[0x72], &signature);
+    assert!(
+        matches!(&result, Err(LedgerError::DigestSignatureInvalid)),
+        "small-order R must not authenticate the digest, got {result:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn ledger_chain_verification_rejects_small_order_signature_r_for_valid_key() -> TestResult {
+    let entry = sample_signed_entry(sample_payload_ordered()?, LedgerSequenceNo::new(1)?)?;
+    assert_eq!(
+        entry.canonical_payload().as_bytes(),
+        CANONICAL_VECTOR.as_bytes()
+    );
+    // Synthetic negative vector over the unchanged canonical payload and the
+    // public RFC8032 test key. The entry hash and all other fields stay valid.
+    let signature = mipsorcu::LedgerSignature::from_lower_hex(concat!(
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "53927804fcab9af5a57136c89d45711566fd6345f26d80532ceee5c628b61f06"
+    ))?;
+    let stored = SignedLedgerEntry::from_stored_parts(SignedLedgerEntryParts {
+        ledger_entry_id: entry.ledger_entry_id().clone(),
+        sequence_no: entry.sequence_no(),
+        entry_type: entry.entry_type(),
+        source_event_at: entry.source_event_at().clone(),
+        request_id: entry.request_id().clone(),
+        source_event_id: entry.source_event_id().cloned(),
+        target_secret_id: entry.target_secret_id().cloned(),
+        target_secret_version_id: entry.target_secret_version_id().cloned(),
+        actor_user_id: entry.actor_user_id().cloned(),
+        actor_device_id: entry.actor_device_id().cloned(),
+        result: entry.result(),
+        error_code: entry.error_code().map(str::to_owned),
+        payload: entry.payload().clone(),
+        previous_entry_hash: entry.previous_entry_hash(),
+        entry_hash: entry.entry_hash(),
+        signature,
+        signature_key_version: entry.signature_key_version(),
+    })?;
+    let result = verify_ledger_chain(
+        &[stored],
+        LedgerChainHead::genesis(),
+        &[strict_test_verifying_key()?],
+    );
+    assert!(
+        matches!(
+            &result,
+            Err(LedgerError::SignatureInvalid { sequence_no: 1 })
+        ),
+        "small-order R must not authenticate the chain, got {result:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn ledger_canonical_payload_excludes_noncanonical_storage_fields() -> TestResult {
     let entry = sample_signed_entry(sample_payload_ordered()?, LedgerSequenceNo::new(1)?)?;
     let document: Value = serde_json::from_slice(entry.canonical_payload().as_bytes())?;
