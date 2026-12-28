@@ -84,6 +84,8 @@ pub mod native_nts_collector;
 #[cfg(target_os = "linux")]
 pub mod native_nts_reports;
 #[cfg(target_os = "linux")]
+pub mod native_nts_transport;
+#[cfg(target_os = "linux")]
 pub mod native_qualification_record;
 #[cfg(target_os = "linux")]
 mod native_roughtime;
@@ -114,6 +116,8 @@ pub mod run_preflight;
 #[cfg(target_os = "linux")]
 pub mod source_context;
 pub mod source_snapshot;
+#[cfg(target_os = "linux")]
+mod strict_json;
 #[cfg(target_os = "linux")]
 pub mod supervisor;
 #[cfg(unix)]
