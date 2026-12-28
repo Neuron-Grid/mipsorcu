@@ -475,3 +475,31 @@ independently observe and bind the original pidfd, exact pipe
 endpoints, executable and clock scope, stop of all processes and
 idle socket/cookie before adoption. Public pure observations are
 not live authority. No process was started by these tests.
+
+### Original child capture driver (not a launch issuer)
+
+The Linux monitor retains only the original clone-time pidfd and three
+distinct CLOEXEC nonblocking anonymous pipe read ends, with all parent
+write ends closed. The fixed program has not been launched by this
+module; there is no public original-child constructor. Future trusted
+launch must pin the single-thread monitor, its signal dispositions,
+original pidfd, child descriptors, ELF/loader/libraries, scope and
+namespace before construction. Linux rpi-6.18.y ba32401d1a42
+`begin_new_exec` sets point_of_no_return before do_close_on_exec;
+zero-byte exec pipe EOF alone therefore proves neither exec nor success.
+
+Absolute CLOCK_BOOTTIME timerfd and nonblocking waitid(P_PIDFD, WEXITED
+| WNOHANG) drive the three actual pipe reads concurrently. Only read(0)
+is EOF. Any stderr/exec-status bytes, excess stdout, invalid status,
+read/poll error, timer readiness or deadline failure discard the batch.
+Reap is recorded before processing its status, and successful framing
+requires all three EOFs plus original CLD_EXITED(0), followed by a final
+timer and BOOTTIME check. The child is not accepted as evidence of the
+whole process scope stopping. Failure sends TERM and then KILL only by
+the original pidfd, with separate bounded BOOTTIME reap grace periods;
+if no valid waitid result exists, the unresolved outcome retains the
+original handle. Never substitute a numeric PID, block indefinitely in
+waitid, infer stop from ESRCH, or use exit 0 after abort as output.
+Independent descendant/scope stop, daemon/socket revalidation and the
+strict report parser are still required before any evidence can be used.
+No runtime authority is emitted.

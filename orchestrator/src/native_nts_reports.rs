@@ -3,6 +3,8 @@
 //! independent packet-authentication evidence. No clock is read, no
 //! process is started, and no UTC or execution authority is produced.
 
+pub mod live;
+
 use std::net::{IpAddr, SocketAddr};
 
 use crate::{
