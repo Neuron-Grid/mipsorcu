@@ -183,22 +183,38 @@ fn check_stat(raw: &[u8]) -> Checked<()> {
     Ok(())
 }
 
-fn check_empty_files(bytes: &[Vec<u8>]) -> Checked<()> {
+fn expected_population(pid: Option<u32>) -> &'static [u8] {
+    if pid.is_some() {
+        b"populated 1\nfrozen 0\n"
+    } else {
+        b"populated 0\nfrozen 0\n"
+    }
+}
+fn check_scope_files(bytes: &[Vec<u8>], pid: Option<u32>) -> Checked<()> {
+    if pid.is_some_and(|p| p == 0 || p > i32::MAX as u32) {
+        return Err(BAD);
+    }
+    let pid_line = pid.map(|p| format!("{p}\n")).unwrap_or_default();
+    let current = if pid.is_some() {
+        b"1\n".as_slice()
+    } else {
+        b"0\n".as_slice()
+    };
     // cgroup_print_ss_mask emits zero bytes, not a newline, for an empty
     // controller mask. Explicit freeze=0 guards the transition before the
     // kernel's frozen state has been updated. Empty procs/threads and
     // pids.current=0 deliberately fail closed on unresolved accounting.
     if bytes.len() != FILES.len() + PIDS_EVENTS.len()
-        || bytes[0] != b"populated 0\nfrozen 0\n"
+        || bytes[0] != expected_population(pid)
         || bytes[1] != b"domain\n"
         || !bytes[2].is_empty()
         || bytes[3] != b"0\n"
-        || !bytes[5].is_empty()
-        || !bytes[6].is_empty()
+        || bytes[5] != pid_line.as_bytes()
+        || bytes[6] != pid_line.as_bytes()
         || bytes[7] != b"0\n"
         || bytes[8] != b"0\n"
         || bytes[9] != b"1\n"
-        || bytes[10] != b"0\n"
+        || bytes[10] != current
         || bytes[11] != b"max 0\n"
         || bytes[12] != b"max 0\n"
     {
@@ -275,6 +291,16 @@ impl NtsHeldMonitorCgroup {
     /// a proof of child reap or of no future migration; the independent
     /// exclusively delegated scope is essential.
     pub fn observe_empty(&self) -> Checked<()> {
+        self.observe(None)
+    }
+    #[cfg(all(
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(super) fn observe_single_child(&self, pid: u32) -> Checked<()> {
+        self.observe(Some(pid))
+    }
+    fn observe(&self, pid: Option<u32>) -> Checked<()> {
         self.recheck()?;
         for _ in 0..2 {
             let bytes = self
@@ -282,9 +308,9 @@ impl NtsHeldMonitorCgroup {
                 .iter()
                 .map(|f| f.sample(&self.dir))
                 .collect::<Checked<Vec<_>>>()?;
-            check_empty_files(&bytes)?;
+            check_scope_files(&bytes, pid)?;
             // The population file is re-read after every complete sample.
-            if self.files[0].sample(&self.dir)? != b"populated 0\nfrozen 0\n" {
+            if self.files[0].sample(&self.dir)? != expected_population(pid) {
                 return Err(BAD);
             }
             self.recheck()?;
@@ -311,7 +337,7 @@ mod tests {
     }
     #[test]
     fn exact_empty_monitor_scope_contract() {
-        assert!(check_empty_files(&empty()).is_ok());
+        assert!(check_scope_files(&empty(), None).is_ok());
         for (index, value) in [
             (0, b"populated 1\nfrozen 0\n".as_slice()), (0,b"populated 0\nfrozen 1\n"),
             (1,b"domain threaded\n"),(1,b"threaded\n"),(2,b"\n"),(2,b"pids\n"),(3,b"1\n"),
@@ -322,11 +348,22 @@ mod tests {
             (5,b"33\n"),(6,b"33\n"),(7,b"max\n"),(8,b"1\n"),(9,b"max\n"),(9,b"2\n"),
             (10,b"1\n"),(11,b"max 1\n"),(12,b"max 1\n"),
         ] {
-            let mut v=empty();v[index]=value.to_vec();assert!(check_empty_files(&v).is_err(),"{index}");
+            let mut v=empty();v[index]=value.to_vec();assert!(check_scope_files(&v, None).is_err(),"{index}");
         }
         let mut v = empty();
         v.pop();
-        assert!(check_empty_files(&v).is_err());
+        assert!(check_scope_files(&v, None).is_err());
+        let mut single = empty();
+        single[0] = b"populated 1\nfrozen 0\n".to_vec();
+        single[5] = b"42\n".to_vec();
+        single[6] = b"42\n".to_vec();
+        single[10] = b"1\n".to_vec();
+        assert!(check_scope_files(&single, Some(42)).is_ok());
+        assert!(check_scope_files(&single, Some(43)).is_err());
+        assert!(check_scope_files(&single, None).is_err());
+        assert!(check_scope_files(&single, Some(0)).is_err());
+        single[6] = b"42\n43\n".to_vec();
+        assert!(check_scope_files(&single, Some(42)).is_err());
         assert!(fixed_name(
             "mipsorcu-nts-monitor-0123456789abcdef0123456789abcdef"
         ));

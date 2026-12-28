@@ -528,3 +528,32 @@ Linux do_exit drops the task's FD table before cgroup_exit; populated=0
 excludes live tasks, not unreaped zombies or escaped/shared descriptors.
 An externally transferred FD or task migrated out of the scope would
 invalidate the inference. No rmdir or cgroup.kill is performed here.
+
+### Closed launch gate (source adapter, still no authority issuer)
+
+The GNU/Linux x86_64/aarch64 adapter constructs the exact 88-byte
+clone_args with CLONE_PIDFD | CLONE_CLEAR_SIGHAND | CLONE_INTO_CGROUP
+and SIGCHLD, using only the held leaf directory. The future independent
+issuer must qualify the monitor's single thread and waiter, fixed
+ELF/loader/libraries, sandbox/namespace, command peer and original
+BOOTTIME bracket. No public constructor of that authority is provided.
+The parent must have SIGCHLD default (no SA_NOCLDWAIT) and SIGPIPE
+ignored, with all stdio slots occupied. Private pipes use CLOEXEC,
+only the three capture read ends nonblocking. Sources are distinct
+and >=3, so dup3 to 0/1/2 cannot collide. The child closes all other
+ranges (except held exec, status and gate) and marks retained fds
+CLOEXEC, resets accessible signal dispositions/mask in its dedicated
+glibc profile, and receives exactly one private gate byte followed by
+EOF. The actual release also requires an exact single PID in held
+cgroup.procs/threads, pids.current=1 and pre-deadline clocks; child
+checks BOOTTIME itself immediately before execveat on the original fd,
+using fixed argv and empty env. No child-side Rust allocation or
+fallback execution. Every pre-exec failure exits 127; any status bytes reject, and
+only exact successful wait/output checks permit framing.
+
+The original scope and pidfd remain owned on ambiguous termination.
+Direct reap is not a scope stop: even a framed batch is discarded
+unless the same leaf is observed empty and the held binary is checked
+within the original bracket. The subsequent daemon/socket and report
+semantic checks remain required. No cgroup kill/removal, model, actual
+collector execution or UTC/production authority is performed here.

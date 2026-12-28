@@ -5,6 +5,11 @@
 //! handle from a numeric PID, a caller-supplied FD or a report DTO.
 
 pub mod scope;
+#[cfg(all(
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub mod spawn;
 
 use super::{
     InvalidNtsReport, NtsCaptureChannel, NtsMonitorCapture, NtsMonitorOutcome, NtsOwnedBatch,
@@ -162,6 +167,7 @@ pub struct NtsOriginalMonitorChild {
     readers: [Option<OwnedFd>; 3],
     reader_identities: [(u64, u64); 3],
     start_ns: u64,
+    last_ns: u64,
     deadline_ns: u64,
     reaped: Option<NtsMonitorOutcome>,
     _single_thread: PhantomData<Rc<()>>,
@@ -257,7 +263,7 @@ impl NtsOriginalMonitorChild {
         self.verify_channels()?;
         let mut capture = NtsMonitorCapture::new(self.start_ns, self.deadline_ns)?;
         let timer = absolute_timer(self.deadline_ns)?;
-        let mut last = before(self.deadline_ns, self.start_ns)?;
+        let mut last = before(self.deadline_ns, self.last_ns)?;
         // Before each wait, recompute the outer deadline. The kernel
         // timer is absolute BOOTTIME; poll's own timeout is never used.
         loop {
