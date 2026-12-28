@@ -80,6 +80,8 @@ pub mod native_clock_anchor;
 #[cfg(target_os = "linux")]
 pub mod native_execution_layout;
 #[cfg(target_os = "linux")]
+pub mod native_nts_collector;
+#[cfg(target_os = "linux")]
 pub mod native_qualification_record;
 #[cfg(target_os = "linux")]
 mod native_roughtime;

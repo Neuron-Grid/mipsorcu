@@ -1,0 +1,540 @@
+//! Fixed chrony 4.9 read-only NTS collection plan.
+//!
+//! NTS authenticates packets to a session participant, not to a later
+//! independent verifier. The selected collector itself is a trust boundary.
+//! This module checks separately pinned inputs and emits only a configuration
+//! plan; it neither executes chrony nor attests that files, TLS handshakes,
+//! clocks, time sources, or measurements are genuine.
+
+use std::{collections::BTreeSet, net::SocketAddr, path::Path};
+
+use serde::Deserialize;
+use sha3::{Digest, Sha3_256};
+
+use crate::provider_task_input::decode_disclosure_hash;
+
+const MAX_DESCRIPTOR_BYTES: usize = 16 * 1024;
+const MAX_CERTIFICATE_BYTES: usize = 1024 * 1024;
+const MAX_SOCKET_PATH_BYTES: usize = 100;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NtsCollectorError {
+    InvalidPin,
+    InvalidLayout,
+}
+
+impl std::fmt::Display for NtsCollectorError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::InvalidPin => "native NTS collector pin is invalid",
+            Self::InvalidLayout => "native NTS collector layout is invalid",
+        })
+    }
+}
+impl std::error::Error for NtsCollectorError {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Descriptor {
+    version: u32,
+    purpose: String,
+    chrony_version: String,
+    chronyd_sha3: String,
+    chronyc_sha3: String,
+    operators: [OperatorRecord; 3],
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OperatorRecord {
+    operator_id: String,
+    ke_hostname: String,
+    ke_endpoint: String,
+    ntp_hostname: String,
+    ntp_endpoint: String,
+    certificate_set_sha3: String,
+}
+
+/// Operator-selected identity, not proof of operator independence or accuracy.
+/// The NTP destination may differ from the TLS NTS-KE destination.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NtsOperator {
+    operator_id: String,
+    ke_hostname: String,
+    ke_endpoint: SocketAddr,
+    ntp_hostname: String,
+    ntp_endpoint: SocketAddr,
+    certificate_set_sha3: [u8; 32],
+}
+
+impl NtsOperator {
+    pub fn operator_id(&self) -> &str {
+        &self.operator_id
+    }
+
+    pub fn ke_endpoint(&self) -> SocketAddr {
+        self.ke_endpoint
+    }
+
+    pub fn ntp_endpoint(&self) -> SocketAddr {
+        self.ntp_endpoint
+    }
+}
+
+/// The independently supplied digest selects exact descriptor bytes.
+/// Merely hashing a caller's own descriptor does not establish this trust.
+pub struct PinnedNtsCollector {
+    digest: [u8; 32],
+    chronyd_sha3: [u8; 32],
+    chronyc_sha3: [u8; 32],
+    operators: [NtsOperator; 3],
+}
+
+fn pin(value: &str) -> Result<[u8; 32], NtsCollectorError> {
+    let digest = decode_disclosure_hash(value).map_err(|_| NtsCollectorError::InvalidPin)?;
+    if digest == [0; 32] {
+        return Err(NtsCollectorError::InvalidPin);
+    }
+    Ok(digest)
+}
+
+fn valid_hostname(value: &str) -> bool {
+    value.len() <= 253
+        && value.contains('.')
+        && value.parse::<std::net::IpAddr>().is_err()
+        && value
+            .rsplit('.')
+            .next()
+            .is_some_and(|label| label.bytes().any(|b| b.is_ascii_lowercase()))
+        && value.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label.as_bytes()[0].is_ascii_alphanumeric()
+                && label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+fn endpoint(value: &str) -> Result<SocketAddr, NtsCollectorError> {
+    let endpoint: SocketAddr = value.parse().map_err(|_| NtsCollectorError::InvalidPin)?;
+    let ip = endpoint.ip();
+    if endpoint.to_string() != value
+        || endpoint.port() == 0
+        || ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_multicast()
+        || matches!(endpoint, SocketAddr::V6(v6)
+            if v6.scope_id() != 0 || v6.ip().to_ipv4_mapped().is_some() || v6.ip().is_unicast_link_local())
+        || matches!(endpoint, SocketAddr::V4(v4)
+            if v4.ip().is_link_local() || v4.ip().is_broadcast())
+    {
+        return Err(NtsCollectorError::InvalidPin);
+    }
+    Ok(endpoint)
+}
+
+impl PinnedNtsCollector {
+    pub fn parse(bytes: &[u8], expected: [u8; 32]) -> Result<Self, NtsCollectorError> {
+        use NtsCollectorError::InvalidPin;
+        if bytes.is_empty()
+            || bytes.len() > MAX_DESCRIPTOR_BYTES
+            || expected == [0; 32]
+            || <[u8; 32]>::from(Sha3_256::digest(bytes)) != expected
+        {
+            return Err(InvalidPin);
+        }
+        let raw: Descriptor = serde_json::from_slice(bytes).map_err(|_| InvalidPin)?;
+        if raw.version != 1 || raw.purpose != "native_nts_collector" || raw.chrony_version != "4.9"
+        {
+            return Err(InvalidPin);
+        }
+        let chronyd_sha3 = pin(&raw.chronyd_sha3)?;
+        let chronyc_sha3 = pin(&raw.chronyc_sha3)?;
+        let mut digests = BTreeSet::from([expected, chronyd_sha3, chronyc_sha3]);
+        if digests.len() != 3 {
+            return Err(InvalidPin);
+        }
+        let mut names = BTreeSet::new();
+        let mut hosts = BTreeSet::new();
+        let mut ips = BTreeSet::new();
+        let mut operators = Vec::with_capacity(3);
+        for operator in raw.operators {
+            let ke = endpoint(&operator.ke_endpoint)?;
+            let ntp = endpoint(&operator.ntp_endpoint)?;
+            let cert = pin(&operator.certificate_set_sha3)?;
+            if operator.operator_id.is_empty()
+                || operator.operator_id.len() > 64
+                || !operator.operator_id.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+                })
+                || !names.insert(operator.operator_id.clone())
+                || !valid_hostname(&operator.ke_hostname)
+                || !valid_hostname(&operator.ntp_hostname)
+                || !hosts.insert(operator.ke_hostname.clone())
+                || (operator.ntp_hostname != operator.ke_hostname
+                    && !hosts.insert(operator.ntp_hostname.clone()))
+                || (operator.ntp_hostname == operator.ke_hostname && ke.ip() != ntp.ip())
+                || !ips.insert(ke.ip())
+                || (ntp.ip() != ke.ip() && !ips.insert(ntp.ip()))
+                || !digests.insert(cert)
+            {
+                return Err(InvalidPin);
+            }
+            operators.push(NtsOperator {
+                operator_id: operator.operator_id,
+                ke_hostname: operator.ke_hostname,
+                ke_endpoint: ke,
+                ntp_hostname: operator.ntp_hostname,
+                ntp_endpoint: ntp,
+                certificate_set_sha3: cert,
+            });
+        }
+        Ok(Self {
+            digest: expected,
+            chronyd_sha3,
+            chronyc_sha3,
+            operators: operators.try_into().map_err(|_| InvalidPin)?,
+        })
+    }
+
+    pub fn digest(&self) -> &[u8; 32] {
+        &self.digest
+    }
+
+    pub fn operators(&self) -> &[NtsOperator; 3] {
+        &self.operators
+    }
+
+    /// Check presented bytes only. This does not prove open-file identity,
+    /// immutability, executable selection, or certificate validity.
+    pub fn check_artifacts(
+        &self,
+        chronyd: &[u8],
+        chronyc: &[u8],
+        certificate_sets: [&[u8]; 3],
+    ) -> Result<(), NtsCollectorError> {
+        use NtsCollectorError::InvalidPin;
+        if chronyd.is_empty()
+            || chronyc.is_empty()
+            || <[u8; 32]>::from(Sha3_256::digest(chronyd)) != self.chronyd_sha3
+            || <[u8; 32]>::from(Sha3_256::digest(chronyc)) != self.chronyc_sha3
+        {
+            return Err(InvalidPin);
+        }
+        for (operator, bytes) in self.operators.iter().zip(certificate_sets) {
+            if bytes.is_empty()
+                || bytes.len() > MAX_CERTIFICATE_BYTES
+                || <[u8; 32]>::from(Sha3_256::digest(bytes)) != operator.certificate_set_sha3
+            {
+                return Err(InvalidPin);
+            }
+        }
+        Ok(())
+    }
+
+    /// An exact proposed private layout. The eventual launcher must enforce
+    /// canonical non-aliased owned paths, held file identity, no clock-setting
+    /// capability, hosts-only name resolution and an independent TCP/UDP
+    /// destination allowlist (NTS-KE can negotiate another NTP destination).
+    /// No credential, external command, file write, or network access here.
+    pub fn plan(&self, root: &Path) -> Result<NtsCollectorPlan, NtsCollectorError> {
+        let root = root.to_str().ok_or(NtsCollectorError::InvalidLayout)?;
+        // Strict lexical form avoids chrony directive injection and leaves
+        // space for the fixed pathname of the Unix-domain command socket.
+        if root.len() < 2
+            || !root.starts_with('/')
+            || root[1..].split('/').any(|s| {
+                s.is_empty()
+                    || s == "."
+                    || s == ".."
+                    || !s
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            })
+            || root.len() + "/chronyd.sock".len() > MAX_SOCKET_PATH_BYTES
+        {
+            return Err(NtsCollectorError::InvalidLayout);
+        }
+        let config_path = format!("{root}/chrony.conf");
+        let command_socket = format!("{root}/chronyd.sock");
+        let mut config = format!(
+            "pidfile {root}/chronyd.pid\nbindcmdaddress {command_socket}\nport 0\ncmdport 0\nauthselectmode require\nminsources 3\ncombinelimit 0\nmaxdistance 2.0\nnosystemcert\nnocerttimecheck 0\nrefresh 0\n"
+        );
+        let mut hosts = String::new();
+        let certificate_paths = std::array::from_fn(|i| format!("{root}/cert{}.pem", i + 1));
+        for (i, operator) in self.operators.iter().enumerate() {
+            use std::fmt::Write as _;
+            let set = i + 1;
+            writeln!(config, "ntstrustedcerts {set} {}", certificate_paths[i])
+                .expect("String write");
+            writeln!(
+                config,
+                "server {} nts ntsport {} port {} certset {set} require iburst minpoll 4 maxpoll 4 maxdelay 2.0",
+                operator.ke_hostname,
+                operator.ke_endpoint.port(),
+                operator.ntp_endpoint.port(),
+            )
+            .expect("String write");
+            writeln!(
+                hosts,
+                "{} {}",
+                operator.ke_endpoint.ip(),
+                operator.ke_hostname
+            )
+            .expect("String write");
+            if operator.ntp_hostname != operator.ke_hostname {
+                writeln!(
+                    hosts,
+                    "{} {}",
+                    operator.ntp_endpoint.ip(),
+                    operator.ntp_hostname
+                )
+                .expect("String write");
+            }
+        }
+        Ok(NtsCollectorPlan {
+            authority_sha3: self.digest,
+            config,
+            hosts,
+            certificate_paths,
+            command_socket,
+            daemon_args: [
+                "-U".to_owned(),
+                "-x".to_owned(),
+                "-d".to_owned(),
+                "-f".to_owned(),
+                config_path,
+                "-t".to_owned(),
+                "90".to_owned(),
+            ],
+            tcp_peers: std::array::from_fn(|i| self.operators[i].ke_endpoint),
+            udp_peers: std::array::from_fn(|i| self.operators[i].ntp_endpoint),
+        })
+    }
+}
+
+/// Only read-only monitoring requests are exposed by the launch plan.
+/// No time steering, refresh, manual source insertion, or other command.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NtsMonitorQuery {
+    NtpData,
+    AuthData,
+    Sources,
+    Tracking,
+}
+
+impl NtsMonitorQuery {
+    fn command(self) -> &'static str {
+        match self {
+            Self::NtpData => "ntpdata",
+            Self::AuthData => "authdata",
+            Self::Sources => "sources",
+            Self::Tracking => "tracking",
+        }
+    }
+}
+
+/// Pure configuration, not an authorized launch or an NTS attestation.
+pub struct NtsCollectorPlan {
+    authority_sha3: [u8; 32],
+    config: String,
+    hosts: String,
+    certificate_paths: [String; 3],
+    command_socket: String,
+    daemon_args: [String; 7],
+    tcp_peers: [SocketAddr; 3],
+    udp_peers: [SocketAddr; 3],
+}
+
+impl NtsCollectorPlan {
+    pub fn authority_digest(&self) -> &[u8; 32] {
+        &self.authority_sha3
+    }
+
+    pub fn config(&self) -> &str {
+        &self.config
+    }
+
+    pub fn hosts(&self) -> &str {
+        &self.hosts
+    }
+
+    pub fn certificate_paths(&self) -> &[String; 3] {
+        &self.certificate_paths
+    }
+
+    pub fn command_socket(&self) -> &str {
+        &self.command_socket
+    }
+
+    pub fn daemon_args(&self) -> &[String; 7] {
+        &self.daemon_args
+    }
+
+    pub fn tcp_peers(&self) -> &[SocketAddr; 3] {
+        &self.tcp_peers
+    }
+
+    pub fn udp_peers(&self) -> &[SocketAddr; 3] {
+        &self.udp_peers
+    }
+
+    /// The private socket is the only destination. No default local daemon
+    /// or UDP fallback is requested. Actual socket-peer/process binding
+    /// remains a separate live qualification.
+    pub fn monitor_args(&self, query: NtsMonitorQuery) -> [String; 5] {
+        [
+            "-n".to_owned(),
+            "-c".to_owned(),
+            "-h".to_owned(),
+            self.command_socket.clone(),
+            query.command().to_owned(),
+        ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn hex(bytes: &[u8]) -> String {
+        Sha3_256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    fn descriptor() -> Value {
+        json!({
+            "version":1,"purpose":"native_nts_collector","chrony_version":"4.9",
+            "chronyd_sha3":hex(b"daemon"),"chronyc_sha3":hex(b"client"),
+            "operators":[
+                {"operator_id":"a","ke_hostname":"ke.a.example","ke_endpoint":"192.0.2.1:4460","ntp_hostname":"ntp.a.example","ntp_endpoint":"192.0.2.2:4123","certificate_set_sha3":hex(b"cert-a")},
+                {"operator_id":"b","ke_hostname":"b.example","ke_endpoint":"192.0.2.3:4460","ntp_hostname":"b.example","ntp_endpoint":"192.0.2.3:123","certificate_set_sha3":hex(b"cert-b")},
+                {"operator_id":"c","ke_hostname":"c.example","ke_endpoint":"[2001:db8::1]:4460","ntp_hostname":"c.example","ntp_endpoint":"[2001:db8::1]:123","certificate_set_sha3":hex(b"cert-c")}
+            ]
+        })
+    }
+
+    fn parsed(value: &Value) -> Result<PinnedNtsCollector, NtsCollectorError> {
+        let raw = serde_json::to_vec(value).unwrap();
+        PinnedNtsCollector::parse(&raw, Sha3_256::digest(&raw).into())
+    }
+
+    #[test]
+    fn plan_is_exact_read_only_and_checks_pinned_artifacts() {
+        let descriptor = parsed(&descriptor()).unwrap();
+        descriptor
+            .check_artifacts(b"daemon", b"client", [b"cert-a", b"cert-b", b"cert-c"])
+            .unwrap();
+        assert!(
+            descriptor
+                .check_artifacts(b"client", b"daemon", [b"cert-a", b"cert-b", b"cert-c"])
+                .is_err()
+        );
+        assert!(
+            descriptor
+                .check_artifacts(b"daemon", b"client", [b"cert-b", b"cert-a", b"cert-c"])
+                .is_err()
+        );
+        let plan = descriptor.plan(Path::new("/private/nts")).unwrap();
+        assert_eq!(plan.authority_digest(), descriptor.digest());
+        assert_eq!(
+            plan.daemon_args,
+            [
+                "-U",
+                "-x",
+                "-d",
+                "-f",
+                "/private/nts/chrony.conf",
+                "-t",
+                "90"
+            ]
+        );
+        assert_eq!(plan.command_socket, "/private/nts/chronyd.sock");
+        assert_eq!(
+            plan.monitor_args(NtsMonitorQuery::NtpData),
+            ["-n", "-c", "-h", "/private/nts/chronyd.sock", "ntpdata"]
+        );
+        assert_eq!(plan.monitor_args(NtsMonitorQuery::AuthData)[4], "authdata");
+        assert_eq!(plan.monitor_args(NtsMonitorQuery::Sources)[4], "sources");
+        assert_eq!(plan.monitor_args(NtsMonitorQuery::Tracking)[4], "tracking");
+        assert_eq!(
+            plan.config,
+            concat!(
+                "pidfile /private/nts/chronyd.pid\n",
+                "bindcmdaddress /private/nts/chronyd.sock\n",
+                "port 0\ncmdport 0\nauthselectmode require\nminsources 3\ncombinelimit 0\nmaxdistance 2.0\nnosystemcert\nnocerttimecheck 0\nrefresh 0\n",
+                "ntstrustedcerts 1 /private/nts/cert1.pem\n",
+                "server ke.a.example nts ntsport 4460 port 4123 certset 1 require iburst minpoll 4 maxpoll 4 maxdelay 2.0\n",
+                "ntstrustedcerts 2 /private/nts/cert2.pem\n",
+                "server b.example nts ntsport 4460 port 123 certset 2 require iburst minpoll 4 maxpoll 4 maxdelay 2.0\n",
+                "ntstrustedcerts 3 /private/nts/cert3.pem\n",
+                "server c.example nts ntsport 4460 port 123 certset 3 require iburst minpoll 4 maxpoll 4 maxdelay 2.0\n",
+            )
+        );
+        assert_eq!(
+            plan.hosts,
+            "192.0.2.1 ke.a.example\n192.0.2.2 ntp.a.example\n192.0.2.3 b.example\n2001:db8::1 c.example\n"
+        );
+        assert_eq!(plan.tcp_peers[0].to_string(), "192.0.2.1:4460");
+        assert_eq!(plan.udp_peers[0].to_string(), "192.0.2.2:4123");
+    }
+
+    #[test]
+    fn rejects_wrong_pin_and_unsafe_or_aliased_descriptors() {
+        let raw = serde_json::to_vec(&descriptor()).unwrap();
+        assert!(PinnedNtsCollector::parse(&raw, [0; 32]).is_err());
+        assert!(PinnedNtsCollector::parse(&raw, [1; 32]).is_err());
+        for (path, value) in [
+            ("/version", json!(2)),
+            ("/purpose", json!("native_roughtime_authority")),
+            ("/chrony_version", json!("4.8")),
+            ("/chronyc_sha3", json!(hex(b"daemon"))),
+            ("/operators/1/operator_id", json!("a")),
+            ("/operators/1/ke_hostname", json!("ke.a.example")),
+            ("/operators/1/ke_endpoint", json!("192.0.2.2:4460")),
+            ("/operators/1/certificate_set_sha3", json!(hex(b"cert-a"))),
+            ("/operators/0/ke_hostname", json!("ke.a.example\nallow all")),
+            ("/operators/0/ke_hostname", json!("KE.a.example")),
+            ("/operators/0/ke_hostname", json!("127.001.0.1")),
+            ("/operators/0/ke_endpoint", json!("127.0.0.1:4460")),
+            ("/operators/0/ntp_endpoint", json!("192.0.2.2:0")),
+            ("/operators/0/ntp_endpoint", json!("[::ffff:192.0.2.2]:123")),
+            ("/operators/1/ntp_endpoint", json!("192.0.2.99:123")),
+            ("/operators/0/ntp_endpoint", json!("[fe80::1]:123")),
+        ] {
+            let mut bad = descriptor();
+            *bad.pointer_mut(path).unwrap() = value;
+            assert!(parsed(&bad).is_err(), "{path}");
+        }
+        let mut bad = descriptor();
+        bad["nocerttimecheck"] = json!(1);
+        assert!(parsed(&bad).is_err());
+        let mut bad = descriptor();
+        bad["operators"].as_array_mut().unwrap().pop();
+        assert!(parsed(&bad).is_err());
+    }
+
+    #[test]
+    fn layout_cannot_inject_directives_or_escape_scope() {
+        let descriptor = parsed(&descriptor()).unwrap();
+        for bad in [
+            "relative",
+            "/",
+            "/unsafe/../outside",
+            "/private/./nts",
+            "/private//nts",
+            "/private/nts/",
+            "/tmp/nts\nallow all",
+            "/tmp/nts extra",
+        ] {
+            assert!(descriptor.plan(Path::new(bad)).is_err(), "{bad}");
+        }
+        let long = format!("/{}", "x".repeat(100));
+        assert!(descriptor.plan(Path::new(&long)).is_err());
+    }
+}
