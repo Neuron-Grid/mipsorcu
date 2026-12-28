@@ -20,7 +20,21 @@ pub const CHRONY_RELEASE_SHA256: &str =
 const CHRONY_VENDOR_PATCH: &[u8] =
     include_bytes!("../vendor/chrony/chrony-4.9-fixed-peer-spki.patch");
 const MAX_CERTIFICATE_BYTES: usize = 1024 * 1024;
+// Linux sockaddr_un.sun_path is 108 bytes including NUL.  Keep a
+// conservative 100-byte ceiling for both server and chronyc client paths.
+// chrony 4.9 client.c uses a decimal int PID and 16 alphanumeric chars.
 const MAX_SOCKET_PATH_BYTES: usize = 100;
+const MAX_CLIENT_SOCKET_SUFFIX: &str = "/cmd/chronyc.2147483647/AAAAAAAAAAAAAAAA/sock";
+// Avoid Linux's usual unmapped/overflow UID/GID (65534). A live
+// qualification must still verify the actual uid_map/gid_map and that
+// the configured overflow IDs differ from this guest identity.
+pub const NTS_RUN_UID: u32 = 10001;
+pub const NTS_RUN_GID: u32 = 10001;
+pub const NTS_ACCOUNT: &str = "ntscollector";
+pub const NTS_PASSWD: &str = "ntscollector:x:10001:10001:NTS collector:/:/nonexistent\n";
+pub const NTS_GROUP: &str = "ntscollector:x:10001:\n";
+pub const NTS_COMMAND_DIR_MODE: u32 = 0o700;
+pub const NTS_CHILD_UMASK: u32 = 0o077;
 /// Fixed virtual frequency adjustment ceiling, in ppm.
 pub(crate) const MAX_DRIFT_PPM: u64 = 1_000;
 
@@ -376,7 +390,7 @@ impl PinnedNtsCollector {
     pub fn plan(&self, root: &Path) -> Result<NtsCollectorPlan, NtsCollectorError> {
         let root = root.to_str().ok_or(NtsCollectorError::InvalidLayout)?;
         // Strict lexical form avoids chrony directive injection and leaves
-        // space for the fixed pathname of the Unix-domain command socket.
+        // space for the longer temporary chronyc reply socket pathname.
         if root.len() < 2
             || !root.starts_with('/')
             || root[1..].split('/').any(|s| {
@@ -387,14 +401,15 @@ impl PinnedNtsCollector {
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
             })
-            || root.len() + "/chronyd.sock".len() > MAX_SOCKET_PATH_BYTES
+            || root.len() + MAX_CLIENT_SOCKET_SUFFIX.len() > MAX_SOCKET_PATH_BYTES
         {
             return Err(NtsCollectorError::InvalidLayout);
         }
         let config_path = format!("{root}/chrony.conf");
-        let command_socket = format!("{root}/chronyd.sock");
+        let command_dir = format!("{root}/cmd");
+        let command_socket = format!("{command_dir}/chronyd.sock");
         let mut config = format!(
-            "pidfile {root}/chronyd.pid\nbindcmdaddress {command_socket}\nport 0\ncmdport 0\nauthselectmode require\nminsources 3\ncombinelimit 0\nmaxdistance 2.0\nmaxdrift {MAX_DRIFT_PPM}\nnosystemcert\nnocerttimecheck 0\nrefresh 0\nntsrefresh 3600\n"
+            "pidfile /\nuser {NTS_ACCOUNT}\nbindcmdaddress {command_socket}\nport 0\ncmdport 0\nauthselectmode require\nminsources 3\ncombinelimit 0\nmaxdistance 2.0\nmaxdrift {MAX_DRIFT_PPM}\nnosystemcert\nnocerttimecheck 0\nrefresh 0\nntsrefresh 3600\n"
         );
         let mut hosts = String::new();
         let certificate_paths = std::array::from_fn(|i| format!("{root}/cert{}.pem", i + 1));
@@ -439,8 +454,10 @@ impl PinnedNtsCollector {
             config,
             hosts,
             certificate_paths,
+            command_dir,
             command_socket,
             daemon_args: [
+                "-4".to_owned(),
                 "-U".to_owned(),
                 "-x".to_owned(),
                 "-d".to_owned(),
@@ -482,8 +499,9 @@ pub struct NtsCollectorPlan {
     config: String,
     hosts: String,
     certificate_paths: [String; 3],
+    command_dir: String,
     command_socket: String,
-    daemon_args: [String; 7],
+    daemon_args: [String; 8],
     tcp_peers: [SocketAddr; 3],
     udp_peers: [SocketAddr; 3],
 }
@@ -505,11 +523,17 @@ impl NtsCollectorPlan {
         &self.certificate_paths
     }
 
+    /// Only this child may be mounted writable. Config/certs and its
+    /// containing root must be separate, independently held read-only paths.
+    pub fn command_dir(&self) -> &str {
+        &self.command_dir
+    }
+
     pub fn command_socket(&self) -> &str {
         &self.command_socket
     }
 
-    pub fn daemon_args(&self) -> &[String; 7] {
+    pub fn daemon_args(&self) -> &[String; 8] {
         &self.daemon_args
     }
 
@@ -523,7 +547,9 @@ impl NtsCollectorPlan {
 
     /// The private socket is the only destination. No default local daemon
     /// or UDP fallback is requested. Actual socket-peer/process binding
-    /// remains a separate live qualification.
+    /// remains a separate live qualification. chrony's Unix command
+    /// socket is full-access, not a read-only ACL. These four fixed
+    /// requests must be issued only by the trusted, pinned monitor.
     pub fn monitor_args(&self, query: NtsMonitorQuery) -> [String; 5] {
         [
             "-n".to_owned(),
@@ -605,6 +631,7 @@ mod tests {
         assert_eq!(
             plan.daemon_args,
             [
+                "-4",
                 "-U",
                 "-x",
                 "-d",
@@ -614,10 +641,19 @@ mod tests {
                 "90"
             ]
         );
-        assert_eq!(plan.command_socket, "/private/nts/chronyd.sock");
+        assert_eq!(NTS_RUN_UID, 10001);
+        assert_eq!(NTS_RUN_GID, 10001);
+        assert_eq!(
+            NTS_PASSWD,
+            "ntscollector:x:10001:10001:NTS collector:/:/nonexistent\n"
+        );
+        assert_eq!(NTS_GROUP, "ntscollector:x:10001:\n");
+        assert_eq!(NTS_CHILD_UMASK, 0o077);
+        assert_eq!(plan.command_dir(), "/private/nts/cmd");
+        assert_eq!(plan.command_socket, "/private/nts/cmd/chronyd.sock");
         assert_eq!(
             plan.monitor_args(NtsMonitorQuery::NtpData),
-            ["-n", "-c", "-h", "/private/nts/chronyd.sock", "ntpdata"]
+            ["-n", "-c", "-h", "/private/nts/cmd/chronyd.sock", "ntpdata"]
         );
         assert_eq!(plan.monitor_args(NtsMonitorQuery::AuthData)[4], "authdata");
         assert_eq!(plan.monitor_args(NtsMonitorQuery::Sources)[4], "sources");
@@ -625,8 +661,8 @@ mod tests {
         assert_eq!(
             plan.config,
             concat!(
-                "pidfile /private/nts/chronyd.pid\n",
-                "bindcmdaddress /private/nts/chronyd.sock\n",
+                "pidfile /\nuser ntscollector\n",
+                "bindcmdaddress /private/nts/cmd/chronyd.sock\n",
                 "port 0\ncmdport 0\nauthselectmode require\nminsources 3\ncombinelimit 0\nmaxdistance 2.0\nmaxdrift 1000\nnosystemcert\nnocerttimecheck 0\nrefresh 0\nntsrefresh 3600\n",
                 "ntstrustedcerts 1 /private/nts/cert1.pem\n",
                 "server ke.a.example nts ntsport 4460 port 4123 certset 1 require iburst minpoll 4 maxpoll 4 maxdelay 2.0\n",
@@ -764,6 +800,11 @@ mod tests {
         ] {
             assert!(descriptor.plan(Path::new(bad)).is_err(), "{bad}");
         }
+        let max_root = MAX_SOCKET_PATH_BYTES - MAX_CLIENT_SOCKET_SUFFIX.len();
+        let boundary = format!("/{}", "x".repeat(max_root - 1));
+        assert!(descriptor.plan(Path::new(&boundary)).is_ok());
+        let too_long = format!("{boundary}x");
+        assert!(descriptor.plan(Path::new(&too_long)).is_err());
         let long = format!("/{}", "x".repeat(100));
         assert!(descriptor.plan(Path::new(&long)).is_err());
     }

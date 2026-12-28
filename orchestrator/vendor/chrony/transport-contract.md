@@ -59,9 +59,14 @@ namespace launcher is provided by `native_nts_transport`.
    Use a fresh read-only isolated rootfs with only fixed binaries, libs,
    configuration, pinned CA bundles and the private command socket path.
    Override RootlessKit's generated hosts and resolv.conf and expose
-   `hosts: files` NSS only. Bubblewrap must reuse the qualified network
-   namespace, unshare user/PID/IPC/UTS, disable nested userns and drop
-   all capabilities with NoNewPrivs. Close unexpected FDs, isolate /proc,
+   only fixed `passwd: files`, `group: files`, and `hosts: files` NSS
+   sources with the generated account files. Bubblewrap must reuse the
+   qualified network namespace, unshare user/PID/IPC/UTS, disable nested
+   userns, select guest UID/GID 10001 and drop all capabilities with
+   NoNewPrivs. Verify the actual mapping and effective IDs independently;
+   these option strings do not prove the mapping. Clear inherited
+   environment, including NOTIFY_SOCKET and LISTEN_FDS; only fixed C
+   locale and the expected PWD may remain. See [command scope](command-scope.md). Close unexpected FDs, isolate /proc,
    never expose host/RootlessKit/slirp/containerd/D-Bus sockets, and use
    an independently validated seccomp policy (deny namespace switching,
    raw/packet/netlink sockets and other escape paths). No elevated

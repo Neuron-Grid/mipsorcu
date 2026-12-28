@@ -82,6 +82,8 @@ pub mod native_execution_layout;
 #[cfg(target_os = "linux")]
 pub mod native_nts_collector;
 #[cfg(target_os = "linux")]
+pub mod native_nts_command_scope;
+#[cfg(target_os = "linux")]
 pub mod native_nts_reports;
 #[cfg(target_os = "linux")]
 pub mod native_nts_transport;

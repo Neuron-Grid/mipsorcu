@@ -44,9 +44,17 @@ pub const ROOTLESSKIT_OPTIONS: [&str; 8] = [
 /// These are necessary but not sufficient: full rootfs, mount, process, fd,
 /// capabilities and seccomp qualification remains mandatory. In particular
 /// use the already qualified network namespace, never an empty replacement.
-pub const BWRAP_ISOLATION_OPTIONS: [&str; 9] = [
+pub const BWRAP_ISOLATION_OPTIONS: [&str; 17] = [
     "--unshare-user",
     "--disable-userns",
+    "--uid",
+    "10001",
+    "--gid",
+    "10001",
+    "--clearenv",
+    "--setenv",
+    "LC_ALL",
+    "C",
     "--unshare-pid",
     "--unshare-ipc",
     "--unshare-uts",
@@ -55,7 +63,7 @@ pub const BWRAP_ISOLATION_OPTIONS: [&str; 9] = [
     "--new-session",
     "--die-with-parent",
 ];
-pub const HOSTS_ONLY_NSSWITCH: &str = "hosts: files\n";
+pub const FILES_ONLY_NSSWITCH: &str = "passwd: files\ngroup: files\nhosts: files\n";
 pub const EMPTY_RESOLV_CONF: &str = "# DNS disabled in fixed NTS collector\n";
 pub const NFT_OBSERVE_ARGS: [&str; 5] = [
     "--json",
@@ -533,7 +541,21 @@ mod tests {
         assert!(!BWRAP_ISOLATION_OPTIONS.contains(&"--unshare-net"));
         assert!(BWRAP_ISOLATION_OPTIONS.contains(&"--disable-userns"));
         assert!(BWRAP_ISOLATION_OPTIONS.contains(&"ALL"));
-        assert_eq!(HOSTS_ONLY_NSSWITCH, "hosts: files\n");
+        assert_eq!(
+            FILES_ONLY_NSSWITCH,
+            "passwd: files\ngroup: files\nhosts: files\n"
+        );
+        assert!(BWRAP_ISOLATION_OPTIONS.contains(&"--clearenv"));
+        assert!(
+            BWRAP_ISOLATION_OPTIONS
+                .windows(2)
+                .any(|p| p == ["--uid", "10001"])
+        );
+        assert!(
+            BWRAP_ISOLATION_OPTIONS
+                .windows(2)
+                .any(|p| p == ["--gid", "10001"])
+        );
     }
     #[test]
     fn special_purpose_and_ipv6_peers_and_unexpected_ports_refused() {
