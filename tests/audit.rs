@@ -1117,6 +1117,154 @@ fn pending_tracking_uses_audit_event_id_not_request_id() -> TestResult<()> {
     Ok(())
 }
 
+fn assert_fallback_content_conflict(error: mipsorcu::LocalAuditStoreError, expected_line: usize) {
+    assert!(matches!(
+        error,
+        mipsorcu::LocalAuditStoreError::InvalidLine { line_number, reason }
+            if line_number == expected_line && reason == "audit_event_id has conflicting content"
+    ));
+}
+
+#[test]
+fn fallback_pending_rejects_conflicting_duplicate_event_id() -> TestResult<()> {
+    let path = temp_jsonl_path("fallback-content-conflict");
+    let store = LocalAuditFallbackStore::new(path.clone());
+    let first = sample_event()?;
+    let conflicting = sample_event_with_ids(AUDIT_EVENT_ID, AUDIT_EVENT_ID_2)?;
+    store.append_pending(&first)?;
+    store.append_pending(&conflicting)?;
+    let before = fs::read(&path)?;
+
+    assert_fallback_content_conflict(
+        store
+            .pending_events()
+            .expect_err("same ID with a different request must be rejected"),
+        2,
+    );
+    assert_eq!(fs::read(&path)?, before);
+    Ok(())
+}
+
+#[test]
+fn fallback_pending_rejects_same_event_id_with_different_source_event_at() -> TestResult<()> {
+    let path = temp_jsonl_path("fallback-source-time-conflict");
+    let store = LocalAuditFallbackStore::new(path.clone());
+    store.append_pending(&sample_event()?)?;
+    let first = read_json_lines(&path)?[0].clone();
+    let mut conflicting = first.clone();
+    conflicting["metadata_json"]["source_event_at"] = json!("2026-04-08T12:00:01Z");
+    // The physical line number is retained even when blank lines are ignored.
+    fs::write(&path, format!("{first}\n\n{conflicting}\n"))?;
+
+    assert_fallback_content_conflict(
+        store
+            .pending_events()
+            .expect_err("source_event_at is immutable event content"),
+        3,
+    );
+    Ok(())
+}
+
+#[test]
+fn fallback_rollover_rejects_conflicting_sent_marker_without_sealing() -> TestResult<()> {
+    let path = temp_jsonl_path("fallback-conflicting-sent");
+    let archive_dir = temp_jsonl_path("fallback-conflicting-sent-archive");
+    let store = LocalAuditFallbackStore::with_rollover_config(path.clone(), archive_dir.clone(), 1);
+    store.append_pending(&sample_event()?)?;
+    store.mark_sent(&sample_event_with_ids(AUDIT_EVENT_ID, AUDIT_EVENT_ID_2)?)?;
+    let before = fs::read(&path)?;
+
+    assert_fallback_content_conflict(
+        store
+            .should_rollover()
+            .expect_err("conflicting marker cannot authorize rollover"),
+        2,
+    );
+    assert_fallback_content_conflict(
+        store
+            .rollover()
+            .expect_err("conflicting marker must not seal the file"),
+        2,
+    );
+    assert_fallback_content_conflict(
+        store
+            .pending_events()
+            .expect_err("conflicting marker must not hide pending event"),
+        2,
+    );
+    assert_eq!(fs::read(&path)?, before);
+    assert!(!archive_dir.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn fallback_resend_rejects_conflict_before_appending_any_event() -> TestResult<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    struct CountingAppender(Arc<AtomicUsize>);
+    impl AuditEventAppender for CountingAppender {
+        fn append_audit_event<'a>(
+            &'a self,
+            _event: &'a AuditEvent,
+        ) -> impl Future<Output = Result<(), AuditAppendError>> + Send + 'a {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            ready(Ok(()))
+        }
+    }
+
+    let path = temp_jsonl_path("fallback-conflict-before-resend");
+    let store = LocalAuditFallbackStore::new(path.clone());
+    // A valid event sorts before the conflicting ID. No partial resend is allowed.
+    store.append_pending(&sample_event()?)?;
+    store.append_pending(&sample_event_with_ids(AUDIT_EVENT_ID_2, REQUEST_ID)?)?;
+    store.append_pending(&sample_event_with_ids(AUDIT_EVENT_ID_2, AUDIT_EVENT_ID_2)?)?;
+    let before = fs::read(&path)?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let recorder = AuditRecorder::new(CountingAppender(Arc::clone(&calls)), store);
+
+    let result = recorder.resend_pending().await;
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "conflict must stop all resend attempts"
+    );
+    match result.expect_err("conflict must fail closed before resend") {
+        AuditRecordError::ResendReadFailed(error) => assert_fallback_content_conflict(error, 3),
+        other => panic!("unexpected error: {other}"),
+    }
+    assert_eq!(fs::read(&path)?, before);
+    Ok(())
+}
+
+#[test]
+fn fallback_identical_event_retries_preserve_last_delivery_status() -> TestResult<()> {
+    let path = temp_jsonl_path("fallback-identical-event-retries");
+    let archive_dir = temp_jsonl_path("fallback-identical-event-retries-archive");
+    let store = LocalAuditFallbackStore::with_rollover_config(path.clone(), archive_dir, 1);
+    let event = sample_event()?;
+    store.append_pending(&event)?;
+    store.append_pending(&event)?;
+    assert_eq!(store.pending_events()?, vec![event.clone()]);
+    assert!(!store.should_rollover()?);
+    store.mark_sent(&event)?;
+    store.mark_sent(&event)?;
+    assert!(store.pending_events()?.is_empty());
+    assert!(store.should_rollover()?);
+    // Retrying the same event after a sent marker retains the prior last-status
+    // semantics: a new pending entry still requires delivery.
+    store.append_pending(&event)?;
+    assert_eq!(store.pending_events()?, vec![event.clone()]);
+    assert!(!store.should_rollover()?);
+    store.mark_sent(&event)?;
+    assert!(store.should_rollover()?);
+    assert_eq!(read_json_lines(&path)?.len(), 6);
+    assert!(matches!(store.rollover()?, RolloverOutcome::Sealed(_)));
+    assert!(store.pending_events()?.is_empty());
+    Ok(())
+}
+
 #[test]
 fn pending_events_skips_blank_lines_without_changing_pending_state() -> TestResult<()> {
     let path = temp_jsonl_path("pending-skips-blank-lines");
