@@ -121,3 +121,53 @@ Source: official [chrony 4.9 release](https://chrony-project.org/releases/chrony
 [bubblewrap 0.13.1 options](https://github.com/containers/bubblewrap/blob/v0.13.1/bwrap.xml)
 explicitly leave PWD under --clearenv; verify it rather than assuming an
 empty environment. Source review is not a live qualification.
+
+
+### Held guest command directory observer (no execution authority)
+
+The first concrete observer profile requires the command child to be the
+root of an independently qualified, separate writable tmpfs mount. The
+original root and cmd directory handles and their independent metadata
+pins must be supplied by the trusted launcher in the intended guest
+mount/user namespace. Capture verifies the original metadata and freshly
+resolves the exact absolute planned root without symlinks or magic links.
+The read-only root and writable cmd mount are different held unique mount IDs;
+statx requires STATX_MNT_ID_UNIQUE (0x4000 in returned mask), MOUNT_ROOT
+and exactly two links on cmd. Opening the fixed cmd child deliberately
+allows this single expected mount crossing. The actual socket pathname
+open uses O_PATH, NO_SYMLINKS, NO_MAGICLINKS and NO_XDEV without
+O_NOFOLLOW (so final symlinks are rejected), and checks socket mode/identity. Holding the pathname object is not a socket communication
+FD and does not connect or duplicate the daemon's socket.
+
+The observer independently compares fstat and statx dev/ino/type/mode,
+uid/gid/nlink and required unique mount ID, checks the mount read-only
+flags and cmd tmpfs type, and retains original handles. Tmpfs inode
+numbers can wrap in the 32-bit configuration and are not generation
+identifiers; the retained object, fresh path, nlink, exact mount and
+independent exclusive scope are all required. The future launcher must
+qualify an explicit inode64 tmpfs from the actual mount record and bound
+its lifetime/allocations; the VFS inode in UNIX_DIAG still must fit u32.
+This observer does not independently inspect the inode64 super option
+and cannot issue a runtime scope. Each idle observation checks two fresh complete
+directory scans with exact ordered dot entries (both inode numbers must
+match the actual tmpfs filesystem root) and one expected socket name, type
+and inode, against the held and freshly opened pathname nodes.
+A narrow read-only Linux getdents64 adapter on x86_64/aarch64 reads one
+bounded 4096-byte data-bearing batch, parses every complete native record (exact aligned record size, expected
+next-offset class and name/type), and requires the final d_off to be tmpfs DIR_OFFSET_EOD (S32_MAX). A
+second call must return real zero-byte EOF. No second data-bearing batch,
+retries or masked ENOENT are allowed. One data-bearing call reaches end
+under its iteration lock; this is not a continuing idle guarantee. Empty
+observations require two such complete scans and no extra entries.
+Unexpected entries, invalid names, duplicates, subordinate mounts and
+any metadata or iterator error reject; no cleanup or unlink is issued.
+
+Directory enumeration and surrounding metadata checks are not atomic.
+The launcher must separately prove exclusive process/FD ownership,
+private mount/user namespace, absence or stop of every other client,
+unchanged kernel/host authority and stable scope. An idle pathname
+observation is not socket ownership; it still needs the held daemon
+proc/FD/UNIX_DIAG cookie chain. Empty after stop is supporting metadata
+only, never a stop proof or permission to remove residual files.
+The observer does not issue runtime authority, and its pure tests use
+synthetic listing/layout inputs without touching a real filesystem.
