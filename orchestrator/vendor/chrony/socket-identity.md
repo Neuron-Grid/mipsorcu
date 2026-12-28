@@ -503,3 +503,28 @@ waitid, infer stop from ESRCH, or use exit 0 after abort as output.
 Independent descendant/scope stop, daemon/socket revalidation and the
 strict report parser are still required before any evidence can be used.
 No runtime authority is emitted.
+
+### Dedicated monitor leaf (read-only observations)
+
+Linux rpi-6.18.y ba32401d1a42 requires a v2 directory FD and clone_args
+size 88 for CLONE_INTO_CGROUP; caller credentials must be allowed to
+write the destination and common ancestor cgroup.procs. No post-fork
+numeric PID migration fallback is permitted. The original parent and
+child directory identities (dev/ino/unique mount ID) are held and the
+leaf re-opened only relative to that original parent. Fixed files are
+individually held, re-opened, and checked before/after every bounded
+read. The initial profile requires domain, no subtree controllers
+(empty bytes), freeze 0 and frozen 0, no live or dying child cgroups,
+max.descendants/depth 0, pids.max=1, no processes/threads, current 0,
+and both pids.events counters zero. The exact kernel cgroup.stat
+format includes controller-specific live/dying pairs. Two complete
+samples and repeated populated=0 are required, not name absence.
+
+This is read-only evidence, not a permission to clone, signal, migrate,
+kill, remove or use reports. Exclusively managed migration, scope
+ownership, independently pinned immutable ELF/interpreter/libraries,
+original child pidfd and direct waitid are separate requirements.
+Linux do_exit drops the task's FD table before cgroup_exit; populated=0
+excludes live tasks, not unreaped zombies or escaped/shared descriptors.
+An externally transferred FD or task migrated out of the scope would
+invalidate the inference. No rmdir or cgroup.kill is performed here.

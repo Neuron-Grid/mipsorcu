@@ -4,6 +4,8 @@
 //! Those are separate qualifications. Never construct an original-child
 //! handle from a numeric PID, a caller-supplied FD or a report DTO.
 
+pub mod scope;
+
 use super::{
     InvalidNtsReport, NtsCaptureChannel, NtsMonitorCapture, NtsMonitorOutcome, NtsOwnedBatch,
 };
