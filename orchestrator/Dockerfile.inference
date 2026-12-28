@@ -5,6 +5,7 @@ FROM rust:1.95.0-slim-bookworm@sha256:d7482085ff5b415f84dba5647ae71606650bdef00d
 WORKDIR /work
 COPY orchestrator/Cargo.toml orchestrator/Cargo.lock ./
 COPY orchestrator/src ./src
+COPY orchestrator/vendor/chrony/chrony-4.9-fixed-peer-spki.patch ./vendor/chrony/chrony-4.9-fixed-peer-spki.patch
 RUN cargo build --release --locked --bin mipsorcu-orchestrator
 
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS providers

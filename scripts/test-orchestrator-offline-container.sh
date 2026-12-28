@@ -161,6 +161,13 @@ import sys
 root = os.path.abspath(sys.argv[1])
 mode = sys.argv[2]
 roots = ("src", "tests", "migrations") if mode == "postgres-tests" else ("src",)
+# A compile-time include_bytes! input is outside src. Bind exactly the
+# generic patch to the same before/after/staged manifest as Rust sources;
+# never copy the vendor tree, operator enrollments, generated keys or pins.
+patch = "vendor/chrony/chrony-4.9-fixed-peer-spki.patch"
+for parent in ("vendor", "vendor/chrony"):
+    if not stat.S_ISDIR(os.lstat(os.path.join(root, parent)).st_mode):
+        raise SystemExit(f"Refusing non-directory or symlink source parent: {parent}")
 records = []
 def add(relative):
     path = os.path.join(root, relative)
@@ -181,17 +188,27 @@ def add(relative):
     else:
         raise SystemExit(f"Refusing non-regular source file: {relative}")
 
-for relative in ("Cargo.toml", "Cargo.lock", *roots):
+for relative in ("Cargo.toml", "Cargo.lock", patch, *roots):
     add(relative)
 print("\n".join(f"{path}\t{digest}" for path, digest in sorted(records)))
 PY
 }
 
+stage_source_inputs() {
+    local source="$1" staged="$2"
+    cp "$source/Cargo.toml" "$source/Cargo.lock" "$staged/"
+    cp -R "$source/src" "$staged/src"
+    mkdir -m 0700 "$staged/vendor" "$staged/vendor/chrony"
+    cp -P "$source/vendor/chrony/chrony-4.9-fixed-peer-spki.patch" \
+        "$staged/vendor/chrony/chrony-4.9-fixed-peer-spki.patch"
+    if [[ "$mode" == postgres-tests ]]; then
+        cp -R "$source/tests" "$source/migrations" "$staged/"
+    fi
+}
+
 source_manifest "$orchestrator" > "$task_dir/source.before"
-cp "$orchestrator/Cargo.toml" "$orchestrator/Cargo.lock" "$task_dir/source/"
-cp -R "$orchestrator/src" "$task_dir/source/src"
+stage_source_inputs "$orchestrator" "$task_dir/source"
 if [[ "$mode" == postgres-tests ]]; then
-    cp -R "$orchestrator/tests" "$orchestrator/migrations" "$task_dir/source/"
     mkdir -m 0700 "$task_dir/fixture-source"
     printf 'mipsorcu provider source fixture\n' > "$task_dir/fixture-source/mipsorcu-source-fixture.txt"
     chmod 0400 "$task_dir/fixture-source/mipsorcu-source-fixture.txt"

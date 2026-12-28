@@ -1,5 +1,8 @@
 """Validate the one-time pinned image preparation without Docker or credentials."""
 import importlib.util
+import hashlib
+import re
+import subprocess
 import pathlib
 import tempfile
 import unittest
@@ -11,6 +14,7 @@ DISPOSABLE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(DISPOSABLE)
 DOCKER = ["docker", "--host", "unix:///fixture"]
 IMAGE_ID = b"sha256:" + b"a" * 64 + b"\n"
+OFFLINE_SCRIPT = (ROOT / "test-orchestrator-offline-container.sh").read_text()
 
 
 class ImagePreflightTest(unittest.TestCase):
@@ -47,6 +51,92 @@ class ImagePreflightTest(unittest.TestCase):
                  patch.object(DISPOSABLE.secrets, "token_hex", side_effect=AssertionError("unexpected auth or setup")):
                 DISPOSABLE.run(binary, True, "_prepare_images_only")
             prepare.assert_called_once_with(DOCKER, True)
+
+
+class OfflineSourceInputTest(unittest.TestCase):
+    """Exercise just the real source-staging functions, without Docker."""
+
+    PATCH = pathlib.Path("vendor/chrony/chrony-4.9-fixed-peer-spki.patch")
+    FUNCTIONS = "\n".join(
+        re.search(r"^" + name + r"\(\) \{.*?^\}", OFFLINE_SCRIPT, re.M | re.S).group()
+        for name in ("source_manifest", "stage_source_inputs")
+    )
+    COMMAND = """set -euo pipefail
+mode=$1
+source=$2
+staged=$3
+source_manifest "$source" > "$staged.before"
+stage_source_inputs "$source" "$staged"
+source_manifest "$source" > "$staged.after"
+source_manifest "$staged" > "$staged.staged"
+cmp "$staged.before" "$staged.after"
+cmp "$staged.before" "$staged.staged"
+"""
+
+    def fixture(self, root):
+        source = root / "source"
+        staged = root / "staged"
+        source.mkdir()
+        staged.mkdir()
+        for relative in ("src/lib.rs", "Cargo.toml", "Cargo.lock", "tests/test.rs",
+                         "migrations/fixture.sql", str(self.PATCH),
+                         "vendor/chrony/operator-secret-fixture.txt"):
+            p = source / relative
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(relative.encode())
+        return source, staged
+
+    def stage(self, mode, source, staged):
+        return subprocess.run(
+            ["bash", "-c", self.FUNCTIONS + "\n" + self.COMMAND, "stage", mode, str(source), str(staged)],
+            capture_output=True, check=False,
+        )
+
+    def test_both_modes_copy_and_manifest_only_the_compile_time_vendor_input(self):
+        for mode in ("demo", "postgres-tests"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder:
+                source, staged = self.fixture(pathlib.Path(folder))
+                result = self.stage(mode, source, staged)
+                self.assertEqual(result.returncode, 0, result.stderr.decode())
+                self.assertEqual((staged / self.PATCH).read_bytes(), (source / self.PATCH).read_bytes())
+                manifest = pathlib.Path(str(staged) + ".before").read_text()
+                expected = hashlib.sha256((source / self.PATCH).read_bytes()).hexdigest()
+                self.assertIn(f"{self.PATCH}\t{expected}\n", manifest)
+                self.assertNotIn("operator-secret-fixture", manifest)
+                self.assertFalse((staged / "vendor/chrony/operator-secret-fixture.txt").exists())
+                self.assertEqual((staged / "tests").is_dir(), mode == "postgres-tests")
+                self.assertEqual((staged / "migrations").is_dir(), mode == "postgres-tests")
+                (staged / self.PATCH).write_bytes(b"different")
+                probe = subprocess.run(["bash", "-c", self.FUNCTIONS + '\nmode=$1; source_manifest "$2"',
+                                        "manifest", mode, str(staged)], capture_output=True, check=True)
+                self.assertNotEqual(probe.stdout.decode().strip(), manifest.strip())
+
+    def test_missing_or_symlinked_compile_time_input_is_rejected_before_copy(self):
+        for variant in ("missing", "file-link", "parent-link"):
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as folder:
+                root = pathlib.Path(folder)
+                source, staged = self.fixture(root)
+                vendor_file = source / self.PATCH
+                if variant == "parent-link":
+                    old = root / "old-chrony"
+                    vendor_file.parent.rename(old)
+                    vendor_file.parent.symlink_to(old, target_is_directory=True)
+                else:
+                    vendor_file.unlink()
+                    if variant == "file-link":
+                        vendor_file.symlink_to(source / "Cargo.toml")
+                result = self.stage("postgres-tests", source, staged)
+                self.assertNotEqual(result.returncode, 0, result.stdout.decode())
+                self.assertEqual(list(staged.iterdir()), [])
+
+    def test_all_partial_docker_build_contexts_copy_the_exact_patch_before_cargo(self):
+        for name in ("Dockerfile", "Dockerfile.inference", "Dockerfile.patch-apply"):
+            with self.subTest(name=name):
+                source = (ROOT.parent / "orchestrator" / name).read_text()
+                line = f"COPY orchestrator/{self.PATCH} ./{self.PATCH}"
+                self.assertEqual(source.count(line), 1)
+                self.assertLess(source.index(line), source.index("RUN cargo build"))
+                self.assertNotIn("COPY orchestrator/vendor/ ./vendor", source)
 
 
 if __name__ == "__main__":
