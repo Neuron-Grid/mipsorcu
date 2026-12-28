@@ -65,6 +65,7 @@ pub struct NtsSocketFdObservation<'a> {
     pub number: u32,
     pub link: &'a str,
     pub fdinfo_inode: u64,
+    pub fdinfo_mount_id: u64,
 }
 
 /// Raw procfs observation from the exact pinned process and network
@@ -85,6 +86,7 @@ pub struct NtsSocketCandidate {
     directory: IdleCommandDirectory,
     pathname: String,
     fd: u32,
+    fd_mount_id: u64,
     socket_inode: u32,
 }
 
@@ -231,21 +233,24 @@ impl NtsSocketCandidate {
         for item in observed.socket_fds {
             let inode = socket_link_inode(item.link)?;
             if item.fdinfo_inode != u64::from(inode)
+                || item.fdinfo_mount_id == 0
                 || item.number <= 2
                 || fd_numbers.contains(&item.number)
             {
                 return Err(InvalidNtsSocketIdentity);
             }
             fd_numbers.push(item.number);
-            if inode == socket_inode && fd.replace(item.number).is_some() {
+            if inode == socket_inode && fd.replace((item.number, item.fdinfo_mount_id)).is_some() {
                 return Err(InvalidNtsSocketIdentity);
             }
         }
+        let (fd, fd_mount_id) = fd.ok_or(InvalidNtsSocketIdentity)?;
         Ok(Self {
             process: p,
             directory,
             pathname: path.to_owned(),
-            fd: fd.ok_or(InvalidNtsSocketIdentity)?,
+            fd,
+            fd_mount_id,
             socket_inode,
         })
     }
@@ -605,6 +610,7 @@ mod tests {
                     number: 6,
                     link: &fd_text(),
                     fdinfo_inode: u64::from(SOCK_INO),
+                    fdinfo_mount_id: 77,
                 }],
             ),
         )
@@ -727,6 +733,7 @@ mod tests {
             number: 6,
             link: &link,
             fdinfo_inode: u64::from(SOCK_INO),
+            fdinfo_mount_id: 77,
         };
         let fds = [fd];
         let good = obs(daemon(), &proc, &fds);
@@ -953,6 +960,10 @@ mod tests {
                     start_ticks: 10,
                     ..daemon()
                 },
+                ..candidate()
+            },
+            NtsSocketCandidate {
+                fd_mount_id: 78,
                 ..candidate()
             },
             NtsSocketCandidate {

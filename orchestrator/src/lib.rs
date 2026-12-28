@@ -84,6 +84,8 @@ pub mod native_nts_collector;
 #[cfg(target_os = "linux")]
 pub mod native_nts_command_scope;
 #[cfg(target_os = "linux")]
+pub mod native_nts_proc_observer;
+#[cfg(target_os = "linux")]
 pub mod native_nts_reports;
 #[cfg(target_os = "linux")]
 pub mod native_nts_socket_identity;

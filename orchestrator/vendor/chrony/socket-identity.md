@@ -104,3 +104,54 @@ has already loaded this module. These source-derived byte fixtures
 are intentionally strict and fail closed on format differences.
 No actual netlink query, socket traffic, Pi operation, clock
 mutation or NTP request is performed by the pure module.
+
+## Held procfs observation source (Linux 6.18)
+
+The observer must run as a dedicated, single-threaded helper in the same
+active PID, user, and network namespaces as the collector. A qualified
+launcher must pass the original clone-time pidfd, the independently pinned
+executable in its qualified mount view, and the independently determined
+process identity. Numeric PID discovery is not an accepted substitute.
+The implementation does not launch anything or use `pidfd_getfd`.
+
+`native_nts_proc_observer` pins pidfs identity and polls for any readiness,
+opens the actual procfs with an anchored directory, checks self and
+thread-self and singleton NSpid/NStgid, then retains the daemon proc dirfd.
+Normal descendants use openat2 without symlinks, magic links or mount
+crossings. Only fixed `ns/{pid,net,mnt,user}` and `exe` kernel links are
+intentionally resolved. The namespace FDs are held throughout; identity
+uses dev/ino while held rather than a reusable namespace number. The
+parent-supplied executable and `/proc/PID/exe` must agree in dev, inode and
+mount ID (a qualified same-view pin is required). The executable byte and
+immutable mount qualification is still the launcher's responsibility.
+The pidfd's own peer metadata is read via the observer's held procfs;
+Pid/NSpid must match, and inode/mount ID match statx. Before and after every
+sample, compare lifetime, credentials, namespace identities, executable
+and original pidfd liveness. Dead/zombie/unavailable observations fail.
+
+Each FD enumeration is bounded to 256 entries, rejects any unreadable
+entry, compares the full number set twice and the link before/after its
+fdinfo read. Socket fdinfo requires four complete, canonical lines, a
+nonzero inode and mount ID, and exact link inode. Repeated samples compare
+all numbers/links and socket fdinfo including flags and mount ID. Even two
+matching scans cannot make the FD table atomic; `NtsProcSocketSample` is
+only a source sample. The private network namespace must exclude other
+untrusted processes and ambiguous socket names. The authenticated
+UNIX_DIAG cookie remains required, including around any chronyc command;
+no module autoload or diagnostic request is issued by the observer.
+
+Source references: Linux v6.18 `fs/pidfs.c` (`pidfd_show_fdinfo`,
+`pidfd_poll`), `fs/proc/fd.c` (`seq_show`, `proc_fdinfo_permission`,
+`proc_lookupfd_common`, `proc_fdinfo_iterate`), `fs/proc/array.c`
+(`do_task_stat`, `task_state`), `fs/proc/base.c`, `fs/nsfs.c`, and
+`include/uapi/linux/magic.h`. The independent Raspberry Pi source review
+of rpi-6.18.y ba32401d corroborates these rules. A pidfd continues to refer
+to the original PID object; poll, not PIDFD_GET_INFO alone, rules out a
+zombie. The anchored proc dirfd is not rebound to a reused PID. fdinfo is
+looked up at read time, not pinned at open time. Held namespace FDs prevent
+identity reuse while pinned; they do not prove there was no temporary
+namespace or executable change. The single-thread, trusted fixed binary
+and no shared FD table assumptions must independently be established.
+Actual launcher, cgroup/FD-sharing qualification, diagnostic socket
+creation namespace, positive handler controls, gate and live stop proof
+are not connected by this change. No scope or command authority is minted.
