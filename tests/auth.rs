@@ -357,3 +357,24 @@ fn jwks_fetch_error_display_does_not_expose_response_body() {
     assert!(rendered.contains("status 500"));
     assert!(!rendered.contains("upstream secret"));
 }
+
+#[test]
+fn jwks_preserves_distinct_key_ids_during_rotation() -> TestResult<()> {
+    let jwks = Jwks::new(vec![
+        jwks_with_key_id(KEY_ID)?.keys()[0].clone(),
+        jwks_with_key_id(OTHER_KEY_ID)?.keys()[0].clone(),
+    ])?;
+    let verifier = JwtVerifier::new(JwtVerifierConfig::new(ISSUER, AUDIENCE)?, jwks);
+    for key_id in [KEY_ID, OTHER_KEY_ID] {
+        let token = signed_token_with_key_id(
+            Some(key_id),
+            Algorithm::RS256,
+            claims(SUBJECT_USER_ID, ISSUER, AUDIENCE, 4_102_444_800),
+        )?;
+        assert_eq!(
+            verifier.verify(&RawJwt::new(&token)?)?.subject_user_id(),
+            &OwnerUserId::parse(SUBJECT_USER_ID)?
+        );
+    }
+    Ok(())
+}

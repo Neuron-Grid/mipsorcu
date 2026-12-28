@@ -1517,6 +1517,34 @@ async fn refresh_jwks_cache_once_keeps_existing_cache_when_fetch_fails() {
 }
 
 #[tokio::test]
+async fn refresh_jwks_cache_once_rejects_duplicate_ids_and_preserves_snapshot() {
+    let initial_jwks = Jwks::new(vec![mipsorcu::Jwk::new(
+        "RSA",
+        "initial-key",
+        Some("RS256".to_owned()),
+        Some("sig".to_owned()),
+        "abc",
+        "AQAB",
+    )])
+    .expect("initial jwks should be valid");
+    let cache = JwksCache::new(initial_jwks.clone());
+    let body = r#"{"keys":[{"kty":"RSA","kid":"duplicate","n":"abc","e":"AQAB"},{"kty":"RSA","kid":"duplicate","n":"abdA","e":"AQAB"}]}"#;
+    let url = spawn_single_response_server(200, body);
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("client");
+
+    let result = refresh_jwks_cache_once(&cache, &client, &url).await;
+
+    assert!(result.is_err());
+    assert_eq!(
+        cache.snapshot().expect("cache should remain readable"),
+        initial_jwks
+    );
+}
+
+#[tokio::test]
 async fn refresh_jwks_cache_once_replaces_existing_cache_on_success() {
     let initial_jwks = Jwks::new(vec![mipsorcu::Jwk::new(
         "RSA",
