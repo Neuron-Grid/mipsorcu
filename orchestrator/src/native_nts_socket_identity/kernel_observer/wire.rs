@@ -744,6 +744,9 @@ impl NtsQualifiedDiagnosticWire<'_> {
     ) -> Checked<(NtsProcSocketSample, NtsSocketCandidate)> {
         self.wire.recheck()?;
         let idle = directory.recheck_for_plan(plan).map_err(|_| BAD)?;
+        directory
+            .check_daemon_binary(plan, daemon.executable())
+            .map_err(|_| BAD)?;
         let sample = daemon.sample()?;
         let (nodes, ids) = sample.scope_namespaces();
         let scope = &self.wire.observer.scope;

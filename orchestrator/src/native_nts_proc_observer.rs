@@ -19,8 +19,9 @@ use rustix::{
 };
 
 use crate::{
-    native_nts_collector::{NTS_RUN_GID, NTS_RUN_UID, NtsCollectorPlan},
+    native_nts_collector::{NTS_RUN_GID, NTS_RUN_UID, NtsChronyExecutable, NtsCollectorPlan},
     native_nts_command_scope::IdleCommandDirectory,
+    native_nts_command_scope::observer::NtsHeldChronyBinary,
     native_nts_socket_identity::{
         InvalidNtsSocketIdentity, NtsDaemonIdentity, NtsDaemonSocketObservation,
         NtsNamespaceIdentity, NtsSocketCandidate, NtsSocketFdObservation,
@@ -580,8 +581,7 @@ fn exe_id(proc: &OwnedFd) -> Checked<FileIdentity> {
 
 /// Retains original process, namespace, and procfs handles. The caller must
 /// supply the pidfd obtained at launch, not open a pidfd from an untrusted PID.
-/// Executable must be an independently verified/pinned regular file in the
-/// visible filesystem; this does not take responsibility for hashing it.
+/// The executable must be the retained exact chronyd pin from the plan.
 pub struct NtsHeldDaemonProc {
     expected: NtsDaemonIdentity,
     pidfd: OwnedFd,
@@ -595,12 +595,17 @@ pub struct NtsHeldDaemonProc {
     pidfd_ns: Vec<OwnedFd>,
     observer_ns: Vec<OwnedFd>,
     namespace_ids: [u64; 5],
-    executable: File,
+    executable: NtsHeldChronyBinary,
     executable_id: FileIdentity,
 }
 
 impl NtsHeldDaemonProc {
-    pub fn capture(expected: NtsDaemonIdentity, pidfd: OwnedFd, executable: File) -> Checked<Self> {
+    pub fn capture(
+        expected: NtsDaemonIdentity,
+        pidfd: OwnedFd,
+        plan: &NtsCollectorPlan,
+        executable: NtsHeldChronyBinary,
+    ) -> Checked<Self> {
         if expected.pid == 0
             || expected.uid != NTS_RUN_UID
             || expected.gid != NTS_RUN_GID
@@ -612,10 +617,10 @@ impl NtsHeldDaemonProc {
         require_live(&pidfd)?;
         let pidfd_id = identity(&pidfd)?;
         let pidfd_snapshot = checked_pidfd_snapshot(&pidfd, expected)?;
-        if !executable.metadata().map_err(|_| BAD)?.is_file() {
-            return Err(BAD);
-        }
-        let executable_id = identity(&executable)?;
+        executable
+            .recheck_for_plan(plan, NtsChronyExecutable::Daemon)
+            .map_err(|_| BAD)?;
+        let executable_id = identity(executable.fd())?;
         let proc = openat(
             CWD,
             "/proc",
@@ -681,7 +686,12 @@ impl NtsHeldDaemonProc {
         Ok(pin)
     }
 
+    pub(crate) fn executable(&self) -> &NtsHeldChronyBinary {
+        &self.executable
+    }
+
     fn recheck_origin(&self) -> Checked<()> {
+        self.executable.recheck().map_err(|_| BAD)?;
         require_live(&self.pidfd)?;
         fs_kind(&self.pidfd, PIDFS_MAGIC)?;
         if checked_pidfd_snapshot(&self.pidfd, self.expected)? != self.pidfd_snapshot
@@ -689,7 +699,7 @@ impl NtsHeldDaemonProc {
             || identity(&self.daemon_proc)? != self.daemon_proc_id
             || identity(&dir_child(&self.proc, &self.expected.pid.to_string())?)?
                 != self.daemon_proc_id
-            || identity(&self.executable)? != self.executable_id
+            || identity(self.executable.fd())? != self.executable_id
             || exe_id(&self.daemon_proc)? != self.executable_id
         {
             return Err(BAD);

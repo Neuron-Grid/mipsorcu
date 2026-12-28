@@ -451,6 +451,8 @@ impl PinnedNtsCollector {
         }
         Ok(NtsCollectorPlan {
             authority_sha3: self.digest,
+            chronyd_sha3: self.chronyd_sha3,
+            chronyc_sha3: self.chronyc_sha3,
             config,
             hosts,
             certificate_paths,
@@ -493,9 +495,28 @@ impl NtsMonitorQuery {
     }
 }
 
+/// Fixed executable names within the independently qualified readonly
+/// collector root. No caller-selected path or PATH search.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NtsChronyExecutable {
+    Daemon,
+    Monitor,
+}
+
+impl NtsChronyExecutable {
+    pub(crate) fn filename(self) -> &'static str {
+        match self {
+            Self::Daemon => "chronyd",
+            Self::Monitor => "chronyc",
+        }
+    }
+}
+
 /// Pure configuration, not an authorized launch or an NTS attestation.
 pub struct NtsCollectorPlan {
     authority_sha3: [u8; 32],
+    chronyd_sha3: [u8; 32],
+    chronyc_sha3: [u8; 32],
     config: String,
     hosts: String,
     certificate_paths: [String; 3],
@@ -509,6 +530,13 @@ pub struct NtsCollectorPlan {
 impl NtsCollectorPlan {
     pub fn authority_digest(&self) -> &[u8; 32] {
         &self.authority_sha3
+    }
+
+    pub(crate) fn executable_digest(&self, role: NtsChronyExecutable) -> [u8; 32] {
+        match role {
+            NtsChronyExecutable::Daemon => self.chronyd_sha3,
+            NtsChronyExecutable::Monitor => self.chronyc_sha3,
+        }
     }
 
     pub fn config(&self) -> &str {
@@ -636,6 +664,17 @@ mod tests {
         );
         let plan = descriptor.plan(Path::new("/private/nts")).unwrap();
         assert_eq!(plan.authority_digest(), descriptor.digest());
+        assert_eq!(NtsChronyExecutable::Daemon.filename(), "chronyd");
+        assert_eq!(NtsChronyExecutable::Monitor.filename(), "chronyc");
+        assert_eq!(
+            plan.executable_digest(NtsChronyExecutable::Daemon),
+            <[u8; 32]>::from(Sha3_256::digest(b"daemon"))
+        );
+        assert_eq!(
+            plan.executable_digest(NtsChronyExecutable::Monitor),
+            <[u8; 32]>::from(Sha3_256::digest(b"client"))
+        );
+
         assert_eq!(
             plan.daemon_args,
             [

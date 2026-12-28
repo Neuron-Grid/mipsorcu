@@ -394,3 +394,33 @@ wire and produces no sample. This does not attest to absolute UTC or
 clock rate and does not replace the pinned target cookie check around
 each actual monitor command. No command, network request or clock change
 is performed by the sampler; tests only use synthetic clock values.
+
+### Held executable artifacts (source boundary; no launcher)
+
+The independently selected collector descriptor carries distinct SHA3-256
+pins for chronyd and chronyc. The plan now retains those pins. In the
+initial guest layout the fixed files are `chronyd` and `chronyc` directly
+under the same readonly collector root (the `cmd` tmpfs is the only
+writable child). The launcher must arrange ordinary single-link 0555
+regular files owned by the same guest UID/GID as that root, and must
+independently qualify the backing storage, actual mount and the absence
+of other writable aliases or open writers. A readonly view alone is
+not proof that another namespace cannot write the underlying file.
+
+A held binary comes only from the original qualified command directory
+and pinned plan; fixed openat2 NO_SYMLINKS/NO_MAGICLINKS/NO_XDEV and
+BENEATH, unique mount ID, same device/owner/mode, bounded exact-length
+SHA3 and EOF, and before/after pathname and held file metadata are
+checked. The SHA3 and role are tied to the plan authority digest. The
+daemon observer accepts the retained chronyd object rather than an
+arbitrary File. It compares the executable identity against
+/proc/<pid>/exe and the original retained file, rechecks the pinned
+path and metadata with each process observation, and the wire also
+requires the same root as the independently held idle socket.
+This is still a source-only observation, not authorization to execute.
+The future child launcher must execute the original retained FD
+without a new path search, independently pin dynamic loader and
+libraries or qualify a static executable, prove the process/FD
+scope, and ensure monitor exit and exact cookie/idle checks before
+and after each fixed command. No live artifact/chrony execution or
+actual host operation is performed by synthetic tests.

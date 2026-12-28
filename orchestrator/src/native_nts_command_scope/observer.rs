@@ -8,8 +8,14 @@
 //! They hold VFS dentries/mounts, not a socket communication FD; never
 //! connect, duplicate a daemon socket FD, unlink or clean an entry.
 
+use sha3::{Digest, Sha3_256};
+use std::{
+    fs::File,
+    os::unix::fs::{FileExt, MetadataExt},
+};
+
 use rustix::{
-    fd::{AsFd, OwnedFd},
+    fd::{AsFd, BorrowedFd, OwnedFd},
     fs::{
         AtFlags, CWD, FileType, Mode, OFlags, ResolveFlags, StatVfsMountFlags, StatxAttributes,
         StatxFlags, fstat, fstatfs, fstatvfs, makedev, openat2, statx,
@@ -20,7 +26,7 @@ use super::{
     COMMAND_NAME, DIRECTORY, EmptyCommandDirectory, IdleCommandDirectory, NtsCommandEntry,
     NtsCommandNode, NtsCommandObservation, NtsCommandScopeError,
 };
-use crate::native_nts_collector::NtsCollectorPlan;
+use crate::native_nts_collector::{NtsChronyExecutable, NtsCollectorPlan};
 
 type Checked<T> = Result<T, NtsCommandScopeError>;
 const BAD: NtsCommandScopeError = NtsCommandScopeError::IdentityChanged;
@@ -378,6 +384,145 @@ impl HeldLayout {
     }
 }
 
+const MAX_CHRONY_BINARY_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExecutableSnapshot {
+    node: HeldNode,
+    len: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+fn check_executable_node(node: HeldNode, root: HeldNode, read_only: bool, len: u64) -> Checked<()> {
+    // Both pinned executables are ordinary, single-link, non-writable
+    // 0555 files on the collector root's readonly mount. The launcher
+    // must also independently forbid mutation through other mounts.
+    if node.mount_root
+        || node.node.mount_id != root.node.mount_id
+        || node.node.device != root.node.device
+        || node.node.uid != root.node.uid
+        || node.node.gid != root.node.gid
+        || node.node.mode != 0o100555
+        || node.node.links != 1
+        || !read_only
+        || !(1..=MAX_CHRONY_BINARY_BYTES).contains(&len)
+    {
+        return Err(BAD);
+    }
+    Ok(())
+}
+
+fn executable_snapshot(file: &File, root: HeldNode) -> Checked<ExecutableSnapshot> {
+    let before = node(file)?;
+    let meta = file.metadata().map_err(|_| BAD)?;
+    check_executable_node(before, root, read_only(file)?, meta.len())?;
+    if meta.dev() != before.node.device
+        || meta.ino() != before.node.inode
+        || meta.mode() != before.node.mode
+        || meta.uid() != before.node.uid
+        || meta.gid() != before.node.gid
+        || meta.nlink() != before.node.links
+        || node(file)? != before
+    {
+        return Err(BAD);
+    }
+    Ok(ExecutableSnapshot {
+        node: before,
+        len: meta.len(),
+        mtime: (meta.mtime(), meta.mtime_nsec()),
+        ctime: (meta.ctime(), meta.ctime_nsec()),
+    })
+}
+
+fn open_executable(root: &OwnedFd, role: NtsChronyExecutable) -> Checked<File> {
+    let fd = openat2(
+        root,
+        role.filename(),
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        Mode::empty(),
+        ResolveFlags::BENEATH
+            | ResolveFlags::NO_SYMLINKS
+            | ResolveFlags::NO_MAGICLINKS
+            | ResolveFlags::NO_XDEV,
+    )
+    .map_err(|_| BAD)?;
+    Ok(File::from(fd))
+}
+
+fn hash_executable(file: &File, len: u64) -> Checked<[u8; 32]> {
+    if !(1..=MAX_CHRONY_BINARY_BYTES).contains(&len) {
+        return Err(BAD);
+    }
+    let mut h = Sha3_256::new();
+    let mut offset = 0u64;
+    let mut buf = [0u8; 32768];
+    while offset < len {
+        let size = (len - offset).min(buf.len() as u64) as usize;
+        let n = file.read_at(&mut buf[..size], offset).map_err(|_| BAD)?;
+        if n == 0 {
+            return Err(BAD);
+        }
+        h.update(&buf[..n]);
+        offset = offset.checked_add(n as u64).ok_or(BAD)?;
+    }
+    if file.read_at(&mut buf[..1], len).map_err(|_| BAD)? != 0 {
+        return Err(BAD);
+    }
+    Ok(h.finalize().into())
+}
+
+/// A retained exact executable selected by the pinned plan, not just a
+/// caller-supplied inode or bytes. This type does not authorize execution.
+/// The future trusted launcher must qualify the original backing storage
+/// as immutable against other writers/mount aliases and exec the held FD.
+pub struct NtsHeldChronyBinary {
+    role: NtsChronyExecutable,
+    authority_digest: [u8; 32],
+    digest: [u8; 32],
+    root_path: String,
+    root: HeldNode,
+    file: File,
+    original: ExecutableSnapshot,
+}
+
+impl NtsHeldChronyBinary {
+    pub(crate) fn recheck(&self) -> Checked<()> {
+        let root = open_root(&self.root_path)?;
+        if node(&root)? != self.root || !read_only(&root)? {
+            return Err(BAD);
+        }
+        let fresh = open_executable(&root, self.role)?;
+        if executable_snapshot(&self.file, self.root)? != self.original
+            || executable_snapshot(&fresh, self.root)? != self.original
+            || node(&root)? != self.root
+            || !read_only(&root)?
+        {
+            return Err(BAD);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn recheck_for_plan(
+        &self,
+        plan: &NtsCollectorPlan,
+        role: NtsChronyExecutable,
+    ) -> Checked<()> {
+        if self.role != role
+            || self.authority_digest != *plan.authority_digest()
+            || self.digest != plan.executable_digest(role)
+            || plan.command_dir().strip_suffix("/cmd") != Some(self.root_path.as_str())
+        {
+            return Err(BAD);
+        }
+        self.recheck()
+    }
+
+    pub(crate) fn fd(&self) -> BorrowedFd<'_> {
+        self.file.as_fd()
+    }
+}
+
 /// Holds the original launch handles. Neither an observation nor successful
 /// metadata comparison establishes that no other actor can change the
 /// directory; only the separate exclusive-scope checks establish that.
@@ -418,6 +563,42 @@ impl NtsHeldCommandDirectory {
         };
         let empty = layout.prove_empty()?;
         Ok(Self { layout, empty })
+    }
+
+    /// Opens and hashes one fixed executable from the original qualified
+    /// readonly root; neither a path selected by the caller nor an arbitrary
+    /// File can substitute for this retained observation.
+    pub fn hold_binary(
+        &self,
+        plan: &NtsCollectorPlan,
+        role: NtsChronyExecutable,
+    ) -> Checked<NtsHeldChronyBinary> {
+        if self.layout.authority_digest != *plan.authority_digest()
+            || plan.command_dir().strip_suffix("/cmd") != Some(self.layout.root_path.as_str())
+        {
+            return Err(BAD);
+        }
+        self.layout.recheck()?;
+        let file = open_executable(&self.layout.root, role)?;
+        let original = executable_snapshot(&file, self.layout.root_node)?;
+        let digest = plan.executable_digest(role);
+        if hash_executable(&file, original.len)? != digest
+            || executable_snapshot(&file, self.layout.root_node)? != original
+        {
+            return Err(BAD);
+        }
+        let held = NtsHeldChronyBinary {
+            role,
+            authority_digest: *plan.authority_digest(),
+            digest,
+            root_path: self.layout.root_path.clone(),
+            root: self.layout.root_node,
+            file,
+            original,
+        };
+        held.recheck_for_plan(plan, role)?;
+        self.layout.recheck()?;
+        Ok(held)
     }
 
     fn sample_idle(&self) -> Checked<(IdleCommandDirectory, OwnedFd)> {
@@ -489,6 +670,17 @@ impl NtsHeldIdleSocket<'_> {
         }
         self.recheck()
     }
+    pub(crate) fn check_daemon_binary(
+        &self,
+        plan: &NtsCollectorPlan,
+        binary: &NtsHeldChronyBinary,
+    ) -> Checked<()> {
+        if binary.root != self.directory.layout.root_node {
+            return Err(BAD);
+        }
+        binary.recheck_for_plan(plan, NtsChronyExecutable::Daemon)
+    }
+
     pub fn recheck(&self) -> Checked<IdleCommandDirectory> {
         let (later, fresh) = self.directory.sample_idle()?;
         if later != self.idle
@@ -504,6 +696,120 @@ impl NtsHeldIdleSocket<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn executable_node_requires_exact_readonly_root_and_nonwritable_single_link() {
+        let root = HeldNode {
+            node: NtsCommandNode {
+                device: 31,
+                inode: 1,
+                mount_id: 11,
+                uid: 0,
+                gid: 0,
+                mode: DIRECTORY | 0o755,
+                links: 2,
+            },
+            mount_root: true,
+        };
+        let binary = HeldNode {
+            node: NtsCommandNode {
+                inode: 2,
+                mode: 0o100555,
+                links: 1,
+                ..root.node
+            },
+            mount_root: false,
+        };
+        assert!(check_executable_node(binary, root, true, 5).is_ok());
+        assert!(check_executable_node(binary, root, false, 5).is_err());
+        for len in [0, MAX_CHRONY_BINARY_BYTES + 1] {
+            assert!(check_executable_node(binary, root, true, len).is_err());
+        }
+        for bad in [
+            NtsCommandNode {
+                mount_id: 12,
+                ..binary.node
+            },
+            NtsCommandNode {
+                device: 32,
+                ..binary.node
+            },
+            NtsCommandNode {
+                uid: 10001,
+                ..binary.node
+            },
+            NtsCommandNode {
+                gid: 10001,
+                ..binary.node
+            },
+            NtsCommandNode {
+                mode: 0o100755,
+                ..binary.node
+            },
+            NtsCommandNode {
+                mode: 0o104555,
+                ..binary.node
+            },
+            NtsCommandNode {
+                mode: 0o120777,
+                ..binary.node
+            },
+            NtsCommandNode {
+                links: 2,
+                ..binary.node
+            },
+        ] {
+            assert!(
+                check_executable_node(
+                    HeldNode {
+                        node: bad,
+                        ..binary
+                    },
+                    root,
+                    true,
+                    5
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            check_executable_node(
+                HeldNode {
+                    mount_root: true,
+                    ..binary
+                },
+                root,
+                true,
+                5
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn executable_hash_consumes_exact_length_without_changing_offset() {
+        use std::io::{Seek, SeekFrom, Write};
+        let path =
+            std::env::temp_dir().join(format!("nts-executable-hash-{}", uuid::Uuid::new_v4()));
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"chrony fixture").unwrap();
+        file.seek(SeekFrom::Start(3)).unwrap();
+        let valid: [u8; 32] = Sha3_256::digest(b"chrony fixture").into();
+        let len = b"chrony fixture".len() as u64;
+        assert_eq!(hash_executable(&file, len), Ok(valid));
+        assert_eq!(file.stream_position().unwrap(), 3);
+        assert!(hash_executable(&file, len - 1).is_err());
+        assert!(hash_executable(&file, len + 1).is_err());
+        assert!(hash_executable(&file, 0).is_err());
+        assert!(hash_executable(&file, MAX_CHRONY_BINARY_BYTES + 1).is_err());
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn listing_requires_exact_dots_and_at_most_one_socket() {
