@@ -3,7 +3,7 @@
 //! A caller-supplied attestation remains a statement, not proof of its
 //! provenance, a runtime qualification, or permission to run a worker.
 
-use std::time::Duration;
+use std::{collections::BTreeSet, net::SocketAddr, time::Duration};
 
 use serde::Deserialize;
 use sha3::{Digest, Sha3_256};
@@ -22,6 +22,7 @@ const MAX_UTC_WIDTH_NS: u64 = 5 * NANO;
 const MAX_SAMPLE_SPAN_NS: u64 = 250_000_000;
 const MAX_RECORD_BYTES: usize = 8 * 1024;
 const MAX_QUORUM_BYTES: usize = 32 * 1024;
+const MAX_AUTHORITY_BYTES: usize = 8 * 1024;
 const MAX_QUORUM_COLLECTION_NS: u64 = 10 * NANO;
 const MAX_ROUGHTIME_PROBE_NS: u64 = 2 * NANO;
 // Independent local evidence envelope, not a Roughtime wire encoding.
@@ -160,6 +161,118 @@ pub struct ExpectedRoughtimeSource<'a> {
 pub struct ExpectedRoughtimeOperator<'a> {
     pub operator_id: &'a str,
     pub public_key: [u8; 32],
+}
+
+/// Fixed transport destination and verification identity. This descriptor
+/// does not establish the operator's actual independence or trustworthiness.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PinnedRoughtimeOperator {
+    operator_id: String,
+    public_key: [u8; 32],
+    endpoint: SocketAddr,
+}
+
+impl PinnedRoughtimeOperator {
+    pub fn operator_id(&self) -> &str {
+        &self.operator_id
+    }
+
+    pub fn public_key(&self) -> &[u8; 32] {
+        &self.public_key
+    }
+
+    pub fn endpoint(&self) -> SocketAddr {
+        self.endpoint
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthorityDescriptor {
+    version: u32,
+    purpose: String,
+    operators: [AuthorityOperator; 3],
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthorityOperator {
+    operator_id: String,
+    public_key: String,
+    endpoint: String,
+}
+
+/// An independently digest-pinned descriptor, not an authenticated authority.
+/// The expected digest must come from a trusted configuration channel, NOT
+/// from the observed clock, manifest, packets, or a self-generated hash.
+pub struct PinnedRoughtimeAuthority {
+    digest: [u8; 32],
+    operators: [PinnedRoughtimeOperator; 3],
+}
+
+impl PinnedRoughtimeAuthority {
+    pub fn parse(bytes: &[u8], expected: [u8; 32]) -> Result<Self, NativeClockAnchorError> {
+        use NativeClockAnchorError::InvalidPin;
+
+        if bytes.is_empty()
+            || bytes.len() > MAX_AUTHORITY_BYTES
+            || expected == [0; 32]
+            || <[u8; 32]>::from(Sha3_256::digest(bytes)) != expected
+        {
+            return Err(InvalidPin);
+        }
+        let descriptor: AuthorityDescriptor =
+            serde_json::from_slice(bytes).map_err(|_| InvalidPin)?;
+        if descriptor.version != 1 || descriptor.purpose != "native_roughtime_authority" {
+            return Err(InvalidPin);
+        }
+        let mut names = BTreeSet::new();
+        let mut keys = BTreeSet::new();
+        let mut ips = BTreeSet::new();
+        let mut operators = Vec::with_capacity(3);
+        for operator in descriptor.operators {
+            let key = decode_disclosure_hash(&operator.public_key).map_err(|_| InvalidPin)?;
+            let endpoint: SocketAddr = operator.endpoint.parse().map_err(|_| InvalidPin)?;
+            let ip = endpoint.ip();
+            if operator.operator_id.is_empty()
+                || operator.operator_id.len() > 64
+                || !operator
+                    .operator_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                || !names.insert(operator.operator_id.clone())
+                || key == [0; 32]
+                || !keys.insert(key)
+                || endpoint.to_string() != operator.endpoint
+                || endpoint.port() == 0
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || ip.is_loopback()
+                || matches!(endpoint, SocketAddr::V6(v6)
+                    if v6.scope_id() != 0 || v6.ip().to_ipv4_mapped().is_some())
+                || !ips.insert(ip)
+            {
+                return Err(InvalidPin);
+            }
+            operators.push(PinnedRoughtimeOperator {
+                operator_id: operator.operator_id,
+                public_key: key,
+                endpoint,
+            });
+        }
+        Ok(Self {
+            digest: expected,
+            operators: operators.try_into().map_err(|_| InvalidPin)?,
+        })
+    }
+
+    pub fn digest(&self) -> &[u8; 32] {
+        &self.digest
+    }
+
+    pub fn operators(&self) -> &[PinnedRoughtimeOperator; 3] {
+        &self.operators
+    }
 }
 
 /// Exact request/response frames and claimed local collection observations.
@@ -627,6 +740,41 @@ impl OperatorClockAnchor {
         )
     }
 
+    /// Bind the existing diagnostic to an independently configured authority.
+    /// The endpoint pins constrain future collection; an offline transcript
+    /// cannot establish which endpoints were actually contacted.
+    pub fn check_pinned_chained_quorum_packet_evidence(
+        &self,
+        quorum_raw: &[u8],
+        quorum_sha3: [u8; 32],
+        evidence: &[u8],
+        evidence_sha3: [u8; 32],
+        authority: &PinnedRoughtimeAuthority,
+        measurement: &RoughtimeMeasurement<'_>,
+    ) -> Result<OperatorUtcInterval, NativeClockAnchorError> {
+        use NativeClockAnchorError::InvalidPin;
+        if decode_disclosure_hash(&self.record.authority_sha3).map_err(|_| InvalidPin)?
+            != *authority.digest()
+            || measurement
+                .operators
+                .iter()
+                .zip(authority.operators())
+                .any(|(measured, pinned)| {
+                    measured.operator_id != pinned.operator_id()
+                        || measured.public_key != *pinned.public_key()
+                })
+        {
+            return Err(InvalidPin);
+        }
+        self.check_chained_quorum_packet_evidence(
+            quorum_raw,
+            quorum_sha3,
+            evidence,
+            evidence_sha3,
+            measurement,
+        )
+    }
+
     fn check_packet_evidence(
         &self,
         quorum_raw: &[u8],
@@ -921,6 +1069,52 @@ mod tests {
             owner: "operator",
         }
     }
+    #[test]
+    fn independent_authority_descriptor_rejects_aliases_and_unpinned_bytes() {
+        let value = json!({
+            "version":1,"purpose":"native_roughtime_authority",
+            "operators":[
+                {"operator_id":"a","public_key":"01".repeat(32),"endpoint":"192.0.2.1:2002"},
+                {"operator_id":"b","public_key":"02".repeat(32),"endpoint":"192.0.2.2:2002"},
+                {"operator_id":"c","public_key":"03".repeat(32),"endpoint":"[2001:db8::3]:2002"}
+            ]
+        });
+        let raw = serde_json::to_vec(&value).unwrap();
+        let pin = Sha3_256::digest(&raw).into();
+        let authority = PinnedRoughtimeAuthority::parse(&raw, pin).unwrap();
+        assert_eq!(authority.digest(), &pin);
+        assert_eq!(authority.operators()[0].operator_id(), "a");
+        assert_eq!(authority.operators()[0].public_key(), &[1; 32]);
+        assert_eq!(
+            authority.operators()[2].endpoint().to_string(),
+            "[2001:db8::3]:2002"
+        );
+        assert!(PinnedRoughtimeAuthority::parse(&raw, [0; 32]).is_err());
+        let mut trailing = raw.clone();
+        trailing.push(b' ');
+        assert!(PinnedRoughtimeAuthority::parse(&trailing, pin).is_err());
+        for (field, invalid) in [
+            ("operator_id", json!("a")),
+            ("operator_id", json!("b/c")),
+            ("public_key", json!("01".repeat(32))),
+            ("public_key", json!("00".repeat(32))),
+            ("public_key", json!("AB".repeat(32))),
+            ("endpoint", json!("192.0.2.1:2003")),
+            ("endpoint", json!("example.org:2002")),
+            ("endpoint", json!("0.0.0.0:2002")),
+            ("endpoint", json!("192.0.2.2:0")),
+            ("endpoint", json!("[::ffff:192.0.2.1]:2002")),
+            ("endpoint", json!("127.0.0.1:2002")),
+            ("endpoint", json!("224.0.0.1:2002")),
+            ("unknown", json!(true)),
+        ] {
+            let mut mutated = value.clone();
+            mutated["operators"][1][field] = invalid;
+            let raw = serde_json::to_vec(&mutated).unwrap();
+            assert!(PinnedRoughtimeAuthority::parse(&raw, Sha3_256::digest(&raw).into()).is_err());
+        }
+    }
+
     fn fixture() -> Value {
         json!({
             "version":1,"purpose":"native_operator_utc_anchor","task_id":Uuid::from_u128(1).to_string(),"mode":"run",
@@ -1078,7 +1272,27 @@ mod tests {
                 assert!(parse(&value).is_err());
                 continue;
             }
-            let anchor = parse(&value).unwrap();
+            let authority_value = json!({
+                "version":1,"purpose":"native_roughtime_authority",
+                "operators":(0..3).map(|i| json!({
+                    "operator_id":measurement.operators[i].operator_id,
+                    "public_key":keys[i].iter().map(|v|format!("{v:02x}")).collect::<String>(),
+                    "endpoint":format!("192.0.2.{}:2002", i + 1)
+                })).collect::<Vec<_>>()
+            });
+            let authority_raw = serde_json::to_vec(&authority_value).unwrap();
+            let authority_pin = Sha3_256::digest(&authority_raw).into();
+            let authority = PinnedRoughtimeAuthority::parse(&authority_raw, authority_pin).unwrap();
+            value["authority_sha3"] = json!(hex_digest(&authority_raw));
+            let mut bound = binding();
+            bound.authority_sha3 = authority_pin;
+            let anchor_raw = serde_json::to_vec(&value).unwrap();
+            let anchor = OperatorClockAnchor::parse(
+                &anchor_raw,
+                Sha3_256::digest(&anchor_raw).into(),
+                &bound,
+            )
+            .unwrap();
             let q = json!({"version":1,"purpose":"native_operator_utc_quorum_claims",
                 "task_id":value["task_id"],"mode":value["mode"],"intent_sha3":value["intent_sha3"],
                 "target_sha3":value["target_sha3"],"authority_sha3":value["authority_sha3"],
@@ -1113,8 +1327,19 @@ mod tests {
             let check = |m: &RoughtimeMeasurement<'_>| {
                 anchor.check_chained_quorum_packet_evidence(&raw, pin, &evidence, evidence_pin, m)
             };
+            let pinned_check = |m: &RoughtimeMeasurement<'_>| {
+                anchor.check_pinned_chained_quorum_packet_evidence(
+                    &raw,
+                    pin,
+                    &evidence,
+                    evidence_pin,
+                    &authority,
+                    m,
+                )
+            };
             if case.label == "nonadjacent_inconsistent" {
                 assert!(check(&measurement).is_err());
+                assert!(pinned_check(&measurement).is_err());
                 continue;
             }
             assert_eq!(case.label, "consistent");
@@ -1124,6 +1349,26 @@ mod tests {
                     earliest_unix_ns: lows[1],
                     latest_unix_ns: highs[1]
                 }
+            );
+            assert_eq!(pinned_check(&measurement), check(&measurement));
+            // The same signed transcript cannot substitute a new descriptor.
+            let mut alternate = authority_value.clone();
+            alternate["operators"][0]["endpoint"] = json!("192.0.2.99:2002");
+            let alternate = serde_json::to_vec(&alternate).unwrap();
+            let alternate_authority =
+                PinnedRoughtimeAuthority::parse(&alternate, Sha3_256::digest(&alternate).into())
+                    .unwrap();
+            assert!(
+                anchor
+                    .check_pinned_chained_quorum_packet_evidence(
+                        &raw,
+                        pin,
+                        &evidence,
+                        evidence_pin,
+                        &alternate_authority,
+                        &measurement,
+                    )
+                    .is_err()
             );
             measurement.random[0][0] ^= 1;
             assert!(check(&measurement).is_err());
