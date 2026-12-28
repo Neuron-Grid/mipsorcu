@@ -22,8 +22,9 @@ pub(super) async fn submit_prepared_secret_version(
     {
         Ok(rpc_params) => rpc_params,
         Err(error) => {
+            failure.log(&error, "build_write_secret_version_params");
             if let Err(audit_err) = failure
-                .log_and_record(&error, "build_write_secret_version_params")
+                .record_with_metadata(write_failure_audit_metadata_for_prepared_secret(&prepared))
                 .await
             {
                 tracing::error!(
