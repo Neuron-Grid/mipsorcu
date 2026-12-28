@@ -155,3 +155,58 @@ and no shared FD table assumptions must independently be established.
 Actual launcher, cgroup/FD-sharing qualification, diagnostic socket
 creation namespace, positive handler controls, gate and live stop proof
 are not connected by this change. No scope or command authority is minted.
+
+## Stable diagnostic-handler qualification and independent controls
+
+The exact Linux 6.18 implementation has a race between a read of module
+`initstate` and an exact diagnostic request: `__sock_diag_cmd` tests the
+handler pointer and calls `sock_load_diag_module` if it is NULL. The module
+reference acquired by `sock_diag_lock_handler` exists only during the
+request. A held kernfs directory detects an unload/reload (dev/ino/mount ID
+and live state), but is not a held module reference. An open dump could
+hold a module reference, but it enumerates namespace sockets and violates
+this exact-query protocol. No dump is allowed.
+
+`qualification` supplies PURE checks only. An independently verified exact
+running kernel build, config and boot identity must be pinned, with either
+UNIX_DIAG built in, or a separately observed live loadable handler and no
+module-unload support (or module disabling already in force). A modular
+handler with unload enabled and modules not disabled is rejected by this
+strict profile, even if Live. `modules_disabled=1` alone is insufficient:
+`__request_module` does not consult it before starting the modprobe helper.
+The module must already be live, and the trusted host must independently
+exclude concurrent privileged kernel/module mutation (including outstanding
+unload operations). These observations do not change kernel settings and
+must not be used to infer consent to change them. A missing or unknown
+handler/config must not be probed. Real handler/transport provenance and
+module availability must be established separately before *any* send.
+
+The positive control is an independently held own unbound AF_UNIX
+SOCK_DGRAM in the exact diagnostic transport's creation network/user
+namespaces. Before any target operation, require its fstat inode and
+SO_COOKIE, exact unbound response, an exact wrong-cookie request yielding
+full echoed ESTALE, then another correct-cookie response. The 48-byte
+positive has state TCP_CLOSE=7, SHUTDOWN(6)=0 and UID(7) only, in that
+order and with zero padding. Neither NAME nor VFS is allowed. No bind,
+connect, send or options causing autobind on the control. The expected
+UID is the fixed observer UID, not root or overflow UID. Socket and
+transport identity and the handler metadata must remain unchanged.
+
+Every actual target request requires the same held control and valid
+correct-cookie responses on the immediately preceding and following
+sequence. The pure session enforces adjacent increasing sequence numbers
+without wrap, distinct target inode, same diagnostic port, source identity
+and exact positively matched replies. A failed bracket invalidates the
+pure session. The bracket holds the session's exclusive borrow and only
+a fully matched target releases its invalid state; dropping the bracket
+or rejecting its target permanently invalidates the session. An
+independently authenticated transport must discard the entire scope on
+any rejected target or control. No positive control can
+make an exact target ENOENT a stop proof: independent process/cgroup stop,
+path absence and held identity checks are still required. Pure fixture
+success never mints socket access, live-handler or stop authority.
+
+Sources: Linux v6.18 `net/core/sock_diag.c`, `net/core/sock.c`,
+`net/unix/diag.c`, `net/unix/af_unix.c`, `kernel/module/{main,kmod}.c`,
+`net/netlink/af_netlink.c`, and `fs/kernfs/dir.c`; independent rpi-6.18.y
+ba32401d review of the exact reply, cookie generation and unload policy.

@@ -9,6 +9,8 @@ use crate::{
     native_nts_command_scope::{IdleCommandDirectory, NtsCommandNode},
 };
 
+pub mod qualification;
+
 const SOCK_DIAG_BY_FAMILY: u16 = 20;
 const NLMSG_ERROR: u16 = 2;
 const AF_NETLINK: u16 = 16;
@@ -599,7 +601,7 @@ mod tests {
         }
     }
 
-    fn candidate() -> NtsSocketCandidate {
+    pub(super) fn candidate() -> NtsSocketCandidate {
         NtsSocketCandidate::check_path(
             PATH,
             directory(),
@@ -636,7 +638,7 @@ mod tests {
         b[..4].copy_from_slice(&len.to_ne_bytes());
         b
     }
-    fn reply(seq: u32, port: u32, cookie: [u32; 2]) -> Vec<u8> {
+    pub(super) fn reply(seq: u32, port: u32, cookie: [u32; 2]) -> Vec<u8> {
         let mut b = header(20, seq, port);
         b.extend_from_slice(&[1, 2, 7, 0]);
         b.extend_from_slice(&SOCK_INO.to_ne_bytes());
