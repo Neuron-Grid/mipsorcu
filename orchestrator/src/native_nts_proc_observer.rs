@@ -5,15 +5,16 @@
 //! executable and exclusive process scope. Numeric PID discovery is not a
 //! substitute. FD scans are not atomic; the socket cookie remains essential.
 
-use std::{collections::BTreeSet, fs::File, io::Read, os::fd::AsRawFd};
+use std::{collections::BTreeSet, fs::File, io::Read, mem::MaybeUninit, os::fd::AsRawFd};
 
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     fd::{AsFd, OwnedFd},
     fs::{
-        AtFlags, CWD, Dir, Mode, OFlags, ResolveFlags, StatxFlags, fstat, fstatfs, makedev, openat,
-        openat2, readlinkat, statx,
+        AtFlags, CWD, FileType, Mode, OFlags, RawDir, ResolveFlags, StatxFlags, fcntl_getfl, fstat,
+        fstatfs, makedev, openat, openat2, readlinkat, statx,
     },
+    io::{FdFlags, fcntl_getfd},
     process::getpid,
 };
 
@@ -23,6 +24,9 @@ use crate::{
     native_nts_socket_identity::{
         InvalidNtsSocketIdentity, NtsDaemonIdentity, NtsDaemonSocketObservation,
         NtsNamespaceIdentity, NtsSocketCandidate, NtsSocketFdObservation,
+        kernel_observer::wire::options::{
+            NamespaceKind, PidfdSnapshot, namespace_id, pidfd_namespace, pidfd_snapshot,
+        },
     },
 };
 
@@ -31,7 +35,7 @@ const PIDFS_MAGIC: u64 = 0x50494446;
 const NSFS_MAGIC: u64 = 0x6e736673;
 const MAX_BYTES: usize = 64 * 1024;
 const MAX_FDS: usize = 256;
-const NS_NAMES: [&str; 4] = ["pid", "net", "mnt", "user"];
+const NS_NAMES: [&str; 5] = ["pid", "net", "user", "time", "mnt"];
 
 type Checked<T> = Result<T, InvalidNtsSocketIdentity>;
 const BAD: InvalidNtsSocketIdentity = InvalidNtsSocketIdentity;
@@ -285,13 +289,51 @@ fn socket_inode(raw: &[u8]) -> Checked<Option<u64>> {
 }
 
 fn fd_numbers(dir: &OwnedFd) -> Checked<BTreeSet<u32>> {
+    // Each scan opens a fresh independent file description for offset zero.
+    // RawDir propagates getdents ENOENT instead of Dir treating it as EOF.
+    let before = identity(dir)?;
+    let scan = openat2(
+        dir,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+        ResolveFlags::BENEATH
+            | ResolveFlags::NO_SYMLINKS
+            | ResolveFlags::NO_MAGICLINKS
+            | ResolveFlags::NO_XDEV,
+    )
+    .map_err(|_| BAD)?;
+    fs_kind(&scan, PROC_MAGIC)?;
+    if identity(&scan)? != before {
+        return Err(BAD);
+    }
     let mut out = BTreeSet::new();
-    let iter = Dir::read_from(dir).map_err(|_| BAD)?;
-    for entry in iter {
+    let mut buffer = [MaybeUninit::uninit(); 8192];
+    let mut iter = RawDir::new(&scan, &mut buffer);
+    let mut dot = false;
+    let mut parent = false;
+    while let Some(entry) = iter.next() {
         let entry = entry.map_err(|_| BAD)?;
         let name = entry.file_name().to_bytes();
-        if matches!(name, b"." | b"..") {
-            continue;
+        if entry.ino() == 0 {
+            return Err(BAD);
+        }
+        match name {
+            b"." if !dot
+                && entry.file_type() == FileType::Directory
+                && entry.ino() == before.inode =>
+            {
+                dot = true;
+                continue;
+            }
+            b".." if !parent && entry.file_type() == FileType::Directory => {
+                parent = true;
+                continue;
+            }
+            _ => {}
+        }
+        if entry.file_type() != FileType::Symlink {
+            return Err(BAD);
         }
         let number = u32::try_from(decimal(std::str::from_utf8(name).map_err(|_| BAD)?)?)
             .map_err(|_| BAD)?;
@@ -299,7 +341,7 @@ fn fd_numbers(dir: &OwnedFd) -> Checked<BTreeSet<u32>> {
             return Err(BAD);
         }
     }
-    if out.is_empty() {
+    if !dot || !parent || out.is_empty() || identity(&scan)? != before || identity(dir)? != before {
         return Err(BAD);
     }
     Ok(out)
@@ -386,13 +428,145 @@ fn ns_ids(fds: &[OwnedFd]) -> Checked<Vec<NtsNamespaceIdentity>> {
         .collect()
 }
 
-fn expected_ns(p: NtsDaemonIdentity) -> [NtsNamespaceIdentity; 4] {
+fn expected_ns(p: NtsDaemonIdentity) -> [NtsNamespaceIdentity; 5] {
     [
         p.pid_namespace,
         p.network_namespace,
-        p.mount_namespace,
         p.user_namespace,
+        p.time_namespace,
+        p.mount_namespace,
     ]
+}
+
+fn ns_uapi_ids(fds: &[OwnedFd]) -> Checked<[u64; 5]> {
+    let kinds = [
+        NamespaceKind::Pid,
+        NamespaceKind::Net,
+        NamespaceKind::User,
+        NamespaceKind::Time,
+        NamespaceKind::Mount,
+    ];
+    if fds.len() != kinds.len() {
+        return Err(BAD);
+    }
+    fds.iter()
+        .zip(kinds)
+        .map(|(fd, kind)| {
+            fs_kind(fd, NSFS_MAGIC)?;
+            namespace_id(fd, kind)
+        })
+        .collect::<Checked<Vec<_>>>()?
+        .try_into()
+        .map_err(|_| BAD)
+}
+
+fn checked_pidfd_namespace(pidfd: &OwnedFd, kind: NamespaceKind) -> Checked<OwnedFd> {
+    let fd = pidfd_namespace(pidfd, kind)?;
+    fs_kind(&fd, NSFS_MAGIC)?;
+    let flags = fcntl_getfl(&fd).map_err(|_| BAD)?;
+    if fcntl_getfd(&fd).map_err(|_| BAD)? != FdFlags::CLOEXEC
+        || flags & OFlags::ACCMODE != OFlags::RDONLY
+        || flags.contains(OFlags::PATH)
+    {
+        return Err(BAD);
+    }
+    namespace_id(&fd, kind)?;
+    Ok(fd)
+}
+
+fn same_namespace(
+    a: &OwnedFd,
+    a_kind: NamespaceKind,
+    b: &OwnedFd,
+    b_kind: NamespaceKind,
+) -> Checked<()> {
+    fs_kind(a, NSFS_MAGIC)?;
+    fs_kind(b, NSFS_MAGIC)?;
+    let left = identity(a)?;
+    let right = identity(b)?;
+    if left.device != right.device
+        || left.inode != right.inode
+        || namespace_id(a, a_kind)? != namespace_id(b, b_kind)?
+    {
+        return Err(BAD);
+    }
+    Ok(())
+}
+
+fn pidfd_namespaces(pidfd: &OwnedFd) -> Checked<Vec<OwnedFd>> {
+    let kinds = [
+        NamespaceKind::Pid,
+        NamespaceKind::Net,
+        NamespaceKind::User,
+        NamespaceKind::Time,
+        NamespaceKind::Mount,
+    ];
+    fs_kind(pidfd, PIDFS_MAGIC)?;
+    require_live(pidfd)?;
+    let fds = kinds
+        .into_iter()
+        .map(|kind| checked_pidfd_namespace(pidfd, kind))
+        .collect::<Checked<Vec<_>>>()?;
+    // A pending unshare may have changed the child namespace without
+    // changing the active one. This first profile has no such transition.
+    let child_pid = checked_pidfd_namespace(pidfd, NamespaceKind::PidForChildren)?;
+    let child_time = checked_pidfd_namespace(pidfd, NamespaceKind::TimeForChildren)?;
+    same_namespace(
+        &fds[0],
+        NamespaceKind::Pid,
+        &child_pid,
+        NamespaceKind::PidForChildren,
+    )?;
+    same_namespace(
+        &fds[3],
+        NamespaceKind::Time,
+        &child_time,
+        NamespaceKind::TimeForChildren,
+    )?;
+    require_live(pidfd)?;
+    Ok(fds)
+}
+
+fn check_proc_children(proc: &OwnedFd, active: &[OwnedFd]) -> Checked<()> {
+    if active.len() != 5 {
+        return Err(BAD);
+    }
+    let dir = dir_child(proc, "ns")?;
+    for (name, index, kind, child_kind) in [
+        (
+            "pid_for_children",
+            0,
+            NamespaceKind::Pid,
+            NamespaceKind::PidForChildren,
+        ),
+        (
+            "time_for_children",
+            3,
+            NamespaceKind::Time,
+            NamespaceKind::TimeForChildren,
+        ),
+    ] {
+        // Fixed procfs magic links; no arbitrary pathname or namespace entry.
+        let child =
+            openat(&dir, name, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()).map_err(|_| BAD)?;
+        same_namespace(&active[index], kind, &child, child_kind)?;
+    }
+    Ok(())
+}
+
+fn checked_pidfd_snapshot(pidfd: &OwnedFd, expected: NtsDaemonIdentity) -> Checked<PidfdSnapshot> {
+    fs_kind(pidfd, PIDFS_MAGIC)?;
+    require_live(pidfd)?;
+    let snapshot = pidfd_snapshot(pidfd)?;
+    if snapshot.pid != expected.pid
+        || snapshot.tgid != expected.pid
+        || snapshot.uids != [expected.uid; 4]
+        || snapshot.gids != [expected.gid; 4]
+    {
+        return Err(BAD);
+    }
+    require_live(pidfd)?;
+    Ok(snapshot)
 }
 
 fn exe_id(proc: &OwnedFd) -> Checked<FileIdentity> {
@@ -412,12 +586,15 @@ pub struct NtsHeldDaemonProc {
     expected: NtsDaemonIdentity,
     pidfd: OwnedFd,
     pidfd_id: FileIdentity,
+    pidfd_snapshot: PidfdSnapshot,
     proc: OwnedFd,
     observer_proc: OwnedFd,
     daemon_proc: OwnedFd,
     daemon_proc_id: FileIdentity,
     held_ns: Vec<OwnedFd>,
+    pidfd_ns: Vec<OwnedFd>,
     observer_ns: Vec<OwnedFd>,
+    namespace_ids: [u64; 5],
     executable: File,
     executable_id: FileIdentity,
 }
@@ -434,6 +611,7 @@ impl NtsHeldDaemonProc {
         fs_kind(&pidfd, PIDFS_MAGIC)?;
         require_live(&pidfd)?;
         let pidfd_id = identity(&pidfd)?;
+        let pidfd_snapshot = checked_pidfd_snapshot(&pidfd, expected)?;
         if !executable.metadata().map_err(|_| BAD)?.is_file() {
             return Err(BAD);
         }
@@ -472,17 +650,30 @@ impl NtsHeldDaemonProc {
         require_live(&pidfd)?;
         let daemon_proc_id = identity(&daemon_proc)?;
         let held_ns = namespaces(&daemon_proc)?;
+        let pidfd_ns = pidfd_namespaces(&pidfd)?;
         let observer_ns = namespaces(&observer_proc)?;
+        check_proc_children(&daemon_proc, &held_ns)?;
+        check_proc_children(&observer_proc, &observer_ns)?;
+        let namespace_ids = ns_uapi_ids(&held_ns)?;
+        if ns_uapi_ids(&observer_ns)? != namespace_ids
+            || ns_uapi_ids(&pidfd_ns)? != namespace_ids
+            || ns_ids(&pidfd_ns)? != ns_ids(&held_ns)?
+        {
+            return Err(BAD);
+        }
         let pin = Self {
             expected,
             pidfd,
             pidfd_id,
+            pidfd_snapshot,
             proc,
             observer_proc,
             daemon_proc,
             daemon_proc_id,
             held_ns,
+            pidfd_ns,
             observer_ns,
+            namespace_ids,
             executable,
             executable_id,
         };
@@ -493,7 +684,8 @@ impl NtsHeldDaemonProc {
     fn recheck_origin(&self) -> Checked<()> {
         require_live(&self.pidfd)?;
         fs_kind(&self.pidfd, PIDFS_MAGIC)?;
-        if identity(&self.pidfd)? != self.pidfd_id
+        if checked_pidfd_snapshot(&self.pidfd, self.expected)? != self.pidfd_snapshot
+            || identity(&self.pidfd)? != self.pidfd_id
             || identity(&self.daemon_proc)? != self.daemon_proc_id
             || identity(&dir_child(&self.proc, &self.expected.pid.to_string())?)?
                 != self.daemon_proc_id
@@ -520,10 +712,25 @@ impl NtsHeldDaemonProc {
         let expected = expected_ns(self.expected);
         let held = ns_ids(&self.held_ns)?;
         let observer = ns_ids(&self.observer_ns)?;
+        let fresh_daemon = namespaces(&self.daemon_proc)?;
+        let fresh_observer = namespaces(&self.observer_proc)?;
+        let fresh_pidfd = pidfd_namespaces(&self.pidfd)?;
+        check_proc_children(&self.daemon_proc, &fresh_daemon)?;
+        check_proc_children(&self.observer_proc, &fresh_observer)?;
+        // First profile requires one shared mount/time as well as PID/net/user
+        // namespace; cross-mount pathname equivalence needs separate proof.
         if held != expected
-            || ns_ids(&namespaces(&self.daemon_proc)?)? != held
-            || ns_ids(&namespaces(&self.observer_proc)?)? != observer
-            || [observer[0], observer[1], observer[3]] != [held[0], held[1], held[3]]
+            || observer != held
+            || ns_ids(&fresh_daemon)? != held
+            || ns_ids(&fresh_observer)? != observer
+            || ns_ids(&self.pidfd_ns)? != held
+            || ns_ids(&fresh_pidfd)? != held
+            || ns_uapi_ids(&self.held_ns)? != self.namespace_ids
+            || ns_uapi_ids(&self.observer_ns)? != self.namespace_ids
+            || ns_uapi_ids(&fresh_daemon)? != self.namespace_ids
+            || ns_uapi_ids(&fresh_observer)? != self.namespace_ids
+            || ns_uapi_ids(&self.pidfd_ns)? != self.namespace_ids
+            || ns_uapi_ids(&fresh_pidfd)? != self.namespace_ids
         {
             return Err(BAD);
         }
@@ -533,6 +740,9 @@ impl NtsHeldDaemonProc {
             self.expected.pid,
             Some((self.expected.uid, self.expected.gid)),
         )?;
+        if checked_pidfd_snapshot(&self.pidfd, self.expected)? != self.pidfd_snapshot {
+            return Err(BAD);
+        }
         require_live(&self.pidfd)
     }
 
@@ -554,6 +764,8 @@ impl NtsHeldDaemonProc {
             descriptors: first,
             proc_unix,
             pidfd_id: self.pidfd_id,
+            namespace_ids: self.namespace_ids,
+            pidfd_snapshot: self.pidfd_snapshot,
         })
     }
 }
@@ -566,15 +778,22 @@ pub struct NtsProcSocketSample {
     descriptors: FdScan,
     proc_unix: Vec<u8>,
     pidfd_id: FileIdentity,
+    namespace_ids: [u64; 5],
+    pidfd_snapshot: PidfdSnapshot,
 }
 
 impl NtsProcSocketSample {
+    pub(crate) fn scope_namespaces(&self) -> ([NtsNamespaceIdentity; 5], [u64; 5]) {
+        (expected_ns(self.process), self.namespace_ids)
+    }
     /// Compare complete observed descriptor set and original held pidfd across
     /// a command; cookie recheck and independent stop proof remain necessary.
     pub fn recheck_descriptors(&self, later: &Self) -> Checked<()> {
         if self.pidfd_id != later.pidfd_id
             || self.process != later.process
             || self.descriptors != later.descriptors
+            || self.namespace_ids != later.namespace_ids
+            || self.pidfd_snapshot != later.pidfd_snapshot
         {
             return Err(BAD);
         }
@@ -698,6 +917,7 @@ mod tests {
             network_namespace: ns(22),
             mount_namespace: ns(33),
             user_namespace: ns(44),
+            time_namespace: ns(55),
             uid: NTS_RUN_UID,
             gid: NTS_RUN_GID,
         }
@@ -723,6 +943,15 @@ mod tests {
     fn sample_fixture() -> NtsProcSocketSample {
         NtsProcSocketSample {
             process: identity_fixture(),
+            namespace_ids: [101, 102, 103, 104, 105],
+            pidfd_snapshot: PidfdSnapshot {
+                pid: 42,
+                tgid: 42,
+                ppid: 1,
+                cgroup_id: 123,
+                uids: [10001; 4],
+                gids: [10001; 4],
+            },
             pidfd_id: FileIdentity {
                 device: 2,
                 inode: 1u64 << 40,
@@ -744,6 +973,9 @@ mod tests {
     fn repeated_samples_bind_full_pidfs_and_descriptor_identity() {
         let before = sample_fixture();
         assert!(before.recheck_descriptors(&sample_fixture()).is_ok());
+        let mut changed_namespace = sample_fixture();
+        changed_namespace.namespace_ids[3] += 1;
+        assert!(before.recheck_descriptors(&changed_namespace).is_err());
         let mut changed = sample_fixture();
         changed.pidfd_id.inode += 1u64 << 32;
         assert!(before.recheck_descriptors(&changed).is_err());

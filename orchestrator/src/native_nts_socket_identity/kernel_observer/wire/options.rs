@@ -9,7 +9,7 @@ use rustix::fd::OwnedFd;
 use super::{BAD, Checked};
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-use rustix::fd::AsRawFd;
+use rustix::fd::{AsRawFd, FromRawFd};
 
 // include/uapi/asm-generic/socket.h and linux/uapi/linux/netlink.h, v6.18.
 // All netlink option responses below are native int (4 bytes). The socket
@@ -226,19 +226,23 @@ fn socket_cookies(fd: &OwnedFd) -> Checked<(u64, u64)> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum NamespaceKind {
+pub(crate) enum NamespaceKind {
     Pid,
     Net,
     User,
     Time,
+    Mount,
+    PidForChildren,
+    TimeForChildren,
 }
 #[cfg(any(test, target_arch = "x86_64", target_arch = "aarch64"))]
 fn exact_namespace_type(result: libc::c_int, expected: NamespaceKind) -> Checked<()> {
     let expected = match expected {
-        NamespaceKind::Pid => 0x2000_0000,
+        NamespaceKind::Pid | NamespaceKind::PidForChildren => 0x2000_0000,
         NamespaceKind::Net => 0x4000_0000,
         NamespaceKind::User => 0x1000_0000,
-        NamespaceKind::Time => 0x80,
+        NamespaceKind::Time | NamespaceKind::TimeForChildren => 0x80,
+        NamespaceKind::Mount => 0x0002_0000,
     };
     if result != expected {
         return Err(BAD);
@@ -246,10 +250,128 @@ fn exact_namespace_type(result: libc::c_int, expected: NamespaceKind) -> Checked
     Ok(())
 }
 
+// Linux 6.18 include/uapi/linux/pidfd.h, _IO(0xff, nr).
+// Exact active namespaces and PID/TIME_FOR_CHILDREN equality checks,
+// never pidfd_getfd.
+#[cfg(any(test, target_arch = "x86_64", target_arch = "aarch64"))]
+fn namespace_pidfd_request(kind: NamespaceKind) -> u32 {
+    match kind {
+        NamespaceKind::Mount => 0xff03,
+        NamespaceKind::Net => 0xff04,
+        NamespaceKind::Pid => 0xff05,
+        NamespaceKind::PidForChildren => 0xff06,
+        NamespaceKind::Time => 0xff07,
+        NamespaceKind::TimeForChildren => 0xff08,
+        NamespaceKind::User => 0xff09,
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn pidfd_namespace(fd: &OwnedFd, kind: NamespaceKind) -> Checked<OwnedFd> {
+    // SAFETY: caller independently checked the original descriptor is a
+    // pidfs FD. These seven fixed read-only PIDFD_GET_*_NAMESPACE ioctls
+    // take a zero argument and return a new owned nsfs FD (not the
+    // daemon's socket or other file). No namespace is entered.
+    let result = unsafe {
+        libc::ioctl(
+            fd.as_raw_fd(),
+            namespace_pidfd_request(kind) as _,
+            0 as libc::c_ulong,
+        )
+    };
+    if result < 0 {
+        return Err(BAD);
+    }
+    // SAFETY: on the independently pinned Linux ABI, success transfers
+    // ownership of the newly installed O_CLOEXEC nsfs descriptor.
+    // The caller immediately verifies its actual nsfs/type and ID.
+    Ok(unsafe { OwnedFd::from_raw_fd(result) })
+}
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub(crate) fn pidfd_namespace(_fd: &OwnedFd, _kind: NamespaceKind) -> Checked<OwnedFd> {
+    Err(BAD)
+}
+
+// PIDFD_INFO_SIZE_VER0=64 (include/uapi/linux/pidfd.h).
+// No optional EXIT/COREDUMP request: the pinned kernel provides PID,
+// credentials and cgroup ID for a visible live task. The result is still
+// an observation, and never substitutes for poll(pidfd) or stop proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PidfdSnapshot {
+    pub(crate) pid: u32,
+    pub(crate) tgid: u32,
+    pub(crate) ppid: u32,
+    pub(crate) cgroup_id: u64,
+    pub(crate) uids: [u32; 4],
+    pub(crate) gids: [u32; 4],
+}
+
+#[cfg(any(test, target_arch = "x86_64", target_arch = "aarch64"))]
+fn parse_pidfd_info(result: libc::c_int, bytes: &[u8; 64]) -> Checked<PidfdSnapshot> {
+    let read32 = |offset: usize| -> Checked<u32> {
+        Ok(u32::from_ne_bytes(
+            bytes
+                .get(offset..offset + 4)
+                .ok_or(BAD)?
+                .try_into()
+                .map_err(|_| BAD)?,
+        ))
+    };
+    let read64 = |offset: usize| -> Checked<u64> {
+        Ok(u64::from_ne_bytes(
+            bytes
+                .get(offset..offset + 8)
+                .ok_or(BAD)?
+                .try_into()
+                .map_err(|_| BAD)?,
+        ))
+    };
+    // Linux 6.18 always fills PID/CREDS/CGROUPID when configured; this
+    // first cgroup-v2 profile rejects missing/extra bits and exit claims.
+    if result != 0 || read64(0)? != 7 || read32(60)? != 0 {
+        return Err(BAD);
+    }
+    let snapshot = PidfdSnapshot {
+        cgroup_id: read64(8)?,
+        pid: read32(16)?,
+        tgid: read32(20)?,
+        ppid: read32(24)?,
+        uids: [read32(28)?, read32(36)?, read32(44)?, read32(52)?],
+        gids: [read32(32)?, read32(40)?, read32(48)?, read32(56)?],
+    };
+    if snapshot.pid == 0
+        || snapshot.pid != snapshot.tgid
+        || snapshot.ppid == 0
+        || snapshot.cgroup_id == 0
+    {
+        return Err(BAD);
+    }
+    Ok(snapshot)
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn pidfd_snapshot(fd: &OwnedFd) -> Checked<PidfdSnapshot> {
+    #[repr(align(8))]
+    struct Bytes([u8; 64]);
+    // Fully initialized mask=0, no optional exit/coredump extension,
+    // exact _IOWR(0xff,11,64) = 0xc040ff0b.
+    let mut bytes = Bytes([0; 64]);
+    // SAFETY: the caller holds the independently identified pidfs FD.
+    // This exact fixed-version read-only ioctl uses one aligned writable
+    // 64-byte initialized buffer whose lifetime covers the synchronous call.
+    let result = unsafe { libc::ioctl(fd.as_raw_fd(), 0xc040_ff0b_u32 as _, bytes.0.as_mut_ptr()) };
+    parse_pidfd_info(result, &bytes.0)
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub(crate) fn pidfd_snapshot(_fd: &OwnedFd) -> Checked<PidfdSnapshot> {
+    Err(BAD)
+}
+
 // include/uapi/linux/nsfs.h: _IOR(0xb7, 13, __u64); asm-generic/ioctl.h.
 // nsfs returns exactly 0 or an error and writes a native u64 via put_user.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub(super) fn namespace_id(fd: &OwnedFd, expected_type: NamespaceKind) -> Checked<u64> {
+pub(crate) fn namespace_id(fd: &OwnedFd, expected_type: NamespaceKind) -> Checked<u64> {
     // SAFETY: held nsfs FD, fixed no-pointer read-only NS_GET_NSTYPE ioctl.
     // Kernel returns exactly the CLONE_NEW* type, not an output buffer.
     let kind = unsafe { libc::ioctl(fd.as_raw_fd(), 0xb703_u32 as _, 0 as libc::c_ulong) };
@@ -264,7 +386,7 @@ pub(super) fn namespace_id(fd: &OwnedFd, expected_type: NamespaceKind) -> Checke
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-pub(super) fn namespace_id(_fd: &OwnedFd, _expected_type: NamespaceKind) -> Checked<u64> {
+pub(crate) fn namespace_id(_fd: &OwnedFd, _expected_type: NamespaceKind) -> Checked<u64> {
     Err(BAD)
 }
 
@@ -342,11 +464,67 @@ mod tests {
             (NamespaceKind::Net, 0x4000_0000),
             (NamespaceKind::User, 0x1000_0000),
             (NamespaceKind::Time, 0x80),
+            (NamespaceKind::Mount, 0x0002_0000),
         ] {
             assert!(exact_namespace_type(raw, kind).is_ok());
             assert!(exact_namespace_type(-1, kind).is_err());
             assert!(exact_namespace_type(0, kind).is_err());
         }
         assert!(exact_namespace_type(0x1000_0000, NamespaceKind::Net).is_err());
+    }
+    #[test]
+    fn pidfd_namespace_requests_are_fixed_active_namespaces() {
+        assert_eq!(namespace_pidfd_request(NamespaceKind::Mount), 0xff03);
+        assert_eq!(namespace_pidfd_request(NamespaceKind::Net), 0xff04);
+        assert_eq!(namespace_pidfd_request(NamespaceKind::Pid), 0xff05);
+        assert_eq!(
+            namespace_pidfd_request(NamespaceKind::PidForChildren),
+            0xff06
+        );
+        assert_eq!(namespace_pidfd_request(NamespaceKind::Time), 0xff07);
+        assert_eq!(
+            namespace_pidfd_request(NamespaceKind::TimeForChildren),
+            0xff08
+        );
+        assert_eq!(namespace_pidfd_request(NamespaceKind::User), 0xff09);
+    }
+    #[test]
+    fn pidfd_info_v0_uses_exact_masks_pid_and_credential_offsets() {
+        let mut bytes = [0u8; 64];
+        bytes[0..8].copy_from_slice(&7u64.to_ne_bytes());
+        bytes[8..16].copy_from_slice(&0x1_0000_0001u64.to_ne_bytes());
+        for (offset, value) in [
+            (16, 42u32),
+            (20, 42),
+            (24, 1),
+            (28, 10001),
+            (32, 10002),
+            (36, 10001),
+            (40, 10002),
+            (44, 10001),
+            (48, 10002),
+            (52, 10001),
+            (56, 10002),
+        ] {
+            bytes[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
+        }
+        let snapshot = parse_pidfd_info(0, &bytes).unwrap();
+        assert_eq!(snapshot.uids, [10001; 4]);
+        assert_eq!(snapshot.gids, [10002; 4]);
+        assert_eq!(snapshot.cgroup_id, 0x1_0000_0001);
+        assert!(parse_pidfd_info(-1, &bytes).is_err());
+        for mask in [0u64, 1, 3, 15, 23, 0x8000_0000] {
+            let mut bad = bytes;
+            bad[0..8].copy_from_slice(&mask.to_ne_bytes());
+            assert!(parse_pidfd_info(0, &bad).is_err());
+        }
+        for (offset, value) in [(16, 0u32), (20, 43), (24, 0), (60, 1)] {
+            let mut bad = bytes;
+            bad[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
+            assert!(parse_pidfd_info(0, &bad).is_err());
+        }
+        let mut bad = bytes;
+        bad[8..16].fill(0);
+        assert!(parse_pidfd_info(0, &bad).is_err());
     }
 }

@@ -56,6 +56,7 @@ pub struct NtsDaemonIdentity {
     pub network_namespace: NtsNamespaceIdentity,
     pub mount_namespace: NtsNamespaceIdentity,
     pub user_namespace: NtsNamespaceIdentity,
+    pub time_namespace: NtsNamespaceIdentity,
     pub uid: u32,
     pub gid: u32,
 }
@@ -216,6 +217,7 @@ impl NtsSocketCandidate {
                 p.network_namespace,
                 p.mount_namespace,
                 p.user_namespace,
+                p.time_namespace,
             ]
             .iter()
             .any(|identity| identity.inode == 0)
@@ -573,6 +575,7 @@ mod tests {
             network_namespace: namespace(200),
             mount_namespace: namespace(300),
             user_namespace: namespace(400),
+            time_namespace: namespace(500),
             uid: NTS_RUN_UID,
             gid: NTS_RUN_GID,
         }

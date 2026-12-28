@@ -329,6 +329,7 @@ fn list(command: &OwnedFd, expected: HeldNode) -> Checked<Option<u64>> {
 
 struct HeldLayout {
     root_path: String,
+    authority_digest: [u8; 32],
     root: OwnedFd,
     command: OwnedFd,
     root_node: HeldNode,
@@ -409,6 +410,7 @@ impl NtsHeldCommandDirectory {
         }
         let layout = HeldLayout {
             root_path,
+            authority_digest: *plan.authority_digest(),
             root,
             command,
             root_node,
@@ -475,6 +477,18 @@ pub struct NtsHeldIdleSocket<'a> {
 }
 
 impl NtsHeldIdleSocket<'_> {
+    pub(crate) fn recheck_for_plan(
+        &self,
+        plan: &NtsCollectorPlan,
+    ) -> Checked<IdleCommandDirectory> {
+        if plan.authority_digest() != &self.directory.layout.authority_digest
+            || plan.command_dir().strip_suffix("/cmd")
+                != Some(self.directory.layout.root_path.as_str())
+        {
+            return Err(BAD);
+        }
+        self.recheck()
+    }
     pub fn recheck(&self) -> Checked<IdleCommandDirectory> {
         let (later, fresh) = self.directory.sample_idle()?;
         if later != self.idle

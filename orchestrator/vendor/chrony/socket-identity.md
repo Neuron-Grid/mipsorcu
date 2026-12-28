@@ -245,8 +245,9 @@ independently prove the actual socket creation namespaces and lifecycle.
 
 `kernel_observer::wire` has no live execution-scope issuer in this
 revision. The future launcher must independently bind the original kernel
-pin/boot, private PID/net/user/time namespaces, exact observer PID,
-exclusive single-thread/FD-table scope, and absolute BOOTTIME deadline.
+pin/boot, private PID/net/user/mount namespaces and the independently
+anchored host initial time namespace, exact observer PID, exclusive
+single-thread/FD-table scope, and absolute BOOTTIME deadline.
 The private scope type cannot be constructed by deserialization or a
 public or crate-accessible constructor. No CLI or test calls its live
 socket operations.
@@ -271,7 +272,7 @@ net/core/{sock,net_namespace}.c and net/netlink/af_netlink.c.
 For both newly-created sockets, compare the actual SO_NETNS_COOKIE
 (native u64, exact 8 bytes) with the independently held network namespace
 NS_GET_ID (_IOR(0xb7, 13, __u64), 0x8008b70d). Every held and freshly
-opened PID/net/user/time namespace also has an exact non-sentinel 64-bit
+opened PID/net/user/time/mount namespace also has an exact non-sentinel 64-bit
 ID and exact NS_GET_NSTYPE (0xb703) rechecked alongside its existing dev/inode identity. The user namespace
 of the file credential still depends on the same single-threaded observer
 and creation-time scope; there is no independent socket getter for it.
@@ -316,3 +317,63 @@ bracket. Any wire or parse failure invalidates the entire session. No
 actual stopped-target/ENOENT route is exposed until independently proved
 scope stop and pathname absence are available. Nothing here by itself
 issues launch authority or adopts a report.
+
+
+### Held-target admission (not connected to launch)
+
+The live wire no longer accepts a caller-synthesized candidate or a pure
+`NtsBoundSocket` as its target. The first concrete profile requires daemon
+and observer to share the exact five PID, network, user, time and mount
+namespaces. The original pidfd-bound daemon and the observer hold these
+namespace handles and compare namespace type and 64-bit NS_GET_ID on
+held and fresh observations as well as dev/inode. The daemon additionally
+obtains the exact active five namespaces directly from the original
+pidfd via fixed PIDFD_GET_*_NAMESPACE ioctls, checks nsfs, O_RDONLY and
+CLOEXEC,
+then compares these independent held/fresh descriptors against procfs.
+Complete proc FD enumeration uses bounded RawDir from a fresh held
+scan handle; an ENOENT/read error cannot silently become EOF.
+The pinned kernel checks visible PID and PTRACE_MODE_READ_FSCREDS with
+exec_update_lock; errors, replacement or exit reject. Unlike pidfd_getfd,
+these ioctls return namespace handles, not daemon socket files. PIDFD_GET_INFO uses exact fixed 64-byte VER0 ABI, request mask0,
+requires the PID/CREDS/CGROUPID bits and exact pid/tgid, real/effective/
+saved/filesystem UID/GID; cgroup ID and parent remain stable in held
+before/after samples. The future launcher must bind the cgroup ID to the
+independently qualified private scope. This metadata is not liveness by
+itself; poll and namespace access still gate all observations. PID and
+time for-children ioctls and fixed procfs links must equal the active
+namespace identities; no pending unshare is allowed. ESRCH during exit
+rejects even if pidfd poll has not yet become readable. Both the daemon
+and observer start directly at UID/GID 10001; no root-to-user downgrade
+or CAP_SYS_PTRACE workaround. The first time namespace must be anchored
+to the trusted host initial time namespace before private launch, not
+merely the same namespace as a potentially offset daemon. This requires
+independent launcher authority. Same-binary re-exec and absence of
+third-party CLONE_FILES sharing cannot be proved by these observations;
+the trusted launch must independently forbid them. The wire independently
+checks all five scope identities and IDs against the sampled daemon.
+Different mount or time namespaces would need a separately qualified
+cross-namespace proof; do not silently weaken this first profile.
+The fixed chrony 4.9 launch profile still needs independent qualification:
+foreground mode avoids daemonization; asynchronous hostname resolution
+can temporarily create a thread and pipe even with hosts-only lookup;
+seccomp privops helpers can temporarily fork and create sockets. The
+default acquisitionport -1 also opens and closes per-transmit NTP sockets.
+An exact full-FD baseline can therefore reject a legitimate live daemon.
+Do not weaken the descriptor proof or change acquisitionport merely to
+make a test pass; qualify the real launch and explicit lifecycle first.
+
+A live target binding retains references to the original held daemon
+process, held idle pathname object and exact collector plan. The command
+directory checks the plan's root path and authority digest. Before and
+after each positive/target/positive diagnostic bracket, re-observe the
+path and the full daemon descriptor set and independently compare all
+scope identities, the derived candidate and the original pidfd identity.
+The resulting opaque live binding records the original diagnostic and
+control socket identities and port; subsequent checks must use the same
+binding with the same wire. Any mismatch or failure invalidates the wire,
+without adopting a partial bracket. No raw metadata binding, sequence
+replay or arbitrary caller-provided socket target is admitted.
+This is not a launch issuer or stop proof. Actual exclusive-process,
+mount, FD-table, kernel, time and watchdog qualification remain required.
+The pure parser still has synthetic tests and cannot mint a live binding.

@@ -16,7 +16,7 @@
 //! sendto; the BOOTTIME timer bounds poll/adoption, not an already blocked
 //! kernel syscall. A separately supervised helper/stop boundary remains mandatory.
 
-mod options;
+pub(crate) mod options;
 
 use std::io::IoSliceMut;
 
@@ -40,7 +40,9 @@ use rustix::{
 use super::{
     BAD, Checked, HeldNode, NtsHeldKernelHandler, PROC_MAGIC, child, fs_kind, held_node, read_fixed,
 };
-use crate::native_nts_collector::{NTS_RUN_GID, NTS_RUN_UID};
+use crate::native_nts_collector::{NTS_RUN_GID, NTS_RUN_UID, NtsCollectorPlan};
+use crate::native_nts_command_scope::observer::NtsHeldIdleSocket;
+use crate::native_nts_proc_observer::{NtsHeldDaemonProc, NtsProcSocketSample};
 use crate::native_nts_socket_identity::{
     NtsBoundSocket, NtsDiagDatagram, NtsNamespaceIdentity, NtsSocketCandidate, NtsUnixDiagRequest,
     qualification::{
@@ -55,7 +57,7 @@ const MAX_STATUS: usize = 64 * 1024;
 const MAX_REPLY: usize = 256;
 const MAX_REQUEST_NS: u64 = 2_000_000_000;
 const NANO: u64 = 1_000_000_000;
-const NS_NAMES: [&str; 4] = ["pid", "net", "user", "time"];
+const NS_NAMES: [&str; 5] = ["pid", "net", "user", "time", "mnt"];
 
 /// Future launch-only scope. No public constructor, no Deserialize, no
 /// conversion from synthetic or caller-observed data. Actual independent
@@ -63,8 +65,8 @@ const NS_NAMES: [&str; 4] = ["pid", "net", "user", "time"];
 #[derive(Debug)]
 pub struct NtsDiagExecutionScope {
     observer_pid: u32,
-    namespaces: [NtsNamespaceIdentity; 4],
-    namespace_ids: [u64; 4],
+    namespaces: [NtsNamespaceIdentity; 5],
+    namespace_ids: [u64; 5],
     boottime_deadline_ns: u64,
 }
 
@@ -159,6 +161,7 @@ fn namespace_ids(fds: &[OwnedFd]) -> Checked<Vec<u64>> {
         options::NamespaceKind::Net,
         options::NamespaceKind::User,
         options::NamespaceKind::Time,
+        options::NamespaceKind::Mount,
     ];
     if fds.len() != kinds.len() {
         return Err(BAD);
@@ -552,15 +555,49 @@ impl<'a> NtsDiagnosticWire<'a> {
 
 /// Only the qualified initial and live exact-target routes. An actual
 /// stopped-target route remains unavailable until independent full-scope
-/// stop and pathname-absence authority is integrated. A checked candidate
-/// is still only metadata; the caller must freshly acquire it through the
-/// held daemon proc/directory observers, not from untrusted input.
+/// stop and pathname-absence authority is integrated. Live admission is
+/// exclusively through held daemon and directory observations; no raw
+/// candidate or pure metadata binding can be supplied to these methods.
 pub struct NtsQualifiedDiagnosticWire<'a> {
     wire: NtsDiagnosticWire<'a>,
     control: NtsUnboundControl,
     session: NtsDiagControlSession,
     invalid: bool,
 }
+/// Opaque live binding. Original held input handles and baseline sampled
+/// descriptors survive every recheck; a pure NtsBoundSocket cannot be
+/// substituted, nor can the token be moved to a different wire.
+pub struct NtsLiveSocketBinding<'target, 'directory> {
+    plan: &'target NtsCollectorPlan,
+    directory: &'target NtsHeldIdleSocket<'directory>,
+    daemon: &'target NtsHeldDaemonProc,
+    baseline: NtsProcSocketSample,
+    bound: NtsBoundSocket,
+    diagnostic: SocketIdentity,
+    control: SocketIdentity,
+    port: u32,
+}
+
+fn check_namespace_binding(
+    expected_nodes: [NtsNamespaceIdentity; 5],
+    expected_ids: [u64; 5],
+    observed_nodes: [NtsNamespaceIdentity; 5],
+    observed_ids: [u64; 5],
+) -> Checked<()> {
+    if expected_nodes != observed_nodes
+        || expected_ids != observed_ids
+        || expected_nodes.iter().any(|node| node.inode == 0)
+        || expected_ids.iter().any(|id| matches!(*id, 0 | u64::MAX))
+        || expected_ids
+            .iter()
+            .enumerate()
+            .any(|(index, id)| expected_ids[..index].contains(id))
+    {
+        return Err(BAD);
+    }
+    Ok(())
+}
+
 impl NtsQualifiedDiagnosticWire<'_> {
     fn target_sequence(&self) -> Checked<u32> {
         self.wire.last_sequence.checked_add(2).ok_or(BAD)
@@ -575,6 +612,9 @@ impl NtsQualifiedDiagnosticWire<'_> {
         self.control.recheck(transport_before, control_before)?;
         if candidate.process.network_namespace != transport_before.network_namespace
             || candidate.process.user_namespace != transport_before.user_namespace
+            || candidate.process.pid_namespace != self.wire.observer.scope.namespaces[0]
+            || candidate.process.time_namespace != self.wire.observer.scope.namespaces[3]
+            || candidate.process.mount_namespace != self.wire.observer.scope.namespaces[4]
             || target.port_id != transport_before.port_id
             || target.socket_inode != candidate.socket_inode
             || u64::from(target.socket_inode) == transport_before.socket_inode
@@ -614,32 +654,85 @@ impl NtsQualifiedDiagnosticWire<'_> {
         })?;
         Ok((bracket, target_reply))
     }
-    pub fn confirm_target(&mut self, candidate: NtsSocketCandidate) -> Checked<NtsBoundSocket> {
+    fn sample_held_target(
+        &self,
+        plan: &NtsCollectorPlan,
+        directory: &NtsHeldIdleSocket<'_>,
+        daemon: &NtsHeldDaemonProc,
+    ) -> Checked<(NtsProcSocketSample, NtsSocketCandidate)> {
+        self.wire.recheck()?;
+        let idle = directory.recheck_for_plan(plan).map_err(|_| BAD)?;
+        let sample = daemon.sample()?;
+        let (nodes, ids) = sample.scope_namespaces();
+        let scope = &self.wire.observer.scope;
+        check_namespace_binding(scope.namespaces, scope.namespace_ids, nodes, ids)?;
+        if directory.recheck_for_plan(plan).map_err(|_| BAD)? != idle {
+            return Err(BAD);
+        }
+        let candidate = sample.candidate(plan, idle, scope.namespaces[1], scope.namespaces[2])?;
+        self.wire.recheck()?;
+        Ok((sample, candidate))
+    }
+
+    pub fn confirm_target<'target, 'directory>(
+        &mut self,
+        plan: &'target NtsCollectorPlan,
+        directory: &'target NtsHeldIdleSocket<'directory>,
+        daemon: &'target NtsHeldDaemonProc,
+    ) -> Checked<NtsLiveSocketBinding<'target, 'directory>> {
         if self.invalid {
             return Err(BAD);
         }
         self.invalid = true;
+        let (before, candidate) = self.sample_held_target(plan, directory, daemon)?;
         let request = candidate.first_request(self.wire.port, self.target_sequence()?)?;
         let (bracket, reply) = self.run_bracket(&candidate, request)?;
         let bound = bracket.confirm_target(candidate, reply.datagram())?;
+        let (after, after_candidate) = self.sample_held_target(plan, directory, daemon)?;
+        before.recheck_descriptors(&after)?;
+        if bound.candidate != after_candidate {
+            return Err(BAD);
+        }
+        let binding = NtsLiveSocketBinding {
+            plan,
+            directory,
+            daemon,
+            baseline: before,
+            bound,
+            diagnostic: self.wire.diag_identity,
+            control: self.wire.control_identity,
+            port: self.wire.port,
+        };
         self.invalid = false;
-        Ok(bound)
+        Ok(binding)
     }
-    pub fn recheck_target(
-        &mut self,
-        bound: &mut NtsBoundSocket,
-        candidate: &NtsSocketCandidate,
-    ) -> Checked<()> {
+
+    pub fn recheck_target(&mut self, binding: &mut NtsLiveSocketBinding<'_, '_>) -> Checked<()> {
         if self.invalid {
             return Err(BAD);
         }
         self.invalid = true;
-        if &bound.candidate != candidate {
+        if binding.diagnostic != self.wire.diag_identity
+            || binding.control != self.wire.control_identity
+            || binding.port != self.wire.port
+        {
             return Err(BAD);
         }
-        let request = bound.recheck_request(self.target_sequence()?)?;
-        let (bracket, reply) = self.run_bracket(candidate, request)?;
-        bracket.recheck_target(bound, candidate, reply.datagram())?;
+        let (before, candidate) =
+            self.sample_held_target(binding.plan, binding.directory, binding.daemon)?;
+        binding.baseline.recheck_descriptors(&before)?;
+        if binding.bound.candidate != candidate {
+            return Err(BAD);
+        }
+        let request = binding.bound.recheck_request(self.target_sequence()?)?;
+        let (bracket, reply) = self.run_bracket(&candidate, request)?;
+        bracket.recheck_target(&mut binding.bound, &candidate, reply.datagram())?;
+        let (after, after_candidate) =
+            self.sample_held_target(binding.plan, binding.directory, binding.daemon)?;
+        binding.baseline.recheck_descriptors(&after)?;
+        if candidate != after_candidate {
+            return Err(BAD);
+        }
         self.invalid = false;
         Ok(())
     }
@@ -669,6 +762,41 @@ impl NtsWireReply {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scope_binding_requires_all_five_distinct_64bit_ids_and_nodes() {
+        let nodes = std::array::from_fn(|i| NtsNamespaceIdentity {
+            device: 4,
+            inode: i as u64 + 10,
+        });
+        let ids = [101, 102, 103, 104, 105];
+        assert!(check_namespace_binding(nodes, ids, nodes, ids).is_ok());
+        for index in 0..5 {
+            let mut wrong = nodes;
+            wrong[index].inode += 100;
+            assert!(check_namespace_binding(nodes, ids, wrong, ids).is_err());
+            let mut wrong = ids;
+            wrong[index] += 100;
+            assert!(check_namespace_binding(nodes, ids, nodes, wrong).is_err());
+        }
+        assert!(
+            check_namespace_binding(
+                nodes,
+                [101, 102, 103, 104, 104],
+                nodes,
+                [101, 102, 103, 104, 104]
+            )
+            .is_err()
+        );
+        assert!(
+            check_namespace_binding(
+                nodes,
+                [0, 102, 103, 104, 105],
+                nodes,
+                [0, 102, 103, 104, 105]
+            )
+            .is_err()
+        );
+    }
     #[test]
     fn canonical_sender_rejects_userspace_multicast_or_wrong_family() {
         assert_eq!(
