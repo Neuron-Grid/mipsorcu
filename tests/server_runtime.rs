@@ -3913,6 +3913,62 @@ async fn invalid_jwt_records_auth_failure_audit() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn future_nbf_rejected_before_alias_resolve_rpc() -> Result<(), Box<dyn std::error::Error>> {
+    let alias = "future-activation-alias";
+    let (secret_id, _) = decrypt_row_json(b"synthetic alias seed")?;
+    let resolve_body = alias_resolve_row_json(&secret_id, alias)?.to_string();
+    // Audit append ignores response body, so the same one-request loopback mock
+    // can serve both the old unauthorized resolve path and the corrected audit path.
+    let (supabase_url, receiver, server_thread) =
+        spawn_supabase_alias_resolve_server(resolve_body)?;
+    let state = test_app_state(&supabase_url, temp_path("future-nbf-auth-failure"))?;
+    let mut header = Header::new(Algorithm::RS256);
+    header.kid = Some(JWT_KEY_ID.to_owned());
+    let token = encode(
+        &header,
+        &json!({
+            "sub": OWNER_USER_ID,
+            "iss": JWT_ISSUER,
+            "aud": JWT_AUDIENCE,
+            "exp": 4_102_444_800u64,
+            "nbf": jsonwebtoken::get_current_timestamp() + 3600,
+        }),
+        &EncodingKey::from_rsa_pem(RSA_PRIVATE_KEY_PEM.as_bytes())?,
+    )?;
+    let (app_url, app_task) = spawn_app(state).await?;
+    let response = reqwest::Client::new()
+        .post(format!("{app_url}/v1/aliases/resolve"))
+        .bearer_auth(&token)
+        .json(&json!({"alias": alias}))
+        .send()
+        .await?;
+    let status = response.status();
+    let body: Value = response.json().await?;
+    let request = receiver.recv_timeout(Duration::from_secs(2))?;
+    let reached_resolve = request.path.ends_with("/rpc_resolve_secret_alias");
+    let revealed_id = body["secret_id"] == secret_id;
+    eprintln!(
+        "future nbf HTTP: status={}, reached_resolve_rpc={reached_resolve}, returned_secret_id={revealed_id}",
+        status.as_u16()
+    );
+    app_task.abort();
+    let _ = app_task.await;
+    server_thread
+        .join()
+        .map_err(|_| std::io::Error::other("mock server panicked"))??;
+    assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED);
+    assert_eq!(body["code"], "unauthorized");
+    assert!(!body.to_string().contains(&token));
+    assert!(!revealed_id);
+    assert_eq!(request.path, "/rest/v1/rpc/rpc_append_audit_event");
+    let audit = request.body.as_ref().expect("auth failure audit");
+    assert_auth_failure_audit_body(audit, "jwt_verification_failed");
+    assert!(!audit.to_string().contains(&token));
+    assert!(receiver.try_recv().is_err());
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn auth_failure_audit_falls_back_without_changing_401_response() {
     let (supabase_url, receiver, server_thread) = spawn_supabase_single_request_server(
         500,

@@ -77,6 +77,8 @@ impl JwtVerifier {
         validation.set_issuer(&[self.config.issuer.as_str()]);
         validation.set_audience(&[self.config.audience.as_str()]);
         validation.leeway = self.config.leeway_seconds;
+        // nbf is optional, but when present a signed token must not be accepted early.
+        validation.validate_nbf = true;
 
         let token = decode::<RegisteredJwtClaims>(raw_jwt.as_str(), &decoding_key, &validation)
             .map_err(map_jwt_error)?;

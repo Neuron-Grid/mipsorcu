@@ -83,7 +83,7 @@ fn claims(sub: &str, iss: &str, aud: &str, exp: u64) -> TestClaims {
 fn signed_token_with_key_id(
     key_id: Option<&str>,
     algorithm: Algorithm,
-    claims: TestClaims,
+    claims: impl Serialize,
 ) -> TestResult<String> {
     let mut header = Header::new(algorithm);
     header.kid = key_id.map(str::to_owned);
@@ -226,6 +226,85 @@ fn verifier_rejects_expired_token() -> TestResult<()> {
 
     assert!(matches!(result, Err(JwtVerificationError::Expired)));
 
+    Ok(())
+}
+
+fn token_with_nbf(nbf: serde_json::Value) -> TestResult<RawJwt> {
+    let mut c = serde_json::to_value(claims(SUBJECT_USER_ID, ISSUER, AUDIENCE, 4_102_444_800))?;
+    c["nbf"] = nbf;
+    let token = signed_token_with_key_id(Some(KEY_ID), Algorithm::RS256, c)?;
+    Ok(RawJwt::new(&token)?)
+}
+
+fn assert_nbf_rejected(nbf: serde_json::Value, scenario: &str) -> TestResult<()> {
+    let token = token_with_nbf(nbf)?;
+    let result = verifier()?.verify(&token);
+    eprintln!("{scenario}: authenticated={}", result.is_ok());
+    assert!(
+        result.is_err(),
+        "signed JWT with invalid or future nbf was accepted"
+    );
+    Ok(())
+}
+
+#[test]
+fn verifier_nbf_rejects_future_activation() -> TestResult<()> {
+    assert_nbf_rejected(
+        serde_json::json!(jsonwebtoken::get_current_timestamp() + 3600),
+        "future nbf",
+    )
+}
+
+#[test]
+fn verifier_nbf_rejects_string_activation() -> TestResult<()> {
+    assert_nbf_rejected(serde_json::json!("1"), "string nbf")
+}
+
+#[test]
+fn verifier_nbf_rejects_null_activation() -> TestResult<()> {
+    assert_nbf_rejected(serde_json::Value::Null, "null nbf")
+}
+
+#[test]
+fn verifier_nbf_rejects_negative_activation() -> TestResult<()> {
+    assert_nbf_rejected(serde_json::json!(-1), "negative nbf")
+}
+
+#[test]
+fn verifier_nbf_rejects_object_activation() -> TestResult<()> {
+    assert_nbf_rejected(serde_json::json!({"seconds": 1}), "object nbf")
+}
+
+#[test]
+fn verifier_nbf_accepts_missing_past_and_current_activation() -> TestResult<()> {
+    assert!(verifier()?.verify(&RawJwt::new(&valid_token()?)?).is_ok());
+    for nbf in [
+        serde_json::json!(1),
+        serde_json::json!(1.25),
+        serde_json::json!(jsonwebtoken::get_current_timestamp()),
+    ] {
+        assert!(verifier()?.verify(&token_with_nbf(nbf)?).is_ok());
+    }
+    Ok(())
+}
+
+#[test]
+fn verifier_nbf_applies_configured_leeway() -> TestResult<()> {
+    let now = jsonwebtoken::get_current_timestamp();
+    let verifier = JwtVerifier::new(
+        JwtVerifierConfig::with_leeway_seconds(ISSUER, AUDIENCE, 120)?,
+        jwks_with_key_id(KEY_ID)?,
+    );
+    assert!(
+        verifier
+            .verify(&token_with_nbf(serde_json::json!(now + 60))?)
+            .is_ok()
+    );
+    assert!(
+        verifier
+            .verify(&token_with_nbf(serde_json::json!(now + 3600))?)
+            .is_err()
+    );
     Ok(())
 }
 
