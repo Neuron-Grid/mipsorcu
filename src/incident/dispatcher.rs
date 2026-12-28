@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -71,6 +71,11 @@ struct RateLimitWindow {
     suppressed_count: u64,
 }
 
+enum RateLimitAdmission {
+    Admitted(Option<Box<RateLimitWindow>>),
+    Suppressed { count: u64, remaining_seconds: u64 },
+}
+
 pub struct IncidentDispatcher<N, A>
 where
     N: IncidentNotifier,
@@ -115,16 +120,24 @@ where
     pub async fn dispatch(&self, notification: IncidentNotification) -> IncidentDispatchOutcome {
         self.flush_due_aggregates().await;
 
-        if notification.severity != IncidentSeverity::Critical
-            && let Some(suppressed_count) = self.suppress_if_rate_limited(&notification)
-        {
-            self.record_suppressed_audit(&notification, suppressed_count)
-                .await;
-            return IncidentDispatchOutcome::Suppressed;
+        match self.admit(&notification) {
+            RateLimitAdmission::Suppressed {
+                count,
+                remaining_seconds,
+            } => {
+                self.record_suppressed_audit(&notification, count, remaining_seconds)
+                    .await;
+                IncidentDispatchOutcome::Suppressed
+            }
+            RateLimitAdmission::Admitted(expired_window) => {
+                if let Some(window) = expired_window
+                    && let Some(aggregate) = build_aggregate_notification(&window)
+                {
+                    let _ = self.send_and_record(aggregate).await;
+                }
+                self.send_and_record(notification).await
+            }
         }
-
-        self.remember_rate_limit_window(&notification);
-        self.send_and_record(notification).await
     }
 
     pub async fn flush_due_aggregates(&self) {
@@ -134,39 +147,47 @@ where
         }
     }
 
-    fn suppress_if_rate_limited(&self, notification: &IncidentNotification) -> Option<u64> {
-        let key = RateLimitKey::from_notification(notification);
-        let mut guard = match self.windows.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-
-        let window = guard.get_mut(&key)?;
-        if window.started_at.elapsed() >= self.rate_limit_window {
-            return None;
-        }
-        window.suppressed_count = window.suppressed_count.saturating_add(1);
-        Some(window.suppressed_count)
-    }
-
-    fn remember_rate_limit_window(&self, notification: &IncidentNotification) {
+    fn admit(&self, notification: &IncidentNotification) -> RateLimitAdmission {
         if notification.severity == IncidentSeverity::Critical {
-            return;
+            return RateLimitAdmission::Admitted(None);
         }
-
         let key = RateLimitKey::from_notification(notification);
         let mut guard = match self.windows.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        guard.insert(
-            key,
-            RateLimitWindow {
-                started_at: Instant::now(),
-                first_notification: notification.clone(),
-                suppressed_count: 0,
-            },
-        );
+
+        // The check, suppression count update, and first/next window reservation
+        // share one lock and one timestamp. A concurrent flush can only retire
+        // the old window once, even if the initial async flush crossed its expiry.
+        let now = Instant::now();
+        let new_window = || RateLimitWindow {
+            started_at: now,
+            first_notification: notification.clone(),
+            suppressed_count: 0,
+        };
+        match guard.entry(key) {
+            Entry::Vacant(entry) => {
+                entry.insert(new_window());
+                RateLimitAdmission::Admitted(None)
+            }
+            Entry::Occupied(mut entry) => {
+                let window = entry.get_mut();
+                let elapsed = now.saturating_duration_since(window.started_at);
+                if elapsed < self.rate_limit_window {
+                    window.suppressed_count = window.suppressed_count.saturating_add(1);
+                    RateLimitAdmission::Suppressed {
+                        count: window.suppressed_count,
+                        remaining_seconds: self.rate_limit_window.saturating_sub(elapsed).as_secs(),
+                    }
+                } else {
+                    let expired_window = entry.insert(new_window());
+                    RateLimitAdmission::Admitted(
+                        (expired_window.suppressed_count > 0).then(|| Box::new(expired_window)),
+                    )
+                }
+            }
+        }
     }
 
     fn take_due_aggregates(&self) -> Vec<IncidentNotification> {
@@ -312,6 +333,7 @@ where
         &self,
         notification: &IncidentNotification,
         suppressed_count: u64,
+        remaining_seconds: u64,
     ) {
         let source_event_at = match notification_source_event_at(notification) {
             Ok(source_event_at) => source_event_at,
@@ -324,7 +346,7 @@ where
             notification.incident_id.clone(),
             notification.category,
             suppressed_count,
-            self.window_remaining_seconds(notification),
+            remaining_seconds,
             source_event_at,
         )
         .build()
@@ -375,22 +397,6 @@ where
         if let Err(error) = self.audit_recorder.record(&event).await {
             log_audit_record_failure(error);
         }
-    }
-
-    fn window_remaining_seconds(&self, notification: &IncidentNotification) -> u64 {
-        let key = RateLimitKey::from_notification(notification);
-        let guard = match self.windows.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        guard
-            .get(&key)
-            .map(|window| {
-                self.rate_limit_window
-                    .saturating_sub(window.started_at.elapsed())
-                    .as_secs()
-            })
-            .unwrap_or(0)
     }
 }
 
