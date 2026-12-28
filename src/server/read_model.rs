@@ -173,7 +173,8 @@ pub async fn fetch_current_secret_version(
         .await
         .map_err(FetchCurrentSecretVersionError::Upstream)?;
 
-    select_single_current_secret_version_row(rows)
+    validate_requested_secret_rows(secret_id, rows.iter().map(|row| row.secret_id.as_str()))
+        .and_then(|()| select_single_current_secret_version_row(rows))
         .and_then(parse_decrypt_row)
         .map_err(FetchCurrentSecretVersionError::Api)
 }
@@ -189,9 +190,28 @@ pub async fn fetch_current_secret_write_state(
         .await
         .map_err(FetchCurrentSecretVersionError::Upstream)?;
 
-    select_single_current_secret_write_state_row(rows)
+    validate_requested_secret_rows(secret_id, rows.iter().map(|row| row.secret_id.as_str()))
+        .and_then(|()| select_single_current_secret_write_state_row(rows))
         .and_then(parse_current_secret_write_state)
         .map_err(FetchCurrentSecretVersionError::Api)
+}
+
+// The DB query is filtered by secret_id. Even an internally valid row for another
+// secret must never be used for decrypt, write preparation or alias authorization.
+fn validate_requested_secret_rows<'a>(
+    requested: &SecretId,
+    row_ids: impl IntoIterator<Item = &'a str>,
+) -> Result<(), ApiError> {
+    for row_id in row_ids {
+        let actual = SecretId::parse(row_id)
+            .map_err(|_| ApiError::DbIntegrityViolation("secret_id is invalid".to_owned()))?;
+        if &actual != requested {
+            return Err(ApiError::DbIntegrityViolation(
+                "secret_id does not match the requested secret".to_owned(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub async fn resolve_secret_ref(

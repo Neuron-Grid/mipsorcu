@@ -2345,6 +2345,319 @@ async fn restore_test_rejects_ciphertext_tampering_via_runtime()
     Ok(())
 }
 
+/// Serve the read, then either the existing rejection audit or the old successful
+/// request path. No real service: the terminal response is entirely synthetic.
+fn spawn_secret_id_correlation_server(
+    rows: Value,
+) -> Result<(TestServerHandle, mpsc::Sender<()>), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let addr = listener.local_addr()?;
+    let (sender, receiver) = mpsc::channel();
+    let (stop_tx, stop_rx) = mpsc::channel();
+    let server = thread::spawn(move || {
+        for _ in 0..5 {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if stop_rx.try_recv().is_ok() {
+                            return Ok(());
+                        }
+                        if Instant::now() >= deadline {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "missing secret correlation RPC",
+                            ));
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
+            stream.set_nonblocking(false)?;
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+            let request = read_http_request(&mut stream)?;
+            let (body, terminal) = if request.path.starts_with("/rest/v1/secret_versions") {
+                (rows.to_string(), false)
+            } else if request.path.starts_with("/rest/v1/ledger_chain_state") {
+                (ledger_chain_head_body(), false)
+            } else if request
+                .path
+                .ends_with("/rpc_append_audit_event_with_ledger")
+            {
+                (ledger_append_success_body(&request)?, true)
+            } else if request.path.ends_with("/rpc_append_audit_event") {
+                (r#""ok""#.to_owned(), true)
+            } else if request.path.ends_with("/rpc_create_secret_alias") {
+                (
+                    json!([{"secret_alias_id": "750e8400-e29b-41d4-a716-446655440000"}])
+                        .to_string(),
+                    true,
+                )
+            } else if request.path.ends_with("/rpc_write_secret_version") {
+                let b = request
+                    .body
+                    .as_ref()
+                    .ok_or_else(|| std::io::Error::other("missing write body"))?;
+                (
+                    json!([{
+                        "secret_id": b["p_secret_id"],
+                        "secret_version_id": b["p_secret_version_id"],
+                        "version": b["p_version"],
+                        "purged_version_ids": [],
+                    }])
+                    .to_string(),
+                    true,
+                )
+            } else {
+                return Err(std::io::Error::other("unexpected secret correlation RPC"));
+            };
+            sender
+                .send(request)
+                .map_err(|_| std::io::Error::other("capture channel closed"))?;
+            write_http_response(&mut stream, 200, "OK", &body)?;
+            if terminal {
+                return Ok(());
+            }
+        }
+        Err(std::io::Error::other("no terminal secret correlation RPC"))
+    });
+    Ok(((format!("http://{addr}"), receiver, server), stop_tx))
+}
+
+/// Historical version 1 and valid current version 2 of the same secret. Include
+/// uppercase UUID spelling in one row: typed identity, not string spelling, is
+/// the boundary. The v2 envelope is authentically encrypted and bound to v2 AAD.
+fn same_secret_history_rows() -> Result<(String, Value), Box<dyn std::error::Error>> {
+    let (secret_id, mut rows) = decrypt_v02_row_json(b"historical synthetic data")?;
+    rows[0]["id"] = json!(mipsorcu::SecretVersionId::generate()?.as_canonical_string());
+    let keyring = MasterKeyRing::single(KeyVersion::new(1)?, sample_master_key())?;
+    let id = SecretId::parse(&secret_id)?;
+    let current = mipsorcu::CurrentSecretVersionState::from_metadata(
+        id,
+        mipsorcu::SecretVersion::new(1)?,
+        OwnerUserId::parse(OWNER_USER_ID)?,
+        Classification::new(CLASSIFICATION)?,
+    );
+    let rotated = mipsorcu::prepare_existing_secret_version_with_keyring(
+        &keyring,
+        mipsorcu::ExistingSecretVersionInput::new(
+            current,
+            DeviceId::new(DEVICE_ID)?,
+            CreatedAt::parse(CREATED_AT)?,
+            Plaintext::new(b"current synthetic data".to_vec()),
+        ),
+    )?;
+    let mut current_row = rows[0].clone();
+    let version_id = rotated.secret_version_id().as_canonical_string();
+    current_row["id"] = json!(version_id);
+    current_row["secret_id"] = json!(secret_id.to_uppercase());
+    current_row["version"] = json!(rotated.version().get());
+    current_row["aad_context"] = rotated.aad_context().clone();
+    current_row["ciphertext"] = json!(format!(
+        "\\x{}",
+        hex::encode(rotated.ciphertext().as_bytes())
+    ));
+    current_row["nonce_or_iv"] = json!(format!(
+        "\\x{}",
+        hex::encode(rotated.nonce_or_iv().as_bytes())
+    ));
+    current_row["wrapped_dek"] = json!(format!(
+        "\\x{}",
+        hex::encode(rotated.wrapped_dek().expect("v2 envelope").as_bytes())
+    ));
+    current_row["secrets"]["current_version_id"] = json!(version_id);
+    rows[0]["secrets"]["current_version_id"] = json!(version_id);
+    rows.as_array_mut().expect("fixture rows").push(current_row);
+    Ok((secret_id, rows))
+}
+
+async fn assert_secret_id_correlation(
+    operation: &str,
+    requested: &str,
+    returned: &str,
+    rows: Value,
+    reject: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let ((supabase_url, rx, server), stop) = spawn_secret_id_correlation_server(rows)?;
+    let state = test_app_state(&supabase_url, temp_path("secret-id-correlation"))?;
+    let readiness = state.readiness_state.clone();
+    let log_buffer = SharedLogBuffer::default();
+    let subscriber = build_log_subscriber(log_buffer.clone());
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let token = valid_token()?;
+    let (app_url, app_task) = spawn_app(state).await?;
+    let request = reqwest::Client::new()
+        .post(format!("{app_url}/v1/secrets/{requested}/{operation}"))
+        .bearer_auth(&token);
+    let request = match operation {
+        "versions" => request.json(&json!({"device_id": DEVICE_ID, "plaintext_hex": "00aa11ff"})),
+        "aliases" => request.json(&json!({"alias": "synthetic-correlation-alias"})),
+        "decrypt" => request,
+        _ => return Err(std::io::Error::other("unknown fixture operation").into()),
+    };
+    let response = request.send().await?;
+    let status = response.status();
+    let body: Value = response.json().await?;
+    app_task.abort();
+    let _ = app_task.await;
+    let _ = stop.send(());
+    server
+        .join()
+        .map_err(|_| std::io::Error::other("correlation mock panicked"))??;
+    let requests: Vec<_> = rx.try_iter().collect();
+    let terminal = requests.last().expect("terminal RPC");
+    let terminal_body = terminal.body.as_ref().unwrap_or(&Value::Null);
+    let audit_construction_failed = readiness
+        .snapshot()
+        .failure_audit_both_failed_last_at
+        .is_some();
+    let logs = log_buffer.contents();
+    let returned_plaintext = body.get("plaintext_hex").is_some();
+    let returned_id_matches_foreign = body["secret_id"] == returned && returned != requested;
+    let wrong_write = terminal.path.ends_with("/rpc_write_secret_version")
+        && terminal_body["p_secret_id"] == returned
+        && returned != requested;
+    let foreign_ledger_target = wrong_write
+        && terminal_body["p_ledger_entries"]
+            .as_array()
+            .is_some_and(|entries| {
+                entries.iter().any(|entry| {
+                    entry["p_target_secret_id"] == returned
+                        && entry["p_signature"]
+                            .as_str()
+                            .is_some_and(|sig| sig.starts_with("\\x") && sig.len() == 130)
+                })
+            });
+    let wrong_alias_authorization = terminal.path.ends_with("/rpc_create_secret_alias")
+        && terminal_body["p_secret_id"] == requested
+        && returned != requested;
+    eprintln!(
+        "{operation}: status={}, plaintext_returned={returned_plaintext}, foreign_id_returned={returned_id_matches_foreign}, foreign_write_submitted={wrong_write}, foreign_signed_ledger_target={foreign_ledger_target}, alias_submitted_using_foreign_row={wrong_alias_authorization}, rpc_count={}, terminal={}, audit_construction_failed={audit_construction_failed}",
+        status.as_u16(),
+        requests.len(),
+        terminal.path
+    );
+    assert!(
+        requests[0]
+            .path
+            .contains(&format!("secret_id=eq.{requested}"))
+    );
+    if reject {
+        assert_eq!(status, reqwest::StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body["code"], "db_integrity_violation");
+        assert!(!returned_plaintext);
+        assert!(!body.to_string().contains(&token));
+        if operation == "versions" {
+            // Existing encrypt_rotate failure metadata requires a prepared version and
+            // secret_version_id, which do not exist at this early rejection point.
+            // Do not fabricate them. The existing failure path marks the internal
+            // readiness audit failure state instead of emitting an invalid audit.
+            assert_eq!(requests.len(), 1, "no retention, signing or write RPC");
+            assert!(audit_construction_failed);
+            assert!(logs.contains("audit_event_build_failed"));
+            assert!(logs.contains("audit metadata is missing required key: version"));
+        } else {
+            assert_eq!(requests.len(), 2, "only request read and failure audit");
+            assert_eq!(terminal.path, "/rest/v1/rpc/rpc_append_audit_event");
+            assert_eq!(terminal_body["p_target_secret_id"], requested);
+            assert_eq!(terminal_body["p_result"], "failure");
+            let action = if operation == "decrypt" {
+                "decrypt"
+            } else {
+                "secret_alias_create"
+            };
+            assert_eq!(terminal_body["p_action"], action);
+            assert!(!terminal_body.to_string().contains(&token));
+            assert!(!audit_construction_failed);
+        }
+        assert!(!logs.contains(&token));
+    } else {
+        assert!(status.is_success());
+        assert_eq!(body["secret_id"], requested);
+        if operation == "decrypt" {
+            assert_eq!(body["version"], 2);
+            assert_eq!(
+                body["plaintext_hex"],
+                hex::encode(b"current synthetic data")
+            );
+        } else if operation == "versions" {
+            assert_eq!(terminal_body["p_secret_id"], requested);
+            assert_eq!(terminal_body["p_version"], 3);
+        }
+    }
+    Ok(())
+}
+
+const OTHER_REQUESTED_SECRET_ID: &str = "550e8400-e29b-41d4-a716-446655440000";
+
+#[tokio::test(flavor = "current_thread")]
+async fn secret_id_correlation_rejects_foreign_legacy_decrypt_row()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (returned, rows) = decrypt_row_json(b"synthetic legacy foreign row")?;
+    assert_secret_id_correlation("decrypt", OTHER_REQUESTED_SECRET_ID, &returned, rows, true).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn secret_id_correlation_rejects_foreign_v02_decrypt_row()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (returned, rows) = decrypt_v02_row_json(b"synthetic v02 foreign row")?;
+    assert_secret_id_correlation("decrypt", OTHER_REQUESTED_SECRET_ID, &returned, rows, true).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn secret_id_correlation_rejects_foreign_rotate_state()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (returned, rows) = decrypt_v02_row_json(b"synthetic foreign rotate row")?;
+    assert_secret_id_correlation("versions", OTHER_REQUESTED_SECRET_ID, &returned, rows, true).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn secret_id_correlation_rejects_foreign_alias_authorization()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (returned, rows) = decrypt_v02_row_json(b"synthetic foreign alias row")?;
+    assert_secret_id_correlation("aliases", OTHER_REQUESTED_SECRET_ID, &returned, rows, true).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn secret_id_correlation_rejects_foreign_historical_row_in_read()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (requested, mut rows) = same_secret_history_rows()?;
+    let (foreign, foreign_rows) = same_secret_history_rows()?;
+    rows.as_array_mut()
+        .expect("rows")
+        .push(foreign_rows[0].clone());
+    assert_secret_id_correlation("decrypt", &requested, &foreign, rows, true).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn secret_id_correlation_rejects_foreign_historical_row_in_write_state()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (requested, mut rows) = same_secret_history_rows()?;
+    let (foreign, foreign_rows) = same_secret_history_rows()?;
+    rows.as_array_mut()
+        .expect("rows")
+        .push(foreign_rows[0].clone());
+    assert_secret_id_correlation("versions", &requested, &foreign, rows, true).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn secret_id_correlation_accepts_same_secret_historical_rows_and_uuid_case_read()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (requested, rows) = same_secret_history_rows()?;
+    assert_secret_id_correlation("decrypt", &requested, &requested, rows, false).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn secret_id_correlation_accepts_same_secret_historical_rows_and_uuid_case_write()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (requested, rows) = same_secret_history_rows()?;
+    assert_secret_id_correlation("versions", &requested, &requested, rows, false).await
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn decrypt_endpoint_returns_plaintext_after_audit_and_ledger_append() {
     let plaintext = b"router secret";
