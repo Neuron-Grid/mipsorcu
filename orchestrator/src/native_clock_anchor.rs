@@ -322,7 +322,7 @@ pub struct CheckedOperatorClockWindow {
 fn ceil_div(n: u128, d: u128) -> Option<u128> {
     n.checked_add(d.checked_sub(1)?)?.checked_div(d)
 }
-fn advance_lower(n: u64) -> Option<u64> {
+pub(crate) fn advance_lower(n: u64) -> Option<u64> {
     u64::try_from(
         u128::from(n)
             .checked_mul(PPM)?
@@ -330,7 +330,7 @@ fn advance_lower(n: u64) -> Option<u64> {
     )
     .ok()
 }
-fn advance_upper(n: u64) -> Option<u64> {
+pub(crate) fn advance_upper(n: u64) -> Option<u64> {
     u64::try_from(ceil_div(
         u128::from(n).checked_mul(PPM)?,
         PPM - RATE_MARGIN_PPM,
@@ -348,7 +348,7 @@ fn conservative_boot_duration(real_ns: u64) -> Option<u64> {
 
 // Conservative elapsed time bounds under the independently required rate
 // qualification. RAW is an anomaly check only, not a tighter UTC upper bound.
-fn elapsed_clock_bounds(
+pub(crate) fn elapsed_clock_bounds(
     earlier: MonotonicSample,
     now: MonotonicSample,
 ) -> Result<(u64, u64), NativeClockAnchorError> {

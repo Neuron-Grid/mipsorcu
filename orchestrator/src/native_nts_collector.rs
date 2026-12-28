@@ -16,6 +16,8 @@ use crate::provider_task_input::decode_disclosure_hash;
 const MAX_DESCRIPTOR_BYTES: usize = 16 * 1024;
 const MAX_CERTIFICATE_BYTES: usize = 1024 * 1024;
 const MAX_SOCKET_PATH_BYTES: usize = 100;
+/// Fixed virtual frequency adjustment ceiling, in ppm.
+pub(crate) const MAX_DRIFT_PPM: u64 = 1_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NtsCollectorError {
@@ -260,7 +262,7 @@ impl PinnedNtsCollector {
         let config_path = format!("{root}/chrony.conf");
         let command_socket = format!("{root}/chronyd.sock");
         let mut config = format!(
-            "pidfile {root}/chronyd.pid\nbindcmdaddress {command_socket}\nport 0\ncmdport 0\nauthselectmode require\nminsources 3\ncombinelimit 0\nmaxdistance 2.0\nnosystemcert\nnocerttimecheck 0\nrefresh 0\n"
+            "pidfile {root}/chronyd.pid\nbindcmdaddress {command_socket}\nport 0\ncmdport 0\nauthselectmode require\nminsources 3\ncombinelimit 0\nmaxdistance 2.0\nmaxdrift {MAX_DRIFT_PPM}\nnosystemcert\nnocerttimecheck 0\nrefresh 0\nntsrefresh 3600\n"
         );
         let mut hosts = String::new();
         let certificate_paths = std::array::from_fn(|i| format!("{root}/cert{}.pem", i + 1));
@@ -277,18 +279,24 @@ impl PinnedNtsCollector {
                 operator.ntp_endpoint.port(),
             )
             .expect("String write");
+            // The NTS-KE client appends a trailing dot to a negotiated
+            // DNS name before resolution. NSS files (glibc 2.41) compares
+            // names/aliases literally, case-insensitive; pin both forms
+            // to the same address. No extra address or domain is allowed.
             writeln!(
                 hosts,
-                "{} {}",
+                "{} {} {}.",
                 operator.ke_endpoint.ip(),
+                operator.ke_hostname,
                 operator.ke_hostname
             )
             .expect("String write");
             if operator.ntp_hostname != operator.ke_hostname {
                 writeln!(
                     hosts,
-                    "{} {}",
+                    "{} {} {}.",
                     operator.ntp_endpoint.ip(),
+                    operator.ntp_hostname,
                     operator.ntp_hostname
                 )
                 .expect("String write");
@@ -467,7 +475,7 @@ mod tests {
             concat!(
                 "pidfile /private/nts/chronyd.pid\n",
                 "bindcmdaddress /private/nts/chronyd.sock\n",
-                "port 0\ncmdport 0\nauthselectmode require\nminsources 3\ncombinelimit 0\nmaxdistance 2.0\nnosystemcert\nnocerttimecheck 0\nrefresh 0\n",
+                "port 0\ncmdport 0\nauthselectmode require\nminsources 3\ncombinelimit 0\nmaxdistance 2.0\nmaxdrift 1000\nnosystemcert\nnocerttimecheck 0\nrefresh 0\nntsrefresh 3600\n",
                 "ntstrustedcerts 1 /private/nts/cert1.pem\n",
                 "server ke.a.example nts ntsport 4460 port 4123 certset 1 require iburst minpoll 4 maxpoll 4 maxdelay 2.0\n",
                 "ntstrustedcerts 2 /private/nts/cert2.pem\n",
@@ -478,7 +486,7 @@ mod tests {
         );
         assert_eq!(
             plan.hosts,
-            "192.0.2.1 ke.a.example\n192.0.2.2 ntp.a.example\n192.0.2.3 b.example\n2001:db8::1 c.example\n"
+            "192.0.2.1 ke.a.example ke.a.example.\n192.0.2.2 ntp.a.example ntp.a.example.\n192.0.2.3 b.example b.example.\n2001:db8::1 c.example c.example.\n"
         );
         assert_eq!(plan.tcp_peers[0].to_string(), "192.0.2.1:4460");
         assert_eq!(plan.udp_peers[0].to_string(), "192.0.2.2:4123");
