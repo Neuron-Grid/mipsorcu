@@ -254,29 +254,28 @@ async fn run_send_command(
         period: period.clone(),
         request_id: request_id.clone(),
     };
-    if let Err(error) = verify_monthly_digest(&supabase_client, &verify_input).await {
-        record_monthly_digest_verify_failure_audit(
-            &audit_recorder,
-            &request_id,
-            &period,
-            &error,
-            &verified_at,
-        )
-        .await;
-        return Err(TimestampingCliError::VerifyDigestFailed(error.to_string()));
-    }
+    let signed_digest = match verify_monthly_digest(&supabase_client, &verify_input).await {
+        Ok(signed_digest) => signed_digest,
+        Err(error) => {
+            record_monthly_digest_verify_failure_audit(
+                &audit_recorder,
+                &request_id,
+                &period,
+                &error,
+                &verified_at,
+            )
+            .await;
+            return Err(TimestampingCliError::VerifyDigestFailed(error.to_string()));
+        }
+    };
     record_monthly_digest_verify_success_audit(&audit_recorder, &request_id, &period, &verified_at)
         .await;
 
-    // 2. 検証マテリアルから SignedMonthlyDigest を決定的に再構成する（digest_hash を得る）。
-    let materials = fetch_materials(&supabase_client, &period).await?;
-    let signed_digest = reconstruct_signed_digest(&materials)?;
-
-    // 3. provider を env から構築する（local_dummy / rfc3161）。
+    // 2. provider を env から構築する（local_dummy / rfc3161）。
     let provider = build_provider(config)?;
     let provider_kind = provider.kind_label().to_owned();
 
-    // 4. 既存 token を digest に対して検証し、なければ TSA から取得する。
+    // 3. 既存 token を digest に対して検証し、なければ TSA から取得する。
     let request_timestamping_id =
         RequestId::generate().map_err(|error| TimestampingCliError::Config(error.to_string()))?;
     let requested_at = SourceEventAt::now_utc()
@@ -375,7 +374,7 @@ async fn run_send_command(
         }
     };
 
-    // 5. archive への保存と照合後に成功監査と ledger を同時記録する。
+    // 4. archive への保存と照合後に成功監査と ledger を同時記録する。
     let ledger_appender = build_ledger_appender(config, supabase_client.clone());
     record_digest_timestamping_success(
         &audit_recorder,
@@ -390,7 +389,7 @@ async fn run_send_command(
 
     let token_hash_hex = TimestampingTokenHash::from_token(&token).to_hex();
 
-    // 6. 取得した token を自己検証し、serial / gen_time を出力に載せる（best-effort）。
+    // 5. 取得した token を自己検証し、serial / gen_time を出力に載せる（best-effort）。
     let (tsa_serial, gen_time) = match provider
         .verify_timestamp(&token, &signed_digest.digest_hash)
         .await

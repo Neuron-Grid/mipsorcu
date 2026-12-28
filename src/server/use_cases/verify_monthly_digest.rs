@@ -20,8 +20,8 @@ use crate::audit::{
     AuditAction, AuditEventId, AuditRecorder, AuditResult, MonthlyDigestVerifyMetadata, RequestId,
 };
 use crate::ledger::{
-    DigestCanonicalBytes, DigestHash, LedgerChainHead, LedgerError, LedgerHash, LedgerSequenceNo,
-    LedgerVerifyingKey, MonthlyDigestPeriod, SignedLedgerEntry,
+    DigestCanonicalBytes, DigestHash, LedgerChainHead, LedgerError, LedgerHash, LedgerVerifyingKey,
+    MonthlyDigestPeriod, SignedLedgerEntry, SignedMonthlyDigest,
     build_monthly_digest_canonical_form, verify_ledger_chain,
 };
 use crate::server::audit_reporter::{OperationalAuditEvent, build_operational_audit_event};
@@ -97,14 +97,6 @@ impl std::fmt::Display for VerifyMonthlyDigestError {
 
 impl std::error::Error for VerifyMonthlyDigestError {}
 
-/// 検証成功時に返す情報。
-#[derive(Debug)]
-pub struct VerifiedMonthlyDigestInfo {
-    pub start_sequence_no: LedgerSequenceNo,
-    pub end_sequence_no: LedgerSequenceNo,
-    pub entry_count: u64,
-}
-
 /// 外部化前にも再利用する digest hash / signature 検証済み素材。
 pub(crate) struct VerifiedMonthlyDigestSignature {
     pub(crate) canonical_bytes: DigestCanonicalBytes,
@@ -118,7 +110,7 @@ pub(crate) struct VerifiedMonthlyDigestSignature {
 pub async fn verify_monthly_digest(
     supabase_client: &Arc<SupabaseClient>,
     input: &VerifyMonthlyDigestInput,
-) -> Result<VerifiedMonthlyDigestInfo, VerifyMonthlyDigestError> {
+) -> Result<SignedMonthlyDigest, VerifyMonthlyDigestError> {
     // 手順1: digest 検証マテリアルを取得。
     let materials = fetch_verification_materials(supabase_client, input).await?;
     // 手順2-3: 対象範囲の chain エントリと公開鍵を取得・復元。
@@ -132,7 +124,7 @@ pub async fn verify_monthly_digest(
         chain.first_previous_hash,
     )?;
     // 手順7-9: digest の hash 再計算と Ed25519 署名を検証。
-    verify_digest_hash_and_signature(input, &materials)?;
+    let verified = verify_digest_hash_and_signature(input, &materials)?;
     // 手順10: 生成後の range 変更を検知。
     detect_range_modification(supabase_client, input, &materials).await?;
 
@@ -145,10 +137,19 @@ pub async fn verify_monthly_digest(
         "monthly digest verified successfully"
     );
 
-    Ok(VerifiedMonthlyDigestInfo {
+    // 同じ検証済み素材を後続の外部保全にも渡す。再取得した未検証素材で置き換えない。
+    Ok(SignedMonthlyDigest {
+        period: input.period.clone(),
         start_sequence_no: materials.start_sequence_no,
         end_sequence_no: materials.end_sequence_no,
+        start_entry_hash: materials.start_entry_hash,
+        end_entry_hash: materials.end_entry_hash,
         entry_count: materials.stored_entry_count,
+        digest_generated_at: materials.digest_generated_at,
+        signature_key_version: materials.signature_key_version,
+        canonical_bytes: verified.canonical_bytes,
+        digest_hash: verified.digest_hash,
+        sbc_signature: materials.sbc_signature,
     })
 }
 
@@ -397,9 +398,9 @@ pub(crate) fn verify_digest_hash_and_signature_materials(
 fn verify_digest_hash_and_signature(
     input: &VerifyMonthlyDigestInput,
     materials: &MonthlyDigestVerificationMaterials,
-) -> Result<(), VerifyMonthlyDigestError> {
+) -> Result<VerifiedMonthlyDigestSignature, VerifyMonthlyDigestError> {
     match verify_digest_hash_and_signature_materials(&input.period, materials) {
-        Ok(_) => Ok(()),
+        Ok(verified) => Ok(verified),
         Err(error) => {
             log_digest_hash_and_signature_failure(input, &error);
             Err(error)
