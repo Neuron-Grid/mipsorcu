@@ -736,16 +736,30 @@ mod tests {
                     "ke_endpoint":format!("192.0.2.{i}:4460"),
                     "ntp_hostname":format!("nts{i}.example"),
                     "ntp_endpoint":format!("192.0.2.{i}:123"),
-                    "certificate_set_sha3":format!("{i:02x}").repeat(32)
+                    "certificate_set_sha3":format!("{i:02x}").repeat(32),
+                    "leaf_spki_sha3":format!("{:02x}", i+10).repeat(32)
                 })
             })
             .collect();
-        let value = json!({
-            "version":1,"purpose":"native_nts_collector","chrony_version":"4.9",
-            "chronyd_sha3":"a1".repeat(32),"chronyc_sha3":"a2".repeat(32),"operators":ops
-        });
+        use crate::native_nts_collector::{
+            CHRONY_RELEASE_SHA256, PinnedNtsPeerEnrollment, chrony_vendor_patch_digest,
+        };
+        let value = json!({"version":1,"purpose":"native_nts_peer_enrollment","operators":ops});
         let raw = serde_json::to_vec(&value).unwrap();
-        PinnedNtsCollector::parse(&raw, Sha3_256::digest(&raw).into()).unwrap()
+        let enrollment =
+            PinnedNtsPeerEnrollment::parse(&raw, Sha3_256::digest(&raw).into()).unwrap();
+        let digest_hex =
+            |bytes: &[u8; 32]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let descriptor = json!({
+            "version":2,"purpose":"native_nts_collector","chrony_version":"4.9",
+            "chrony_release_sha256":CHRONY_RELEASE_SHA256,
+            "chrony_patch_sha3":digest_hex(&chrony_vendor_patch_digest()),
+            "enrollment_sha3":digest_hex(enrollment.digest()),
+            "spki_table_sha3":digest_hex(&enrollment.spki_table_digest()),
+            "chronyd_sha3":"a1".repeat(32),"chronyc_sha3":"a2".repeat(32)
+        });
+        let raw = serde_json::to_vec(&descriptor).unwrap();
+        PinnedNtsCollector::parse(&raw, Sha3_256::digest(&raw).into(), enrollment).unwrap()
     }
 
     #[derive(Clone)]

@@ -14,6 +14,11 @@ use sha3::{Digest, Sha3_256};
 use crate::provider_task_input::decode_disclosure_hash;
 
 const MAX_DESCRIPTOR_BYTES: usize = 16 * 1024;
+/// Source release independently selected before any build.
+pub const CHRONY_RELEASE_SHA256: &str =
+    "4924c6f530105bcd5b9e9e33c48a2ae1bfd889222c8480bc41601110efc864d0";
+const CHRONY_VENDOR_PATCH: &[u8] =
+    include_bytes!("../vendor/chrony/chrony-4.9-fixed-peer-spki.patch");
 const MAX_CERTIFICATE_BYTES: usize = 1024 * 1024;
 const MAX_SOCKET_PATH_BYTES: usize = 100;
 /// Fixed virtual frequency adjustment ceiling, in ppm.
@@ -41,8 +46,19 @@ struct Descriptor {
     version: u32,
     purpose: String,
     chrony_version: String,
+    chrony_release_sha256: String,
+    chrony_patch_sha3: String,
+    enrollment_sha3: String,
+    spki_table_sha3: String,
     chronyd_sha3: String,
     chronyc_sha3: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PeerEnrollmentRecord {
+    version: u32,
+    purpose: String,
     operators: [OperatorRecord; 3],
 }
 
@@ -55,6 +71,7 @@ struct OperatorRecord {
     ntp_hostname: String,
     ntp_endpoint: String,
     certificate_set_sha3: String,
+    leaf_spki_sha3: String,
 }
 
 /// Operator-selected identity, not proof of operator independence or accuracy.
@@ -67,6 +84,7 @@ pub struct NtsOperator {
     ntp_hostname: String,
     ntp_endpoint: SocketAddr,
     certificate_set_sha3: [u8; 32],
+    leaf_spki_sha3: [u8; 32],
 }
 
 impl NtsOperator {
@@ -81,6 +99,10 @@ impl NtsOperator {
     pub fn ntp_endpoint(&self) -> SocketAddr {
         self.ntp_endpoint
     }
+
+    pub fn leaf_spki_sha3(&self) -> &[u8; 32] {
+        &self.leaf_spki_sha3
+    }
 }
 
 /// The independently supplied digest selects exact descriptor bytes.
@@ -89,6 +111,16 @@ pub struct PinnedNtsCollector {
     digest: [u8; 32],
     chronyd_sha3: [u8; 32],
     chronyc_sha3: [u8; 32],
+    enrollment: PinnedNtsPeerEnrollment,
+}
+
+/// Independently selected source/key enrollment for building the fixed
+/// collector. It deliberately does not include hashes of binary outputs;
+/// otherwise a pre-build input would depend on its own build's result.
+/// A pin establishes byte identity, not independent provenance, revocation
+/// status, time source accuracy, or approval to perform a connection.
+pub struct PinnedNtsPeerEnrollment {
+    digest: [u8; 32],
     operators: [NtsOperator; 3],
 }
 
@@ -137,7 +169,15 @@ fn endpoint(value: &str) -> Result<SocketAddr, NtsCollectorError> {
     Ok(endpoint)
 }
 
-impl PinnedNtsCollector {
+impl PinnedNtsPeerEnrollment {
+    /// Private operator file with independently supplied expected digest.
+    /// This is a read-only enrollment loader, not key enrollment approval.
+    pub fn load_operator_file(path: &Path, expected: [u8; 32]) -> Result<Self, NtsCollectorError> {
+        let bytes = crate::provider_task_input::read_private_operator_file(path)
+            .map_err(|_| NtsCollectorError::InvalidPin)?;
+        Self::parse(&bytes, expected)
+    }
+
     pub fn parse(bytes: &[u8], expected: [u8; 32]) -> Result<Self, NtsCollectorError> {
         use NtsCollectorError::InvalidPin;
         if bytes.is_empty()
@@ -147,17 +187,11 @@ impl PinnedNtsCollector {
         {
             return Err(InvalidPin);
         }
-        let raw: Descriptor = serde_json::from_slice(bytes).map_err(|_| InvalidPin)?;
-        if raw.version != 1 || raw.purpose != "native_nts_collector" || raw.chrony_version != "4.9"
-        {
+        let raw: PeerEnrollmentRecord = serde_json::from_slice(bytes).map_err(|_| InvalidPin)?;
+        if raw.version != 1 || raw.purpose != "native_nts_peer_enrollment" {
             return Err(InvalidPin);
         }
-        let chronyd_sha3 = pin(&raw.chronyd_sha3)?;
-        let chronyc_sha3 = pin(&raw.chronyc_sha3)?;
-        let mut digests = BTreeSet::from([expected, chronyd_sha3, chronyc_sha3]);
-        if digests.len() != 3 {
-            return Err(InvalidPin);
-        }
+        let mut digests = BTreeSet::from([expected]);
         let mut names = BTreeSet::new();
         let mut hosts = BTreeSet::new();
         let mut ips = BTreeSet::new();
@@ -166,6 +200,7 @@ impl PinnedNtsCollector {
             let ke = endpoint(&operator.ke_endpoint)?;
             let ntp = endpoint(&operator.ntp_endpoint)?;
             let cert = pin(&operator.certificate_set_sha3)?;
+            let spki = pin(&operator.leaf_spki_sha3)?;
             if operator.operator_id.is_empty()
                 || operator.operator_id.len() > 64
                 || !operator.operator_id.bytes().all(|b| {
@@ -181,6 +216,7 @@ impl PinnedNtsCollector {
                 || !ips.insert(ke.ip())
                 || (ntp.ip() != ke.ip() && !ips.insert(ntp.ip()))
                 || !digests.insert(cert)
+                || !digests.insert(spki)
             {
                 return Err(InvalidPin);
             }
@@ -191,12 +227,11 @@ impl PinnedNtsCollector {
                 ntp_hostname: operator.ntp_hostname,
                 ntp_endpoint: ntp,
                 certificate_set_sha3: cert,
+                leaf_spki_sha3: spki,
             });
         }
         Ok(Self {
             digest: expected,
-            chronyd_sha3,
-            chronyc_sha3,
             operators: operators.try_into().map_err(|_| InvalidPin)?,
         })
     }
@@ -207,6 +242,103 @@ impl PinnedNtsCollector {
 
     pub fn operators(&self) -> &[NtsOperator; 3] {
         &self.operators
+    }
+
+    /// Exact C initializer fragment for the fixed chrony vendor patch.
+    /// Hostnames passed the injection-free lexical validation; the bytes
+    /// of each digest are separately formatted as integer constants.
+    pub fn render_spki_table(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::from("/* Generated from pinned NTS peer enrollment. */\n");
+        for operator in &self.operators {
+            write!(out, "  {{\"{}\", {{", operator.ke_hostname).expect("String write");
+            for (i, byte) in operator.leaf_spki_sha3.iter().enumerate() {
+                if i != 0 {
+                    out.push_str(", ");
+                }
+                write!(out, "0x{byte:02x}").expect("String write");
+            }
+            out.push_str("}},\n");
+        }
+        out
+    }
+
+    pub fn spki_table_digest(&self) -> [u8; 32] {
+        Sha3_256::digest(self.render_spki_table().as_bytes()).into()
+    }
+}
+
+pub fn chrony_vendor_patch_digest() -> [u8; 32] {
+    Sha3_256::digest(CHRONY_VENDOR_PATCH).into()
+}
+
+impl PinnedNtsCollector {
+    /// The final runtime pin binds independently selected enrollment,
+    /// exact generated build table, known vendor patch and binary bytes.
+    /// Old v1 plans lacking fixed leaf keys are not accepted as v2.
+    /// Build provenance and live runtime qualification remain separate.
+    pub fn parse(
+        bytes: &[u8],
+        expected: [u8; 32],
+        enrollment: PinnedNtsPeerEnrollment,
+    ) -> Result<Self, NtsCollectorError> {
+        use NtsCollectorError::InvalidPin;
+        if bytes.is_empty()
+            || bytes.len() > MAX_DESCRIPTOR_BYTES
+            || expected == [0; 32]
+            || <[u8; 32]>::from(Sha3_256::digest(bytes)) != expected
+        {
+            return Err(InvalidPin);
+        }
+        let raw: Descriptor = serde_json::from_slice(bytes).map_err(|_| InvalidPin)?;
+        if raw.version != 2
+            || raw.purpose != "native_nts_collector"
+            || raw.chrony_version != "4.9"
+            || raw.chrony_release_sha256 != CHRONY_RELEASE_SHA256
+            || pin(&raw.chrony_patch_sha3)? != chrony_vendor_patch_digest()
+            || pin(&raw.enrollment_sha3)? != *enrollment.digest()
+            || pin(&raw.spki_table_sha3)? != enrollment.spki_table_digest()
+        {
+            return Err(InvalidPin);
+        }
+        let chronyd_sha3 = pin(&raw.chronyd_sha3)?;
+        let chronyc_sha3 = pin(&raw.chronyc_sha3)?;
+        let mut digests = BTreeSet::from([
+            expected,
+            chronyd_sha3,
+            chronyc_sha3,
+            *enrollment.digest(),
+            enrollment.spki_table_digest(),
+            chrony_vendor_patch_digest(),
+        ]);
+        if digests.len() != 6 {
+            return Err(InvalidPin);
+        }
+        for operator in enrollment.operators() {
+            if !digests.insert(operator.certificate_set_sha3)
+                || !digests.insert(operator.leaf_spki_sha3)
+            {
+                return Err(InvalidPin);
+            }
+        }
+        Ok(Self {
+            digest: expected,
+            chronyd_sha3,
+            chronyc_sha3,
+            enrollment,
+        })
+    }
+
+    pub fn digest(&self) -> &[u8; 32] {
+        &self.digest
+    }
+
+    pub fn enrollment(&self) -> &PinnedNtsPeerEnrollment {
+        &self.enrollment
+    }
+
+    pub fn operators(&self) -> &[NtsOperator; 3] {
+        self.enrollment.operators()
     }
 
     /// Check presented bytes only. This does not prove open-file identity,
@@ -225,7 +357,7 @@ impl PinnedNtsCollector {
         {
             return Err(InvalidPin);
         }
-        for (operator, bytes) in self.operators.iter().zip(certificate_sets) {
+        for (operator, bytes) in self.operators().iter().zip(certificate_sets) {
             if bytes.is_empty()
                 || bytes.len() > MAX_CERTIFICATE_BYTES
                 || <[u8; 32]>::from(Sha3_256::digest(bytes)) != operator.certificate_set_sha3
@@ -266,7 +398,7 @@ impl PinnedNtsCollector {
         );
         let mut hosts = String::new();
         let certificate_paths = std::array::from_fn(|i| format!("{root}/cert{}.pem", i + 1));
-        for (i, operator) in self.operators.iter().enumerate() {
+        for (i, operator) in self.operators().iter().enumerate() {
             use std::fmt::Write as _;
             let set = i + 1;
             writeln!(config, "ntstrustedcerts {set} {}", certificate_paths[i])
@@ -317,8 +449,8 @@ impl PinnedNtsCollector {
                 "-t".to_owned(),
                 "90".to_owned(),
             ],
-            tcp_peers: std::array::from_fn(|i| self.operators[i].ke_endpoint),
-            udp_peers: std::array::from_fn(|i| self.operators[i].ntp_endpoint),
+            tcp_peers: std::array::from_fn(|i| self.operators()[i].ke_endpoint),
+            udp_peers: std::array::from_fn(|i| self.operators()[i].ntp_endpoint),
         })
     }
 }
@@ -415,26 +547,46 @@ mod tests {
             .collect()
     }
 
-    fn descriptor() -> Value {
+    fn enrollment_value() -> Value {
         json!({
-            "version":1,"purpose":"native_nts_collector","chrony_version":"4.9",
-            "chronyd_sha3":hex(b"daemon"),"chronyc_sha3":hex(b"client"),
+            "version":1,"purpose":"native_nts_peer_enrollment",
             "operators":[
-                {"operator_id":"a","ke_hostname":"ke.a.example","ke_endpoint":"192.0.2.1:4460","ntp_hostname":"ntp.a.example","ntp_endpoint":"192.0.2.2:4123","certificate_set_sha3":hex(b"cert-a")},
-                {"operator_id":"b","ke_hostname":"b.example","ke_endpoint":"192.0.2.3:4460","ntp_hostname":"b.example","ntp_endpoint":"192.0.2.3:123","certificate_set_sha3":hex(b"cert-b")},
-                {"operator_id":"c","ke_hostname":"c.example","ke_endpoint":"[2001:db8::1]:4460","ntp_hostname":"c.example","ntp_endpoint":"[2001:db8::1]:123","certificate_set_sha3":hex(b"cert-c")}
+                {"operator_id":"a","ke_hostname":"ke.a.example","ke_endpoint":"192.0.2.1:4460","ntp_hostname":"ntp.a.example","ntp_endpoint":"192.0.2.2:4123","certificate_set_sha3":hex(b"cert-a"),"leaf_spki_sha3":"a1".repeat(32)},
+                {"operator_id":"b","ke_hostname":"b.example","ke_endpoint":"192.0.2.3:4460","ntp_hostname":"b.example","ntp_endpoint":"192.0.2.3:123","certificate_set_sha3":hex(b"cert-b"),"leaf_spki_sha3":"a2".repeat(32)},
+                {"operator_id":"c","ke_hostname":"c.example","ke_endpoint":"[2001:db8::1]:4460","ntp_hostname":"c.example","ntp_endpoint":"[2001:db8::1]:123","certificate_set_sha3":hex(b"cert-c"),"leaf_spki_sha3":"a3".repeat(32)}
             ]
         })
     }
 
-    fn parsed(value: &Value) -> Result<PinnedNtsCollector, NtsCollectorError> {
+    fn parse_enrollment(value: &Value) -> Result<PinnedNtsPeerEnrollment, NtsCollectorError> {
         let raw = serde_json::to_vec(value).unwrap();
-        PinnedNtsCollector::parse(&raw, Sha3_256::digest(&raw).into())
+        PinnedNtsPeerEnrollment::parse(&raw, Sha3_256::digest(&raw).into())
+    }
+
+    fn digest_hex(bytes: &[u8; 32]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn descriptor(enrollment: &PinnedNtsPeerEnrollment) -> Value {
+        json!({
+            "version":2,"purpose":"native_nts_collector","chrony_version":"4.9",
+            "chrony_release_sha256":CHRONY_RELEASE_SHA256,
+            "chrony_patch_sha3":digest_hex(&chrony_vendor_patch_digest()),
+            "enrollment_sha3":digest_hex(enrollment.digest()),
+            "spki_table_sha3":digest_hex(&enrollment.spki_table_digest()),
+            "chronyd_sha3":hex(b"daemon"),"chronyc_sha3":hex(b"client")
+        })
+    }
+
+    fn parsed() -> Result<PinnedNtsCollector, NtsCollectorError> {
+        let enrollment = parse_enrollment(&enrollment_value())?;
+        let raw = serde_json::to_vec(&descriptor(&enrollment)).unwrap();
+        PinnedNtsCollector::parse(&raw, Sha3_256::digest(&raw).into(), enrollment)
     }
 
     #[test]
     fn plan_is_exact_read_only_and_checks_pinned_artifacts() {
-        let descriptor = parsed(&descriptor()).unwrap();
+        let descriptor = parsed().unwrap();
         descriptor
             .check_artifacts(b"daemon", b"client", [b"cert-a", b"cert-b", b"cert-c"])
             .unwrap();
@@ -493,20 +645,45 @@ mod tests {
     }
 
     #[test]
-    fn rejects_wrong_pin_and_unsafe_or_aliased_descriptors() {
-        let raw = serde_json::to_vec(&descriptor()).unwrap();
-        assert!(PinnedNtsCollector::parse(&raw, [0; 32]).is_err());
-        assert!(PinnedNtsCollector::parse(&raw, [1; 32]).is_err());
+    fn enrollment_checks_distinct_spki_and_exact_safe_table() {
+        let e = parse_enrollment(&enrollment_value()).unwrap();
+        let expected = format!(
+            "/* Generated from pinned NTS peer enrollment. */\n  {{\"ke.a.example\", {{{}}}}},\n  {{\"b.example\", {{{}}}}},\n  {{\"c.example\", {{{}}}}},\n",
+            ["0xa1"; 32].join(", "),
+            ["0xa2"; 32].join(", "),
+            ["0xa3"; 32].join(", "),
+        );
+        assert_eq!(e.render_spki_table(), expected);
+        assert_eq!(
+            e.spki_table_digest(),
+            <[u8; 32]>::from(Sha3_256::digest(expected.as_bytes()))
+        );
+        assert_eq!(e.operators()[0].leaf_spki_sha3(), &[0xa1; 32]);
+        let mut bad = enrollment_value();
+        bad["operators"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("leaf_spki_sha3");
+        assert!(parse_enrollment(&bad).is_err());
+    }
+
+    #[test]
+    fn rejects_wrong_pin_and_unsafe_or_aliased_enrollment() {
+        let raw = serde_json::to_vec(&enrollment_value()).unwrap();
+        assert!(PinnedNtsPeerEnrollment::parse(&raw, [0; 32]).is_err());
+        assert!(PinnedNtsPeerEnrollment::parse(&raw, [1; 32]).is_err());
         for (path, value) in [
             ("/version", json!(2)),
             ("/purpose", json!("native_roughtime_authority")),
-            ("/chrony_version", json!("4.8")),
-            ("/chronyc_sha3", json!(hex(b"daemon"))),
             ("/operators/1/operator_id", json!("a")),
             ("/operators/1/ke_hostname", json!("ke.a.example")),
             ("/operators/1/ke_endpoint", json!("192.0.2.2:4460")),
             ("/operators/1/certificate_set_sha3", json!(hex(b"cert-a"))),
+            ("/operators/1/leaf_spki_sha3", json!("a1".repeat(32))),
+            ("/operators/1/leaf_spki_sha3", json!(hex(b"cert-a"))),
+            ("/operators/0/leaf_spki_sha3", json!("00".repeat(32))),
             ("/operators/0/ke_hostname", json!("ke.a.example\nallow all")),
+            ("/operators/0/ke_hostname", json!("ke.a.example\"}},evil")),
             ("/operators/0/ke_hostname", json!("KE.a.example")),
             ("/operators/0/ke_hostname", json!("127.001.0.1")),
             ("/operators/0/ke_endpoint", json!("127.0.0.1:4460")),
@@ -515,21 +692,66 @@ mod tests {
             ("/operators/1/ntp_endpoint", json!("192.0.2.99:123")),
             ("/operators/0/ntp_endpoint", json!("[fe80::1]:123")),
         ] {
-            let mut bad = descriptor();
+            let mut bad = enrollment_value();
             *bad.pointer_mut(path).unwrap() = value;
-            assert!(parsed(&bad).is_err(), "{path}");
+            assert!(parse_enrollment(&bad).is_err(), "{path}");
         }
-        let mut bad = descriptor();
+        let mut bad = enrollment_value();
         bad["nocerttimecheck"] = json!(1);
-        assert!(parsed(&bad).is_err());
-        let mut bad = descriptor();
+        assert!(parse_enrollment(&bad).is_err());
+        let mut bad = enrollment_value();
         bad["operators"].as_array_mut().unwrap().pop();
-        assert!(parsed(&bad).is_err());
+        assert!(parse_enrollment(&bad).is_err());
+    }
+
+    #[test]
+    fn runtime_pin_rejects_old_versions_wrong_or_substituted_build_inputs() {
+        let raw = serde_json::to_vec(&descriptor(&parse_enrollment(&enrollment_value()).unwrap()))
+            .unwrap();
+        for wrong in [[0; 32], [1; 32]] {
+            assert!(
+                PinnedNtsCollector::parse(
+                    &raw,
+                    wrong,
+                    parse_enrollment(&enrollment_value()).unwrap()
+                )
+                .is_err()
+            );
+        }
+        for (path, value) in [
+            ("/version", json!(1)),
+            ("/purpose", json!("native_roughtime_authority")),
+            ("/chrony_version", json!("4.8")),
+            ("/chrony_release_sha256", json!("12".repeat(32))),
+            ("/chrony_patch_sha3", json!("13".repeat(32))),
+            ("/enrollment_sha3", json!("14".repeat(32))),
+            ("/spki_table_sha3", json!("15".repeat(32))),
+            ("/chronyc_sha3", json!(hex(b"daemon"))),
+            ("/chronyd_sha3", json!("a1".repeat(32))),
+        ] {
+            let e = parse_enrollment(&enrollment_value()).unwrap();
+            let mut bad = descriptor(&e);
+            *bad.pointer_mut(path).unwrap() = value;
+            let raw = serde_json::to_vec(&bad).unwrap();
+            assert!(
+                PinnedNtsCollector::parse(&raw, Sha3_256::digest(&raw).into(), e).is_err(),
+                "{path}"
+            );
+        }
+        let mut changed = enrollment_value();
+        changed["operators"][0]["leaf_spki_sha3"] = json!("aa".repeat(32));
+        let e = parse_enrollment(&changed).unwrap();
+        assert!(PinnedNtsCollector::parse(&raw, Sha3_256::digest(&raw).into(), e).is_err());
+        let e = parse_enrollment(&enrollment_value()).unwrap();
+        let mut bad = descriptor(&e);
+        bad["operators"] = enrollment_value()["operators"].clone();
+        let raw = serde_json::to_vec(&bad).unwrap();
+        assert!(PinnedNtsCollector::parse(&raw, Sha3_256::digest(&raw).into(), e).is_err());
     }
 
     #[test]
     fn layout_cannot_inject_directives_or_escape_scope() {
-        let descriptor = parsed(&descriptor()).unwrap();
+        let descriptor = parsed().unwrap();
         for bad in [
             "relative",
             "/",

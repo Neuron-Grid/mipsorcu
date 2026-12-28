@@ -191,6 +191,14 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         #[cfg(target_os = "linux")]
         [command, ..] if matches!(command.as_str(), "check-native-target-observation-request" | "observe-native-target") => Err(format!("usage: {command} <private-target-observation-request> <request-sha3>")),
         #[cfg(target_os = "linux")]
+        [command, enrollment_path, digest] if command == "render-native-nts-spki-table" => {
+            render_native_nts_spki_table(enrollment_path, digest).await
+        }
+        #[cfg(target_os = "linux")]
+        [command, ..] if command == "render-native-nts-spki-table" => Err(
+            "usage: render-native-nts-spki-table <private-enrollment-file> <enrollment-sha3>".into(),
+        ),
+        #[cfg(target_os = "linux")]
         [command, policy_path, pins_path, digest, task_id] if command == "check-native-runtime-pins" => {
             check_native_runtime_pins(policy_path, pins_path, digest, task_id).await
         }
@@ -324,6 +332,10 @@ fn print_help() {
     #[cfg(target_os = "linux")]
     println!(
         "\n  check-disclosure-registry <policy-file> <absolute-private-registry-file> <sha3-256>  Validate a locally pinned operator disclosure registry without accessing the database, GitHub, credentials or a provider. This is not an execution permit.\n  check-native-runtime-pins <private-policy-file> <private-pin-file> <sha3-256> <task-uuid>  Check the independent five-role OCI and seccomp pins. No daemon, credentials, provider or execution authorization.\n  check-native-task-pins <private-policy-file> <private-runtime-pin-file> <runtime-sha3> <private-task-pin-file> <task-sha3> <task-uuid>  Check matching task-specific source and issue disclosure pins and private gateway/profile boundaries. No gateway start, credentials, daemon, or execution authorization.\n  check-native-layout-pins <private-policy-file> <private-runtime-pin-file> <runtime-sha3> <private-task-pin-file> <task-sha3> <private-layout-pin-file> <layout-sha3> <task-uuid>  Check the three independent manifests and existing private Engine roots. No runtime qualification, DB, credentials, gateway, or execution authorization.\n  check-native-live-pins <private-policy-file> <private-runtime-pin-file> <runtime-sha3> <private-task-pin-file> <task-sha3> <private-layout-pin-file> <layout-sha3> <task-uuid>  Explicit bounded read-only local target/image observations and native composition inputs. No pulls, creates, starts, runtime qualification, DB, credentials, gateway, or execution authorization."
+    );
+    #[cfg(target_os = "linux")]
+    println!(
+        "  render-native-nts-spki-table <private-enrollment-file> <enrollment-sha3>  Render a deterministic C build table from independently pinned peer enrollment. No build execution, network, credentials or execution authorization."
     );
     #[cfg(target_os = "linux")]
     println!(
@@ -697,6 +709,31 @@ async fn check_disclosure_registry(
     print_account_observation(
         &serde_json::json!({"entries": result.entry_count(), "execution_authorized": false}),
     )
+}
+
+#[cfg(target_os = "linux")]
+async fn render_native_nts_spki_table(enrollment_path: &str, digest: &str) -> Result<(), String> {
+    use mipsorcu_orchestrator::{
+        native_nts_collector::PinnedNtsPeerEnrollment, provider_task_input::decode_disclosure_hash,
+    };
+    use std::io::Write as _;
+    let expected = decode_disclosure_hash(digest)
+        .map_err(|_| "NTS enrollment digest must be canonical lowercase SHA3-256 hex")?;
+    if expected == [0; 32] {
+        return Err("NTS enrollment digest must not be zero".into());
+    }
+    let path = PathBuf::from(enrollment_path);
+    let table = tokio::task::spawn_blocking(move || {
+        PinnedNtsPeerEnrollment::load_operator_file(&path, expected)
+            .map(|enrollment| enrollment.render_spki_table())
+            .map_err(|_| "NTS peer enrollment was refused".to_owned())
+    })
+    .await
+    .map_err(|_| "NTS enrollment loader task failed".to_owned())??;
+    std::io::stdout()
+        .lock()
+        .write_all(table.as_bytes())
+        .map_err(|_| "could not write complete NTS SPKI table".to_owned())
 }
 
 #[cfg(target_os = "linux")]
@@ -1513,6 +1550,33 @@ mod tests {
             usage
                 .unwrap_err()
                 .starts_with("usage: check-disclosure-registry")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn native_nts_table_cli_rejects_missing_or_invalid_independent_pin() {
+        for (digest, expected) in [
+            (
+                "bad".to_owned(),
+                "NTS enrollment digest must be canonical lowercase SHA3-256 hex",
+            ),
+            ("00".repeat(32), "NTS enrollment digest must not be zero"),
+            ("01".repeat(32), "NTS peer enrollment was refused"),
+        ] {
+            let result = super::run(vec![
+                "render-native-nts-spki-table".into(),
+                "/missing/private/enrollment".into(),
+                digest,
+            ])
+            .await;
+            assert_eq!(result.unwrap_err(), expected);
+        }
+        assert!(
+            super::run(vec!["render-native-nts-spki-table".into()])
+                .await
+                .unwrap_err()
+                .starts_with("usage: render-native-nts-spki-table")
         );
     }
 

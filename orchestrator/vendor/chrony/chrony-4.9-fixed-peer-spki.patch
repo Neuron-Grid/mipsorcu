@@ -1,0 +1,238 @@
+--- a/tls_gnutls.c
++++ b/tls_gnutls.c
+@@ -39,6 +39,8 @@
+ #include <gnutls/gnutls.h>
+ #include <gnutls/x509.h>
+
++#include "mipsorcu_nts_spki.h"
++
+ struct TLS_Instance_Record {
+   gnutls_session_t session;
+   int server;
+@@ -96,53 +98,39 @@
+                       int n_trusted_certs, uint32_t trusted_cert_set)
+ {
+   gnutls_certificate_credentials_t credentials = NULL;
++  const char *selected = NULL;
++  struct stat buf;
++  unsigned int seen = 0;
+   int i, r;
+
++  /* Exactly three separately pinned regular-file certsets. The deployment
++     supervisor independently checks the contents and file identities.
++     This collector build cannot use system trust or server credentials. */
++  if (certs || keys || n_certs_keys != 0 || !trusted_certs ||
++      !trusted_certs_ids || n_trusted_certs != 3 ||
++      trusted_cert_set < 1 || trusted_cert_set > 3 || !CNF_GetNoSystemCert())
++    return NULL;
++  for (i = 0; i < n_trusted_certs; i++) {
++    if (!trusted_certs[i] || trusted_certs_ids[i] < 1 || trusted_certs_ids[i] > 3 ||
++        (seen & (1U << trusted_certs_ids[i])))
++      return NULL;
++    seen |= 1U << trusted_certs_ids[i];
++    if (trusted_certs_ids[i] == trusted_cert_set)
++      selected = trusted_certs[i];
++  }
++  if (seen != 14U || !selected || stat(selected, &buf) != 0 || !S_ISREG(buf.st_mode))
++    return NULL;
++
+   r = gnutls_certificate_allocate_credentials(&credentials);
+   if (r < 0)
+     goto error;
+-
+-  if (certs && keys) {
+-    BRIEF_ASSERT(!trusted_certs && !trusted_certs_ids);
+-
+-    for (i = 0; i < n_certs_keys; i++) {
+-      if (!UTI_CheckFilePermissions(keys[i], 0771))
+-        ;
+-      r = gnutls_certificate_set_x509_key_file(credentials, certs[i], keys[i],
+-                                               GNUTLS_X509_FMT_PEM);
+-      if (r < 0)
+-        goto error;
+-    }
+-  } else {
+-    BRIEF_ASSERT(!certs && !keys && n_certs_keys <= 0);
+-
+-    if (trusted_cert_set == 0 && !CNF_GetNoSystemCert()) {
+-      r = gnutls_certificate_set_x509_system_trust(credentials);
+-      if (r < 0)
+-        goto error;
+-    }
+-
+-    if (trusted_certs && trusted_certs_ids) {
+-      for (i = 0; i < n_trusted_certs; i++) {
+-        struct stat buf;
+-
+-        if (trusted_certs_ids[i] != trusted_cert_set)
+-          continue;
+-
+-        if (stat(trusted_certs[i], &buf) == 0 && S_ISDIR(buf.st_mode))
+-          r = gnutls_certificate_set_x509_trust_dir(credentials, trusted_certs[i],
+-                                                    GNUTLS_X509_FMT_PEM);
+-        else
+-          r = gnutls_certificate_set_x509_trust_file(credentials, trusted_certs[i],
+-                                                     GNUTLS_X509_FMT_PEM);
+-        if (r < 0)
+-          goto error;
+-
+-        DEBUG_LOG("Added %d trusted certs from %s", r, trusted_certs[i]);
+-      }
+-    }
++  r = gnutls_certificate_set_x509_trust_file(credentials, selected, GNUTLS_X509_FMT_PEM);
++  if (r < 0)
++    goto error;
++  if (r == 0 || r > 2) {
++    r = GNUTLS_E_CERTIFICATE_VERIFICATION_ERROR;
++    goto error;
+   }
+-
+   return credentials;
+
+ error:
+@@ -167,9 +155,14 @@
+                    const char *alpn_name, TLS_Credentials credentials, int disable_time_checks)
+ {
+   gnutls_datum_t alpn;
+-  unsigned int flags;
+   int r, name_len;
+
++  /* Fixed collector build never serves time or disables date checks. */
++  if (server_mode || disable_time_checks || !server_name) {
++    LOG(LOGS_ERR, "NTS collector refused non-client or insecure TLS configuration");
++    return NULL;
++  }
++
+   TLS_Instance inst = MallocNew(struct TLS_Instance_Record);
+
+   inst->session = NULL;
+@@ -197,6 +190,11 @@
+     if (name_len > 1 && inst->server_name[name_len - 1] == '.')
+       inst->server_name[name_len - 1] = '\0';
+
++    if (!mipsorcu_nts_lookup_pin(inst->server_name)) {
++      r = GNUTLS_E_CERTIFICATE_VERIFICATION_ERROR;
++      goto error;
++    }
++
+     if (!UTI_IsStringIP(inst->server_name)) {
+       r = gnutls_server_name_set(inst->session, GNUTLS_NAME_DNS, inst->server_name,
+                                  strlen(inst->server_name));
+@@ -204,14 +202,7 @@
+         goto error;
+     }
+
+-    flags = 0;
+-
+-    if (disable_time_checks) {
+-      flags |= GNUTLS_VERIFY_DISABLE_TIME_CHECKS | GNUTLS_VERIFY_DISABLE_TRUSTED_TIME_CHECKS;
+-      DEBUG_LOG("Disabled time checks");
+-    }
+-
+-    gnutls_session_set_verify_cert(inst->session, inst->server_name, flags);
++    gnutls_session_set_verify_cert(inst->session, inst->server_name, 0);
+   }
+
+   r = gnutls_priority_set(inst->session, priority_cache);
+@@ -317,6 +308,27 @@
+     return TLS_FAILED;
+   }
+
++  /* The normal GnuTLS verification just succeeded with the pinned CA
++     set, strict hostname, time and TLS policy. Add an exact leaf SPKI
++     requirement before KE_HANDSHAKE can advance to KE_SEND. */
++  {
++    const gnutls_datum_t *peers;
++    unsigned int count = 0;
++
++    if (inst->server || gnutls_session_is_resumed(inst->session) != 0 ||
++        gnutls_certificate_type_get2(inst->session, GNUTLS_CTYPE_PEERS) != GNUTLS_CRT_X509 ||
++        gnutls_session_get_verify_cert_status(inst->session) != 0 ||
++        gnutls_protocol_get_version(inst->session) != GNUTLS_TLS1_3) {
++      LOG(LOGS_ERR, "NTS collector refused unverified or resumed TLS session");
++      return TLS_FAILED;
++    }
++    peers = gnutls_certificate_get_peers(inst->session, &count);
++    if (!peers || count == 0 || !mipsorcu_nts_spki_matches(inst->server_name, &peers[0])) {
++      LOG(LOGS_ERR, "NTS collector fixed peer key verification failed");
++      return TLS_FAILED;
++    }
++  }
++
+   return TLS_SUCCESS;
+ }
+
+--- /dev/null
++++ b/mipsorcu_nts_spki.h
+@@ -0,0 +1,71 @@
++/* SPDX-License-Identifier: GPL-2.0-only
++ * Fixed read-only NTS collector integration for chrony 4.9.
++ * The table is generated from separately pinned operator enrollment.
++ * This header and the generated table are compiled into the immutable
++ * collector; neither is task input.
++ */
++#ifndef MIPSORCU_NTS_SPKI_H
++#define MIPSORCU_NTS_SPKI_H
++#include <stddef.h>
++#include <string.h>
++#include <gnutls/gnutls.h>
++#include <gnutls/abstract.h>
++#include <gnutls/crypto.h>
++#include <gnutls/x509.h>
++
++static const struct {
++  const char *hostname;
++  unsigned char sha3[32];
++} mipsorcu_nts_spki_pins[] = {
++#include "mipsorcu_nts_spki_pins.inc"
++};
++_Static_assert(sizeof(mipsorcu_nts_spki_pins) / sizeof(mipsorcu_nts_spki_pins[0]) == 3,
++               "fixed NTS collector requires exactly three peer pins");
++
++static const unsigned char *
++mipsorcu_nts_lookup_pin(const char *hostname)
++{
++  size_t i;
++  if (!hostname)
++    return NULL;
++  for (i = 0; i < sizeof(mipsorcu_nts_spki_pins) / sizeof(mipsorcu_nts_spki_pins[0]); i++)
++    if (strcmp(hostname, mipsorcu_nts_spki_pins[i].hostname) == 0)
++      return mipsorcu_nts_spki_pins[i].sha3;
++  return NULL;
++}
++
++/* DER SubjectPublicKeyInfo, not an implementation-defined raw key digest.
++ * The caller must ALSO require a successful normal certificate/hostname/
++ * time verification and ALPN. This function alone establishes no trust.
++ */
++static int
++mipsorcu_nts_spki_matches(const char *hostname, const gnutls_datum_t *leaf)
++{
++  const unsigned char *expected = mipsorcu_nts_lookup_pin(hostname);
++  unsigned char digest[32];
++  gnutls_x509_crt_t crt;
++  gnutls_pubkey_t key;
++  gnutls_datum_t spki = {NULL, 0};
++  int matched = 0;
++  if (!expected || !leaf || !leaf->data || leaf->size == 0 || leaf->size > 32768)
++    return 0;
++  if (gnutls_x509_crt_init(&crt) < 0)
++    return 0;
++  if (gnutls_pubkey_init(&key) < 0) {
++    gnutls_x509_crt_deinit(crt);
++    return 0;
++  }
++  if (gnutls_x509_crt_import(crt, leaf, GNUTLS_X509_FMT_DER) >= 0 &&
++      gnutls_x509_crt_check_hostname(crt, hostname) != 0 &&
++      gnutls_pubkey_import_x509(key, crt, 0) >= 0 &&
++      gnutls_pubkey_export2(key, GNUTLS_X509_FMT_DER, &spki) >= 0 &&
++      spki.data && spki.size > 0 &&
++      gnutls_hash_fast(GNUTLS_DIG_SHA3_256, spki.data, spki.size, digest) >= 0)
++    matched = memcmp(digest, expected, sizeof(digest)) == 0;
++  if (spki.data)
++    gnutls_free(spki.data);
++  gnutls_pubkey_deinit(key);
++  gnutls_x509_crt_deinit(crt);
++  return matched;
++}
++#endif
