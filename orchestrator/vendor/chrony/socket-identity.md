@@ -210,3 +210,85 @@ Sources: Linux v6.18 `net/core/sock_diag.c`, `net/core/sock.c`,
 `net/unix/diag.c`, `net/unix/af_unix.c`, `kernel/module/{main,kmod}.c`,
 `net/netlink/af_netlink.c`, and `fs/kernfs/dir.c`; independent rpi-6.18.y
 ba32401d review of the exact reply, cookie generation and unload policy.
+
+### Host-side held kernel observation
+
+The read-only `kernel_observer` captures `/proc` and `/sys` on their exact
+filesystem types and retains their directory descriptors/mount identities.
+Normal descendants are opened with no symlinks, no magic links, no mount
+crossings. A boot ID must match the independently enrolled boot, SHA3 of
+raw `/sys/kernel/notes` must match the independently enrolled build
+artifact, and raw `/proc/config.gz` (bounded, gzip header checked) must
+match the independently enrolled exact configuration artifact. The kernel
+configuration semantics (`CONFIG_UNIX_DIAG`, `CONFIG_MODULE_UNLOAD`) must
+have been derived from that exact artifact independently, not guessed
+from module presence; this reader does not decompress or parse Kconfig.
+Missing notes, IKCONFIG_PROC or trusted exact artifacts fail closed.
+Do not fall back to a potentially stale `/boot/config-*` or uname string.
+
+For a loadable handler, hold `/sys/module/unix_diag`, compare its kernfs
+inode/device/mount against the independently re-opened directory and
+read `initstate` only through the held descriptor. Require Live, exact
+`/proc/sys/kernel/modules_disabled` before/after, and the existing pure
+stable-policy contract. Revalidate raw kernel pins, root identities,
+module identities and boot ID around each observation. Built-in does
+not require module sysfs or a modules_disabled observation. These reads
+must run inside the separately approved trusted host qualification; this
+module never changes settings or performs any diagnostic request. The
+operator-pinned kernel/config semantics and absence of concurrent or
+already-started privileged unload are still prerequisites. The held
+source detects reload but is not a module reference or a permission to
+send. Any eventual live socket implementation must use this source and
+independently prove the actual socket creation namespaces and lifecycle.
+
+### Dedicated exact wire (not connected to launch)
+
+`kernel_observer::wire` has no live execution-scope issuer in this
+revision. The future launcher must independently bind the original kernel
+pin/boot, private PID/net/user/time namespaces, exact observer PID,
+exclusive single-thread/FD-table scope, and absolute BOOTTIME deadline.
+The private scope type cannot be constructed by deserialization or a
+public or crate-accessible constructor. No CLI or test calls its live
+socket operations.
+
+The wire creates both descriptors itself after retained kernel source and
+observer checks, instead of accepting a passed-in network socket. It
+checks the observer's own procfs PID and thread-self, singleton
+NSpid/NStgid, UID/GID and all held namespace identities before and after
+creation and each exchange. Rustix `SO_DOMAIN`, `SO_TYPE`, `SO_PROTOCOL`,
+SO_COOKIE, sockfs inode/device/mount IDs and local port ID are checked;
+control is unbound and no PASSCRED is enabled. No user FD sharing or
+other actor able to mutate the sockets may be permitted. Rustix 1.1.6
+does not expose a SO_NETNS_COOKIE or CAP_ACK/EXT_ACK getter. The creation
+namespace proof is the retained, same single-thread namespace before and
+after fresh creation (not the namespace of a passed FD); CAP_ACK/EXT_ACK
+are initialized off in this kernel and the fresh private descriptor never
+sets them. Full exact echoed ESTALE and all response flags are still
+checked. This is not an independent getsockopt of those flags. The scope issuer
+remains closed until a separately reviewed qualification can independently
+check SO_NETNS_COOKIE on both sockets against the pinned Linux 6.18
+network NS_GET_ID, SOL_NETLINK flags (including NO_ENOBUFS) and
+SO_PASSPIDFD; known fresh defaults are not a substitute for that evidence.
+No new unsafe wrapper or dependency is added here.
+
+Only an exact 40-byte request to the canonical kernel netlink address is
+sent; no dump, multicast, arbitrary packet or raw-FD API. Exact
+sockaddr length/family and byte equality to canonical pid/groups catch
+nonzero padding, short/oversized or userspace sender. Use recvmsg with
+bounded 256-byte buffer and zero ancillary capacity; reject all flags,
+including MSG_TRUNC/CTRUNC, and any nonexact address. One absolute
+BOOTTIME timerfd per exchange and the existing operation deadline bound
+waiting and adoption; no retry/sequencing reuse. Synchronous kernel
+netlink send can block within the handler regardless of NONBLOCK, so a
+separate supervised-helper stop boundary is still mandatory; the timer
+cannot preempt an already blocked kernel syscall. This code does not
+satisfy that separate process-stop proof.
+
+Wire exchange is private. Initial qualification checks each positive /
+wrong-cookie / positive reply before the next send. Subsequent APIs
+accept only the live exact-target flow, check the pre-positive and target
+payload before sending the post-positive, and finally consume the pure
+bracket. Any wire or parse failure invalidates the entire session. No
+actual stopped-target/ENOENT route is exposed until independently proved
+scope stop and pathname absence are available. Nothing here by itself
+issues launch authority or adopts a report.

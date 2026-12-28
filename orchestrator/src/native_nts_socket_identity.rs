@@ -9,6 +9,7 @@ use crate::{
     native_nts_command_scope::{IdleCommandDirectory, NtsCommandNode},
 };
 
+pub mod kernel_observer;
 pub mod qualification;
 
 const SOCK_DIAG_BY_FAMILY: u16 = 20;
