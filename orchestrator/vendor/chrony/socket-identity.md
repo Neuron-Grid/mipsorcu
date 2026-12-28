@@ -454,3 +454,24 @@ ordinary NTP/NTS/resolver FD churn. Do not interpret differing unrelated
 FDs between independent stable samples as proof of replacement; any future
 relaxation must preserve unique target association and cookie, original
 scope and complete before/after idle observations.
+
+### Bounded report capture state (before live pipe driver)
+
+The pure capture state uses a nonzero BOOTTIME start and absolute
+deadline no more than 2 seconds later. Every observation must be
+monotonic and strictly before the deadline. It requires actual zero
+byte reads (not HUP, fd closure or child exit) on all three distinct
+pipes: stdout, stderr and the child CLOEXEC exec-status pipe.
+Positive stdout reads are bounded to the entire fixed report size
+(16 KiB); any stderr or exec-status data, duplicate EOF, read after
+EOF, overflow, malformed event, clock reversal, timeout/cancellation
+or nonzero/signalled child outcome invalidates the state permanently.
+Child reaping can precede the final pipe drain, but reaping alone
+never completes capture. Exactly one exit0 reaping observation and
+all three EOFs, still within the deadline, are required. Framing is
+checked before exposing even the owned capture; report semantics and
+interval checks remain separate. The future trusted driver must
+independently observe and bind the original pidfd, exact pipe
+endpoints, executable and clock scope, stop of all processes and
+idle socket/cookie before adoption. Public pure observations are
+not live authority. No process was started by these tests.
