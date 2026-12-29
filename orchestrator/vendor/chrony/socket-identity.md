@@ -767,9 +767,9 @@ real observer, original held objects and authoritative clock observations.
 
 The checklist now refuses an unbound profile. It checks the exact
 canonical launch descriptor and opaque runtime bytes against independently
-supplied SHA3 labels, then compares an independently pinned static-profile digest (v2) covering
-the descriptor pins, policy pin/length, deferred route and normative
-mount rules. This digest is computable before run identities exist; it
+supplied SHA3 labels, then compares an independently pinned static-profile digest (v3) covering
+the descriptor pins, policy pin/length, deferred route, normative
+mount rules and independently pinned target metadata digest. This digest is computable before run identities exist; it
 uses canonical destination ordering, length-prefixed strings and the
 decoder's supported mount flags. Computing it from the submitted claims
 is not an independent pin. A separate domain-separated run binding (v1)
@@ -782,12 +782,12 @@ requires PRIVATE. All inputs remain claims: byte and digest equality
 does not authenticate actual argv, the runtime, creator, or observation.
 No authority or live operation is added.
 
-The proposed launch descriptor is a fixed 143-byte v1 binary record, not
-an argv vector: domain/version bytes `mipsorcu/nts/gate-launch/v1\0`,
+The proposed launch descriptor is a fixed 175-byte v2 binary record, not
+an argv vector: domain/version bytes `mipsorcu/nts/gate-launch/v2\0`,
 one architecture byte (1 x86_64, 2 aarch64), the single route field
 `--seccomp\0`, 32-byte runtime-manifest pin, 32-byte policy pin,
-8-byte little-endian policy length, and 32-byte canonical mount-rules
-digest. The rules digest uses a separate domain
+8-byte little-endian policy length, 32-byte canonical mount-rules
+digest, and 32-byte canonical target-metadata digest. The rules digest uses a separate domain
 `mipsorcu/nts/launch-mount-rules/v1\0` and the static profile's
 canonical rule encoding (count and length-prefixed strings, exact
 filesystem magic, superblock flags and attributes). It excludes the
@@ -828,3 +828,15 @@ mapped, is ambiguous and rejected, as is all-ones UID/GID. A matching
 claim cannot establish the actual user namespace, mapping, or sysctl
 values. No actual statx evidence issuance, gate integration or authority
 is added.
+
+Gate static configuration now requires the same complete canonical
+destination set in mount rules and normative target metadata. The
+target metadata digest must match a separately fixed pin; descriptor
+v2 appends that digest and static profile v3 includes it directly.
+Prior descriptor/static versions are not accepted. None of these
+static digests include dynamic namespace, mount or inode identities,
+or claimed UID/GID observation coordinates. The independent static
+target metadata pin and the separate run-time common coordinate
+check have different purposes. This binding still compares only
+static claims; it does not consume/verify observed VFS target evidence,
+join a creator-held FD, or authorize a real gate operation.

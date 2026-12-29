@@ -4,7 +4,10 @@
 
 use super::{
     BAD, Checked, NtsRuntimeArch,
-    mounts::{NtsMountInventory, valid_mount_flags, valid_path},
+    mounts::{
+        NtsMountInventory, NtsMountTargetRule, target_metadata_digest, valid_mount_flags,
+        valid_path,
+    },
 };
 use sha3::{Digest, Sha3_256};
 use std::collections::BTreeMap;
@@ -79,6 +82,32 @@ pub struct NtsGateMountRule {
     pub attributes: u64,
 }
 
+/// Separately selected normative mount/target metadata and independently
+/// fixed target metadata pin. Public claims, not qualified observations.
+pub struct NtsGateMountProfile {
+    pub mount_rules: Vec<NtsGateMountRule>,
+    pub target_metadata: Vec<NtsMountTargetRule>,
+    pub expected_target_metadata_digest: [u8; 32],
+}
+
+impl NtsGateMountProfile {
+    fn checked(&self) -> Checked<BTreeMap<String, NtsGateMountRule>> {
+        let rules = checked_rules(&self.mount_rules)?;
+        if self.expected_target_metadata_digest == [0; 32]
+            || target_metadata_digest(&self.target_metadata)?
+                != self.expected_target_metadata_digest
+            || rules.len() != self.target_metadata.len()
+            || self
+                .target_metadata
+                .iter()
+                .any(|r| !rules.contains_key(&r.point))
+        {
+            return Err(BAD);
+        }
+        Ok(rules)
+    }
+}
+
 struct GateProfile {
     order: NtsGateSampleOrder,
     rules: BTreeMap<String, NtsGateMountRule>,
@@ -140,6 +169,7 @@ fn launch_descriptor(
     policy_pin: [u8; 32],
     policy_bytes: usize,
     rules: &BTreeMap<String, NtsGateMountRule>,
+    target_metadata_pin: [u8; 32],
 ) -> Checked<Vec<u8>> {
     if runtime_pin == [0; 32] || !valid_policy_pin(policy_pin, policy_bytes) {
         return Err(BAD);
@@ -147,9 +177,9 @@ fn launch_descriptor(
     let mut rule_hash = Sha3_256::new();
     rule_hash.update(b"mipsorcu/nts/launch-mount-rules/v1\0");
     hash_rules(&mut rule_hash, rules);
-    // Fixed v1 binary schema. Exactly one route field; no free-form argv.
+    // Fixed v2 binary schema. Exactly one route field; no free-form argv.
     // The descriptor is not executable and cannot represent a live FD.
-    let mut bytes = b"mipsorcu/nts/gate-launch/v1\0".to_vec();
+    let mut bytes = b"mipsorcu/nts/gate-launch/v2\0".to_vec();
     bytes.push(match arch {
         NtsRuntimeArch::X86_64 => 1,
         NtsRuntimeArch::Aarch64 => 2,
@@ -159,6 +189,7 @@ fn launch_descriptor(
     bytes.extend_from_slice(&policy_pin);
     bytes.extend_from_slice(&(policy_bytes as u64).to_le_bytes());
     bytes.extend_from_slice(&rule_hash.finalize());
+    bytes.extend_from_slice(&target_metadata_pin);
     Ok(bytes)
 }
 
@@ -172,14 +203,15 @@ pub fn canonical_launch_descriptor(
     runtime_pin: [u8; 32],
     policy_pin: [u8; 32],
     policy_bytes: usize,
-    expected: &[NtsGateMountRule],
+    expected: &NtsGateMountProfile,
 ) -> Checked<Vec<u8>> {
     launch_descriptor(
         arch,
         runtime_pin,
         policy_pin,
         policy_bytes,
-        &checked_rules(expected)?,
+        &expected.checked()?,
+        expected.expected_target_metadata_digest,
     )
 }
 
@@ -189,18 +221,20 @@ fn static_digest(
     policy_pin: [u8; 32],
     policy_bytes: usize,
     rules: &BTreeMap<String, NtsGateMountRule>,
+    target_metadata_pin: [u8; 32],
 ) -> Checked<[u8; 32]> {
     if [launch_pin, runtime_pin].contains(&[0; 32]) || !valid_policy_pin(policy_pin, policy_bytes) {
         return Err(BAD);
     }
     let mut h = Sha3_256::new();
-    h.update(b"mipsorcu/nts/static-gate-profile/v2\0");
+    h.update(b"mipsorcu/nts/static-gate-profile/v3\0");
     h.update([1]); // deferred route only
     h.update(launch_pin);
     h.update(runtime_pin);
     h.update(policy_pin);
     h.update((policy_bytes as u64).to_le_bytes());
     hash_rules(&mut h, rules);
+    h.update(target_metadata_pin);
     Ok(h.finalize().into())
 }
 
@@ -212,14 +246,15 @@ pub fn static_profile_digest(
     runtime_pin: [u8; 32],
     policy_pin: [u8; 32],
     policy_bytes: usize,
-    expected: &[NtsGateMountRule],
+    expected: &NtsGateMountProfile,
 ) -> Checked<[u8; 32]> {
     static_digest(
         launch_pin,
         runtime_pin,
         policy_pin,
         policy_bytes,
-        &checked_rules(expected)?,
+        &expected.checked()?,
+        expected.expected_target_metadata_digest,
     )
 }
 
@@ -321,7 +356,7 @@ impl NtsGateAuditPlan {
         Ok(())
     }
 
-    /// Check exact canonical v1 launch descriptor content, expected
+    /// Check exact canonical v2 launch descriptor content, expected
     /// architecture claim and opaque runtime bytes against independent pins
     /// and an independently pinned static expected mount profile.
     /// No observation is an input here. The static pin must not be derived
@@ -332,7 +367,7 @@ impl NtsGateAuditPlan {
         launch: &[u8],
         runtime: &[u8],
         expected_arch: NtsRuntimeArch,
-        expected: &[NtsGateMountRule],
+        expected: &NtsGateMountProfile,
         order: NtsGateSampleOrder,
         expected_static_digest: [u8; 32],
     ) -> Checked<Self> {
@@ -351,7 +386,7 @@ impl NtsGateAuditPlan {
         {
             return Err(BAD);
         }
-        let rules = checked_rules(expected)?;
+        let rules = expected.checked()?;
         if launch
             != launch_descriptor(
                 expected_arch,
@@ -359,6 +394,7 @@ impl NtsGateAuditPlan {
                 self.policy_digest,
                 self.policy_bytes,
                 &rules,
+                expected.expected_target_metadata_digest,
             )?
         {
             return Err(BAD);
@@ -369,6 +405,7 @@ impl NtsGateAuditPlan {
             self.policy_digest,
             self.policy_bytes,
             &rules,
+            expected.expected_target_metadata_digest,
         )?;
         if static_digest != expected_static_digest {
             return Err(BAD);

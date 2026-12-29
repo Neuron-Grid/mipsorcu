@@ -710,8 +710,8 @@ mod tests {
     fn native_nts_gate_audit_checks_distinct_ordered_sample_claims() {
         use crate::native_nts_collector::runtime::NtsRuntimeArch;
         use crate::native_nts_collector::runtime::gate_audit::{
-            NtsGateAuditPlan, NtsGateClaim, NtsGateCorrelation, NtsGateMountRule,
-            NtsGateMountSample, NtsGatePolicyRoute, NtsGateSampleOrder,
+            NtsGateAuditPlan, NtsGateClaim, NtsGateCorrelation, NtsGateMountProfile,
+            NtsGateMountRule, NtsGateMountSample, NtsGatePolicyRoute, NtsGateSampleOrder,
             canonical_launch_descriptor, static_profile_digest,
         };
         use sha3::{Digest, Sha3_256};
@@ -729,16 +729,49 @@ mod tests {
         };
         // This normative profile is supplied separately from the fixtures.
         let rules = [rule("/"), rule("/dev")];
+        // Synthetic normative metadata is explicitly separate from all
+        // inventory observations. Alternate test profiles generate
+        // coherent fixture pins; the normal fixture also checks a frozen
+        // independent Python-derived expected pin.
+        fn profile_for(rules: &[NtsGateMountRule]) -> NtsGateMountProfile {
+            let target_metadata: Vec<_> = rules
+                .iter()
+                .map(|r| NtsMountTargetRule {
+                    point: r.point.clone(),
+                    mode: if r.point == "/" { 0o040555 } else { 0o040755 },
+                    uid: 10001,
+                    gid: 10001,
+                    rdev_major: 0,
+                    rdev_minor: 0,
+                })
+                .collect();
+            NtsGateMountProfile {
+                mount_rules: rules.to_vec(),
+                expected_target_metadata_digest: target_metadata_digest(&target_metadata)
+                    .unwrap_or([0; 32]),
+                target_metadata,
+            }
+        }
+        let target_pin = [
+            166, 70, 16, 39, 236, 117, 230, 85, 233, 109, 35, 127, 48, 105, 249, 200, 227, 45, 54,
+            86, 206, 50, 31, 19, 139, 54, 5, 49, 28, 125, 245, 251,
+        ];
+        assert_eq!(
+            profile_for(&rules).expected_target_metadata_digest,
+            target_pin
+        );
+
         let launch_bytes = canonical_launch_descriptor(
             arch,
             Sha3_256::digest(runtime).into(),
             policy_pin,
             8,
-            &rules,
+            &profile_for(&rules),
         )
         .unwrap();
         let launch = launch_bytes.as_slice();
-        assert_eq!(launch.len(), 143);
+        assert_eq!(launch.len(), 175);
+        assert_eq!(&launch[143..175], &target_pin);
         for (rpin, ppin, len) in [
             ([0; 32], policy_pin, 8),
             (Sha3_256::digest(runtime).into(), [0; 32], 8),
@@ -746,15 +779,17 @@ mod tests {
             (Sha3_256::digest(runtime).into(), policy_pin, 9),
             (Sha3_256::digest(runtime).into(), policy_pin, 32_776),
         ] {
-            assert!(canonical_launch_descriptor(arch, rpin, ppin, len, &rules).is_err());
+            assert!(
+                canonical_launch_descriptor(arch, rpin, ppin, len, &profile_for(&rules)).is_err()
+            );
         }
 
         // Independent Python hashlib/struct fixed descriptor digest.
         assert_eq!(
             <[u8; 32]>::from(Sha3_256::digest(launch)),
             [
-                57, 229, 165, 79, 136, 181, 145, 104, 33, 52, 240, 104, 119, 189, 187, 160, 59,
-                163, 101, 77, 78, 112, 189, 71, 221, 150, 19, 94, 26, 173, 212, 65,
+                170, 80, 110, 215, 74, 141, 31, 15, 30, 172, 195, 177, 87, 199, 251, 132, 246, 55,
+                142, 70, 12, 164, 43, 147, 22, 252, 151, 95, 161, 248, 253, 96,
             ]
         );
         let correlation = NtsGateCorrelation {
@@ -779,27 +814,191 @@ mod tests {
             after: [12; 32],
         };
         let pin_for = |c: NtsGateCorrelation, policy_pin, len, rules: &[NtsGateMountRule]| {
-            static_profile_digest(c.launch_plan, c.runtime_manifest, policy_pin, len, rules)
+            static_profile_digest(
+                c.launch_plan,
+                c.runtime_manifest,
+                policy_pin,
+                len,
+                &profile_for(rules),
+            )
         };
         // Independent Python hashlib/struct fixed synthetic vectors.
         let static_pin = [
-            68, 24, 191, 44, 29, 220, 39, 21, 218, 244, 83, 199, 245, 98, 198, 205, 25, 198, 164,
-            121, 169, 133, 62, 59, 230, 83, 228, 59, 245, 72, 51, 207,
+            138, 35, 99, 201, 135, 132, 7, 215, 106, 13, 24, 249, 249, 177, 166, 15, 251, 8, 201,
+            96, 250, 105, 236, 250, 47, 228, 10, 55, 66, 24, 80, 22,
         ];
         let expected_run = [
-            179, 160, 251, 153, 144, 170, 238, 210, 236, 57, 101, 143, 235, 254, 213, 29, 71, 224,
-            152, 84, 69, 151, 234, 243, 167, 46, 139, 78, 135, 67, 104, 246,
+            19, 157, 179, 129, 81, 167, 207, 195, 236, 199, 222, 84, 71, 246, 140, 2, 118, 28, 186,
+            70, 99, 2, 221, 147, 225, 202, 0, 228, 174, 48, 236, 20,
         ];
         assert_eq!(
             pin_for(correlation, policy_pin, 8, &rules).unwrap(),
             static_pin
         );
         let plan = build()
-            .bind_profile(launch, runtime, arch, &rules, order, static_pin)
+            .bind_profile(
+                launch,
+                runtime,
+                arch,
+                &profile_for(&rules),
+                order,
+                static_pin,
+            )
             .unwrap();
         assert_eq!(plan.static_profile_binding().unwrap(), static_pin);
         let binding = plan.profile_binding().unwrap();
         assert_eq!(binding, expected_run);
+        // Old static v2 identifier is not interchangeable with v3.
+        let old_static = [
+            68, 24, 191, 44, 29, 220, 39, 21, 218, 244, 83, 199, 245, 98, 198, 205, 25, 198, 164,
+            121, 169, 133, 62, 59, 230, 83, 228, 59, 245, 72, 51, 207,
+        ];
+        assert!(
+            build()
+                .bind_profile(
+                    launch,
+                    runtime,
+                    arch,
+                    &profile_for(&rules),
+                    order,
+                    old_static
+                )
+                .is_err()
+        );
+        for wrong_pin in [[0; 32], [5; 32]] {
+            let mut wrong = profile_for(&rules);
+            wrong.expected_target_metadata_digest = wrong_pin;
+            assert!(
+                canonical_launch_descriptor(
+                    arch,
+                    correlation.runtime_manifest,
+                    policy_pin,
+                    8,
+                    &wrong
+                )
+                .is_err()
+            );
+        }
+        for mutation in 0..3 {
+            let mut wrong = profile_for(&rules);
+            match mutation {
+                0 => {
+                    wrong.target_metadata.pop();
+                }
+                1 => {
+                    wrong.target_metadata[1].point = "/other".into();
+                }
+                _ => {
+                    let mut extra = wrong.target_metadata[1].clone();
+                    extra.point = "/extra".into();
+                    wrong.target_metadata.push(extra);
+                }
+            }
+            wrong.expected_target_metadata_digest =
+                target_metadata_digest(&wrong.target_metadata).unwrap();
+            assert!(
+                canonical_launch_descriptor(
+                    arch,
+                    correlation.runtime_manifest,
+                    policy_pin,
+                    8,
+                    &wrong
+                )
+                .is_err()
+            );
+            assert!(
+                static_profile_digest(
+                    correlation.launch_plan,
+                    correlation.runtime_manifest,
+                    policy_pin,
+                    8,
+                    &wrong
+                )
+                .is_err()
+            );
+        }
+        let mut changed_metadata = profile_for(&rules);
+        changed_metadata.target_metadata[1].uid += 1;
+        assert!(
+            canonical_launch_descriptor(
+                arch,
+                correlation.runtime_manifest,
+                policy_pin,
+                8,
+                &changed_metadata
+            )
+            .is_err()
+        );
+        changed_metadata.expected_target_metadata_digest =
+            target_metadata_digest(&changed_metadata.target_metadata).unwrap();
+        let alternate = canonical_launch_descriptor(
+            arch,
+            correlation.runtime_manifest,
+            policy_pin,
+            8,
+            &changed_metadata,
+        )
+        .unwrap();
+        assert_ne!(alternate, launch);
+        let alternate_static = static_profile_digest(
+            correlation.launch_plan,
+            correlation.runtime_manifest,
+            policy_pin,
+            8,
+            &changed_metadata,
+        )
+        .unwrap();
+        // Re-pinning only static claims cannot excuse an inconsistent descriptor.
+        assert!(
+            build()
+                .bind_profile(
+                    launch,
+                    runtime,
+                    arch,
+                    &changed_metadata,
+                    order,
+                    alternate_static
+                )
+                .is_err()
+        );
+        let alternate_c = NtsGateCorrelation {
+            launch_plan: Sha3_256::digest(&alternate).into(),
+            ..correlation
+        };
+        let alternate_pin = static_profile_digest(
+            alternate_c.launch_plan,
+            alternate_c.runtime_manifest,
+            policy_pin,
+            8,
+            &changed_metadata,
+        )
+        .unwrap();
+        assert_ne!(alternate_pin, static_pin);
+        assert!(
+            NtsGateAuditPlan::new(alternate_c, policy_pin, 8, 1, 10)
+                .unwrap()
+                .bind_profile(
+                    &alternate,
+                    runtime,
+                    arch,
+                    &changed_metadata,
+                    order,
+                    static_pin
+                )
+                .is_err()
+        );
+        NtsGateAuditPlan::new(alternate_c, policy_pin, 8, 1, 10)
+            .unwrap()
+            .bind_profile(
+                &alternate,
+                runtime,
+                arch,
+                &changed_metadata,
+                order,
+                alternate_pin,
+            )
+            .unwrap();
+
         let before = NtsGateClaim {
             correlation,
             policy_route: NtsGatePolicyRoute::DeferredSeccomp,
@@ -841,15 +1040,36 @@ mod tests {
         for wrong_pin in [[0; 32], [9; 32]] {
             assert!(
                 build()
-                    .bind_profile(launch, runtime, arch, &rules, order, wrong_pin)
+                    .bind_profile(
+                        launch,
+                        runtime,
+                        arch,
+                        &profile_for(&rules),
+                        order,
+                        wrong_pin
+                    )
                     .is_err()
             );
         }
         assert!(
             build()
-                .bind_profile(launch, runtime, arch, &rules, order, static_pin)
+                .bind_profile(
+                    launch,
+                    runtime,
+                    arch,
+                    &profile_for(&rules),
+                    order,
+                    static_pin
+                )
                 .unwrap()
-                .bind_profile(launch, runtime, arch, &rules, order, static_pin)
+                .bind_profile(
+                    launch,
+                    runtime,
+                    arch,
+                    &profile_for(&rules),
+                    order,
+                    static_pin
+                )
                 .is_err()
         );
         // Run-only fields leave the static pin unchanged.
@@ -904,7 +1124,14 @@ mod tests {
         ] {
             let other = NtsGateAuditPlan::new(c, policy_pin, 8, start, deadline)
                 .unwrap()
-                .bind_profile(launch, runtime, arch, &rules, sample_order, static_pin)
+                .bind_profile(
+                    launch,
+                    runtime,
+                    arch,
+                    &profile_for(&rules),
+                    sample_order,
+                    static_pin,
+                )
                 .unwrap();
             assert_eq!(other.static_profile_binding().unwrap(), static_pin);
             assert_ne!(other.profile_binding().unwrap(), binding);
@@ -922,7 +1149,7 @@ mod tests {
             assert!(pin_for(correlation, policy_pin, 8, &bad).is_err());
             assert!(
                 build()
-                    .bind_profile(launch, runtime, arch, &bad, order, static_pin)
+                    .bind_profile(launch, runtime, arch, &profile_for(&bad), order, static_pin)
                     .is_err()
             );
         }
@@ -933,12 +1160,26 @@ mod tests {
         );
         assert!(
             build()
-                .bind_profile(b"wrong launch", runtime, arch, &rules, order, static_pin)
+                .bind_profile(
+                    b"wrong launch",
+                    runtime,
+                    arch,
+                    &profile_for(&rules),
+                    order,
+                    static_pin
+                )
                 .is_err()
         );
         assert!(
             build()
-                .bind_profile(launch, b"wrong runtime", arch, &rules, order, static_pin)
+                .bind_profile(
+                    launch,
+                    b"wrong runtime",
+                    arch,
+                    &profile_for(&rules),
+                    order,
+                    static_pin
+                )
                 .is_err()
         );
         assert!(
@@ -947,7 +1188,7 @@ mod tests {
                     launch,
                     runtime,
                     arch,
-                    &[rule("/"), rule("/")],
+                    &profile_for(&[rule("/"), rule("/")]),
                     order,
                     static_pin
                 )
@@ -957,31 +1198,49 @@ mod tests {
         assert_eq!(
             binding,
             build()
-                .bind_profile(launch, runtime, arch, &reversed, order, static_pin)
+                .bind_profile(
+                    launch,
+                    runtime,
+                    arch,
+                    &profile_for(&reversed),
+                    order,
+                    static_pin
+                )
                 .unwrap()
                 .profile_binding()
                 .unwrap()
         );
-        let make_profile =
-            |new_arch, runtime_bytes: &[u8], ppin, len, rules: &[NtsGateMountRule]| {
-                let runtime_pin = Sha3_256::digest(runtime_bytes).into();
-                let descriptor =
-                    canonical_launch_descriptor(new_arch, runtime_pin, ppin, len, rules).unwrap();
-                let c = NtsGateCorrelation {
-                    launch_plan: Sha3_256::digest(&descriptor).into(),
-                    runtime_manifest: runtime_pin,
-                    ..correlation
-                };
-                let static_pin = pin_for(c, ppin, len, rules).unwrap();
-                (c, descriptor, static_pin)
+        let make_profile = |new_arch,
+                            runtime_bytes: &[u8],
+                            ppin,
+                            len,
+                            rules: &[NtsGateMountRule]| {
+            let runtime_pin = Sha3_256::digest(runtime_bytes).into();
+            let descriptor =
+                canonical_launch_descriptor(new_arch, runtime_pin, ppin, len, &profile_for(rules))
+                    .unwrap();
+            let c = NtsGateCorrelation {
+                launch_plan: Sha3_256::digest(&descriptor).into(),
+                runtime_manifest: runtime_pin,
+                ..correlation
             };
+            let static_pin = pin_for(c, ppin, len, rules).unwrap();
+            (c, descriptor, static_pin)
+        };
         let mut different = rules.clone();
         different[1].attributes = 6;
         let (other_c, other_launch, other_pin) =
             make_profile(arch, runtime, policy_pin, 8, &different);
         let other = NtsGateAuditPlan::new(other_c, policy_pin, 8, 1, 10)
             .unwrap()
-            .bind_profile(&other_launch, runtime, arch, &different, order, other_pin)
+            .bind_profile(
+                &other_launch,
+                runtime,
+                arch,
+                &profile_for(&different),
+                order,
+                other_pin,
+            )
             .unwrap();
         let other_digest = other.profile_binding().unwrap();
         assert_ne!(binding, other_digest);
@@ -1040,7 +1299,7 @@ mod tests {
                     &descriptor,
                     runtime_bytes,
                     other_arch,
-                    &rules,
+                    &profile_for(&rules),
                     order,
                     alternate_pin,
                 )
@@ -1054,7 +1313,7 @@ mod tests {
                         &descriptor,
                         runtime_bytes,
                         other_arch,
-                        &rules,
+                        &profile_for(&rules),
                         order,
                         static_pin
                     )
@@ -1065,13 +1324,15 @@ mod tests {
         // Content negatives deliberately re-pin the bad submitted bytes
         // and the corresponding static digest, isolating canonical content
         // rejection from the ordinary SHA3 mismatch path.
-        let mut bad_descriptors = vec![launch[..launch.len() - 1].to_vec()];
+        let mut old_version = launch[..143].to_vec();
+        old_version[26] = b'1';
+        let mut bad_descriptors = vec![launch[..launch.len() - 1].to_vec(), old_version];
         for suffix in [b"--seccomp\0".as_slice(), b"--add-seccomp-fd\0", b"unknown"] {
             let mut bad = launch.to_vec();
             bad.extend_from_slice(suffix);
             bad_descriptors.push(bad);
         }
-        // Fixed v1 byte ranges: preserve the architecture and every
+        // Fixed v2 byte ranges: preserve the architecture and every
         // reference when substituting only the deferred route field.
         assert_eq!(launch[28], 2);
         assert_eq!(&launch[29..39], b"--seccomp\0");
@@ -1085,7 +1346,7 @@ mod tests {
         bad_descriptors.push(eager);
         // Preserve the previous bit controls and cover the version,
         // actual route, runtime/policy pins, length and rule digest.
-        for offset in [25, 26, 27, 28, 29, 38, 39, 70, 71, 102, 103, 111] {
+        for offset in [25, 26, 27, 28, 29, 38, 39, 70, 71, 102, 103, 111, 143] {
             let mut bad = launch.to_vec();
             bad[offset] ^= 1;
             bad_descriptors.push(bad);
@@ -1099,7 +1360,7 @@ mod tests {
             assert!(
                 NtsGateAuditPlan::new(c, policy_pin, 8, 1, 10)
                     .unwrap()
-                    .bind_profile(&bad, runtime, arch, &rules, order, pin)
+                    .bind_profile(&bad, runtime, arch, &profile_for(&rules), order, pin)
                     .is_err()
             );
         }
@@ -1109,7 +1370,7 @@ mod tests {
                     launch,
                     runtime,
                     NtsRuntimeArch::X86_64,
-                    &rules,
+                    &profile_for(&rules),
                     order,
                     static_pin
                 )
@@ -1130,13 +1391,27 @@ mod tests {
             assert_ne!(alternate_pin, static_pin);
             assert!(
                 build()
-                    .bind_profile(launch, runtime, arch, &alternative, order, static_pin)
+                    .bind_profile(
+                        launch,
+                        runtime,
+                        arch,
+                        &profile_for(&alternative),
+                        order,
+                        static_pin
+                    )
                     .is_err()
             );
             assert!(
                 NtsGateAuditPlan::new(c, policy_pin, 8, 1, 10)
                     .unwrap()
-                    .bind_profile(&descriptor, runtime, arch, &alternative, order, static_pin)
+                    .bind_profile(
+                        &descriptor,
+                        runtime,
+                        arch,
+                        &profile_for(&alternative),
+                        order,
+                        static_pin
+                    )
                     .is_err()
             );
             let other = NtsGateAuditPlan::new(c, policy_pin, 8, 1, 10)
@@ -1145,7 +1420,7 @@ mod tests {
                     &descriptor,
                     runtime,
                     arch,
-                    &alternative,
+                    &profile_for(&alternative),
                     order,
                     alternate_pin,
                 )
