@@ -85,10 +85,15 @@ impl SupabaseClient {
             .await
             .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?;
 
-        rows.into_iter()
-            .next()
-            .ok_or(SupabaseRpcError::EmptyResult)
-            .and_then(|row| parse_alias_fingerprint_bytea(&row.alias_fingerprint))
+        // SQL deletes one owner-scoped alias and returns its fingerprint in one row.
+        let mut rows = rows.into_iter();
+        let row = rows.next().ok_or(SupabaseRpcError::EmptyResult)?;
+        if rows.next().is_some() {
+            return Err(SupabaseRpcError::InvalidResponse(
+                "delete alias RPC returned multiple rows".to_owned(),
+            ));
+        }
+        parse_alias_fingerprint_bytea(&row.alias_fingerprint)
     }
 
     pub async fn call_list_secret_aliases(

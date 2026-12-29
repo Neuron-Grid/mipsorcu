@@ -5814,3 +5814,136 @@ async fn alias_update_receipt_rejects_empty_or_invalid_fingerprint()
     assert_alias_update_receipt(AliasUpdateReceiptCase::InvalidFingerprint, false).await?;
     assert_alias_update_receipt(AliasUpdateReceiptCase::InvalidLength, false).await
 }
+
+#[derive(Clone, Copy, Debug)]
+enum AliasDeleteReceiptCase {
+    Exact,
+    UpperHex,
+    Duplicate,
+    Conflicting,
+    Empty,
+    InvalidFingerprint,
+    InvalidLength,
+}
+
+async fn assert_alias_delete_receipt(
+    case: AliasDeleteReceiptCase,
+    accepted: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let upstream = MockServer::start().await;
+    let alias_id = "750e8400-e29b-41d4-a716-446655440000";
+    let exact = json!({"alias_fingerprint":format!("\\x{}","ab".repeat(32))});
+    let rows = match case {
+        AliasDeleteReceiptCase::Exact => json!([exact]),
+        AliasDeleteReceiptCase::UpperHex => {
+            json!([{"alias_fingerprint":format!("\\x{}","AB".repeat(32))}])
+        }
+        AliasDeleteReceiptCase::Duplicate => json!([exact.clone(), exact]),
+        AliasDeleteReceiptCase::Conflicting => {
+            json!([exact,{"alias_fingerprint":format!("\\x{}","cd".repeat(32))}])
+        }
+        AliasDeleteReceiptCase::Empty => json!([]),
+        AliasDeleteReceiptCase::InvalidFingerprint => json!([{"alias_fingerprint":"not-hex"}]),
+        AliasDeleteReceiptCase::InvalidLength => json!([{"alias_fingerprint":"\\x01"}]),
+    };
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_delete_secret_alias"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(rows))
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_append_audit_event"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"status":"synthetic"})))
+        .mount(&upstream)
+        .await;
+    let fallback = temp_path("alias-delete-receipt-cardinality");
+    let state = test_app_state(&upstream.uri(), fallback.clone())?;
+    let readiness = state.readiness_state.clone();
+    let token = valid_token()?;
+    let logs = SharedLogBuffer::default();
+    let _guard = tracing::subscriber::set_default(build_log_subscriber(logs.clone()));
+    let (app_url, task) = spawn_app(state).await?;
+    let response = reqwest::Client::new()
+        .delete(format!("{app_url}/v1/aliases/{alias_id}"))
+        .bearer_auth(&token)
+        .send()
+        .await?;
+    let status = response.status();
+    let output = response.bytes().await?;
+    task.abort();
+    let _ = task.await;
+    let requests = upstream.received_requests().await.expect("capture");
+    let deletes: Vec<_> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_delete_secret_alias")
+        .collect();
+    let audit = requests
+        .iter()
+        .find(|r| r.url.path() == "/rest/v1/rpc/rpc_append_audit_event");
+    eprintln!(
+        "{case:?}: HTTP={}, body_len={}, delete_count={}, failure_audit={}",
+        status.as_u16(),
+        output.len(),
+        deletes.len(),
+        audit.is_some()
+    );
+    assert_eq!(deletes.len(), 1, "no ambiguous deletion retry");
+    let delete: Value = serde_json::from_slice(&deletes[0].body)?;
+    assert_eq!(delete["p_secret_alias_id"], alias_id);
+    assert_eq!(delete["p_owner_user_id"], OWNER_USER_ID);
+    assert!(!delete.to_string().contains(&token));
+    assert!(!String::from_utf8_lossy(&output).contains(&token));
+    assert!(!logs.contents().contains(&token));
+    assert!(!fallback.exists());
+    assert!(
+        readiness
+            .snapshot()
+            .failure_audit_both_failed_last_at
+            .is_none()
+    );
+    if accepted {
+        assert_eq!(status, reqwest::StatusCode::NO_CONTENT);
+        assert!(output.is_empty());
+        assert!(audit.is_none());
+        assert_eq!(requests.len(), 1);
+    } else {
+        assert_eq!(status, reqwest::StatusCode::BAD_GATEWAY);
+        let output: Value = serde_json::from_slice(&output)?;
+        assert_eq!(output["code"], "upstream_dependency_failed");
+        assert!(output.get("secret_alias_id").is_none());
+        assert_eq!(requests.len(), 2);
+        let audit: Value = serde_json::from_slice(&audit.expect("failure audit").body)?;
+        assert_eq!(audit["p_target_secret_id"], Value::Null);
+        assert_eq!(audit["p_actor_user_id"], OWNER_USER_ID);
+        assert_eq!(audit["p_action"], "secret_alias_delete");
+        assert_eq!(audit["p_result"], "failure");
+        assert_eq!(audit["p_request_id"], output["request_id"]);
+        assert_eq!(audit["p_request_id"], delete["p_request_id"]);
+        assert!(!audit.to_string().contains(&token));
+        assert!(!audit.to_string().contains("alias_fingerprint"));
+    }
+    Ok(())
+}
+#[tokio::test(flavor = "current_thread")]
+async fn alias_delete_receipt_accepts_one_valid_fingerprint()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_alias_delete_receipt(AliasDeleteReceiptCase::Exact, true).await?;
+    assert_alias_delete_receipt(AliasDeleteReceiptCase::UpperHex, true).await
+}
+#[tokio::test(flavor = "current_thread")]
+async fn alias_delete_receipt_rejects_duplicate_rows() -> Result<(), Box<dyn std::error::Error>> {
+    assert_alias_delete_receipt(AliasDeleteReceiptCase::Duplicate, false).await
+}
+#[tokio::test(flavor = "current_thread")]
+async fn alias_delete_receipt_rejects_conflicting_rows() -> Result<(), Box<dyn std::error::Error>> {
+    assert_alias_delete_receipt(AliasDeleteReceiptCase::Conflicting, false).await
+}
+#[tokio::test(flavor = "current_thread")]
+async fn alias_delete_receipt_rejects_empty_or_invalid_fingerprint()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_alias_delete_receipt(AliasDeleteReceiptCase::Empty, false).await?;
+    assert_alias_delete_receipt(AliasDeleteReceiptCase::InvalidFingerprint, false).await?;
+    assert_alias_delete_receipt(AliasDeleteReceiptCase::InvalidLength, false).await
+}
