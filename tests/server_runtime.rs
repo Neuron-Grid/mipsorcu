@@ -5510,3 +5510,159 @@ async fn alias_create_receipt_rejects_empty_and_invalid() -> Result<(), Box<dyn 
     assert_alias_create_receipt(AliasCreateReceiptCase::Empty, false).await?;
     assert_alias_create_receipt(AliasCreateReceiptCase::InvalidId, false).await
 }
+
+#[derive(Clone, Copy, Debug)]
+enum AliasUpdateContextCase {
+    Exact,
+    Uppercase,
+    Duplicate,
+    Conflicting,
+    Empty,
+    InvalidId,
+}
+
+async fn assert_alias_update_context(
+    case: AliasUpdateContextCase,
+    accepted: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let upstream = MockServer::start().await;
+    let alias_id = "750e8400-e29b-41d4-a716-446655440000";
+    let secret_id = "550e8400-e29b-41d4-a716-446655440000";
+    let other_id = "650e8400-e29b-41d4-a716-446655440000";
+    let exact = json!({"secret_id":secret_id});
+    let rows = match case {
+        AliasUpdateContextCase::Exact => json!([exact]),
+        AliasUpdateContextCase::Uppercase => json!([{"secret_id":secret_id.to_uppercase()}]),
+        AliasUpdateContextCase::Duplicate => json!([exact.clone(), exact]),
+        AliasUpdateContextCase::Conflicting => json!([{"secret_id":other_id}, exact]),
+        AliasUpdateContextCase::Empty => json!([]),
+        AliasUpdateContextCase::InvalidId => json!([{"secret_id":"not-an-id"}]),
+    };
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_get_secret_alias_for_update"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(rows))
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_update_secret_alias"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!([{"old_alias_fingerprint":format!("\\x{}","11".repeat(32))}])),
+        )
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_append_audit_event"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"status":"synthetic"})))
+        .mount(&upstream)
+        .await;
+    let fallback = temp_path("alias-update-context-cardinality");
+    let state = test_app_state(&upstream.uri(), fallback.clone())?;
+    let readiness = state.readiness_state.clone();
+    let token = valid_token()?;
+    let alias = "Synthetic_update_context";
+    let logs = SharedLogBuffer::default();
+    let _guard = tracing::subscriber::set_default(build_log_subscriber(logs.clone()));
+    let (app_url, task) = spawn_app(state).await?;
+    let response = reqwest::Client::new()
+        .put(format!("{app_url}/v1/aliases/{alias_id}"))
+        .bearer_auth(&token)
+        .json(&json!({"alias":alias}))
+        .send()
+        .await?;
+    let status = response.status();
+    let output: Value = response.json().await?;
+    task.abort();
+    let _ = task.await;
+    let requests = upstream.received_requests().await.expect("capture");
+    let context: Vec<_> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_get_secret_alias_for_update")
+        .collect();
+    let mutations: Vec<_> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_update_secret_alias")
+        .collect();
+    let audit = requests
+        .iter()
+        .find(|r| r.url.path() == "/rest/v1/rpc/rpc_append_audit_event");
+    let update: Option<Value> = mutations
+        .first()
+        .map(|r| serde_json::from_slice(&r.body))
+        .transpose()?;
+    let other_aad = update
+        .as_ref()
+        .is_some_and(|b| b["p_aad_context"]["secret_id"] == other_id);
+    eprintln!(
+        "{case:?}: HTTP={}, update_count={}, first_conflicting_id_used_for_aad={other_aad}, failure_audit={}",
+        status.as_u16(),
+        mutations.len(),
+        audit.is_some()
+    );
+    assert_eq!(context.len(), 1);
+    let ctx: Value = serde_json::from_slice(&context[0].body)?;
+    assert_eq!(ctx["p_owner_user_id"], OWNER_USER_ID);
+    assert_eq!(ctx["p_secret_alias_id"], alias_id);
+    assert!(!output.to_string().contains(&token));
+    assert!(!output.to_string().contains(alias));
+    assert!(!logs.contents().contains(&token));
+    assert!(!logs.contents().contains(alias));
+    assert!(!fallback.exists());
+    assert!(
+        readiness
+            .snapshot()
+            .failure_audit_both_failed_last_at
+            .is_none()
+    );
+    assert_eq!(requests.len(), 2);
+    if accepted {
+        assert_eq!(status, reqwest::StatusCode::OK);
+        assert_eq!(output["secret_alias_id"], alias_id);
+        assert_eq!(mutations.len(), 1);
+        let update = update.expect("one update");
+        assert_eq!(update["p_aad_context"]["secret_id"], secret_id);
+        assert_eq!(update["p_aad_context"]["secret_alias_id"], alias_id);
+        assert_eq!(update["p_aad_context"]["owner_user_id"], OWNER_USER_ID);
+        assert!(!update.to_string().contains(alias));
+        assert!(audit.is_none());
+    } else {
+        assert_eq!(status, reqwest::StatusCode::BAD_GATEWAY);
+        assert_eq!(output["code"], "upstream_dependency_failed");
+        assert!(
+            mutations.is_empty(),
+            "ambiguous context cannot authorize update RPC"
+        );
+        assert!(output.get("secret_alias_id").is_none());
+        let audit: Value = serde_json::from_slice(&audit.expect("failure audit").body)?;
+        assert_eq!(audit["p_target_secret_id"], Value::Null);
+        assert_eq!(audit["p_actor_user_id"], OWNER_USER_ID);
+        assert_eq!(audit["p_action"], "secret_alias_update");
+        assert_eq!(audit["p_result"], "failure");
+        assert_eq!(audit["p_request_id"], output["request_id"]);
+        assert!(!audit.to_string().contains(alias));
+        assert!(!audit.to_string().contains(&token));
+    }
+    Ok(())
+}
+#[tokio::test(flavor = "current_thread")]
+async fn alias_update_context_accepts_single_and_uuid_case()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_alias_update_context(AliasUpdateContextCase::Exact, true).await?;
+    assert_alias_update_context(AliasUpdateContextCase::Uppercase, true).await
+}
+#[tokio::test(flavor = "current_thread")]
+async fn alias_update_context_rejects_duplicate_rows() -> Result<(), Box<dyn std::error::Error>> {
+    assert_alias_update_context(AliasUpdateContextCase::Duplicate, false).await
+}
+#[tokio::test(flavor = "current_thread")]
+async fn alias_update_context_rejects_conflicting_rows() -> Result<(), Box<dyn std::error::Error>> {
+    assert_alias_update_context(AliasUpdateContextCase::Conflicting, false).await
+}
+#[tokio::test(flavor = "current_thread")]
+async fn alias_update_context_rejects_empty_or_invalid_rows()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_alias_update_context(AliasUpdateContextCase::Empty, false).await?;
+    assert_alias_update_context(AliasUpdateContextCase::InvalidId, false).await
+}

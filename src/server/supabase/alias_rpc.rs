@@ -141,16 +141,20 @@ impl SupabaseClient {
             .await
             .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?;
 
-        rows.into_iter()
-            .next()
-            .ok_or(SupabaseRpcError::EmptyResult)
-            .and_then(|row| {
-                SecretId::parse(&row.secret_id).map_err(|_| {
-                    SupabaseRpcError::InvalidResponse(
-                        "get alias update context RPC returned invalid secret_id".to_owned(),
-                    )
-                })
-            })
+        // SQL returns exactly one owner-scoped secret ID for the requested alias.
+        // Do not choose a row from an ambiguous context before constructing update AAD.
+        let mut rows = rows.into_iter();
+        let row = rows.next().ok_or(SupabaseRpcError::EmptyResult)?;
+        if rows.next().is_some() {
+            return Err(SupabaseRpcError::InvalidResponse(
+                "get alias update context RPC returned multiple rows".to_owned(),
+            ));
+        }
+        SecretId::parse(&row.secret_id).map_err(|_| {
+            SupabaseRpcError::InvalidResponse(
+                "get alias update context RPC returned invalid secret_id".to_owned(),
+            )
+        })
     }
 }
 
