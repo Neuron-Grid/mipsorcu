@@ -2526,14 +2526,18 @@ async fn assert_secret_id_correlation(
         assert!(!returned_plaintext);
         assert!(!body.to_string().contains(&token));
         if operation == "versions" {
-            // Existing encrypt_rotate failure metadata requires a prepared version and
-            // secret_version_id, which do not exist at this early rejection point.
-            // Do not fabricate them. The existing failure path marks the internal
-            // readiness audit failure state instead of emitting an invalid audit.
-            assert_eq!(requests.len(), 1, "no retention, signing or write RPC");
-            assert!(audit_construction_failed);
-            assert!(logs.contains("audit_event_build_failed"));
-            assert!(logs.contains("audit metadata is missing required key: version"));
+            assert_eq!(requests.len(), 2, "only request read and failure audit");
+            assert_eq!(terminal.path, "/rest/v1/rpc/rpc_append_audit_event");
+            assert_eq!(terminal_body["p_action"], "encrypt_rotate");
+            assert_eq!(terminal_body["p_result"], "failure");
+            assert_eq!(terminal_body["p_target_secret_id"], Value::Null);
+            let metadata = &terminal_body["p_metadata_json"];
+            assert_eq!(metadata["phase"], "pre_prepare");
+            assert_eq!(metadata["error_code"], "write_current_state_rejected");
+            assert_eq!(metadata["attempted_secret_id"], requested);
+            assert!(metadata.get("version").is_none());
+            assert!(metadata.get("secret_version_id").is_none());
+            assert!(!audit_construction_failed);
         } else {
             assert_eq!(requests.len(), 2, "only request read and failure audit");
             assert_eq!(terminal.path, "/rest/v1/rpc/rpc_append_audit_event");
@@ -5124,4 +5128,216 @@ fn write_http_response(
         body.len()
     );
     stream.write_all(response.as_bytes())
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PrePrepareCase {
+    MissingState,
+    UpstreamState,
+    ForeignOwner,
+    Retention,
+    AliasMiss,
+}
+
+async fn assert_pre_prepare_failure_audit(
+    case: PrePrepareCase,
+    delivery: PreparedAuditDelivery,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let upstream = MockServer::start().await;
+    let (id, mut rows) = decrypt_v02_row_json(b"synthetic pre-prepare seed")?;
+    if matches!(case, PrePrepareCase::ForeignOwner) {
+        rows[0]["created_by_user_id"] = json!("f47ac10b-58cc-4372-a567-0e02b2c3d480");
+        rows[0]["secrets"]["owner_user_id"] = json!("f47ac10b-58cc-4372-a567-0e02b2c3d480");
+    }
+    let (http, code, resolved, gets) = match case {
+        PrePrepareCase::MissingState => (404, "write_current_state_rejected", false, 1),
+        PrePrepareCase::UpstreamState => (502, "write_current_state_fetch_failed", false, 1),
+        PrePrepareCase::ForeignOwner => (403, "write_authorization_failed", false, 1),
+        PrePrepareCase::Retention => (502, "write_retention_snapshot_fetch_failed", true, 2),
+        PrePrepareCase::AliasMiss => (404, "write_secret_ref_resolution_failed", false, 0),
+    };
+    if matches!(case, PrePrepareCase::AliasMiss) {
+        Mock::given(method("POST"))
+            .and(path("/rest/v1/rpc/rpc_resolve_secret_alias"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&upstream)
+            .await;
+    } else {
+        if matches!(case, PrePrepareCase::Retention) {
+            Mock::given(method("GET"))
+                .and(path("/rest/v1/secret_versions"))
+                .and(query_param("order", "version.desc"))
+                .respond_with(ResponseTemplate::new(503))
+                .with_priority(1)
+                .mount(&upstream)
+                .await;
+        }
+        let response = match case {
+            PrePrepareCase::MissingState => ResponseTemplate::new(200).set_body_json(json!([])),
+            PrePrepareCase::UpstreamState => ResponseTemplate::new(503),
+            _ => ResponseTemplate::new(200).set_body_json(rows),
+        };
+        Mock::given(method("GET"))
+            .and(path("/rest/v1/secret_versions"))
+            .respond_with(response)
+            .with_priority(2)
+            .mount(&upstream)
+            .await;
+    }
+    let audit_status = if matches!(delivery, PreparedAuditDelivery::Primary) {
+        200
+    } else {
+        503
+    };
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_append_audit_event"))
+        .respond_with(
+            ResponseTemplate::new(audit_status).set_body_json(json!({"status":"synthetic"})),
+        )
+        .mount(&upstream)
+        .await;
+    let fallback = temp_path("pre-prepare-write-failure");
+    if matches!(delivery, PreparedAuditDelivery::BothFailed) {
+        fs::create_dir(&fallback)?;
+    }
+    let state = test_app_state(&upstream.uri(), fallback.clone())?;
+    let readiness = state.readiness_state.clone();
+    let token = valid_token()?;
+    let alias = "synthetic-unresolved-alias";
+    let reference = if matches!(case, PrePrepareCase::AliasMiss) {
+        alias
+    } else {
+        &id
+    };
+    let plain = hex::encode(b"synthetic pre-prepare data");
+    let (app_url, task) = spawn_app(state).await?;
+    let response = reqwest::Client::new()
+        .post(format!("{app_url}/v1/secrets/{reference}/versions"))
+        .bearer_auth(&token)
+        .json(&json!({"device_id": DEVICE_ID, "plaintext_hex":plain}))
+        .send()
+        .await?;
+    let status = response.status();
+    let output: Value = response.json().await?;
+    task.abort();
+    let _ = task.await;
+    let requests = upstream.received_requests().await.expect("capture");
+    let marker = readiness
+        .snapshot()
+        .failure_audit_both_failed_last_at
+        .is_some();
+    eprintln!(
+        "{case:?}: HTTP={}, audit_status={}, requests={}, fallback={}, both_failed={marker}",
+        status.as_u16(),
+        audit_status,
+        requests.len(),
+        fallback.is_file()
+    );
+    assert_eq!(status.as_u16(), http);
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.url.path() == "/rest/v1/secret_versions")
+            .count(),
+        gets
+    );
+    assert_eq!(
+        requests.len(),
+        gets + 1 + usize::from(matches!(case, PrePrepareCase::AliasMiss))
+    );
+    assert!(
+        !requests
+            .iter()
+            .any(|r| r.url.path().contains("ledger_chain_state")
+                || r.url.path().contains("rpc_write_secret_version"))
+    );
+    let audit = requests
+        .iter()
+        .find(|r| r.url.path() == "/rest/v1/rpc/rpc_append_audit_event")
+        .expect("failure audit");
+    let audit: Value = serde_json::from_slice(&audit.body)?;
+    assert_eq!(audit["p_action"], "encrypt_rotate");
+    assert_eq!(audit["p_result"], "failure");
+    assert_eq!(audit["p_request_id"], output["request_id"]);
+    assert_eq!(audit["p_actor_user_id"], OWNER_USER_ID);
+    assert_eq!(
+        audit["p_target_secret_id"],
+        if resolved { json!(id) } else { Value::Null }
+    );
+    let metadata = &audit["p_metadata_json"];
+    assert_eq!(metadata["phase"], "pre_prepare");
+    assert_eq!(metadata["error_code"], code);
+    let attempted = !resolved && !matches!(case, PrePrepareCase::AliasMiss);
+    assert_eq!(
+        metadata.get("attempted_secret_id").cloned(),
+        if attempted { Some(json!(id)) } else { None }
+    );
+    assert_eq!(
+        metadata.as_object().expect("metadata").len(),
+        3 + usize::from(attempted)
+    );
+    assert!(
+        SourceEventAt::parse(metadata["source_event_at"].as_str().expect("source time")).is_ok()
+    );
+    for forbidden in [
+        &token,
+        &plain,
+        alias,
+        "plaintext_hex",
+        "ciphertext",
+        "wrapped_dek",
+    ] {
+        assert!(!audit.to_string().contains(forbidden));
+    }
+    match delivery {
+        PreparedAuditDelivery::Primary => {
+            assert!(!fallback.exists());
+            assert!(!marker);
+        }
+        PreparedAuditDelivery::Fallback => {
+            assert!(!marker);
+            let data = fs::read_to_string(&fallback)?;
+            let row: Value = serde_json::from_str(data.trim())?;
+            assert_eq!(row["metadata_json"], *metadata);
+            assert_eq!(row["target_secret_id"], audit["p_target_secret_id"]);
+            assert_eq!(row["request_id"], audit["p_request_id"]);
+            assert_eq!(row["delivery_status"], "pending");
+            assert!(!data.contains(&token));
+            assert!(!data.contains(&plain));
+            fs::remove_file(&fallback)?;
+        }
+        PreparedAuditDelivery::BothFailed => {
+            assert!(marker);
+            assert!(!fallback.is_file());
+            fs::remove_dir(&fallback)?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pre_prepare_write_audit_primary_paths() -> Result<(), Box<dyn std::error::Error>> {
+    for case in [
+        PrePrepareCase::MissingState,
+        PrePrepareCase::UpstreamState,
+        PrePrepareCase::ForeignOwner,
+        PrePrepareCase::Retention,
+        PrePrepareCase::AliasMiss,
+    ] {
+        assert_pre_prepare_failure_audit(case, PreparedAuditDelivery::Primary).await?;
+    }
+    Ok(())
+}
+#[tokio::test(flavor = "current_thread")]
+async fn pre_prepare_write_audit_fallback_and_both_failed() -> Result<(), Box<dyn std::error::Error>>
+{
+    assert_pre_prepare_failure_audit(PrePrepareCase::Retention, PreparedAuditDelivery::Fallback)
+        .await?;
+    assert_pre_prepare_failure_audit(
+        PrePrepareCase::UpstreamState,
+        PreparedAuditDelivery::BothFailed,
+    )
+    .await
 }

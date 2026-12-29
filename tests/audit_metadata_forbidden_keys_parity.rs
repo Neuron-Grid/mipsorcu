@@ -1941,3 +1941,48 @@ fn extract_sql_violation_summary_keys(sql: &str) -> BTreeSet<String> {
 
     keys
 }
+
+#[test]
+fn pre_prepare_write_metadata_parity_with_effective_guards() {
+    for (name, rust) in [
+        (
+            "WRITE_PRE_PREPARE_CREATE_ALLOWED_KEYS",
+            mipsorcu::WRITE_PRE_PREPARE_CREATE_ALLOWED_KEYS,
+        ),
+        (
+            "WRITE_PRE_PREPARE_ROTATE_ALLOWED_KEYS",
+            mipsorcu::WRITE_PRE_PREPARE_ROTATE_ALLOWED_KEYS,
+        ),
+        (
+            "WRITE_PRE_PREPARE_REQUIRED_KEYS",
+            mipsorcu::WRITE_PRE_PREPARE_REQUIRED_KEYS,
+        ),
+        (
+            "WRITE_PRE_PREPARE_ERROR_CODES",
+            mipsorcu::WRITE_PRE_PREPARE_ERROR_CODES,
+        ),
+        (
+            "WRITE_PRE_PREPARE_CREATE_ERROR_CODES",
+            mipsorcu::WRITE_PRE_PREPARE_CREATE_ERROR_CODES,
+        ),
+        (
+            "WRITE_PRE_PREPARE_ATTEMPTED_ERROR_CODES",
+            mipsorcu::WRITE_PRE_PREPARE_ATTEMPTED_ERROR_CODES,
+        ),
+        (
+            "WRITE_PRE_PREPARE_RESOLVED_ROTATE_ERROR_CODES",
+            mipsorcu::WRITE_PRE_PREPARE_RESOLVED_ROTATE_ERROR_CODES,
+        ),
+    ] {
+        let start = format!("-- {name}_START");
+        let end = format!("-- {name}_END");
+        let sql = read_latest_migration_containing(&start);
+        assert_eq!(
+            extract_sql_keys_between(&sql, &start, &end),
+            rust.iter()
+                .map(|k| (*k).to_owned())
+                .collect::<BTreeSet<_>>(),
+            "{name}"
+        );
+    }
+}

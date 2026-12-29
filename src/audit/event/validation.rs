@@ -4,7 +4,10 @@ use crate::types::SourceEventAt;
 
 use super::super::error::AuditEventError;
 use super::action::{AuditAction, AuditResult};
-use super::metadata::SOURCE_EVENT_AT_KEY;
+use super::metadata::{
+    SOURCE_EVENT_AT_KEY, WRITE_PRE_PREPARE_RESOLVED_ROTATE_ERROR_CODES,
+    is_pre_prepare_write_failure,
+};
 use super::model::AuditEventParts;
 
 pub(super) fn validate_event_parts(parts: &AuditEventParts) -> Result<(), AuditEventError> {
@@ -32,6 +35,29 @@ pub(super) fn validate_event_parts(parts: &AuditEventParts) -> Result<(), AuditE
         .metadata_json
         .validate_allowlist_for_action(parts.action, parts.result)?;
 
+    let metadata = parts.metadata_json.as_value();
+    if is_pre_prepare_write_failure(parts.action, parts.result, metadata.get("phase").is_some()) {
+        if parts.key_version.is_some() {
+            return Err(AuditEventError::InvalidMetadataValue { key: "key_version" });
+        }
+        let resolved_rotate = parts.action == AuditAction::EncryptRotate
+            && metadata
+                .get("error_code")
+                .and_then(Value::as_str)
+                .is_some_and(|code| WRITE_PRE_PREPARE_RESOLVED_ROTATE_ERROR_CODES.contains(&code));
+        if resolved_rotate != parts.target_secret_id.is_some()
+            || (parts.target_secret_id.is_some() && parts.actor_user_id.is_none())
+        {
+            return Err(AuditEventError::InvalidMetadataValue {
+                key: "target_secret_id",
+            });
+        }
+        if parts.target_secret_id.is_some() && metadata.get("attempted_secret_id").is_some() {
+            return Err(AuditEventError::InvalidMetadataValue {
+                key: "attempted_secret_id",
+            });
+        }
+    }
     Ok(())
 }
 

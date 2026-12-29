@@ -1,4 +1,4 @@
-use crate::audit::{AuditAction, RequestId};
+use crate::audit::{AuditAction, PrePrepareWriteFailureCode as FailureCode, RequestId};
 use crate::auth::{RawJwt, VerifiedJwtClaims};
 use crate::server::audit_reporter::FailureAuditContext;
 use crate::server::errors::ApiError;
@@ -31,8 +31,9 @@ pub(in crate::server) async fn create_secret(
     );
 
     if let Err(error) = authorize_new_secret_create(claims) {
+        failure.log(&error, "authorize_new_secret_create");
         failure
-            .record_and_warn(&error, "authorize_new_secret_create")
+            .record_pre_prepare_write_and_warn(FailureCode::AuthorizationFailed, None)
             .await;
         return Err(ApiError::Forbidden("forbidden".to_owned()));
     }
@@ -41,8 +42,9 @@ pub(in crate::server) async fn create_secret(
         match prepare_new_secret_version_for_request(state, owner_user_id.clone(), command).await {
             Ok(prepared) => prepared,
             Err(error) => {
+                failure.log(&error, "prepare_secret_version");
                 failure
-                    .record_and_warn(&error, "prepare_secret_version")
+                    .record_pre_prepare_write_and_warn(FailureCode::PrepareFailed, None)
                     .await;
                 return Err(error);
             }
@@ -70,15 +72,15 @@ pub(in crate::server) async fn rotate_secret(
                     None,
                     AuditAction::EncryptRotate,
                 );
-                record_secret_ref_resolution_failure(&failure, &error).await?;
+                record_secret_ref_resolution_failure(&failure, &error).await;
                 return Err(ApiError::from(error));
             }
         };
-    let failure = FailureAuditContext::new(
+    let unresolved_failure = FailureAuditContext::new(
         state,
         request_id,
         Some(&actor_user_id),
-        Some(&requested_secret_id),
+        None,
         AuditAction::EncryptRotate,
     );
 
@@ -88,26 +90,46 @@ pub(in crate::server) async fn rotate_secret(
         {
             Ok(current) => current,
             Err(FetchCurrentSecretVersionError::Upstream(rpc_error)) => {
-                failure
-                    .record_upstream_and_warn(&rpc_error, "fetch_current_secret_write_state")
+                unresolved_failure
+                    .log_upstream_failure(&rpc_error, "fetch_current_secret_write_state");
+                unresolved_failure
+                    .record_pre_prepare_write_and_warn(
+                        FailureCode::CurrentStateFetchFailed,
+                        Some(&requested_secret_id),
+                    )
                     .await;
                 return Err(ApiError::from(rpc_error));
             }
             Err(FetchCurrentSecretVersionError::Api(api_error)) => {
-                failure
-                    .record_and_warn(&api_error, "fetch_current_secret_write_state")
+                unresolved_failure.log(&api_error, "fetch_current_secret_write_state");
+                unresolved_failure
+                    .record_pre_prepare_write_and_warn(
+                        FailureCode::CurrentStateRejected,
+                        Some(&requested_secret_id),
+                    )
                     .await;
                 return Err(api_error);
             }
         };
 
     if let Err(error) = authorize_existing_secret_version_write(claims, current.owner_user_id()) {
-        failure
-            .record_and_warn(&error, "authorize_existing_secret_version_write")
+        unresolved_failure.log(&error, "authorize_existing_secret_version_write");
+        unresolved_failure
+            .record_pre_prepare_write_and_warn(
+                FailureCode::AuthorizationFailed,
+                Some(&requested_secret_id),
+            )
             .await;
         return Err(ApiError::Forbidden("forbidden".to_owned()));
     }
 
+    let failure = FailureAuditContext::new(
+        state,
+        request_id,
+        Some(&actor_user_id),
+        Some(&requested_secret_id),
+        AuditAction::EncryptRotate,
+    );
     let retention_snapshot = match state
         .supabase_client
         .fetch_secret_version_retention_snapshot(&requested_secret_id)
@@ -115,8 +137,9 @@ pub(in crate::server) async fn rotate_secret(
     {
         Ok(snapshot) => snapshot,
         Err(rpc_error) => {
+            failure.log_upstream_failure(&rpc_error, "fetch_secret_version_retention_snapshot");
             failure
-                .record_upstream_and_warn(&rpc_error, "fetch_secret_version_retention_snapshot")
+                .record_pre_prepare_write_and_warn(FailureCode::RetentionSnapshotFetchFailed, None)
                 .await;
             return Err(ApiError::from(rpc_error));
         }
@@ -126,8 +149,9 @@ pub(in crate::server) async fn rotate_secret(
     {
         Ok(prepared) => prepared,
         Err(error) => {
+            failure.log(&error, "prepare_existing_secret_version");
             failure
-                .record_and_warn(&error, "prepare_existing_secret_version")
+                .record_pre_prepare_write_and_warn(FailureCode::PrepareFailed, None)
                 .await;
             return Err(error);
         }
@@ -146,18 +170,17 @@ pub(in crate::server) async fn rotate_secret(
 async fn record_secret_ref_resolution_failure(
     failure: &FailureAuditContext<'_>,
     error: &ResolveSecretRefError,
-) -> Result<(), crate::server::errors::ApiError> {
+) {
     match error {
         ResolveSecretRefError::Upstream(rpc_error) => {
             failure.log_upstream_failure_without_error_value(rpc_error, "resolve_secret_ref");
-            failure.record_and_warn_on_secondary_failure().await;
         }
         ResolveSecretRefError::Api(api_error) => {
-            failure
-                .record_and_warn(api_error, "resolve_secret_ref")
-                .await;
+            failure.log(api_error, "resolve_secret_ref");
         }
     }
 
-    Ok(())
+    failure
+        .record_pre_prepare_write_and_warn(FailureCode::SecretRefResolutionFailed, None)
+        .await;
 }

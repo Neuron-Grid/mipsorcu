@@ -1,6 +1,9 @@
 use std::fmt::Display;
 
-use crate::audit::{AuditAction, AuditMetadata, AuditRecordError, AuditRecordOutcome, RequestId};
+use crate::audit::{
+    AuditAction, AuditMetadata, AuditRecordError, AuditRecordOutcome, PrePrepareWriteFailureCode,
+    PrePrepareWriteFailureMetadata, RequestId,
+};
 use crate::server::state::AppState;
 use crate::server::supabase::SupabaseRpcError;
 use crate::{OwnerUserId, SecretId};
@@ -197,6 +200,39 @@ impl<'a> FailureAuditContext<'a> {
                     "request handling failed"
                 );
             }
+        }
+    }
+
+    /// Record the fixed pre-prepare phase without inventing a version or target.
+    pub async fn record_pre_prepare_write_and_warn(
+        &self,
+        code: PrePrepareWriteFailureCode,
+        attempted_secret_id: Option<&SecretId>,
+    ) {
+        let mut builder = PrePrepareWriteFailureMetadata::new(code);
+        // The existing request parser accepts the v4 bits regardless of UUID variant.
+        // Omit optional attempted identity if the stricter audit UUID shape is not met.
+        if let Some(id) = attempted_secret_id
+            && matches!(
+                id.as_canonical_string().as_bytes().get(19),
+                Some(b'8' | b'9' | b'a' | b'b')
+            )
+        {
+            builder = builder.with_attempted_secret_id(id.clone());
+        }
+        let result = match builder.build() {
+            Ok(metadata) => self.record_with_metadata(metadata).await,
+            Err(error) => {
+                self.state.readiness_state.mark_failure_audit_both_failed();
+                Err(AuditRecordError::EventConstructionFailed(error))
+            }
+        };
+        if let Err(audit_err) = result {
+            tracing::error!(
+                request_id = %self.request_id.as_canonical_string(),
+                error = %audit_err,
+                "failure audit recording also failed"
+            );
         }
     }
 

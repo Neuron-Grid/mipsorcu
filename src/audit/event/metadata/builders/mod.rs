@@ -34,7 +34,7 @@ pub use monitoring::{
 pub use report::{AuditReportGenerateMetadata, AuditUiReadMetadata};
 pub use secret_ops::{
     AuthFailureMetadata, DecryptMetadata, EncryptCreateMetadata, EncryptRotateMetadata,
-    VersionPurgeMetadata,
+    PrePrepareWriteFailureMetadata, VersionPurgeMetadata,
 };
 pub use signature_key::{
     SignatureKeyActivatedMetadata, SignatureKeyCreatedMetadata, SignatureKeyRetiredMetadata,

@@ -5,9 +5,80 @@
 
 use super::{AuditAction, AuditResult, SOURCE_EVENT_AT_KEY, TRIGGER_KEY};
 
-/// action / result に対して許可されるトップレベルメタデータキーの一覧を返す。
-///
-/// 返り値は包含判定にのみ使う許可集合であり、順序に意味は持たせない。
+/// Pre-prepare write failures cannot contain an invented version identity.
+pub const WRITE_PRE_PREPARE_PHASE: &str = "pre_prepare";
+pub const WRITE_PRE_PREPARE_REQUIRED_KEYS: &[&str] = &["phase", "error_code"];
+pub const WRITE_PRE_PREPARE_CREATE_ALLOWED_KEYS: &[&str] =
+    &["phase", "error_code", SOURCE_EVENT_AT_KEY];
+pub const WRITE_PRE_PREPARE_ROTATE_ALLOWED_KEYS: &[&str] = &[
+    "phase",
+    "error_code",
+    "attempted_secret_id",
+    SOURCE_EVENT_AT_KEY,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrePrepareWriteFailureCode {
+    AuthorizationFailed,
+    SecretRefResolutionFailed,
+    CurrentStateFetchFailed,
+    CurrentStateRejected,
+    RetentionSnapshotFetchFailed,
+    PrepareFailed,
+}
+
+impl PrePrepareWriteFailureCode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AuthorizationFailed => "write_authorization_failed",
+            Self::SecretRefResolutionFailed => "write_secret_ref_resolution_failed",
+            Self::CurrentStateFetchFailed => "write_current_state_fetch_failed",
+            Self::CurrentStateRejected => "write_current_state_rejected",
+            Self::RetentionSnapshotFetchFailed => "write_retention_snapshot_fetch_failed",
+            Self::PrepareFailed => "write_prepare_failed",
+        }
+    }
+}
+
+pub const WRITE_PRE_PREPARE_ERROR_CODES: &[&str] = &[
+    PrePrepareWriteFailureCode::AuthorizationFailed.as_str(),
+    PrePrepareWriteFailureCode::SecretRefResolutionFailed.as_str(),
+    PrePrepareWriteFailureCode::CurrentStateFetchFailed.as_str(),
+    PrePrepareWriteFailureCode::CurrentStateRejected.as_str(),
+    PrePrepareWriteFailureCode::RetentionSnapshotFetchFailed.as_str(),
+    PrePrepareWriteFailureCode::PrepareFailed.as_str(),
+];
+
+/// Only these stages exist in the create use case before preparation.
+pub const WRITE_PRE_PREPARE_CREATE_ERROR_CODES: &[&str] = &[
+    PrePrepareWriteFailureCode::AuthorizationFailed.as_str(),
+    PrePrepareWriteFailureCode::PrepareFailed.as_str(),
+];
+/// A requested ID is known, but ownership/current-state validation has not completed.
+pub const WRITE_PRE_PREPARE_ATTEMPTED_ERROR_CODES: &[&str] = &[
+    PrePrepareWriteFailureCode::AuthorizationFailed.as_str(),
+    PrePrepareWriteFailureCode::CurrentStateFetchFailed.as_str(),
+    PrePrepareWriteFailureCode::CurrentStateRejected.as_str(),
+];
+/// These rotate stages occur only after verified ownership of the target.
+pub const WRITE_PRE_PREPARE_RESOLVED_ROTATE_ERROR_CODES: &[&str] = &[
+    PrePrepareWriteFailureCode::RetentionSnapshotFetchFailed.as_str(),
+    PrePrepareWriteFailureCode::PrepareFailed.as_str(),
+];
+
+pub(in crate::audit::event) fn is_pre_prepare_write_failure(
+    action: AuditAction,
+    result: AuditResult,
+    has_phase: bool,
+) -> bool {
+    matches!(
+        action,
+        AuditAction::EncryptCreate | AuditAction::EncryptRotate
+    ) && result == AuditResult::Failure
+        && has_phase
+}
+
+/// action/result に対する既存の phase-less 許可集合。
 pub(super) fn allowed_metadata_keys(
     action: AuditAction,
     result: AuditResult,
@@ -267,7 +338,8 @@ pub(super) fn allowed_metadata_keys(
     }
 }
 
-/// action / result に対して必須となるトップレベルメタデータキーを返す。
+/// phase-less action / result に対して必須となるトップレベルメタデータキーを返す。
+/// 明示された `pre_prepare` の書き込み失敗は [`WRITE_PRE_PREPARE_REQUIRED_KEYS`] を使う。
 ///
 /// `source_event_at` はここには含めない（呼び出し側が必要に応じて付与する）。
 /// 返り値の順序は「最初に欠落したキーを報告する」既存挙動を保つため意味を持つ。

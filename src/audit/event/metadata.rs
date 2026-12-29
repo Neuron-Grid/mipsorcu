@@ -6,7 +6,14 @@ use std::fmt;
 
 use serde_json::{Map, Value, json};
 
-pub use allowlists::required_metadata_keys;
+pub(super) use allowlists::is_pre_prepare_write_failure;
+pub use allowlists::{
+    PrePrepareWriteFailureCode, WRITE_PRE_PREPARE_ATTEMPTED_ERROR_CODES,
+    WRITE_PRE_PREPARE_CREATE_ALLOWED_KEYS, WRITE_PRE_PREPARE_CREATE_ERROR_CODES,
+    WRITE_PRE_PREPARE_ERROR_CODES, WRITE_PRE_PREPARE_PHASE, WRITE_PRE_PREPARE_REQUIRED_KEYS,
+    WRITE_PRE_PREPARE_RESOLVED_ROTATE_ERROR_CODES, WRITE_PRE_PREPARE_ROTATE_ALLOWED_KEYS,
+    required_metadata_keys,
+};
 pub use validate::{
     INCIDENT_NOTIFICATION_CATEGORY_ALLOWLIST, INCIDENT_SEVERITY_ALLOWLIST, INCIDENT_TYPE_ALLOWLIST,
     INTEGRITY_CHECK_VIOLATION_SUMMARY_ALLOWLIST, NOTIFICATION_RESULT_ALLOWLIST,
@@ -20,11 +27,12 @@ pub use builders::{
     IncidentNotificationSuppressedMetadata, IntegrityCheckMetadata, KeyRotationCompleteMetadata,
     KeyRotationEnvelopeFailedMetadata, KeyRotationEnvelopeMigratedMetadata,
     KeyRotationReencryptMetadata, KeyRotationStartMetadata, MonthlyDigestGenerateMetadata,
-    MonthlyDigestVerifyMetadata, RestoreTestMetadata, SchedulerJobMetadata,
-    SecretAliasCreateMetadata, SecretAliasDeleteMetadata, SecretAliasListMetadata,
-    SecretAliasUpdateMetadata, SiemBufferFlushedMetadata, SiemEventFailedMetadata,
-    SiemEventForwardedMetadata, SiemForwardFailureMetadata, SignatureKeyActivatedMetadata,
-    SignatureKeyCreatedMetadata, SignatureKeyRetiredMetadata, VersionPurgeMetadata,
+    MonthlyDigestVerifyMetadata, PrePrepareWriteFailureMetadata, RestoreTestMetadata,
+    SchedulerJobMetadata, SecretAliasCreateMetadata, SecretAliasDeleteMetadata,
+    SecretAliasListMetadata, SecretAliasUpdateMetadata, SiemBufferFlushedMetadata,
+    SiemEventFailedMetadata, SiemEventForwardedMetadata, SiemForwardFailureMetadata,
+    SignatureKeyActivatedMetadata, SignatureKeyCreatedMetadata, SignatureKeyRetiredMetadata,
+    VersionPurgeMetadata,
 };
 
 use crate::types::{SecretId, SecretVersionId, SourceEventAt};
