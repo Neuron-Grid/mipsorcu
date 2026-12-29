@@ -579,3 +579,40 @@ Reject an installation that cannot satisfy this profile; do not infer
 trust from absence of imported dlopen symbols or accept a host-specific
 mutable cache. The manifest does not execute a loader, scan the live
 tree, or issue launch/UTC authority.
+
+### Offline ELF dependency declaration inspection
+
+Before qualifying the immutable dynamic tree, the narrow ELF64 LE
+GNU/Linux profile checks the architecture, bounded program headers,
+loadable segments, non-executable stack, exact PT_INTERP, one mapped
+PT_DYNAMIC, bounded mapped string table, SONAME and DT_NEEDED records.
+The profile uses 4 KiB pages: all PT_LOAD alignments are at least this
+size and congruent; memory extents rounded to these pages must not
+overlap (including BSS). The complete program table is uniquely
+file-backed; PT_PHDR, if present, must match its actual mapping and
+precede PT_INTERP, PT_DYNAMIC and PT_LOAD. Dynamic ET_DYN executable roots require
+PT_PHDR. PT_DYNAMIC has equal file and memory sizes. Duplicate or
+unmapped GNU_PROPERTY segments are refused; a single late GNU_PROPERTY
+is ordinary and no property hardening semantics are certified here.
+For pinned mode-0444 non-loader libraries, an exact mapped PT_INTERP
+is allowed (e.g. libc.so.6); ld.so ignores it for shared-library
+loading. The loader itself must have no PT_INTERP. This inspection
+does not permit execution of any shared library. Qualification must
+separately establish the required page size (4 KiB; not inferred from
+architecture), the fixed loader build's actual SYSTEM_DIRS/SYSCONFDIR,
+the kernel's binfmt_misc state, and runtime hardening, IFUNC, NSS and
+GnuTLS configuration/indirect-load behavior. Link-time declarations
+depend on actual build flags (including --as-needed), not configure
+source alone.
+RPATH/RUNPATH, AUDIT/DEPAUDIT, FILTER/AUXILIARY, text relocations,
+path/tokens in dependency names, unknown dynamic extensions and loader
+search-altering flags are refused. All declared dependencies of every
+pinned object must resolve to the single fixed interpreter or multiarch
+library filename in the manifest. The inspection distinguishes libraries
+reachable from the two executable roots and interpreter from additional
+pinned objects (e.g. a possible dynamic thread unwinder); those extra
+objects need independent justification. It does not run ld.so, emulate
+all symbol/relocation behavior, prove absence of dlopen or actual
+resolved/mapped files, or establish filesystem immutability. The original
+held files, complete tree and qualified mounts remain required. The
+synthetic ELF tests are never executed.
