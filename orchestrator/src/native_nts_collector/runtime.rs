@@ -405,7 +405,7 @@ mod tests {
     fn hex(d: [u8; 32]) -> String {
         d.iter().map(|b| format!("{b:02x}")).collect()
     }
-    fn fixture() -> (PinnedNtsCollector, NtsCollectorPlan) {
+    pub(super) fn fixture() -> (PinnedNtsCollector, NtsCollectorPlan) {
         let collector = PinnedNtsCollector {
             digest: [1; 32],
             chronyd_sha3: hash(b"daemon"),
@@ -426,7 +426,7 @@ mod tests {
         let plan = collector.plan(Path::new("/private/nts")).unwrap();
         (collector, plan)
     }
-    fn good(c: &PinnedNtsCollector, p: &NtsCollectorPlan) -> Value {
+    pub(super) fn good(c: &PinnedNtsCollector, p: &NtsCollectorPlan) -> Value {
         let root = "/private/nts";
         let arch = NtsRuntimeArch::Aarch64;
         let mut entries = BTreeMap::new();

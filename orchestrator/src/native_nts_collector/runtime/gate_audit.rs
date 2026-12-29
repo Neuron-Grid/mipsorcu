@@ -3,7 +3,8 @@
 //! descriptor, launch grant, or indication a gate may be released is returned.
 
 use super::{
-    BAD, Checked, NtsRuntimeArch,
+    BAD, Checked, NtsRuntimeArch, PinnedNtsRuntimeManifest,
+    elf::NtsElfClosureInspection,
     mounts::{
         NtsMountInventory, NtsMountTargetRule, target_metadata_digest, valid_mount_flags,
         valid_path,
@@ -195,7 +196,8 @@ fn launch_descriptor(
 
 /// Canonical bytes of a proposed launch descriptor, not command arguments.
 /// The independently selected architecture is a claim; the runtime pin
-/// identifies bytes, not a verified host or an interpreted manifest.
+/// identifies bytes, not a verified host; binding the descriptor requires
+/// a matching parsed manifest and ELF declaration report separately.
 /// This deterministic format eliminates alternative/duplicate route fields,
 /// trailing bytes and unknown fields by exact equality. No launch permitted.
 pub fn canonical_launch_descriptor(
@@ -271,6 +273,17 @@ impl GateProfile {
                 })
             })
     }
+}
+
+/// Exact runtime descriptor bytes, parsed manifest and parser-issued
+/// ELF declaration report, associated with a separately selected expected
+/// architecture. These are static declarations, not runtime observations.
+#[derive(Clone, Copy)]
+pub struct NtsGateRuntimeDeclaration<'a> {
+    pub bytes: &'a [u8],
+    pub manifest: &'a PinnedNtsRuntimeManifest,
+    pub closure: &'a NtsElfClosureInspection,
+    pub expected_arch: NtsRuntimeArch,
 }
 
 /// Independently pinned policy metadata and a bounded observation bracket.
@@ -357,7 +370,8 @@ impl NtsGateAuditPlan {
     }
 
     /// Check exact canonical v2 launch descriptor content, expected
-    /// architecture claim and opaque runtime bytes against independent pins
+    /// architecture claim, exact runtime bytes, parsed manifest and its
+    /// parser-issued ELF declaration report against independent pins
     /// and an independently pinned static expected mount profile.
     /// No observation is an input here. The static pin must not be derived
     /// from the submitted claims. This does not authenticate actual argv,
@@ -365,8 +379,7 @@ impl NtsGateAuditPlan {
     pub fn bind_profile(
         mut self,
         launch: &[u8],
-        runtime: &[u8],
-        expected_arch: NtsRuntimeArch,
+        runtime: NtsGateRuntimeDeclaration<'_>,
         expected: &NtsGateMountProfile,
         order: NtsGateSampleOrder,
         expected_static_digest: [u8; 32],
@@ -375,10 +388,11 @@ impl NtsGateAuditPlan {
         if self.profile.is_some()
             || launch.is_empty()
             || launch.len() > MAX_DESCRIPTOR
-            || runtime.is_empty()
-            || runtime.len() > MAX_DESCRIPTOR
+            || runtime.bytes.is_empty()
+            || runtime.bytes.len() > MAX_DESCRIPTOR
             || <[u8; 32]>::from(Sha3_256::digest(launch)) != self.correlation.launch_plan
-            || <[u8; 32]>::from(Sha3_256::digest(runtime)) != self.correlation.runtime_manifest
+            || <[u8; 32]>::from(Sha3_256::digest(runtime.bytes))
+                != self.correlation.runtime_manifest
             || order.before == [0; 32]
             || order.after == [0; 32]
             || order.before == order.after
@@ -386,10 +400,15 @@ impl NtsGateAuditPlan {
         {
             return Err(BAD);
         }
+        runtime.manifest.check_elf_declaration(
+            self.correlation.runtime_manifest,
+            runtime.expected_arch,
+            runtime.closure,
+        )?;
         let rules = expected.checked()?;
         if launch
             != launch_descriptor(
-                expected_arch,
+                runtime.expected_arch,
                 self.correlation.runtime_manifest,
                 self.policy_digest,
                 self.policy_bytes,

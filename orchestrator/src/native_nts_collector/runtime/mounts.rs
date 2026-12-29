@@ -714,12 +714,52 @@ mod tests {
     #[test]
     fn native_nts_gate_audit_checks_distinct_ordered_sample_claims() {
         use crate::native_nts_collector::runtime::NtsRuntimeArch;
+        use crate::native_nts_collector::runtime::elf::tests::synthetic_declaration;
         use crate::native_nts_collector::runtime::gate_audit::{
             NtsGateAuditPlan, NtsGateClaim, NtsGateCorrelation, NtsGateMountProfile,
-            NtsGateMountRule, NtsGateMountSample, NtsGatePolicyRoute, NtsGateSampleOrder,
-            canonical_launch_descriptor, static_profile_digest,
+            NtsGateMountRule, NtsGateMountSample, NtsGatePolicyRoute, NtsGateRuntimeDeclaration,
+            NtsGateSampleOrder, canonical_launch_descriptor, static_profile_digest,
         };
         use sha3::{Digest, Sha3_256};
+        // Test-only adapter preserves all existing fixed descriptor vectors.
+        // Production binding has no byte-only path.
+        trait BindFixture: Sized {
+            fn bind_fixture(
+                self,
+                launch: &[u8],
+                runtime: &[u8],
+                arch: NtsRuntimeArch,
+                expected: &NtsGateMountProfile,
+                order: NtsGateSampleOrder,
+                pin: [u8; 32],
+            ) -> Checked<Self>;
+        }
+        impl BindFixture for NtsGateAuditPlan {
+            fn bind_fixture(
+                self,
+                launch: &[u8],
+                bytes: &[u8],
+                expected_arch: NtsRuntimeArch,
+                expected: &NtsGateMountProfile,
+                order: NtsGateSampleOrder,
+                pin: [u8; 32],
+            ) -> Checked<Self> {
+                let (manifest, closure) = synthetic_declaration(expected_arch, bytes);
+                self.bind_profile(
+                    launch,
+                    NtsGateRuntimeDeclaration {
+                        bytes,
+                        manifest: &manifest,
+                        closure: &closure,
+                        expected_arch,
+                    },
+                    expected,
+                    order,
+                    pin,
+                )
+            }
+        }
+
         let policy = [123; 8];
         let policy_pin = Sha3_256::digest(policy).into();
         let arch = NtsRuntimeArch::Aarch64;
@@ -841,7 +881,7 @@ mod tests {
             static_pin
         );
         let plan = build()
-            .bind_profile(
+            .bind_fixture(
                 launch,
                 runtime,
                 arch,
@@ -860,7 +900,7 @@ mod tests {
         ];
         assert!(
             build()
-                .bind_profile(
+                .bind_fixture(
                     launch,
                     runtime,
                     arch,
@@ -956,7 +996,7 @@ mod tests {
         // Re-pinning only static claims cannot excuse an inconsistent descriptor.
         assert!(
             build()
-                .bind_profile(
+                .bind_fixture(
                     launch,
                     runtime,
                     arch,
@@ -982,7 +1022,7 @@ mod tests {
         assert!(
             NtsGateAuditPlan::new(alternate_c, policy_pin, 8, 1, 10)
                 .unwrap()
-                .bind_profile(
+                .bind_fixture(
                     &alternate,
                     runtime,
                     arch,
@@ -994,7 +1034,7 @@ mod tests {
         );
         NtsGateAuditPlan::new(alternate_c, policy_pin, 8, 1, 10)
             .unwrap()
-            .bind_profile(
+            .bind_fixture(
                 &alternate,
                 runtime,
                 arch,
@@ -1045,7 +1085,7 @@ mod tests {
         for wrong_pin in [[0; 32], [9; 32]] {
             assert!(
                 build()
-                    .bind_profile(
+                    .bind_fixture(
                         launch,
                         runtime,
                         arch,
@@ -1058,7 +1098,7 @@ mod tests {
         }
         assert!(
             build()
-                .bind_profile(
+                .bind_fixture(
                     launch,
                     runtime,
                     arch,
@@ -1067,7 +1107,7 @@ mod tests {
                     static_pin
                 )
                 .unwrap()
-                .bind_profile(
+                .bind_fixture(
                     launch,
                     runtime,
                     arch,
@@ -1129,7 +1169,7 @@ mod tests {
         ] {
             let other = NtsGateAuditPlan::new(c, policy_pin, 8, start, deadline)
                 .unwrap()
-                .bind_profile(
+                .bind_fixture(
                     launch,
                     runtime,
                     arch,
@@ -1154,7 +1194,7 @@ mod tests {
             assert!(pin_for(correlation, policy_pin, 8, &bad).is_err());
             assert!(
                 build()
-                    .bind_profile(launch, runtime, arch, &profile_for(&bad), order, static_pin)
+                    .bind_fixture(launch, runtime, arch, &profile_for(&bad), order, static_pin)
                     .is_err()
             );
         }
@@ -1165,7 +1205,7 @@ mod tests {
         );
         assert!(
             build()
-                .bind_profile(
+                .bind_fixture(
                     b"wrong launch",
                     runtime,
                     arch,
@@ -1177,7 +1217,7 @@ mod tests {
         );
         assert!(
             build()
-                .bind_profile(
+                .bind_fixture(
                     launch,
                     b"wrong runtime",
                     arch,
@@ -1189,7 +1229,7 @@ mod tests {
         );
         assert!(
             build()
-                .bind_profile(
+                .bind_fixture(
                     launch,
                     runtime,
                     arch,
@@ -1203,7 +1243,7 @@ mod tests {
         assert_eq!(
             binding,
             build()
-                .bind_profile(
+                .bind_fixture(
                     launch,
                     runtime,
                     arch,
@@ -1238,7 +1278,7 @@ mod tests {
             make_profile(arch, runtime, policy_pin, 8, &different);
         let other = NtsGateAuditPlan::new(other_c, policy_pin, 8, 1, 10)
             .unwrap()
-            .bind_profile(
+            .bind_fixture(
                 &other_launch,
                 runtime,
                 arch,
@@ -1300,7 +1340,7 @@ mod tests {
                 make_profile(other_arch, runtime_bytes, ppin, len, &rules);
             let other = NtsGateAuditPlan::new(c, ppin, len, 1, 10)
                 .unwrap()
-                .bind_profile(
+                .bind_fixture(
                     &descriptor,
                     runtime_bytes,
                     other_arch,
@@ -1314,7 +1354,7 @@ mod tests {
             assert!(
                 NtsGateAuditPlan::new(c, ppin, len, 1, 10)
                     .unwrap()
-                    .bind_profile(
+                    .bind_fixture(
                         &descriptor,
                         runtime_bytes,
                         other_arch,
@@ -1365,13 +1405,13 @@ mod tests {
             assert!(
                 NtsGateAuditPlan::new(c, policy_pin, 8, 1, 10)
                     .unwrap()
-                    .bind_profile(&bad, runtime, arch, &profile_for(&rules), order, pin)
+                    .bind_fixture(&bad, runtime, arch, &profile_for(&rules), order, pin)
                     .is_err()
             );
         }
         assert!(
             build()
-                .bind_profile(
+                .bind_fixture(
                     launch,
                     runtime,
                     NtsRuntimeArch::X86_64,
@@ -1396,7 +1436,7 @@ mod tests {
             assert_ne!(alternate_pin, static_pin);
             assert!(
                 build()
-                    .bind_profile(
+                    .bind_fixture(
                         launch,
                         runtime,
                         arch,
@@ -1409,7 +1449,7 @@ mod tests {
             assert!(
                 NtsGateAuditPlan::new(c, policy_pin, 8, 1, 10)
                     .unwrap()
-                    .bind_profile(
+                    .bind_fixture(
                         &descriptor,
                         runtime,
                         arch,
@@ -1421,7 +1461,7 @@ mod tests {
             );
             let other = NtsGateAuditPlan::new(c, policy_pin, 8, 1, 10)
                 .unwrap()
-                .bind_profile(
+                .bind_fixture(
                     &descriptor,
                     runtime,
                     arch,

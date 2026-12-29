@@ -585,7 +585,7 @@ fn resolve_graph(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::{NtsRuntimeEntry, NtsRuntimeEntryKind, hash};
     use super::*;
     fn put16(b: &mut [u8], off: usize, n: u16) {
@@ -900,6 +900,214 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    // Synthetic ELF bytes only; parser runs, binaries never execute.
+    fn declaration_files(arch: NtsRuntimeArch) -> BTreeMap<String, Vec<u8>> {
+        BTreeMap::from([
+            (
+                "/private/nts/chronyd".into(),
+                fixture(arch, true, None, &["libgnutls.so.30"]),
+            ),
+            (
+                "/private/nts/chronyc".into(),
+                fixture(arch, true, None, &["libc.so.6"]),
+            ),
+            (
+                arch.interpreter().into(),
+                fixture(arch, false, Some(loader_basename(arch)), &[]),
+            ),
+            (
+                format!("{}libc.so.6", arch.library_dir()),
+                fixture(arch, true, Some("libc.so.6"), &[loader_basename(arch)]),
+            ),
+            (
+                format!("{}libgnutls.so.30", arch.library_dir()),
+                fixture(arch, false, Some("libgnutls.so.30"), &["libc.so.6"]),
+            ),
+        ])
+    }
+
+    /// Test-only fixture preserving the fixed launch-descriptor digest
+    /// vectors used by mount tests. The manifest fields are constructed
+    /// here, not parsed from the synthetic opaque fixture bytes. The ELF
+    /// closure is issued by the real declaration parser.
+    pub(in crate::native_nts_collector::runtime) fn synthetic_declaration(
+        arch: NtsRuntimeArch,
+        bytes: &[u8],
+    ) -> (PinnedNtsRuntimeManifest, NtsElfClosureInspection) {
+        let files = declaration_files(arch);
+        let mut manifest = fixture_manifest(arch, &files);
+        manifest.digest = hash(bytes);
+        let inputs: Vec<_> = files
+            .iter()
+            .map(|(path, bytes)| NtsElfInput { path, bytes })
+            .collect();
+        let closure = manifest.inspect_elf_closure(&inputs).unwrap();
+        (manifest, closure)
+    }
+
+    #[test]
+    fn native_nts_gate_requires_parsed_manifest_and_matching_elf_declaration() {
+        use super::super::{
+            gate_audit::{
+                NtsGateAuditPlan, NtsGateCorrelation, NtsGateMountProfile, NtsGateMountRule,
+                NtsGateRuntimeDeclaration, NtsGateSampleOrder, canonical_launch_descriptor,
+                static_profile_digest,
+            },
+            mounts::{NtsMountTargetRule, target_metadata_digest},
+            tests as runtime_tests,
+        };
+        use std::path::Path;
+
+        let arch = NtsRuntimeArch::Aarch64;
+        let files = declaration_files(arch);
+        let (mut collector, _) = runtime_tests::fixture();
+        collector.chronyd_sha3 = hash(&files["/private/nts/chronyd"]);
+        collector.chronyc_sha3 = hash(&files["/private/nts/chronyc"]);
+        let collector_plan = collector.plan(Path::new("/private/nts")).unwrap();
+        let mut wire = runtime_tests::good(&collector, &collector_plan);
+        // Replace synthetic executable/library entries with exact bytes
+        // of the existing ELF metadata fixtures; all fixed tree checks
+        // still run through the production manifest parser.
+        for entry in wire["entries"].as_array_mut().unwrap() {
+            if let Some(bytes) = files.get(entry["path"].as_str().unwrap()) {
+                entry["bytes"] = serde_json::json!(bytes.len());
+                let digest: String = hash(bytes).iter().map(|b| format!("{b:02x}")).collect();
+                entry["sha3"] = serde_json::json!(digest);
+            }
+        }
+        let bytes = serde_json::to_vec(&wire).unwrap();
+        let manifest_pin = hash(&bytes);
+        let manifest =
+            PinnedNtsRuntimeManifest::parse(&bytes, manifest_pin, &collector, &collector_plan)
+                .unwrap();
+        let inputs: Vec<_> = files
+            .iter()
+            .map(|(path, bytes)| NtsElfInput { path, bytes })
+            .collect();
+        let closure = manifest.inspect_elf_closure(&inputs).unwrap();
+
+        // A second valid parsed manifest with different exact bytes/pin,
+        // even when the decoded fields and ELF files are the same.
+        let alternate_bytes = serde_json::to_vec_pretty(&wire).unwrap();
+        let alternate_pin = hash(&alternate_bytes);
+        assert_ne!(alternate_pin, manifest_pin);
+        let alternate = PinnedNtsRuntimeManifest::parse(
+            &alternate_bytes,
+            alternate_pin,
+            &collector,
+            &collector_plan,
+        )
+        .unwrap();
+        let alternate_closure = alternate.inspect_elf_closure(&inputs).unwrap();
+
+        let metadata = vec![NtsMountTargetRule {
+            point: "/".into(),
+            mode: 0o040555,
+            uid: 10001,
+            gid: 10001,
+            rdev_major: 0,
+            rdev_minor: 0,
+        }];
+        let profile = NtsGateMountProfile {
+            mount_rules: vec![NtsGateMountRule {
+                point: "/".into(),
+                root: "/".into(),
+                filesystem: "ext4".into(),
+                filesystem_magic: 0xef53,
+                superblock_flags: 0,
+                attributes: 7,
+            }],
+            expected_target_metadata_digest: target_metadata_digest(&metadata).unwrap(),
+            target_metadata: metadata,
+        };
+        let policy_pin = hash(&[123; 8]);
+        let launch =
+            canonical_launch_descriptor(arch, manifest_pin, policy_pin, 8, &profile).unwrap();
+        let correlation = NtsGateCorrelation {
+            subject: [1; 32],
+            runtime_manifest: manifest_pin,
+            launch_plan: hash(&launch),
+            mount_namespace: 77,
+            root_mount: (1 << 31) + 1,
+        };
+        let static_pin = static_profile_digest(
+            correlation.launch_plan,
+            manifest_pin,
+            policy_pin,
+            8,
+            &profile,
+        )
+        .unwrap();
+        let order = NtsGateSampleOrder {
+            before: [11; 32],
+            after: [12; 32],
+        };
+        let bind = |declaration: NtsGateRuntimeDeclaration<'_>| {
+            NtsGateAuditPlan::new(correlation, policy_pin, 8, 1, 10)
+                .unwrap()
+                .bind_profile(&launch, declaration, &profile, order, static_pin)
+        };
+        let good = NtsGateRuntimeDeclaration {
+            bytes: &bytes,
+            manifest: &manifest,
+            closure: &closure,
+            expected_arch: arch,
+        };
+        bind(good).unwrap();
+        for wrong in [
+            NtsGateRuntimeDeclaration {
+                bytes: &alternate_bytes,
+                ..good
+            },
+            NtsGateRuntimeDeclaration {
+                manifest: &alternate,
+                ..good
+            },
+            NtsGateRuntimeDeclaration {
+                closure: &alternate_closure,
+                ..good
+            },
+            NtsGateRuntimeDeclaration {
+                manifest: &alternate,
+                closure: &alternate_closure,
+                ..good
+            },
+            NtsGateRuntimeDeclaration {
+                expected_arch: NtsRuntimeArch::X86_64,
+                ..good
+            },
+        ] {
+            assert!(bind(wrong).is_err());
+        }
+        // A descriptor independently re-pinned to the wrong architecture
+        // still cannot bind an AArch64 parsed manifest and ELF report.
+        let bad_arch = NtsRuntimeArch::X86_64;
+        let wrong_launch =
+            canonical_launch_descriptor(bad_arch, manifest_pin, policy_pin, 8, &profile).unwrap();
+        let wrong_c = NtsGateCorrelation {
+            launch_plan: hash(&wrong_launch),
+            ..correlation
+        };
+        let wrong_static =
+            static_profile_digest(wrong_c.launch_plan, manifest_pin, policy_pin, 8, &profile)
+                .unwrap();
+        assert!(
+            NtsGateAuditPlan::new(wrong_c, policy_pin, 8, 1, 10)
+                .unwrap()
+                .bind_profile(
+                    &wrong_launch,
+                    NtsGateRuntimeDeclaration {
+                        expected_arch: bad_arch,
+                        ..good
+                    },
+                    &profile,
+                    order,
+                    wrong_static
+                )
+                .is_err()
+        );
     }
 
     #[test]

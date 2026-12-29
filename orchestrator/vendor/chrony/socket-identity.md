@@ -861,3 +861,15 @@ machine, page size, ld.so search/runtime resolution, actual file state
 or launch authority. It is not wired to the gate; future integration
 must obtain the expected pins independently from the qualified static
 configuration, never from the inspected result itself.
+
+The gate profile binding now requires the exact manifest bytes, their
+parsed pinned manifest and the parser-issued ELF closure report. The
+raw bytes must match the independently expected manifest SHA3; the
+parsed manifest and closure must both match that digest and the
+independently selected descriptor architecture. No byte-only fallback
+remains. A separately valid manifest/closure with different exact
+bytes cannot be substituted. The static descriptor and digest layout
+remain unchanged. This is a static declaration check only: it is not
+a host machine or page-size observation, actual loader resolution,
+proof of live executable or VFS identity, or permission to release
+the gate.
