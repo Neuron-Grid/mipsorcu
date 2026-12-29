@@ -528,9 +528,10 @@ mod tests {
     }
 
     #[test]
-    fn native_nts_gate_audit_checks_mount_labels_and_complete_inventory_pair() {
+    fn native_nts_gate_audit_checks_distinct_ordered_sample_claims() {
         use crate::native_nts_collector::runtime::gate_audit::{
-            NtsGateAuditPlan, NtsGateClaim, NtsGateCorrelation, NtsGatePolicyRoute,
+            NtsGateAuditPlan, NtsGateClaim, NtsGateCorrelation, NtsGateMountSample,
+            NtsGatePolicyRoute, NtsGateSampleOrder,
         };
         use sha3::{Digest, Sha3_256};
         let policy = [123; 8];
@@ -549,9 +550,14 @@ mod tests {
             10,
         )
         .unwrap();
+        let order = NtsGateSampleOrder {
+            before: [11; 32],
+            after: [12; 32],
+        };
         let before = NtsGateClaim {
             correlation,
             policy_route: NtsGatePolicyRoute::DeferredSeccomp,
+            sample_label: order.before,
             boottime_ns: 2,
             queued_policy_bytes: 0,
             reader_held: true,
@@ -560,6 +566,7 @@ mod tests {
             transmission_attempted: false,
         };
         let after = NtsGateClaim {
+            sample_label: order.after,
             boottime_ns: 3,
             ..before
         };
@@ -570,12 +577,66 @@ mod tests {
         let expected = [spec(ROOT, ROOT, "/"), spec(CHILD, ROOT, "/dev")];
         let ids = complete(&[ROOT, CHILD]);
         let first = NtsMountInventory::check(ns_info(2), ROOT, &ids, &f, &expected).unwrap();
+        let second = NtsMountInventory::check(ns_info(2), ROOT, &ids, &f, &expected).unwrap();
+        let a = NtsGateMountSample {
+            label: order.before,
+            boottime_ns: before.boottime_ns,
+            inventory: &first,
+        };
+        let b = NtsGateMountSample {
+            label: order.after,
+            boottime_ns: after.boottime_ns,
+            inventory: &second,
+        };
+        // This success is synthetic consistency only, never fresh evidence.
         assert!(
-            plan.check_consistency(&policy, before, &first, after, &first)
+            plan.check_consistency(&policy, order, before, a, after, b)
                 .is_ok()
         );
+        for bad in [
+            NtsGateMountSample {
+                inventory: &first,
+                ..b
+            },
+            NtsGateMountSample {
+                label: order.before,
+                ..b
+            },
+            NtsGateMountSample {
+                boottime_ns: before.boottime_ns,
+                ..b
+            },
+        ] {
+            assert!(
+                plan.check_consistency(&policy, order, before, a, after, bad)
+                    .is_err()
+            );
+        }
+        for bad in [
+            NtsGateSampleOrder {
+                before: order.after,
+                after: order.before,
+            },
+            NtsGateSampleOrder {
+                before: [0; 32],
+                ..order
+            },
+            NtsGateSampleOrder {
+                after: order.before,
+                ..order
+            },
+        ] {
+            assert!(
+                plan.check_consistency(&policy, bad, before, a, after, b)
+                    .is_err()
+            );
+        }
         assert!(
-            plan.check_consistency(&[124; 8], before, &first, after, &first)
+            plan.check_consistency(&policy, order, before, b, after, a)
+                .is_err()
+        );
+        assert!(
+            plan.check_consistency(&[124; 8], order, before, a, after, b)
                 .is_err()
         );
         let changed = NtsMountInventory::check(
@@ -587,37 +648,18 @@ mod tests {
         )
         .unwrap();
         assert!(
-            plan.check_consistency(&policy, before, &first, after, &changed)
-                .is_err()
-        );
-        let mismatch = NtsGateCorrelation {
-            mount_namespace: 78,
-            ..correlation
-        };
-        let wrong = NtsGateAuditPlan::new(
-            mismatch,
-            Sha3_256::digest(policy).into(),
-            policy.len(),
-            1,
-            10,
-        )
-        .unwrap();
-        assert!(
-            wrong
-                .check_consistency(
-                    &policy,
-                    NtsGateClaim {
-                        correlation: mismatch,
-                        ..before
-                    },
-                    &first,
-                    NtsGateClaim {
-                        correlation: mismatch,
-                        ..after
-                    },
-                    &first,
-                )
-                .is_err()
+            plan.check_consistency(
+                &policy,
+                order,
+                before,
+                a,
+                after,
+                NtsGateMountSample {
+                    inventory: &changed,
+                    ..b
+                },
+            )
+            .is_err()
         );
     }
 

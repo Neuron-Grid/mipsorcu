@@ -36,12 +36,30 @@ pub enum NtsGatePolicyRoute {
 pub struct NtsGateClaim {
     pub correlation: NtsGateCorrelation,
     pub policy_route: NtsGatePolicyRoute,
+    pub sample_label: [u8; 32],
     pub boottime_ns: u64,
     pub queued_policy_bytes: u32,
     pub reader_held: bool,
     pub writer_held: bool,
     pub eof_observed: bool,
     pub transmission_attempted: bool,
+}
+
+/// Separately selected labels for the claimed before and after samples.
+/// These are not authenticated timestamps, nonces or kernel object handles.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NtsGateSampleOrder {
+    pub before: [u8; 32],
+    pub after: [u8; 32],
+}
+
+/// Claimed association of one decoded inventory with its sample and time.
+/// Separate values and labels detect inconsistent claims, not fake evidence.
+#[derive(Clone, Copy)]
+pub struct NtsGateMountSample<'a> {
+    pub label: [u8; 32],
+    pub boottime_ns: u64,
+    pub inventory: &'a NtsMountInventory,
 }
 
 /// Independently pinned policy metadata and a bounded observation bracket.
@@ -104,7 +122,10 @@ impl NtsGateAuditPlan {
     }
 
     fn check_claims(&self, before: NtsGateClaim, after: NtsGateClaim) -> Checked<()> {
-        if before.boottime_ns < self.opened_ns
+        if before.sample_label == [0; 32]
+            || after.sample_label == [0; 32]
+            || before.sample_label == after.sample_label
+            || before.boottime_ns < self.opened_ns
             || before.boottime_ns >= after.boottime_ns
             || after.boottime_ns >= self.deadline_ns
             || [before, after].iter().any(|claim| {
@@ -130,10 +151,11 @@ impl NtsGateAuditPlan {
     pub fn check_consistency(
         &self,
         policy: &[u8],
+        order: NtsGateSampleOrder,
         before: NtsGateClaim,
-        mounts_before: &NtsMountInventory,
+        mounts_before: NtsGateMountSample<'_>,
         after: NtsGateClaim,
-        mounts_after: &NtsMountInventory,
+        mounts_after: NtsGateMountSample<'_>,
     ) -> Checked<()> {
         self.check_policy_identity(policy)?;
         self.check_claims(before, after)?;
@@ -141,11 +163,19 @@ impl NtsGateAuditPlan {
             self.correlation.mount_namespace,
             self.correlation.root_mount,
         );
-        if mounts_before.identity_labels() != expected || mounts_after.identity_labels() != expected
+        if order.before != before.sample_label
+            || order.after != after.sample_label
+            || mounts_before.label != order.before
+            || mounts_after.label != order.after
+            || mounts_before.boottime_ns != before.boottime_ns
+            || mounts_after.boottime_ns != after.boottime_ns
+            || std::ptr::eq(mounts_before.inventory, mounts_after.inventory)
+            || mounts_before.inventory.identity_labels() != expected
+            || mounts_after.inventory.identity_labels() != expected
         {
             return Err(BAD);
         }
-        mounts_before.recheck(mounts_after)
+        mounts_before.inventory.recheck(mounts_after.inventory)
     }
 }
 
@@ -173,9 +203,12 @@ mod tests {
     }
 
     fn claim(time: u64) -> NtsGateClaim {
+        let mut sample_label = [0; 32];
+        sample_label[..8].copy_from_slice(&time.to_le_bytes());
         NtsGateClaim {
             correlation: correlation(),
             policy_route: NtsGatePolicyRoute::DeferredSeccomp,
+            sample_label,
             boottime_ns: time,
             queued_policy_bytes: 0,
             reader_held: true,

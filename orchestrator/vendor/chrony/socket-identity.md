@@ -755,3 +755,12 @@ v0.13.1 parses and loads `--add-seccomp-fd` eagerly during argument
 parsing (`bubblewrap.c:2407–2423`), so that route is rejected. The route
 is only a claim; it does not prove the actual argv, held descriptor,
 freshness, or that no policy was transmitted. No authority is added.
+
+For the claimed before and after observations, the caller must now
+separately supply ordered, distinct nonzero sample labels. Each gate
+claim and its associated inventory must agree on the planned label and
+claimed BOOTTIME sample. Direct reuse of a single inventory reference is
+rejected. Two separate values with identical contents, invented labels
+or timestamps still do not establish provenance, freshness or atomicity;
+this checker cannot authorize release. The future issuer must bind the
+real observer, original held objects and authoritative clock observations.
