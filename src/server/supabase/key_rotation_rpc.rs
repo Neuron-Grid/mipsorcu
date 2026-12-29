@@ -105,10 +105,22 @@ impl SupabaseClient {
             .await
             .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?;
 
-        rows.into_iter()
-            .next()
-            .ok_or(SupabaseRpcError::EmptyResult)
-            .map(KeyRotationApplyOutcome::from)
+        let mut rows = rows.into_iter();
+        let row = rows.next().ok_or(SupabaseRpcError::EmptyResult)?;
+        // SQL updates the entire submitted batch and binds its counts to the signed payload.
+        if rows.next().is_some()
+            || usize::try_from(row.processed_count).ok() != Some(params.p_rows.len())
+            || row.remaining_count < 0
+            || params.p_ledger_entry.p_payload["processed_count"].as_i64()
+                != Some(row.processed_count)
+            || params.p_ledger_entry.p_payload["remaining_count"].as_i64()
+                != Some(row.remaining_count)
+        {
+            return Err(SupabaseRpcError::InvalidResponse(
+                "key rotation apply RPC returned inconsistent receipt".to_owned(),
+            ));
+        }
+        Ok(KeyRotationApplyOutcome::from(row))
     }
 
     pub async fn call_complete_key_rotation(

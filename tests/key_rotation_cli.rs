@@ -950,3 +950,281 @@ async fn key_rotation_complete_receipt_conflicting() -> Result<(), Box<dyn std::
 async fn key_rotation_complete_receipt_empty() -> Result<(), Box<dyn std::error::Error>> {
     assert_key_rotation_complete_receipt(json!([]), false, "empty").await
 }
+
+async fn assert_key_rotation_apply_receipt(
+    response: Value,
+    before_count: u64,
+    success: bool,
+    label: &'static str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use mipsorcu::{
+        DATA_KEY_LENGTH, DataKey, EncryptedDataKey, KeyVersion, KeyWrapContext, MasterKey,
+        SecretId, unwrap_data_key, wrap_data_key,
+    };
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    let old_key = MasterKey::from_bytes(OLD_MASTER_KEY_BYTES);
+    let new_key = MasterKey::from_bytes(NEW_MASTER_KEY_BYTES);
+    let secret_id = SecretId::parse("550e8400-e29b-41d4-a716-446655440000")?;
+    let old_context = KeyWrapContext::new(secret_id.clone(), KeyVersion::new(1)?);
+    let new_context = KeyWrapContext::new(secret_id.clone(), KeyVersion::new(2)?);
+    let ids = [
+        "750e8400-e29b-41d4-a716-446655440000",
+        "850e8400-e29b-41d4-a716-446655440000",
+    ];
+    let mut batch = Vec::new();
+    for (index, id) in ids.iter().enumerate() {
+        let data_key = DataKey::from_bytes([u8::try_from(index)? + 7; DATA_KEY_LENGTH]);
+        let wrapped = wrap_data_key(&old_key, &old_context, &data_key)?;
+        batch.push(json!({"id":id,"secret_id":secret_id.as_canonical_string(),"version":index+1,"encrypted_data_key":format!("\\x{}",hex::encode(wrapped.as_bytes())),"key_version":1}));
+    }
+    Mock::given(method("POST"))
+        .and(path(
+            "/rest/v1/rpc/rpc_get_ledger_signing_public_key_status",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(ledger_signing_public_key_status_body(), "application/json"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/v1/ledger_chain_state"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(ledger_chain_head_body(), "application/json"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_list_key_rotation_batch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(batch))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_key_rotation_status"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!([{"key_version":1,"remaining_count":before_count}])),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_apply_key_rotation_batch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(response.clone()))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_incident_recently_seen"))
+        .respond_with(
+            ResponseTemplate::new(500)
+                .set_body_json(json!({"message":"synthetic incident failure"})),
+        )
+        .mount(&server)
+        .await;
+    let url = server.uri();
+    let run = tokio::task::spawn_blocking(move || {
+        run_key_rotation_with_args(
+            &url,
+            label,
+            &[
+                "key-rotation",
+                "rewrap",
+                "--old-key-version",
+                "1",
+                "--new-key-version",
+                "2",
+                "--batch-limit",
+                "3",
+            ],
+        )
+        .expect("test CLI")
+    })
+    .await?;
+    let requests = server.received_requests().await.expect("captured requests");
+    let apply: Vec<_> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_apply_key_rotation_batch")
+        .collect();
+    let incident = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_incident_recently_seen")
+        .count();
+    let list: Vec<_> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_list_key_rotation_batch")
+        .collect();
+    let status: Vec<_> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_key_rotation_status")
+        .collect();
+    let stdout = String::from_utf8_lossy(&run.output.stdout);
+    let stderr = String::from_utf8_lossy(&run.output.stderr);
+    let result = stdout
+        .lines()
+        .any(|line| line.starts_with("key_rotation_rewrap request_id="));
+    eprintln!(
+        "apply {label}: exit={:?}, rewrap_result={result}, apply_rpc={}, incident_rpc={incident}, stdout_bytes={}, stderr_bytes={}",
+        run.output.status.code(),
+        apply.len(),
+        run.output.stdout.len(),
+        run.output.stderr.len()
+    );
+    fs::remove_dir_all(&run.temp_dir)?;
+    assert_eq!(apply.len(), 1);
+    assert_eq!(list.len(), 1);
+    assert_eq!(status.len(), 1);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&list[0].body)?,
+        json!({"p_old_key_version":1,"p_limit":3})
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&status[0].body)?,
+        json!({"p_key_version":1})
+    );
+    let body: Value = serde_json::from_slice(&apply[0].body)?;
+    assert_eq!(body["p_old_key_version"], 1);
+    assert_eq!(body["p_new_key_version"], 2);
+    let rows = body["p_rows"].as_array().expect("rows");
+    assert_eq!(rows.len(), 2);
+    for (index, row) in rows.iter().enumerate() {
+        assert_eq!(row["id"], ids[index]);
+        let encoded = required_str(&row["encrypted_data_key"], "encrypted_data_key")?;
+        let wrapped = EncryptedDataKey::parse(&hex::decode(
+            encoded.strip_prefix("\\x").expect("bytea prefix"),
+        )?)?;
+        let actual = unwrap_data_key(&new_key, &new_context, &wrapped)?;
+        let expected = DataKey::from_bytes([u8::try_from(index)? + 7; DATA_KEY_LENGTH]);
+        assert!(
+            actual.as_bytes() == expected.as_bytes(),
+            "rewrapped synthetic data key mismatch"
+        );
+    }
+    assert_eq!(
+        body["p_ledger_entry"]["p_entry_type"],
+        "key_rotation_reencrypted"
+    );
+    assert_eq!(
+        body["p_ledger_entry"]["p_payload"],
+        json!({"old_key_version":1,"new_key_version":2,"batch_size":2,"processed_count":2,"remaining_count":before_count-2})
+    );
+    assert_eq!(body["p_ledger_entry"]["p_request_id"], body["p_request_id"]);
+    assert_eq!(
+        body["p_ledger_entry"]["p_source_event_id"],
+        body["p_audit_event_id"]
+    );
+    if success {
+        assert_eq!(run.output.status.code(), Some(0));
+        assert!(result);
+        assert!(stdout.contains(&format!(
+            "processed_count=2 remaining_count={}",
+            before_count - 2
+        )));
+        assert_eq!(incident, 0);
+    } else {
+        assert_eq!(run.output.status.code(), Some(2));
+        assert!(!result);
+        if response.as_array().is_some_and(|r| !r.is_empty()) {
+            assert!(stderr.contains("key rotation apply RPC returned inconsistent receipt"));
+        } else {
+            assert!(stderr.contains("supabase RPC returned no rows"));
+        }
+        assert_eq!(incident, 1);
+        assert!(stdout.contains("key rotation incident recording failed"));
+    }
+    assert!(!stdout.contains("synthetic incident failure"));
+    assert!(!stderr.contains("synthetic incident failure"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn key_rotation_apply_receipt_partial() -> Result<(), Box<dyn std::error::Error>> {
+    assert_key_rotation_apply_receipt(
+        json!([{"processed_count":2,"remaining_count":3}]),
+        5,
+        true,
+        "partial",
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn key_rotation_apply_receipt_finished() -> Result<(), Box<dyn std::error::Error>> {
+    assert_key_rotation_apply_receipt(
+        json!([{"processed_count":2,"remaining_count":0}]),
+        2,
+        true,
+        "finished",
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn key_rotation_apply_receipt_empty() -> Result<(), Box<dyn std::error::Error>> {
+    assert_key_rotation_apply_receipt(json!([]), 5, false, "empty").await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn key_rotation_apply_receipt_processed_short() -> Result<(), Box<dyn std::error::Error>> {
+    assert_key_rotation_apply_receipt(
+        json!([{"processed_count":1,"remaining_count":3}]),
+        5,
+        false,
+        "processed_short",
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn key_rotation_apply_receipt_processed_excess() -> Result<(), Box<dyn std::error::Error>> {
+    assert_key_rotation_apply_receipt(
+        json!([{"processed_count":3,"remaining_count":3}]),
+        5,
+        false,
+        "processed_excess",
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn key_rotation_apply_receipt_processed_negative() -> Result<(), Box<dyn std::error::Error>> {
+    assert_key_rotation_apply_receipt(
+        json!([{"processed_count":-1,"remaining_count":3}]),
+        5,
+        false,
+        "processed_negative",
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn key_rotation_apply_receipt_remaining_wrong() -> Result<(), Box<dyn std::error::Error>> {
+    assert_key_rotation_apply_receipt(
+        json!([{"processed_count":2,"remaining_count":0}]),
+        5,
+        false,
+        "remaining_wrong",
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn key_rotation_apply_receipt_remaining_negative() -> Result<(), Box<dyn std::error::Error>> {
+    assert_key_rotation_apply_receipt(
+        json!([{"processed_count":2,"remaining_count":-1}]),
+        5,
+        false,
+        "remaining_negative",
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn key_rotation_apply_receipt_duplicate() -> Result<(), Box<dyn std::error::Error>> {
+    assert_key_rotation_apply_receipt(json!([{"processed_count":2,"remaining_count":3},{"processed_count":2,"remaining_count":3}]),5,false,"duplicate").await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn key_rotation_apply_receipt_conflicting() -> Result<(), Box<dyn std::error::Error>> {
+    assert_key_rotation_apply_receipt(json!([{"processed_count":2,"remaining_count":3},{"processed_count":1,"remaining_count":4}]),5,false,"conflicting").await
+}
