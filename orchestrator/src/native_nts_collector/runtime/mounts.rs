@@ -519,12 +519,16 @@ mod tests {
         p.push_page(*ids.last().unwrap(), &[]).unwrap();
         p.finish().unwrap()
     }
-    fn ns_info(n: u32) -> NtsMountNamespaceInfo {
+    fn ns_info_for(n: u32, namespace: u64) -> NtsMountNamespaceInfo {
         let mut raw = [0; 16];
         put32(&mut raw, 0, 16);
         put32(&mut raw, 4, n);
-        put64(&mut raw, 8, 77);
-        decode_namespace_info(&raw, 77).unwrap()
+        put64(&mut raw, 8, namespace);
+        decode_namespace_info(&raw, namespace).unwrap()
+    }
+
+    fn ns_info(n: u32) -> NtsMountNamespaceInfo {
+        ns_info_for(n, 77)
     }
 
     #[test]
@@ -714,6 +718,133 @@ mod tests {
             plan.check_consistency(&policy, order, before, a, after, b)
                 .is_ok()
         );
+        // A distinct allocation containing cloned records can pass with
+        // distinct claimed labels/times. This is deliberately not proof of
+        // freshness or an independently acquired kernel observation.
+        let copied = first.clone();
+        assert_eq!(first, copied);
+        assert!(
+            plan.check_consistency(
+                &policy,
+                order,
+                before,
+                a,
+                after,
+                NtsGateMountSample {
+                    inventory: &copied,
+                    ..b
+                },
+            )
+            .is_ok()
+        );
+
+        // Fully valid inventories with the same static mount profile,
+        // but the wrong namespace or root identity. Decode and check both
+        // against their own supplied expectations before testing the gate.
+        let mut foreign_namespace_records = f.clone();
+        for record in &mut foreign_namespace_records {
+            put64(record, 112, 78);
+        }
+        let foreign_namespace = NtsMountInventory::check(
+            ns_info_for(2, 78),
+            ROOT,
+            &ids,
+            &foreign_namespace_records,
+            &expected,
+        )
+        .unwrap();
+        assert_eq!(foreign_namespace.identity_labels(), (78, ROOT));
+        let alternative_root = ROOT + 10;
+        let alternative_child = CHILD + 10;
+        let foreign_root = NtsMountInventory::check(
+            ns_info(2),
+            alternative_root,
+            &complete(&[alternative_root, alternative_child]),
+            &[
+                fixture(alternative_root, alternative_root, 0, 0, "/"),
+                fixture(alternative_child, alternative_root, 1, 0, "/dev"),
+            ],
+            &[
+                spec(alternative_root, alternative_root, "/"),
+                spec(alternative_child, alternative_root, "/dev"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(foreign_root.identity_labels(), (77, alternative_root));
+        for foreign in [&foreign_namespace, &foreign_root] {
+            let foreign_copy = foreign.clone();
+            // A matching pair of foreign inventories is still rejected.
+            // The equality recheck itself would pass.
+            foreign.recheck(&foreign_copy).unwrap();
+            let wrong_a = NtsGateMountSample {
+                inventory: foreign,
+                ..a
+            };
+            let wrong_b = NtsGateMountSample {
+                inventory: &foreign_copy,
+                ..b
+            };
+            assert!(
+                plan.check_consistency(&policy, order, before, wrong_a, after, b)
+                    .is_err()
+            );
+            assert!(
+                plan.check_consistency(&policy, order, before, a, after, wrong_b)
+                    .is_err()
+            );
+            assert!(
+                plan.check_consistency(&policy, order, before, wrong_a, after, wrong_b)
+                    .is_err()
+            );
+        }
+
+        // A structurally valid sample with the expected identities and
+        // static profile but changed legacy ID fails full record recheck.
+        let changed_legacy = NtsMountInventory::check(
+            ns_info(2),
+            ROOT,
+            &ids,
+            &[f[0].clone(), fixture(CHILD, ROOT, 2, 0, "/dev")],
+            &expected,
+        )
+        .unwrap();
+        assert_eq!(changed_legacy.identity_labels(), first.identity_labels());
+        assert!(first.recheck(&changed_legacy).is_err());
+        assert!(
+            plan.check_consistency(
+                &policy,
+                order,
+                before,
+                a,
+                after,
+                NtsGateMountSample {
+                    inventory: &changed_legacy,
+                    ..b
+                },
+            )
+            .is_err()
+        );
+        // A one-tick mismatch is rejected even within the claimed bracket.
+        for tick in [a.boottime_ns - 1, a.boottime_ns + 1] {
+            let wrong = NtsGateMountSample {
+                boottime_ns: tick,
+                ..a
+            };
+            assert!(
+                plan.check_consistency(&policy, order, before, wrong, after, b)
+                    .is_err()
+            );
+        }
+        for tick in [b.boottime_ns - 1, b.boottime_ns + 1] {
+            let wrong = NtsGateMountSample {
+                boottime_ns: tick,
+                ..b
+            };
+            assert!(
+                plan.check_consistency(&policy, order, before, a, after, wrong)
+                    .is_err()
+            );
+        }
         for bad in [
             NtsGateMountSample {
                 inventory: &first,
