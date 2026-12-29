@@ -69,11 +69,34 @@ impl SupabaseClient {
             .post_rpc("rpc_list_key_rotation_batch", &params)
             .await?;
 
-        ensure_success(response)
+        let rows: Vec<KeyRotationBatchRow> = ensure_success(response)
             .await?
             .json()
             .await
-            .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))
+            .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?;
+        // SQL 0700 bounds the result and selects distinct old-key versions.
+        let inconsistent_batch = || {
+            SupabaseRpcError::InvalidResponse(
+                "key rotation list RPC returned inconsistent batch".to_owned(),
+            )
+        };
+        if rows.len() > batch_limit as usize {
+            return Err(inconsistent_batch());
+        }
+        let mut version_ids = HashSet::with_capacity(rows.len());
+        let mut secret_versions = HashSet::with_capacity(rows.len());
+        for row in &rows {
+            let version_id = SecretVersionId::parse(&row.id).map_err(|_| inconsistent_batch())?;
+            let secret = SecretId::parse(&row.secret_id).map_err(|_| inconsistent_batch())?;
+            if row.version <= 0
+                || u32::try_from(row.key_version).ok() != Some(old_key_version.get())
+                || !version_ids.insert(version_id)
+                || !secret_versions.insert((secret, row.version))
+            {
+                return Err(inconsistent_batch());
+            }
+        }
+        Ok(rows)
     }
 
     pub async fn call_apply_key_rotation_batch(
