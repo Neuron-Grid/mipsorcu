@@ -5666,3 +5666,151 @@ async fn alias_update_context_rejects_empty_or_invalid_rows()
     assert_alias_update_context(AliasUpdateContextCase::Empty, false).await?;
     assert_alias_update_context(AliasUpdateContextCase::InvalidId, false).await
 }
+
+#[derive(Clone, Copy, Debug)]
+enum AliasUpdateReceiptCase {
+    Exact,
+    UpperHex,
+    Duplicate,
+    Conflicting,
+    Empty,
+    InvalidFingerprint,
+    InvalidLength,
+}
+
+async fn assert_alias_update_receipt(
+    case: AliasUpdateReceiptCase,
+    accepted: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let upstream = MockServer::start().await;
+    let alias_id = "750e8400-e29b-41d4-a716-446655440000";
+    let secret_id = "550e8400-e29b-41d4-a716-446655440000";
+    let exact = json!({"old_alias_fingerprint":format!("\\x{}","ab".repeat(32))});
+    let rows = match case {
+        AliasUpdateReceiptCase::Exact => json!([exact]),
+        AliasUpdateReceiptCase::UpperHex => {
+            json!([{"old_alias_fingerprint":format!("\\x{}","AB".repeat(32))}])
+        }
+        AliasUpdateReceiptCase::Duplicate => json!([exact.clone(), exact]),
+        AliasUpdateReceiptCase::Conflicting => {
+            json!([exact,{"old_alias_fingerprint":format!("\\x{}","cd".repeat(32))}])
+        }
+        AliasUpdateReceiptCase::Empty => json!([]),
+        AliasUpdateReceiptCase::InvalidFingerprint => json!([{"old_alias_fingerprint":"not-hex"}]),
+        AliasUpdateReceiptCase::InvalidLength => json!([{"old_alias_fingerprint":"\\x01"}]),
+    };
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_get_secret_alias_for_update"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"secret_id":secret_id}])))
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_update_secret_alias"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(rows))
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_append_audit_event"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"status":"synthetic"})))
+        .mount(&upstream)
+        .await;
+    let fallback = temp_path("alias-update-receipt-cardinality");
+    let state = test_app_state(&upstream.uri(), fallback.clone())?;
+    let readiness = state.readiness_state.clone();
+    let token = valid_token()?;
+    let alias = "Synthetic_update_receipt";
+    let logs = SharedLogBuffer::default();
+    let _guard = tracing::subscriber::set_default(build_log_subscriber(logs.clone()));
+    let (app_url, task) = spawn_app(state).await?;
+    let response = reqwest::Client::new()
+        .put(format!("{app_url}/v1/aliases/{alias_id}"))
+        .bearer_auth(&token)
+        .json(&json!({"alias":alias}))
+        .send()
+        .await?;
+    let status = response.status();
+    let output: Value = response.json().await?;
+    task.abort();
+    let _ = task.await;
+    let requests = upstream.received_requests().await.expect("capture");
+    let context: Vec<_> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_get_secret_alias_for_update")
+        .collect();
+    let mutations: Vec<_> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_update_secret_alias")
+        .collect();
+    let audit = requests
+        .iter()
+        .find(|r| r.url.path() == "/rest/v1/rpc/rpc_append_audit_event");
+    eprintln!(
+        "{case:?}: HTTP={}, update_count={}, failure_audit={}",
+        status.as_u16(),
+        mutations.len(),
+        audit.is_some()
+    );
+    assert_eq!(context.len(), 1);
+    assert_eq!(mutations.len(), 1, "no ambiguous mutation retry");
+    let update: Value = serde_json::from_slice(&mutations[0].body)?;
+    assert_eq!(update["p_secret_alias_id"], alias_id);
+    assert_eq!(update["p_aad_context"]["secret_id"], secret_id);
+    assert_eq!(update["p_aad_context"]["secret_alias_id"], alias_id);
+    assert_eq!(update["p_aad_context"]["owner_user_id"], OWNER_USER_ID);
+    assert!(!update.to_string().contains(alias));
+    assert!(!update.to_string().contains(&token));
+    assert!(!output.to_string().contains(&token));
+    assert!(!output.to_string().contains(alias));
+    assert!(!logs.contents().contains(&token));
+    assert!(!logs.contents().contains(alias));
+    assert!(!fallback.exists());
+    assert!(
+        readiness
+            .snapshot()
+            .failure_audit_both_failed_last_at
+            .is_none()
+    );
+    if accepted {
+        assert_eq!(status, reqwest::StatusCode::OK);
+        assert_eq!(output["secret_alias_id"], alias_id);
+        assert!(audit.is_none());
+        assert_eq!(requests.len(), 2);
+    } else {
+        assert_eq!(status, reqwest::StatusCode::BAD_GATEWAY);
+        assert_eq!(output["code"], "upstream_dependency_failed");
+        assert!(output.get("secret_alias_id").is_none());
+        assert_eq!(requests.len(), 3);
+        let audit: Value = serde_json::from_slice(&audit.expect("failure audit").body)?;
+        assert_eq!(audit["p_target_secret_id"], secret_id);
+        assert_eq!(audit["p_actor_user_id"], OWNER_USER_ID);
+        assert_eq!(audit["p_action"], "secret_alias_update");
+        assert_eq!(audit["p_result"], "failure");
+        assert_eq!(audit["p_request_id"], output["request_id"]);
+        assert!(!audit.to_string().contains(alias));
+        assert!(!audit.to_string().contains(&token));
+    }
+    Ok(())
+}
+#[tokio::test(flavor = "current_thread")]
+async fn alias_update_receipt_accepts_one_valid_fingerprint()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_alias_update_receipt(AliasUpdateReceiptCase::Exact, true).await?;
+    assert_alias_update_receipt(AliasUpdateReceiptCase::UpperHex, true).await
+}
+#[tokio::test(flavor = "current_thread")]
+async fn alias_update_receipt_rejects_duplicate_rows() -> Result<(), Box<dyn std::error::Error>> {
+    assert_alias_update_receipt(AliasUpdateReceiptCase::Duplicate, false).await
+}
+#[tokio::test(flavor = "current_thread")]
+async fn alias_update_receipt_rejects_conflicting_rows() -> Result<(), Box<dyn std::error::Error>> {
+    assert_alias_update_receipt(AliasUpdateReceiptCase::Conflicting, false).await
+}
+#[tokio::test(flavor = "current_thread")]
+async fn alias_update_receipt_rejects_empty_or_invalid_fingerprint()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_alias_update_receipt(AliasUpdateReceiptCase::Empty, false).await?;
+    assert_alias_update_receipt(AliasUpdateReceiptCase::InvalidFingerprint, false).await?;
+    assert_alias_update_receipt(AliasUpdateReceiptCase::InvalidLength, false).await
+}

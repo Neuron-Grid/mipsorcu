@@ -63,10 +63,15 @@ impl SupabaseClient {
             .await
             .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?;
 
-        rows.into_iter()
-            .next()
-            .ok_or(SupabaseRpcError::EmptyResult)
-            .and_then(|row| parse_alias_fingerprint_bytea(&row.old_alias_fingerprint))
+        // SQL updates one alias and returns its previous fingerprint in exactly one row.
+        let mut rows = rows.into_iter();
+        let row = rows.next().ok_or(SupabaseRpcError::EmptyResult)?;
+        if rows.next().is_some() {
+            return Err(SupabaseRpcError::InvalidResponse(
+                "update alias RPC returned multiple rows".to_owned(),
+            ));
+        }
+        parse_alias_fingerprint_bytea(&row.old_alias_fingerprint)
     }
 
     pub async fn call_delete_secret_alias(
