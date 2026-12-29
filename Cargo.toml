@@ -36,6 +36,8 @@ cmpv2 = "0.2"
 spki = "0.7"
 
 [dev-dependencies]
+aws-lc-rs = "=1.19.0"
+pkcs8 = { version = "=0.11.0", default-features = false }
 jsonwebtoken = { version = "10.4.0", features = ["use_pem"] }
 cmpv2 = "0.2"
 cms = { version = "0.2", default-features = false, features = ["alloc", "std"] }
