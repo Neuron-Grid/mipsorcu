@@ -765,9 +765,9 @@ or timestamps still do not establish provenance, freshness or atomicity;
 this checker cannot authorize release. The future issuer must bind the
 real observer, original held objects and authoritative clock observations.
 
-The checklist now refuses an unbound profile. It checks exact opaque
-launch and runtime descriptor bytes against their expected SHA3 labels,
-then compares an independently pinned static-profile digest (v2) covering
+The checklist now refuses an unbound profile. It checks the exact
+canonical launch descriptor and opaque runtime bytes against independently
+supplied SHA3 labels, then compares an independently pinned static-profile digest (v2) covering
 the descriptor pins, policy pin/length, deferred route and normative
 mount rules. This digest is computable before run identities exist; it
 uses canonical destination ordering, length-prefixed strings and the
@@ -781,3 +781,22 @@ must be independently correlated later. The existing decoder still
 requires PRIVATE. All inputs remain claims: byte and digest equality
 does not authenticate actual argv, the runtime, creator, or observation.
 No authority or live operation is added.
+
+The proposed launch descriptor is a fixed 143-byte v1 binary record, not
+an argv vector: domain/version bytes `mipsorcu/nts/gate-launch/v1\0`,
+one architecture byte (1 x86_64, 2 aarch64), the single route field
+`--seccomp\0`, 32-byte runtime-manifest pin, 32-byte policy pin,
+8-byte little-endian policy length, and 32-byte canonical mount-rules
+digest. The rules digest uses a separate domain
+`mipsorcu/nts/launch-mount-rules/v1\0` and the static profile's
+canonical rule encoding (count and length-prefixed strings, exact
+filesystem magic, superblock flags and attributes). It excludes the
+descriptor digest itself; there is no circular digest. Exact equality
+to a record constructed from separately fixed expected fields rejects
+unknown/duplicate/eager route fields, trailing bytes, changed references
+and noncanonical encoding even when the submitted bytes are re-pinned.
+The static pin must still be independently fixed. Architecture is only
+an independently supplied claim, not proof of the machine or of the
+opaque runtime manifest's contents. This record is not actual argv,
+process identity, trusted observation, policy installation or launch
+authority. No execution path is connected.

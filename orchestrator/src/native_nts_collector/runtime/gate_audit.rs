@@ -1,9 +1,9 @@
 //! Pure consistency checks for a proposed closed-gate observation transcript.
-//! Inputs are claims, not kernel evidence. No executable policy, descriptor,
-//! launch grant, or indication that a gate may be released is returned.
+//! Inputs are claims, not kernel evidence. No executable policy, live file
+//! descriptor, launch grant, or indication a gate may be released is returned.
 
 use super::{
-    BAD, Checked,
+    BAD, Checked, NtsRuntimeArch,
     mounts::{NtsMountInventory, valid_mount_flags, valid_path},
 };
 use sha3::{Digest, Sha3_256};
@@ -114,27 +114,7 @@ fn checked_rules(expected: &[NtsGateMountRule]) -> Checked<BTreeMap<String, NtsG
     Ok(rules)
 }
 
-fn static_digest(
-    launch_pin: [u8; 32],
-    runtime_pin: [u8; 32],
-    policy_pin: [u8; 32],
-    policy_bytes: usize,
-    rules: &BTreeMap<String, NtsGateMountRule>,
-) -> Checked<[u8; 32]> {
-    if [launch_pin, runtime_pin, policy_pin].contains(&[0; 32])
-        || policy_bytes == 0
-        || policy_bytes > MAX_POLICY_BYTES
-        || !policy_bytes.is_multiple_of(8)
-    {
-        return Err(BAD);
-    }
-    let mut h = Sha3_256::new();
-    h.update(b"mipsorcu/nts/static-gate-profile/v2\0");
-    h.update([1]); // deferred route only
-    h.update(launch_pin);
-    h.update(runtime_pin);
-    h.update(policy_pin);
-    h.update((policy_bytes as u64).to_le_bytes());
+fn hash_rules(h: &mut Sha3_256, rules: &BTreeMap<String, NtsGateMountRule>) {
     h.update((rules.len() as u64).to_le_bytes());
     for r in rules.values() {
         for s in [&r.point, &r.root, &r.filesystem] {
@@ -145,6 +125,82 @@ fn static_digest(
         h.update(r.superblock_flags.to_le_bytes());
         h.update(r.attributes.to_le_bytes());
     }
+}
+
+fn valid_policy_pin(policy_pin: [u8; 32], policy_bytes: usize) -> bool {
+    policy_pin != [0; 32]
+        && policy_bytes != 0
+        && policy_bytes <= MAX_POLICY_BYTES
+        && policy_bytes.is_multiple_of(8)
+}
+
+fn launch_descriptor(
+    arch: NtsRuntimeArch,
+    runtime_pin: [u8; 32],
+    policy_pin: [u8; 32],
+    policy_bytes: usize,
+    rules: &BTreeMap<String, NtsGateMountRule>,
+) -> Checked<Vec<u8>> {
+    if runtime_pin == [0; 32] || !valid_policy_pin(policy_pin, policy_bytes) {
+        return Err(BAD);
+    }
+    let mut rule_hash = Sha3_256::new();
+    rule_hash.update(b"mipsorcu/nts/launch-mount-rules/v1\0");
+    hash_rules(&mut rule_hash, rules);
+    // Fixed v1 binary schema. Exactly one route field; no free-form argv.
+    // The descriptor is not executable and cannot represent a live FD.
+    let mut bytes = b"mipsorcu/nts/gate-launch/v1\0".to_vec();
+    bytes.push(match arch {
+        NtsRuntimeArch::X86_64 => 1,
+        NtsRuntimeArch::Aarch64 => 2,
+    });
+    bytes.extend_from_slice(b"--seccomp\0");
+    bytes.extend_from_slice(&runtime_pin);
+    bytes.extend_from_slice(&policy_pin);
+    bytes.extend_from_slice(&(policy_bytes as u64).to_le_bytes());
+    bytes.extend_from_slice(&rule_hash.finalize());
+    Ok(bytes)
+}
+
+/// Canonical bytes of a proposed launch descriptor, not command arguments.
+/// The independently selected architecture is a claim; the runtime pin
+/// identifies bytes, not a verified host or an interpreted manifest.
+/// This deterministic format eliminates alternative/duplicate route fields,
+/// trailing bytes and unknown fields by exact equality. No launch permitted.
+pub fn canonical_launch_descriptor(
+    arch: NtsRuntimeArch,
+    runtime_pin: [u8; 32],
+    policy_pin: [u8; 32],
+    policy_bytes: usize,
+    expected: &[NtsGateMountRule],
+) -> Checked<Vec<u8>> {
+    launch_descriptor(
+        arch,
+        runtime_pin,
+        policy_pin,
+        policy_bytes,
+        &checked_rules(expected)?,
+    )
+}
+
+fn static_digest(
+    launch_pin: [u8; 32],
+    runtime_pin: [u8; 32],
+    policy_pin: [u8; 32],
+    policy_bytes: usize,
+    rules: &BTreeMap<String, NtsGateMountRule>,
+) -> Checked<[u8; 32]> {
+    if [launch_pin, runtime_pin].contains(&[0; 32]) || !valid_policy_pin(policy_pin, policy_bytes) {
+        return Err(BAD);
+    }
+    let mut h = Sha3_256::new();
+    h.update(b"mipsorcu/nts/static-gate-profile/v2\0");
+    h.update([1]); // deferred route only
+    h.update(launch_pin);
+    h.update(runtime_pin);
+    h.update(policy_pin);
+    h.update((policy_bytes as u64).to_le_bytes());
+    hash_rules(&mut h, rules);
     Ok(h.finalize().into())
 }
 
@@ -265,7 +321,8 @@ impl NtsGateAuditPlan {
         Ok(())
     }
 
-    /// Bind exact opaque descriptor bytes to independently supplied pins
+    /// Check exact canonical v1 launch descriptor content, expected
+    /// architecture claim and opaque runtime bytes against independent pins
     /// and an independently pinned static expected mount profile.
     /// No observation is an input here. The static pin must not be derived
     /// from the submitted claims. This does not authenticate actual argv,
@@ -274,6 +331,7 @@ impl NtsGateAuditPlan {
         mut self,
         launch: &[u8],
         runtime: &[u8],
+        expected_arch: NtsRuntimeArch,
         expected: &[NtsGateMountRule],
         order: NtsGateSampleOrder,
         expected_static_digest: [u8; 32],
@@ -294,6 +352,17 @@ impl NtsGateAuditPlan {
             return Err(BAD);
         }
         let rules = checked_rules(expected)?;
+        if launch
+            != launch_descriptor(
+                expected_arch,
+                self.correlation.runtime_manifest,
+                self.policy_digest,
+                self.policy_bytes,
+                &rules,
+            )?
+        {
+            return Err(BAD);
+        }
         let static_digest = static_digest(
             self.correlation.launch_plan,
             self.correlation.runtime_manifest,
