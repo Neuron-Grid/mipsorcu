@@ -557,3 +557,25 @@ unless the same leaf is observed empty and the held binary is checked
 within the original bracket. The subsequent daemon/socket and report
 semantic checks remain required. No cgroup kill/removal, model, actual
 collector execution or UTC/production authority is performed here.
+
+### Independently pinned dynamic runtime manifest (proposed tree only)
+
+Static linking alone does not exclude hidden NSS/iconv or GnuTLS runtime
+loads. The initial dynamic GNU/Linux profile therefore independently
+pins a complete proposed tree, bound to the selected collector descriptor
+and exact plan root. It requires exact chronyd/chronyc hashes, generated
+configuration, fixed PEM sets, generated hosts/passwd/group, files-only
+NSS, empty fixed resolver and GnuTLS config, and an architecture-specific
+direct interpreter and ordinary versioned shared-object filenames in
+one fixed multiarch directory. The tree contains only its required
+directories and the designated empty proc/dev/cmd mountpoints. No
+symlinks, linker cache/preload, hwcaps alternatives, arbitrary configs
+or other paths are accepted. File modes/sizes/digests are fixed and
+bounded; regular-file link count, complete directory enumeration,
+actual loader/ELF dependency verification, immutable original backing
+storage with no writable aliases/open writers in any relevant namespace,
+and independent effective mount and scope proofs remain mandatory.
+Reject an installation that cannot satisfy this profile; do not infer
+trust from absence of imported dlopen symbols or accept a host-specific
+mutable cache. The manifest does not execute a loader, scan the live
+tree, or issue launch/UTC authority.

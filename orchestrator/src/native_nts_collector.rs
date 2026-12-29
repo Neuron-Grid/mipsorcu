@@ -6,6 +6,8 @@
 //! plan; it neither executes chrony nor attests that files, TLS handshakes,
 //! clocks, time sources, or measurements are genuine.
 
+pub mod runtime;
+
 use std::{collections::BTreeSet, net::SocketAddr, path::Path};
 
 use serde::Deserialize;
