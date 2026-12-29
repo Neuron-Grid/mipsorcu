@@ -769,9 +769,8 @@ fn spawn_supabase_read_failure_audit_server(
 
 fn spawn_supabase_alias_create_server(
     secret_versions_body: String,
-    alias_response_body: String,
 ) -> Result<TestServerHandle, Box<dyn std::error::Error>> {
-    spawn_supabase_alias_create_status_server(secret_versions_body, 200, alias_response_body)
+    spawn_supabase_alias_create_status_server(secret_versions_body, 200, String::new())
 }
 
 fn spawn_supabase_alias_create_status_server(
@@ -787,6 +786,15 @@ fn spawn_supabase_alias_create_status_server(
             let (mut stream, _) = listener.accept()?;
             let request = read_http_request(&mut stream)?;
             let is_secret_read = request.path.starts_with("/rest/v1/secret_versions");
+            let success_receipt = if !is_secret_read && alias_status == 200 {
+                let body = request
+                    .body
+                    .as_ref()
+                    .ok_or_else(|| std::io::Error::other("missing alias create body"))?;
+                Some(json!([{"secret_alias_id":body["p_secret_alias_id"]}]).to_string())
+            } else {
+                None
+            };
             sender.send(request).map_err(|_| {
                 std::io::Error::new(
                     std::io::ErrorKind::BrokenPipe,
@@ -802,7 +810,12 @@ fn spawn_supabase_alias_create_status_server(
                 } else {
                     "Conflict"
                 };
-                write_http_response(&mut stream, alias_status, reason, &alias_response_body)?;
+                write_http_response(
+                    &mut stream,
+                    alias_status,
+                    reason,
+                    success_receipt.as_deref().unwrap_or(&alias_response_body),
+                )?;
             }
         }
 
@@ -2366,9 +2379,12 @@ fn spawn_secret_id_correlation_server(
             } else if request.path.ends_with("/rpc_append_audit_event") {
                 (r#""ok""#.to_owned(), true)
             } else if request.path.ends_with("/rpc_create_secret_alias") {
+                let body = request
+                    .body
+                    .as_ref()
+                    .ok_or_else(|| std::io::Error::other("missing alias create body"))?;
                 (
-                    json!([{"secret_alias_id": "750e8400-e29b-41d4-a716-446655440000"}])
-                        .to_string(),
+                    json!([{"secret_alias_id":body["p_secret_alias_id"]}]).to_string(),
                     true,
                 )
             } else if request.path.ends_with("/rpc_write_secret_version") {
@@ -2886,12 +2902,8 @@ async fn create_alias_endpoint_returns_created_and_keeps_alias_out_of_logs() {
     let alias = "Prod_API-1";
     let (secret_id, row_json) =
         decrypt_row_json(b"alias create seed").expect("decrypt row JSON should be constructed");
-    let alias_response_body = json!([{
-        "secret_alias_id": "750e8400-e29b-41d4-a716-446655440000",
-    }])
-    .to_string();
     let (supabase_url, receiver, server_thread) =
-        spawn_supabase_alias_create_server(row_json.to_string(), alias_response_body)
+        spawn_supabase_alias_create_server(row_json.to_string())
             .expect("Supabase test server should start");
     let state = test_app_state(&supabase_url, temp_path("create-alias"))
         .expect("test app state should be created");
@@ -2915,10 +2927,6 @@ async fn create_alias_endpoint_returns_created_and_keeps_alias_out_of_logs() {
         .await
         .expect("create alias response should be JSON");
     assert_eq!(json["secret_id"], Value::String(secret_id.clone()));
-    assert_eq!(
-        json["secret_alias_id"],
-        Value::String("750e8400-e29b-41d4-a716-446655440000".to_owned())
-    );
     assert!(json.get("alias").is_none());
     assert!(json.get("alias_normalized").is_none());
 
@@ -2939,6 +2947,11 @@ async fn create_alias_endpoint_returns_created_and_keeps_alias_out_of_logs() {
         .as_ref()
         .expect("create alias request body should be JSON");
     assert_eq!(create_body["p_secret_id"], Value::String(secret_id.clone()));
+    assert_eq!(json["secret_alias_id"], create_body["p_secret_alias_id"]);
+    assert_eq!(
+        create_body["p_secret_alias_id"],
+        create_body["p_aad_context"]["secret_alias_id"]
+    );
     assert_eq!(
         create_body["p_owner_user_id"],
         Value::String(OWNER_USER_ID.to_owned())
@@ -5340,4 +5353,160 @@ async fn pre_prepare_write_audit_fallback_and_both_failed() -> Result<(), Box<dy
         PreparedAuditDelivery::BothFailed,
     )
     .await
+}
+
+#[derive(Clone, Copy, Debug)]
+enum AliasCreateReceiptCase {
+    Exact,
+    Uppercase,
+    WrongId,
+    Duplicate,
+    Contradictory,
+    Empty,
+    InvalidId,
+}
+
+async fn assert_alias_create_receipt(
+    case: AliasCreateReceiptCase,
+    accepted: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+    let upstream = MockServer::start().await;
+    let (secret_id, rows) = decrypt_v02_row_json(b"synthetic alias receipt seed")?;
+    Mock::given(method("GET"))
+        .and(path("/rest/v1/secret_versions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(rows))
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_create_secret_alias"))
+        .respond_with(move |request: &Request| {
+            let body: Value = serde_json::from_slice(&request.body).expect("create body");
+            let sent = body["p_secret_alias_id"]
+                .as_str()
+                .expect("generated alias ID");
+            let wrong = if sent == "750e8400-e29b-41d4-a716-446655440000" {
+                "750e8400-e29b-41d4-a716-446655440001"
+            } else {
+                "750e8400-e29b-41d4-a716-446655440000"
+            };
+            let exact = json!({"secret_alias_id":sent});
+            let other = json!({"secret_alias_id":wrong});
+            let rows = match case {
+                AliasCreateReceiptCase::Exact => json!([exact]),
+                AliasCreateReceiptCase::Uppercase => {
+                    json!([{"secret_alias_id":sent.to_uppercase()}])
+                }
+                AliasCreateReceiptCase::WrongId => json!([other]),
+                AliasCreateReceiptCase::Duplicate => json!([exact.clone(), exact]),
+                AliasCreateReceiptCase::Contradictory => json!([exact, other]),
+                AliasCreateReceiptCase::Empty => json!([]),
+                AliasCreateReceiptCase::InvalidId => json!([{"secret_alias_id":"not-a-uuid"}]),
+            };
+            ResponseTemplate::new(200).set_body_json(rows)
+        })
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_append_audit_event"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"status":"synthetic"})))
+        .mount(&upstream)
+        .await;
+    let fallback = temp_path("alias-create-receipt");
+    let state = test_app_state(&upstream.uri(), fallback.clone())?;
+    let readiness = state.readiness_state.clone();
+    let token = valid_token()?;
+    let alias = "Synthetic_alias_receipt";
+    let logs = SharedLogBuffer::default();
+    let _guard = tracing::subscriber::set_default(build_log_subscriber(logs.clone()));
+    let (app_url, task) = spawn_app(state).await?;
+    let response = reqwest::Client::new()
+        .post(format!("{app_url}/v1/secrets/{secret_id}/aliases"))
+        .bearer_auth(&token)
+        .json(&json!({"alias":alias}))
+        .send()
+        .await?;
+    let status = response.status();
+    let output: Value = response.json().await?;
+    task.abort();
+    let _ = task.await;
+    let requests = upstream.received_requests().await.expect("capture");
+    let mut creates = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_create_secret_alias");
+    let sent: Value = serde_json::from_slice(&creates.next().expect("create request").body)?;
+    assert!(creates.next().is_none(), "no ambiguous mutation retry");
+    let audit = requests
+        .iter()
+        .find(|r| r.url.path() == "/rest/v1/rpc/rpc_append_audit_event");
+    let wrong = output.get("secret_alias_id").is_some()
+        && output["secret_alias_id"] != sent["p_secret_alias_id"];
+    eprintln!(
+        "{case:?}: HTTP={}, different_id_returned={wrong}, audit_attempted={}, create_count=1",
+        status.as_u16(),
+        audit.is_some()
+    );
+    assert_eq!(
+        sent["p_secret_alias_id"],
+        sent["p_aad_context"]["secret_alias_id"]
+    );
+    assert_eq!(sent["p_secret_id"], secret_id);
+    assert!(
+        readiness
+            .snapshot()
+            .failure_audit_both_failed_last_at
+            .is_none()
+    );
+    assert!(!fallback.exists());
+    assert!(!output.to_string().contains(&token));
+    assert!(!output.to_string().contains(alias));
+    assert!(!logs.contents().contains(&token));
+    assert!(!logs.contents().contains(alias));
+    if accepted {
+        assert_eq!(status, reqwest::StatusCode::CREATED);
+        assert_eq!(output["secret_alias_id"], sent["p_secret_alias_id"]);
+        assert_eq!(output["secret_id"], secret_id);
+        assert!(audit.is_none());
+        assert_eq!(requests.len(), 2);
+    } else {
+        assert_eq!(status, reqwest::StatusCode::BAD_GATEWAY);
+        assert_eq!(output["code"], "upstream_dependency_failed");
+        assert!(output.get("secret_alias_id").is_none());
+        let audit: Value = serde_json::from_slice(&audit.expect("rejection failure audit").body)?;
+        assert_eq!(requests.len(), 3);
+        assert_eq!(audit["p_actor_user_id"], OWNER_USER_ID);
+        assert_eq!(audit["p_target_secret_id"], secret_id);
+        assert_eq!(audit["p_request_id"], output["request_id"]);
+        assert_eq!(audit["p_action"], "secret_alias_create");
+        assert_eq!(audit["p_result"], "failure");
+        assert!(!audit.to_string().contains(alias));
+        assert!(!audit.to_string().contains(&token));
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn alias_create_receipt_accepts_exact_and_uppercase() -> Result<(), Box<dyn std::error::Error>>
+{
+    assert_alias_create_receipt(AliasCreateReceiptCase::Exact, true).await?;
+    assert_alias_create_receipt(AliasCreateReceiptCase::Uppercase, true).await
+}
+#[tokio::test(flavor = "current_thread")]
+async fn alias_create_receipt_rejects_wrong_id() -> Result<(), Box<dyn std::error::Error>> {
+    assert_alias_create_receipt(AliasCreateReceiptCase::WrongId, false).await
+}
+#[tokio::test(flavor = "current_thread")]
+async fn alias_create_receipt_rejects_duplicate() -> Result<(), Box<dyn std::error::Error>> {
+    assert_alias_create_receipt(AliasCreateReceiptCase::Duplicate, false).await
+}
+#[tokio::test(flavor = "current_thread")]
+async fn alias_create_receipt_rejects_contradictory() -> Result<(), Box<dyn std::error::Error>> {
+    assert_alias_create_receipt(AliasCreateReceiptCase::Contradictory, false).await
+}
+#[tokio::test(flavor = "current_thread")]
+async fn alias_create_receipt_rejects_empty_and_invalid() -> Result<(), Box<dyn std::error::Error>>
+{
+    assert_alias_create_receipt(AliasCreateReceiptCase::Empty, false).await?;
+    assert_alias_create_receipt(AliasCreateReceiptCase::InvalidId, false).await
 }

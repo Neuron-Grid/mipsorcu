@@ -26,16 +26,30 @@ impl SupabaseClient {
             .await
             .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?;
 
-        rows.into_iter()
-            .next()
-            .ok_or(SupabaseRpcError::EmptyResult)
-            .and_then(|row| {
-                SecretAliasId::parse(&row.secret_alias_id).map_err(|_| {
-                    SupabaseRpcError::InvalidResponse(
-                        "create alias RPC returned invalid secret_alias_id".to_owned(),
-                    )
-                })
-            })
+        // The SBC supplies the alias ID; SQL inserts and returns that exact ID.
+        let mut rows = rows.into_iter();
+        let row = rows.next().ok_or(SupabaseRpcError::EmptyResult)?;
+        if rows.next().is_some() {
+            return Err(SupabaseRpcError::InvalidResponse(
+                "create alias RPC returned multiple rows".to_owned(),
+            ));
+        }
+        let actual = SecretAliasId::parse(&row.secret_alias_id).map_err(|_| {
+            SupabaseRpcError::InvalidResponse(
+                "create alias RPC returned invalid secret_alias_id".to_owned(),
+            )
+        })?;
+        let expected = SecretAliasId::parse(&params.p_secret_alias_id).map_err(|_| {
+            SupabaseRpcError::InvalidResponse(
+                "create alias RPC request has invalid secret_alias_id".to_owned(),
+            )
+        })?;
+        if actual != expected {
+            return Err(SupabaseRpcError::InvalidResponse(
+                "create alias RPC returned a different secret_alias_id than requested".to_owned(),
+            ));
+        }
+        Ok(actual)
     }
 
     pub async fn call_update_secret_alias(
