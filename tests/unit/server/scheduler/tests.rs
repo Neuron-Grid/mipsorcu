@@ -368,14 +368,17 @@ async fn mock_scheduler_supabase() -> MockServer {
         .await;
     Mock::given(method("POST"))
         .and(path("/rest/v1/rpc/rpc_append_ledger_entry"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
-            "ledger_entry_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-            "sequence_no": 1,
-            "entry_hash": "\\x1111111111111111111111111111111111111111111111111111111111111111",
-            "chain_last_sequence_no": 1,
-            "chain_last_entry_hash": "\\x1111111111111111111111111111111111111111111111111111111111111111",
-            "replayed": false
-        }])))
+        .respond_with(|request: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&request.body).expect("signed append request");
+            ResponseTemplate::new(200).set_body_json(json!([{
+                "ledger_entry_id": body["p_ledger_entry_id"],
+                "sequence_no": body["p_sequence_no"],
+                "entry_hash": body["p_entry_hash"],
+                "chain_last_sequence_no": body["p_sequence_no"],
+                "chain_last_entry_hash": body["p_entry_hash"],
+                "replayed": false,
+            }]))
+        })
         .mount(&server)
         .await;
     Mock::given(method("POST"))
@@ -385,14 +388,17 @@ async fn mock_scheduler_supabase() -> MockServer {
         .await;
     Mock::given(method("POST"))
         .and(path("/rest/v1/rpc/rpc_append_audit_event_with_ledger"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
-            "ledger_entry_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-            "sequence_no": 1,
-            "entry_hash": "\\x1111111111111111111111111111111111111111111111111111111111111111",
-            "chain_last_sequence_no": 1,
-            "chain_last_entry_hash": "\\x1111111111111111111111111111111111111111111111111111111111111111",
-            "replayed": false
-        }])))
+        .respond_with(|request: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&request.body).expect("signed append request");
+            ResponseTemplate::new(200).set_body_json(json!([{
+                "ledger_entry_id": body["p_ledger_entry_id"],
+                "sequence_no": body["p_sequence_no"],
+                "entry_hash": body["p_entry_hash"],
+                "chain_last_sequence_no": body["p_sequence_no"],
+                "chain_last_entry_hash": body["p_entry_hash"],
+                "replayed": false,
+            }]))
+        })
         .mount(&server)
         .await;
     server

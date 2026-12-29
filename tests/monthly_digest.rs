@@ -56,6 +56,8 @@ fn temp_dir(test_name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("mipsorcu-monthly-digest-cli-{test_name}-{unique}"))
 }
 
+const ECHO_LEDGER_RECEIPT: &str = "synthetic-echo-ledger-receipt";
+
 /// Scripted mock server: serves each response in order, one connection per response.
 fn spawn_scripted_server(
     responses: Vec<(u16, String)>,
@@ -86,6 +88,26 @@ fn spawn_scripted_server(
             stream.set_read_timeout(Some(Duration::from_secs(5)))?;
             stream.set_write_timeout(Some(Duration::from_secs(5)))?;
             let request = read_http_request(&mut stream)?;
+            let body = if body == ECHO_LEDGER_RECEIPT {
+                assert_eq!(status, 200);
+                assert!(
+                    request
+                        .path
+                        .ends_with("/rpc_append_audit_event_with_ledger")
+                );
+                let submitted = request.body.as_ref().expect("signed append request");
+                json!([{
+                    "ledger_entry_id": submitted["p_ledger_entry_id"],
+                    "sequence_no": submitted["p_sequence_no"],
+                    "entry_hash": submitted["p_entry_hash"],
+                    "chain_last_sequence_no": submitted["p_sequence_no"],
+                    "chain_last_entry_hash": submitted["p_entry_hash"],
+                    "replayed": false,
+                }])
+                .to_string()
+            } else {
+                body
+            };
             sender.send(request).map_err(|_| {
                 std::io::Error::new(
                     std::io::ErrorKind::BrokenPipe,
@@ -436,16 +458,6 @@ fn generate_success_records_success_audit_without_poison() -> Result<(), Box<dyn
         "last_entry_hash": format!("\\x{hash_hex}"),
     }])
     .to_string();
-    let append_body = json!([{
-        "ledger_entry_id": "a0000000-0000-4000-8000-000000000099",
-        "sequence_no": 41i64,
-        "entry_hash": format!("\\x{hash_hex}"),
-        "chain_last_sequence_no": 41i64,
-        "chain_last_entry_hash": format!("\\x{hash_hex}"),
-        "replayed": false,
-    }])
-    .to_string();
-
     // 1. 署名鍵 status（active・一致）→ 2. 重複チェック exists=false →
     // 3. 範囲取得 → 4. chain head 取得 → 5. 成功監査と ledger の同時記録
     let (url, receiver, server) = spawn_scripted_server(vec![
@@ -453,7 +465,7 @@ fn generate_success_records_success_audit_without_poison() -> Result<(), Box<dyn
         (200, r#"[{"exists":false}]"#.to_owned()),
         (200, range_body),
         (200, chain_state_body),
-        (200, append_body),
+        (200, ECHO_LEDGER_RECEIPT.to_owned()),
     ])?;
 
     let run = run_digest(

@@ -79,6 +79,8 @@ fn temp_dir(test_name: &str) -> PathBuf {
     ))
 }
 
+const ECHO_LEDGER_RECEIPT: &str = "synthetic-echo-ledger-receipt";
+
 /// Scripted mock server: serves each response in order, one connection per response.
 fn spawn_scripted_server(
     responses: Vec<(u16, String)>,
@@ -124,6 +126,28 @@ fn spawn_scripted_server_with_substitution(
                     && request
                         .path
                         .ends_with("/rest/v1/rpc/rpc_fetch_monthly_digest_for_verification");
+                let echoed = if body == ECHO_LEDGER_RECEIPT {
+                    assert_eq!(status, 200);
+                    assert!(
+                        request
+                            .path
+                            .ends_with("/rpc_append_audit_event_with_ledger")
+                    );
+                    let submitted = request.body.as_ref().expect("signed append request");
+                    Some(
+                        json!([{
+                            "ledger_entry_id": submitted["p_ledger_entry_id"],
+                            "sequence_no": submitted["p_sequence_no"],
+                            "entry_hash": submitted["p_entry_hash"],
+                            "chain_last_sequence_no": submitted["p_sequence_no"],
+                            "chain_last_entry_hash": submitted["p_entry_hash"],
+                            "replayed": false,
+                        }])
+                        .to_string(),
+                    )
+                } else {
+                    None
+                };
                 sender.send(request).map_err(|_| {
                     std::io::Error::new(
                         std::io::ErrorKind::BrokenPipe,
@@ -134,7 +158,12 @@ fn spawn_scripted_server_with_substitution(
                     write_http_response(&mut stream, 200, "OK", &replacement)?;
                     continue;
                 }
-                write_http_response(&mut stream, status, "OK", &body)?;
+                write_http_response(
+                    &mut stream,
+                    status,
+                    "OK",
+                    echoed.as_deref().unwrap_or(&body),
+                )?;
                 break;
             }
         }
@@ -351,19 +380,6 @@ fn chain_state_body(m: &ValidTestMaterials) -> String {
     .to_string()
 }
 
-/// `rpc_append_audit_event_with_ledger` 成功応答。
-fn append_body(m: &ValidTestMaterials) -> String {
-    json!([{
-        "ledger_entry_id": "a0000000-0000-4000-8000-000000000099",
-        "sequence_no": 2i64,
-        "entry_hash": format!("\\x{}", m.entry_hash_hex),
-        "chain_last_sequence_no": 2i64,
-        "chain_last_entry_hash": format!("\\x{}", m.entry_hash_hex),
-        "replayed": false,
-    }])
-    .to_string()
-}
-
 /// send が成功するときの完全な RPC 応答列（local_dummy backend）。
 fn send_success_responses(m: &ValidTestMaterials) -> Vec<(u16, String)> {
     vec![
@@ -375,7 +391,7 @@ fn send_success_responses(m: &ValidTestMaterials) -> Vec<(u16, String)> {
         (200, r#""ok""#.to_owned()),
         // chain head GET -> atomic archive audit and ledger POST
         (200, chain_state_body(m)),
-        (200, append_body(m)),
+        (200, ECHO_LEDGER_RECEIPT.to_owned()),
     ]
 }
 

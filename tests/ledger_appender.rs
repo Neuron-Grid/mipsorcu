@@ -482,3 +482,278 @@ fn assert_error_output_is_redacted(error: LedgerAppendError) {
 fn io_other(error: impl ToString) -> std::io::Error {
     std::io::Error::other(error.to_string())
 }
+
+#[derive(Clone, Copy, Debug)]
+enum ReceiptCase {
+    Fresh,
+    ReplaySame,
+    ReplayLater,
+    EquivalentEncoding,
+    WrongId,
+    WrongSequence,
+    WrongHash,
+    FreshLater,
+    FreshWrongHeadHash,
+    ReplayEarlier,
+    ReplayWrongHeadHash,
+}
+
+async fn assert_ledger_receipt(case: ReceiptCase, atomic: bool) -> TestResult {
+    use mipsorcu::types::supabase::IntegrityCheckSummary;
+    use mipsorcu::{AuditAction, AuditEvent, AuditResult, AuditTrigger};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    let upstream = MockServer::start().await;
+    let endpoint = if atomic {
+        "/rest/v1/rpc/rpc_append_audit_event_with_ledger"
+    } else {
+        "/rest/v1/rpc/rpc_append_ledger_entry"
+    };
+    let prior_hash = LedgerHash::from_hex(&"11".repeat(32))?;
+    Mock::given(method("GET"))
+        .and(path("/rest/v1/ledger_chain_state"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(chain_head_body(4, prior_hash), "application/json"),
+        )
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(endpoint))
+        .respond_with(move |request: &Request| {
+            let body: Value = serde_json::from_slice(&request.body).expect("signed append");
+            let mut receipt = json!({
+                "ledger_entry_id": body["p_ledger_entry_id"],
+                "sequence_no": body["p_sequence_no"],
+                "entry_hash": body["p_entry_hash"],
+                "chain_last_sequence_no": body["p_sequence_no"],
+                "chain_last_entry_hash": body["p_entry_hash"],
+                "replayed": false,
+            });
+            let different_hash = json!(format!("\\x{}", "22".repeat(32)));
+            assert_ne!(different_hash, body["p_entry_hash"]);
+            match case {
+                ReceiptCase::Fresh => {}
+                ReceiptCase::ReplaySame => receipt["replayed"] = json!(true),
+                ReceiptCase::ReplayLater => {
+                    receipt["replayed"] = json!(true);
+                    receipt["chain_last_sequence_no"] = json!(6);
+                    receipt["chain_last_entry_hash"] = different_hash;
+                }
+                ReceiptCase::EquivalentEncoding => {
+                    receipt["ledger_entry_id"] =
+                        json!(body["p_ledger_entry_id"].as_str().unwrap().to_uppercase());
+                    let entry_hash = body["p_entry_hash"]
+                        .as_str()
+                        .unwrap()
+                        .strip_prefix("\\x")
+                        .unwrap();
+                    receipt["entry_hash"] = json!(format!("\\x{}", entry_hash.to_uppercase()));
+                    receipt["chain_last_entry_hash"] = receipt["entry_hash"].clone();
+                }
+                ReceiptCase::WrongId => {
+                    receipt["ledger_entry_id"] = json!("33333333-3333-4333-8333-333333333333")
+                }
+                ReceiptCase::WrongSequence => {
+                    receipt["sequence_no"] = json!(6);
+                    receipt["chain_last_sequence_no"] = json!(6);
+                }
+                ReceiptCase::WrongHash => {
+                    receipt["entry_hash"] = different_hash.clone();
+                    receipt["chain_last_entry_hash"] = different_hash;
+                }
+                ReceiptCase::FreshLater => {
+                    receipt["chain_last_sequence_no"] = json!(6);
+                    receipt["chain_last_entry_hash"] = different_hash;
+                }
+                ReceiptCase::FreshWrongHeadHash => {
+                    receipt["chain_last_entry_hash"] = different_hash
+                }
+                ReceiptCase::ReplayEarlier => {
+                    receipt["replayed"] = json!(true);
+                    receipt["chain_last_sequence_no"] = json!(4);
+                    receipt["chain_last_entry_hash"] = json!(prior_hash.to_bytea_hex());
+                }
+                ReceiptCase::ReplayWrongHeadHash => {
+                    receipt["replayed"] = json!(true);
+                    receipt["chain_last_entry_hash"] = different_hash;
+                }
+            }
+            ResponseTemplate::new(200).set_body_json(json!([receipt]))
+        })
+        .mount(&upstream)
+        .await;
+    let appender = sample_appender(upstream.uri(), LedgerAppenderConfig::default())?;
+    let outcome = if atomic {
+        let event = AuditEvent::build_with_current_source_event_at(
+            RequestId::parse(REQUEST_ID)?,
+            None,
+            None,
+            AuditAction::IntegrityCheck,
+            None,
+            AuditResult::Success,
+            None,
+            mipsorcu::server::integrity_check::build_integrity_check_metadata(
+                &IntegrityCheckSummary::zero(),
+                AuditTrigger::Cli,
+                None,
+            )?,
+        )?;
+        let draft = LedgerAppendDraft::new(LedgerAppendDraftParts {
+            ledger_entry_id: LedgerEntryId::parse("2a222222-2222-4222-8222-222222222222")?,
+            entry_type: LedgerEntryType::IntegrityCheckCompleted,
+            source_event_at: event.source_event_at()?,
+            request_id: event.request_id().clone(),
+            source_event_id: Some(event.audit_event_id().clone()),
+            target_secret_id: None,
+            target_secret_version_id: None,
+            actor_user_id: None,
+            actor_device_id: None,
+            result: LedgerResult::Success,
+            error_code: None,
+            payload: LedgerPayload::new(
+                LedgerEntryType::IntegrityCheckCompleted,
+                json!({
+                    "checked_audit_event_count": 0,
+                    "checked_secret_count": 0,
+                    "checked_secret_version_count": 0,
+                    "duration_ms": 0,
+                    "violation_count": 0,
+                }),
+            )?,
+        })?;
+        appender
+            .append_with_audit_event(&event, &draft)
+            .await
+            .map(|(receipt, _)| receipt)
+    } else {
+        appender.append(&sample_draft("confidential")?).await
+    };
+    let requests = upstream.received_requests().await.expect("capture");
+    let post = requests
+        .iter()
+        .find(|r| r.url.path() == endpoint)
+        .expect("append sent");
+    let payload: Value = serde_json::from_slice(&post.body)?;
+    let accepted = matches!(
+        case,
+        ReceiptCase::Fresh
+            | ReceiptCase::ReplaySame
+            | ReceiptCase::ReplayLater
+            | ReceiptCase::EquivalentEncoding
+    );
+    eprintln!(
+        "{case:?} atomic={atomic}: accepted={}, receipt_matches_entry={}, requests={}",
+        outcome.is_ok(),
+        outcome.as_ref().is_ok_and(|r| r.sequence_no().get() == 5
+            && r.ledger_entry_id().as_canonical_string() == payload["p_ledger_entry_id"]
+            && r.entry_hash().to_bytea_hex() == payload["p_entry_hash"]),
+        requests.len()
+    );
+    assert_eq!(
+        requests.len(),
+        2,
+        "no automatic retry for malformed success receipt"
+    );
+    assert_eq!(payload["p_sequence_no"], 5);
+    assert_eq!(outcome.is_ok(), accepted);
+    if accepted {
+        let receipt = outcome?;
+        assert_eq!(receipt.sequence_no().get(), 5);
+        assert_eq!(
+            receipt.ledger_entry_id().as_canonical_string(),
+            payload["p_ledger_entry_id"]
+        );
+        assert_eq!(receipt.entry_hash().to_bytea_hex(), payload["p_entry_hash"]);
+        if matches!(case, ReceiptCase::ReplayLater) {
+            assert!(receipt.replayed());
+            assert_eq!(receipt.chain_head().last_sequence_no(), 6);
+        } else {
+            assert_eq!(receipt.chain_head().last_sequence_no(), 5);
+            assert_eq!(receipt.chain_head().last_entry_hash(), receipt.entry_hash());
+        }
+    } else {
+        assert!(matches!(
+            outcome,
+            Err(LedgerAppendError::ExternalDependencyFailed {
+                code: "ledger_append_failed",
+                upstream_status: None,
+                attempts: 1
+            })
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ledger_receipt_accepts_exact_and_valid_replays() -> TestResult {
+    for atomic in [false, true] {
+        for case in [
+            ReceiptCase::Fresh,
+            ReceiptCase::ReplaySame,
+            ReceiptCase::ReplayLater,
+            ReceiptCase::EquivalentEncoding,
+        ] {
+            assert_ledger_receipt(case, atomic).await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ledger_receipt_direct_rejects_wrong_id() -> TestResult {
+    assert_ledger_receipt(ReceiptCase::WrongId, false).await
+}
+#[tokio::test(flavor = "current_thread")]
+async fn ledger_receipt_atomic_rejects_wrong_id() -> TestResult {
+    assert_ledger_receipt(ReceiptCase::WrongId, true).await
+}
+#[tokio::test(flavor = "current_thread")]
+async fn ledger_receipt_direct_rejects_wrong_sequence() -> TestResult {
+    assert_ledger_receipt(ReceiptCase::WrongSequence, false).await
+}
+#[tokio::test(flavor = "current_thread")]
+async fn ledger_receipt_atomic_rejects_wrong_sequence() -> TestResult {
+    assert_ledger_receipt(ReceiptCase::WrongSequence, true).await
+}
+#[tokio::test(flavor = "current_thread")]
+async fn ledger_receipt_direct_rejects_wrong_hash() -> TestResult {
+    assert_ledger_receipt(ReceiptCase::WrongHash, false).await
+}
+#[tokio::test(flavor = "current_thread")]
+async fn ledger_receipt_atomic_rejects_wrong_hash() -> TestResult {
+    assert_ledger_receipt(ReceiptCase::WrongHash, true).await
+}
+#[tokio::test(flavor = "current_thread")]
+async fn ledger_receipt_direct_rejects_fresh_later_head() -> TestResult {
+    assert_ledger_receipt(ReceiptCase::FreshLater, false).await
+}
+#[tokio::test(flavor = "current_thread")]
+async fn ledger_receipt_atomic_rejects_fresh_later_head() -> TestResult {
+    assert_ledger_receipt(ReceiptCase::FreshLater, true).await
+}
+#[tokio::test(flavor = "current_thread")]
+async fn ledger_receipt_direct_rejects_fresh_wrong_head_hash() -> TestResult {
+    assert_ledger_receipt(ReceiptCase::FreshWrongHeadHash, false).await
+}
+#[tokio::test(flavor = "current_thread")]
+async fn ledger_receipt_atomic_rejects_fresh_wrong_head_hash() -> TestResult {
+    assert_ledger_receipt(ReceiptCase::FreshWrongHeadHash, true).await
+}
+#[tokio::test(flavor = "current_thread")]
+async fn ledger_receipt_direct_rejects_replay_earlier_head() -> TestResult {
+    assert_ledger_receipt(ReceiptCase::ReplayEarlier, false).await
+}
+#[tokio::test(flavor = "current_thread")]
+async fn ledger_receipt_atomic_rejects_replay_earlier_head() -> TestResult {
+    assert_ledger_receipt(ReceiptCase::ReplayEarlier, true).await
+}
+#[tokio::test(flavor = "current_thread")]
+async fn ledger_receipt_direct_rejects_replay_wrong_head_hash() -> TestResult {
+    assert_ledger_receipt(ReceiptCase::ReplayWrongHeadHash, false).await
+}
+#[tokio::test(flavor = "current_thread")]
+async fn ledger_receipt_atomic_rejects_replay_wrong_head_hash() -> TestResult {
+    assert_ledger_receipt(ReceiptCase::ReplayWrongHeadHash, true).await
+}

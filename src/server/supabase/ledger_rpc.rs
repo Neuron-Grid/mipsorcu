@@ -37,10 +37,12 @@ impl SupabaseClient {
             .await
             .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?;
 
-        rows.into_iter()
+        let outcome = rows
+            .into_iter()
             .next()
             .ok_or(SupabaseRpcError::EmptyResult)
-            .and_then(AppendLedgerEntryOutcome::try_from)
+            .and_then(AppendLedgerEntryOutcome::try_from)?;
+        validate_append_receipt(entry, outcome)
     }
 
     pub async fn call_append_audit_event_with_ledger(
@@ -58,10 +60,12 @@ impl SupabaseClient {
             .await
             .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?;
 
-        rows.into_iter()
+        let outcome = rows
+            .into_iter()
             .next()
             .ok_or(SupabaseRpcError::EmptyResult)
-            .and_then(AppendLedgerEntryOutcome::try_from)
+            .and_then(AppendLedgerEntryOutcome::try_from)?;
+        validate_append_receipt(entry, outcome)
     }
 
     pub async fn fetch_ledger_chain_head(&self) -> Result<LedgerChainHead, SupabaseRpcError> {
@@ -89,6 +93,36 @@ impl SupabaseClient {
             .ok_or(SupabaseRpcError::EmptyResult)
             .and_then(LedgerChainHead::try_from)
     }
+}
+
+// The SQL RPC binds a successful insert/replay to the submitted entry.
+// A fresh append returns that entry as the head. Only an exact replay may
+// return a later head; a head at the entry sequence must have its hash.
+fn validate_append_receipt(
+    entry: &SignedLedgerEntry,
+    outcome: AppendLedgerEntryOutcome,
+) -> Result<AppendLedgerEntryOutcome, SupabaseRpcError> {
+    if outcome.ledger_entry_id() != entry.ledger_entry_id()
+        || outcome.sequence_no() != entry.sequence_no()
+        || outcome.entry_hash() != entry.entry_hash()
+    {
+        return Err(SupabaseRpcError::InvalidResponse(
+            "ledger RPC receipt does not match submitted entry".to_owned(),
+        ));
+    }
+
+    let head = outcome.chain_head();
+    let sequence = entry.sequence_no().get();
+    let head_sequence = head.last_sequence_no();
+    if head_sequence < sequence
+        || (head_sequence != sequence && !outcome.replayed())
+        || (head_sequence == sequence && head.last_entry_hash() != entry.entry_hash())
+    {
+        return Err(SupabaseRpcError::InvalidResponse(
+            "ledger RPC receipt has inconsistent chain head".to_owned(),
+        ));
+    }
+    Ok(outcome)
 }
 
 #[derive(Serialize)]
