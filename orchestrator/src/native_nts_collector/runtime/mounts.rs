@@ -366,6 +366,10 @@ impl NtsMountInventory {
             records,
         })
     }
+    /// Identity labels from the supplied observation; not held namespace authority.
+    pub(super) fn identity_labels(&self) -> (u64, u64) {
+        (self.namespace, self.root_id)
+    }
     pub fn records(&self) -> &BTreeMap<u64, NtsMountRecord> {
         &self.records
     }
@@ -521,6 +525,99 @@ mod tests {
         put32(&mut raw, 4, n);
         put64(&mut raw, 8, 77);
         decode_namespace_info(&raw, 77).unwrap()
+    }
+
+    #[test]
+    fn native_nts_gate_audit_checks_mount_labels_and_complete_inventory_pair() {
+        use crate::native_nts_collector::runtime::gate_audit::{
+            NtsGateAuditPlan, NtsGateClaim, NtsGateCorrelation,
+        };
+        use sha3::{Digest, Sha3_256};
+        let policy = [123; 8];
+        let correlation = NtsGateCorrelation {
+            subject: [1; 32],
+            runtime_manifest: [2; 32],
+            launch_plan: [3; 32],
+            mount_namespace: 77,
+            root_mount: ROOT,
+        };
+        let plan = NtsGateAuditPlan::new(
+            correlation,
+            Sha3_256::digest(policy).into(),
+            policy.len(),
+            1,
+            10,
+        )
+        .unwrap();
+        let before = NtsGateClaim {
+            correlation,
+            boottime_ns: 2,
+            queued_policy_bytes: 0,
+            reader_held: true,
+            writer_held: true,
+            eof_observed: false,
+            transmission_attempted: false,
+        };
+        let after = NtsGateClaim {
+            boottime_ns: 3,
+            ..before
+        };
+        let f = vec![
+            fixture(ROOT, ROOT, 0, 0, "/"),
+            fixture(CHILD, ROOT, 1, 0, "/dev"),
+        ];
+        let expected = [spec(ROOT, ROOT, "/"), spec(CHILD, ROOT, "/dev")];
+        let ids = complete(&[ROOT, CHILD]);
+        let first = NtsMountInventory::check(ns_info(2), ROOT, &ids, &f, &expected).unwrap();
+        assert!(
+            plan.check_consistency(&policy, before, &first, after, &first)
+                .is_ok()
+        );
+        assert!(
+            plan.check_consistency(&[124; 8], before, &first, after, &first)
+                .is_err()
+        );
+        let changed = NtsMountInventory::check(
+            ns_info(1),
+            ROOT,
+            &complete(&[ROOT]),
+            &f[..1],
+            &expected[..1],
+        )
+        .unwrap();
+        assert!(
+            plan.check_consistency(&policy, before, &first, after, &changed)
+                .is_err()
+        );
+        let mismatch = NtsGateCorrelation {
+            mount_namespace: 78,
+            ..correlation
+        };
+        let wrong = NtsGateAuditPlan::new(
+            mismatch,
+            Sha3_256::digest(policy).into(),
+            policy.len(),
+            1,
+            10,
+        )
+        .unwrap();
+        assert!(
+            wrong
+                .check_consistency(
+                    &policy,
+                    NtsGateClaim {
+                        correlation: mismatch,
+                        ..before
+                    },
+                    &first,
+                    NtsGateClaim {
+                        correlation: mismatch,
+                        ..after
+                    },
+                    &first,
+                )
+                .is_err()
+        );
     }
 
     #[test]

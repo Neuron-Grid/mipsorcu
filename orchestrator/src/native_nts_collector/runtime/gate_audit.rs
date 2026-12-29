@@ -1,0 +1,290 @@
+//! Pure consistency checks for a proposed closed-gate observation transcript.
+//! Inputs are claims, not kernel evidence. No executable policy, descriptor,
+//! launch grant, or indication that a gate may be released is returned.
+
+use super::{BAD, Checked, mounts::NtsMountInventory};
+use sha3::{Digest, Sha3_256};
+
+const MAX_POLICY_BYTES: usize = 4096 * 8;
+const MAX_BRACKET_NS: u64 = 5_000_000_000;
+
+/// Independently selected correlation labels. The subject label must be
+/// supplied by a future issuer bound to the actual held process and gate
+/// objects; this module cannot establish that provenance. Digests must be
+/// fixed separately from the observations being compared.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NtsGateCorrelation {
+    pub subject: [u8; 32],
+    pub runtime_manifest: [u8; 32],
+    pub launch_plan: [u8; 32],
+    pub mount_namespace: u64,
+    pub root_mount: u64,
+}
+
+/// A claimed observation before policy transmission. Empty queued bytes and
+/// held endpoints do NOT establish that a reader is blocked, that nothing was
+/// previously transmitted, that aliases are absent, or that EOF is impossible.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NtsGateClaim {
+    pub correlation: NtsGateCorrelation,
+    pub boottime_ns: u64,
+    pub queued_policy_bytes: u32,
+    pub reader_held: bool,
+    pub writer_held: bool,
+    pub eof_observed: bool,
+    pub transmission_attempted: bool,
+}
+
+/// Independently pinned policy metadata and a bounded observation bracket.
+/// Not a BPF validator. Even this constructor accepts caller-provided labels
+/// and bytes, so creating the plan does not confer any trusted status.
+pub struct NtsGateAuditPlan {
+    correlation: NtsGateCorrelation,
+    policy_digest: [u8; 32],
+    policy_bytes: usize,
+    opened_ns: u64,
+    deadline_ns: u64,
+}
+
+impl NtsGateAuditPlan {
+    pub fn new(
+        correlation: NtsGateCorrelation,
+        expected_policy_digest: [u8; 32],
+        expected_policy_bytes: usize,
+        opened_ns: u64,
+        deadline_ns: u64,
+    ) -> Checked<Self> {
+        if [
+            correlation.subject,
+            correlation.runtime_manifest,
+            correlation.launch_plan,
+            expected_policy_digest,
+        ]
+        .contains(&[0; 32])
+            || correlation.mount_namespace == 0
+            || correlation.root_mount <= (1 << 31)
+            || correlation.root_mount == u64::MAX
+            || expected_policy_bytes == 0
+            || expected_policy_bytes > MAX_POLICY_BYTES
+            || !expected_policy_bytes.is_multiple_of(8)
+            || opened_ns == 0
+            || !deadline_ns
+                .checked_sub(opened_ns)
+                .is_some_and(|duration| (1..=MAX_BRACKET_NS).contains(&duration))
+        {
+            return Err(BAD);
+        }
+        Ok(Self {
+            correlation,
+            policy_digest: expected_policy_digest,
+            policy_bytes: expected_policy_bytes,
+            opened_ns,
+            deadline_ns,
+        })
+    }
+
+    /// Checks exact byte identity only, not the BPF instruction semantics,
+    /// architecture, installation or safety of a partial transmission.
+    pub fn check_policy_identity(&self, policy: &[u8]) -> Checked<()> {
+        if policy.len() != self.policy_bytes
+            || <[u8; 32]>::from(Sha3_256::digest(policy)) != self.policy_digest
+        {
+            return Err(BAD);
+        }
+        Ok(())
+    }
+
+    fn check_claims(&self, before: NtsGateClaim, after: NtsGateClaim) -> Checked<()> {
+        if before.boottime_ns < self.opened_ns
+            || before.boottime_ns >= after.boottime_ns
+            || after.boottime_ns >= self.deadline_ns
+            || [before, after].iter().any(|claim| {
+                claim.correlation != self.correlation
+                    || claim.queued_policy_bytes != 0
+                    || !claim.reader_held
+                    || !claim.writer_held
+                    || claim.eof_observed
+                    || claim.transmission_attempted
+            })
+        {
+            return Err(BAD);
+        }
+        Ok(())
+    }
+
+    /// Rejects inconsistent claimed pre-transmission state on either side of
+    /// two supplied, completely decoded mount inventories. The inventories
+    /// themselves are not authenticated. An unchanged pair is not an atomic
+    /// snapshot. A successful result is intentionally unit, not a capability,
+    /// and MUST NOT be connected to a release operation or authority issuer.
+    pub fn check_consistency(
+        &self,
+        policy: &[u8],
+        before: NtsGateClaim,
+        mounts_before: &NtsMountInventory,
+        after: NtsGateClaim,
+        mounts_after: &NtsMountInventory,
+    ) -> Checked<()> {
+        self.check_policy_identity(policy)?;
+        self.check_claims(before, after)?;
+        let expected = (
+            self.correlation.mount_namespace,
+            self.correlation.root_mount,
+        );
+        if mounts_before.identity_labels() != expected || mounts_after.identity_labels() != expected
+        {
+            return Err(BAD);
+        }
+        mounts_before.recheck(mounts_after)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn correlation() -> NtsGateCorrelation {
+        NtsGateCorrelation {
+            subject: [1; 32],
+            runtime_manifest: [2; 32],
+            launch_plan: [3; 32],
+            mount_namespace: 77,
+            root_mount: (1 << 31) + 1,
+        }
+    }
+
+    fn policy() -> [u8; 8] {
+        // Opaque synthetic bytes, intentionally not a usable filter.
+        [123; 8]
+    }
+
+    fn plan() -> NtsGateAuditPlan {
+        NtsGateAuditPlan::new(correlation(), Sha3_256::digest(policy()).into(), 8, 10, 100).unwrap()
+    }
+
+    fn claim(time: u64) -> NtsGateClaim {
+        NtsGateClaim {
+            correlation: correlation(),
+            boottime_ns: time,
+            queued_policy_bytes: 0,
+            reader_held: true,
+            writer_held: true,
+            eof_observed: false,
+            transmission_attempted: false,
+        }
+    }
+
+    #[test]
+    fn native_nts_gate_audit_checks_only_opaque_policy_identity() {
+        let p = plan();
+        assert!(p.check_policy_identity(&policy()).is_ok());
+        assert!(p.check_policy_identity(&policy()[..7]).is_err());
+        assert!(p.check_policy_identity(&[124; 8]).is_err());
+        assert!(p.check_policy_identity(&[123; 16]).is_err());
+        for len in [0, 1, 9, MAX_POLICY_BYTES + 8, usize::MAX] {
+            assert!(NtsGateAuditPlan::new(correlation(), [4; 32], len, 10, 100).is_err());
+        }
+        assert!(NtsGateAuditPlan::new(correlation(), [0; 32], 8, 10, 100).is_err());
+        for invalid in [
+            NtsGateCorrelation {
+                subject: [0; 32],
+                ..correlation()
+            },
+            NtsGateCorrelation {
+                runtime_manifest: [0; 32],
+                ..correlation()
+            },
+            NtsGateCorrelation {
+                launch_plan: [0; 32],
+                ..correlation()
+            },
+            NtsGateCorrelation {
+                mount_namespace: 0,
+                ..correlation()
+            },
+            NtsGateCorrelation {
+                root_mount: 1 << 31,
+                ..correlation()
+            },
+            NtsGateCorrelation {
+                root_mount: u64::MAX,
+                ..correlation()
+            },
+        ] {
+            assert!(NtsGateAuditPlan::new(invalid, [4; 32], 8, 10, 100).is_err());
+        }
+        for (start, stop) in [(0, 100), (100, 100), (100, 99), (1, MAX_BRACKET_NS + 2)] {
+            assert!(NtsGateAuditPlan::new(correlation(), [4; 32], 8, start, stop).is_err());
+        }
+    }
+
+    #[test]
+    fn native_nts_gate_audit_rejects_claim_changes_and_unbounded_brackets() {
+        let p = plan();
+        assert!(p.check_claims(claim(10), claim(99)).is_ok());
+        for (a, b) in [(9, 99), (10, 10), (99, 10), (10, 100), (10, u64::MAX)] {
+            assert!(p.check_claims(claim(a), claim(b)).is_err());
+        }
+        let good = claim(50);
+        for bad in [
+            NtsGateClaim {
+                queued_policy_bytes: 1,
+                ..good
+            },
+            NtsGateClaim {
+                reader_held: false,
+                ..good
+            },
+            NtsGateClaim {
+                writer_held: false,
+                ..good
+            },
+            NtsGateClaim {
+                eof_observed: true,
+                ..good
+            },
+            NtsGateClaim {
+                transmission_attempted: true,
+                ..good
+            },
+            NtsGateClaim {
+                correlation: NtsGateCorrelation {
+                    subject: [5; 32],
+                    ..correlation()
+                },
+                ..good
+            },
+            NtsGateClaim {
+                correlation: NtsGateCorrelation {
+                    runtime_manifest: [5; 32],
+                    ..correlation()
+                },
+                ..good
+            },
+            NtsGateClaim {
+                correlation: NtsGateCorrelation {
+                    launch_plan: [5; 32],
+                    ..correlation()
+                },
+                ..good
+            },
+            NtsGateClaim {
+                correlation: NtsGateCorrelation {
+                    mount_namespace: 78,
+                    ..correlation()
+                },
+                ..good
+            },
+            NtsGateClaim {
+                correlation: NtsGateCorrelation {
+                    root_mount: (1 << 31) + 2,
+                    ..correlation()
+                },
+                ..good
+            },
+        ] {
+            assert!(p.check_claims(claim(10), bad).is_err());
+            assert!(p.check_claims(bad, claim(99)).is_err());
+        }
+    }
+}

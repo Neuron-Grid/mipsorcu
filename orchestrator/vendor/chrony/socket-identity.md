@@ -715,3 +715,36 @@ precise launch argv, source mounts/identity, non-terminal stdout and
 cover behavior separately. Do not auto-qualify a topology from the first
 observation. Synchronous observation needs the external bounded monitor
 before any actual run. No current caller or execution authority is added.
+
+### Proposed closed-gate consistency checklist (no authority)
+
+The pure `gate_audit` module compares an independently chosen set of
+correlation labels, expected opaque policy length and digest, bounded
+claimed BOOTTIME bracket, two pre-transmission state claims, and two
+complete supplied mount inventory values. Any inconsistent identity,
+nonempty queue, missing endpoint, claimed EOF or transmission, stale /
+reversed / overlong bracket, changed mount inventory or mismatched policy
+bytes is rejected. The result is only unit; there is no release method,
+policy construction, pipe operation, seccomp syscall, or authority token.
+
+Bubblewrap v0.13.1 `bubblewrap.c:3431–3442` reads the block FD but ignores
+its read result and then reads the seccomp descriptor. EOF on the block
+FD is therefore not a security boundary. The seccomp loader consumes all
+data, closes the descriptor, and checks a multiple of eight bytes
+(`bubblewrap.c:246–265`); Linux rpi-6.18.y ba32401d1a42
+`kernel/seccomp.c:669–705` rejects zero / excessive instructions and
+requires no_new_privs or namespace capability before independently
+checking and installing a filter. Byte equality and bounds alone do
+not establish filter safety, prefix safety, absence of trailing bytes,
+or the actual policy installed.
+
+All correlation labels, times, descriptor state and mount observations
+are caller-provided claims. Even matching claims do not prove the
+process is blocked, data was never written, FD aliases do not exist,
+that the observed mount view is immutable, or that a gate can safely
+open. Future independent qualification must bind original pidfd and
+held pipe endpoints, exclusive writer and no transfer, the actual
+observer/process/namespace/root, authoritative clock samples and
+deadline, exact qualified filter semantics and complete transmission,
+and persistence/stop evidence. No caller is connected and no actual
+filter or runtime is exercised by these tests.
