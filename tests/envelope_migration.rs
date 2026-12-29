@@ -1778,3 +1778,344 @@ async fn envelope_list_scope_mixed() -> Result<(), Box<dyn std::error::Error>> {
 async fn envelope_list_scope_malformed_dry_run() -> Result<(), Box<dyn std::error::Error>> {
     assert_envelope_list_scope(ScopedListCase::MalformedDryRun, "malformed_dry_run").await
 }
+
+#[derive(Clone, Copy)]
+enum ListSetCase {
+    ScopedTwo,
+    UnscopedDistinct,
+    Empty,
+    OverLimit,
+    Duplicate,
+    DuplicateIdCase,
+    DuplicateLogical,
+    InvalidIdDryRun,
+    InvalidSecretDryRun,
+    InvalidVersionDryRun,
+}
+
+fn second_legacy_row(
+    fixture: &LegacyEnvelopeFixture,
+    secret_id: &str,
+    version: u32,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    use mipsorcu::{
+        AadV1, DATA_KEY_LENGTH, DataKey, KeyVersion, KeyWrapContext, Plaintext, SecretId,
+        encrypt_secret, wrap_data_key,
+    };
+    let aad = AadV1::parse(
+        secret_id,
+        version,
+        &fixture.owner_user_id,
+        &fixture.classification,
+        &fixture.created_at,
+    )?;
+    let data_key = DataKey::from_bytes([8; DATA_KEY_LENGTH]);
+    let encrypted = encrypt_secret(
+        &data_key,
+        &aad,
+        &Plaintext::new(fixture.plaintext_utf8.as_bytes().to_vec()),
+    )?;
+    let context = KeyWrapContext::new(
+        SecretId::parse(secret_id)?,
+        KeyVersion::new(fixture.key_version)?,
+    );
+    let wrapped = wrap_data_key(
+        &MasterKey::from_bytes(MASTER_KEY_V1_BYTES),
+        &context,
+        &data_key,
+    )?;
+    let mut row: Vec<Value> = serde_json::from_str(&legacy_batch_body_with_id_and_aad_context(
+        fixture,
+        "650e8400-e29b-41d4-a716-4466554400ab",
+        encrypted.aad_context().clone(),
+    )?)?;
+    row[0]["secret_id"] = json!(secret_id);
+    row[0]["version"] = json!(version);
+    row[0]["ciphertext"] = json!(format!(
+        "\\x{}",
+        hex::encode(encrypted.ciphertext().as_bytes())
+    ));
+    row[0]["nonce_or_iv"] = json!(format!("\\x{}", hex::encode(encrypted.nonce().as_bytes())));
+    row[0]["encrypted_data_key"] = json!(format!("\\x{}", hex::encode(wrapped.as_bytes())));
+    Ok(row.remove(0))
+}
+
+async fn assert_envelope_list_set(
+    case: ListSetCase,
+    label: &'static str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let fixture = legacy_fixture()?;
+    let server = MockServer::start().await;
+    let mut rows: Vec<Value> = serde_json::from_str(&legacy_batch_body_with_id_and_aad_context(
+        &fixture,
+        "650e8400-e29b-41d4-a716-4466554400aa",
+        fixture.aad_context.clone(),
+    )?)?;
+    let mut second = second_legacy_row(&fixture, &fixture.secret_id, fixture.version + 1)?;
+    let limit = if matches!(case, ListSetCase::OverLimit) {
+        1
+    } else {
+        2
+    };
+    let scoped = matches!(
+        case,
+        ListSetCase::ScopedTwo
+            | ListSetCase::OverLimit
+            | ListSetCase::Duplicate
+            | ListSetCase::DuplicateIdCase
+            | ListSetCase::DuplicateLogical
+    );
+    let dry_run = matches!(
+        case,
+        ListSetCase::InvalidIdDryRun
+            | ListSetCase::InvalidSecretDryRun
+            | ListSetCase::InvalidVersionDryRun
+    );
+    let expected_success = matches!(
+        case,
+        ListSetCase::ScopedTwo | ListSetCase::UnscopedDistinct | ListSetCase::Empty
+    );
+    match case {
+        ListSetCase::Empty => rows.clear(),
+        ListSetCase::UnscopedDistinct => rows.push(second_legacy_row(
+            &fixture,
+            "850e8400-e29b-41d4-a716-446655440000",
+            fixture.version,
+        )?),
+        ListSetCase::Duplicate => rows.push(rows[0].clone()),
+        ListSetCase::DuplicateIdCase => {
+            second["id"] = json!(rows[0]["id"].as_str().expect("id").to_uppercase());
+            rows.push(second);
+        }
+        ListSetCase::DuplicateLogical => {
+            second = second_legacy_row(&fixture, &fixture.secret_id, fixture.version)?;
+            second["secret_id"] = json!(fixture.secret_id.to_uppercase());
+            rows.push(second);
+        }
+        ListSetCase::InvalidIdDryRun => rows[0]["id"] = json!("invalid-version-id"),
+        ListSetCase::InvalidSecretDryRun => rows[0]["secret_id"] = json!("invalid-secret-id"),
+        ListSetCase::InvalidVersionDryRun => rows[0]["version"] = json!(0),
+        _ => rows.push(second),
+    }
+    let expected_rows = rows.clone();
+    let count = rows.len();
+    Mock::given(method("POST"))
+        .and(path(
+            "/rest/v1/rpc/rpc_get_ledger_signing_public_key_status",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(ledger_signing_public_key_status_body(), "application/json"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/v1/ledger_chain_state"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(ledger_chain_head_body(), "application/json"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_list_envelope_migration_batch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(rows))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_apply_envelope_migration_batch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!([{"success_count":count,"failure_count":0,"remaining_legacy_rows":0}]),
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_envelope_migration_status"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!([{"total_legacy_rows":0,"migratable_legacy_rows":0,"blocked_failure_rows":0}]),
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_incident_recently_seen"))
+        .respond_with(
+            ResponseTemplate::new(500)
+                .set_body_json(json!({"message":"synthetic incident failure"})),
+        )
+        .mount(&server)
+        .await;
+    let url = server.uri();
+    let scope = scoped.then(|| fixture.secret_id.clone());
+    let cli_scope = scope.clone();
+    let run = tokio::task::spawn_blocking(move || {
+        let limit_text = limit.to_string();
+        let mut args = vec![
+            "key-rotation",
+            "--migrate-envelope",
+            "--batch-size",
+            &limit_text,
+            "--max-batches",
+            "1",
+            "--format",
+            "json",
+        ];
+        if let Some(ref scope) = cli_scope {
+            args.extend(["--secret-id", scope.as_str()]);
+        }
+        if dry_run {
+            args.push("--dry-run");
+        }
+        run_key_rotation_migrate_with_args(&url, label, &args).expect("test CLI")
+    })
+    .await?;
+    let requests = server.received_requests().await.expect("captured requests");
+    let lists: Vec<_> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_list_envelope_migration_batch")
+        .collect();
+    let applies: Vec<_> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_apply_envelope_migration_batch")
+        .collect();
+    let statuses = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_envelope_migration_status")
+        .count();
+    let chains = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/ledger_chain_state")
+        .count();
+    let incidents = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_incident_recently_seen")
+        .count();
+    let stdout = String::from_utf8_lossy(&run.output.stdout);
+    let stderr = String::from_utf8_lossy(&run.output.stderr);
+    let result = stdout.contains("\"envelope_migration\":");
+    let mut submitted = 0;
+    for apply in &applies {
+        let body: Value = serde_json::from_slice(&apply.body)?;
+        let migrated = body["p_rows"].as_array().expect("rows");
+        submitted += migrated.len();
+        assert_eq!(migrated.len(), count);
+        assert!(
+            body["p_failure_rows"]
+                .as_array()
+                .expect("failure rows")
+                .is_empty()
+        );
+        for (row, expected) in migrated.iter().zip(&expected_rows) {
+            assert_eq!(
+                row["id"].as_str().expect("id"),
+                expected["id"].as_str().expect("id").to_ascii_lowercase()
+            );
+            assert_eq!(
+                row["secret_id"].as_str().expect("secret id"),
+                expected["secret_id"]
+                    .as_str()
+                    .expect("secret id")
+                    .to_ascii_lowercase()
+            );
+            assert_eq!(row["version"], expected["version"]);
+            let mut row_fixture = legacy_fixture()?;
+            row_fixture.aad_context = expected["aad_context"].clone();
+            let plaintext = decrypt_apply_row(row, &row_fixture)?;
+            assert!(
+                plaintext.as_bytes() == fixture.plaintext_utf8.as_bytes(),
+                "synthetic migrated plaintext mismatch"
+            );
+        }
+        assert_eq!(
+            body["p_ledger_entry"]["p_payload"],
+            json!({"batch_size":count,"success_count":count,"failure_count":0})
+        );
+    }
+    eprintln!(
+        "envelope list set {label}: exit={:?}, result={result}, list_rpc={}, apply_rpc={}, submitted={submitted}, status_rpc={statuses}, chain_rpc={chains}, incident_rpc={incidents}, stdout_bytes={}, stderr_bytes={}",
+        run.output.status.code(),
+        lists.len(),
+        applies.len(),
+        run.output.stdout.len(),
+        run.output.stderr.len()
+    );
+    fs::remove_dir_all(&run.temp_dir)?;
+    assert_eq!(lists.len(), 1);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&lists[0].body)?,
+        json!({"p_limit":limit,"p_secret_id":scope,"p_include_failed":false})
+    );
+    assert_no_cli_secret_material(&format!("{stdout}{stderr}"), &fixture)?;
+    if expected_success {
+        assert_eq!(run.output.status.code(), Some(0));
+        assert!(result);
+        assert_eq!(applies.len(), usize::from(count > 0));
+        assert_eq!(chains, usize::from(count > 0));
+        assert_eq!(statuses, 1);
+        assert_eq!(incidents, 0);
+    } else {
+        assert_eq!(run.output.status.code(), Some(2));
+        assert!(!result);
+        assert!(applies.is_empty());
+        assert_eq!(chains, 0);
+        assert_eq!(statuses, usize::from(dry_run));
+        assert_eq!(incidents, 1);
+        assert!(stdout.contains("key rotation incident recording failed"));
+        assert!(stderr.contains("envelope migration list RPC returned inconsistent batch"));
+        assert!(!stderr.contains("invalid-version-id"));
+        assert!(!stderr.contains("invalid-secret-id"));
+    }
+    assert!(!stdout.contains("synthetic incident failure"));
+    assert!(!stderr.contains("synthetic incident failure"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelope_list_set_scoped_two() -> Result<(), Box<dyn std::error::Error>> {
+    assert_envelope_list_set(ListSetCase::ScopedTwo, "scoped_two").await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelope_list_set_unscoped_distinct() -> Result<(), Box<dyn std::error::Error>> {
+    assert_envelope_list_set(ListSetCase::UnscopedDistinct, "unscoped_distinct").await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelope_list_set_empty() -> Result<(), Box<dyn std::error::Error>> {
+    assert_envelope_list_set(ListSetCase::Empty, "empty").await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelope_list_set_over_limit() -> Result<(), Box<dyn std::error::Error>> {
+    assert_envelope_list_set(ListSetCase::OverLimit, "over_limit").await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelope_list_set_duplicate() -> Result<(), Box<dyn std::error::Error>> {
+    assert_envelope_list_set(ListSetCase::Duplicate, "duplicate").await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelope_list_set_duplicate_id_case() -> Result<(), Box<dyn std::error::Error>> {
+    assert_envelope_list_set(ListSetCase::DuplicateIdCase, "duplicate_id_case").await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelope_list_set_duplicate_logical() -> Result<(), Box<dyn std::error::Error>> {
+    assert_envelope_list_set(ListSetCase::DuplicateLogical, "duplicate_logical").await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelope_list_set_invalid_id_dry_run() -> Result<(), Box<dyn std::error::Error>> {
+    assert_envelope_list_set(ListSetCase::InvalidIdDryRun, "invalid_id_dry_run").await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelope_list_set_invalid_secret_dry_run() -> Result<(), Box<dyn std::error::Error>> {
+    assert_envelope_list_set(ListSetCase::InvalidSecretDryRun, "invalid_secret_dry_run").await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelope_list_set_invalid_version_dry_run() -> Result<(), Box<dyn std::error::Error>> {
+    assert_envelope_list_set(ListSetCase::InvalidVersionDryRun, "invalid_version_dry_run").await
+}

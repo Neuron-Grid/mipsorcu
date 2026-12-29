@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::audit::AuditEvent;
@@ -8,7 +10,7 @@ use crate::types::supabase::{
     KeyRotationApplyRow, KeyRotationBatchRow, KeyRotationCompleteOutcome, KeyRotationStatus,
     LedgerEntryRpcParams,
 };
-use crate::{KeyVersion, SecretId};
+use crate::{KeyVersion, SecretId, SecretVersionId};
 
 use super::response::{ensure_success, response_contains_marker};
 use super::{SupabaseClient, SupabaseRpcError};
@@ -229,6 +231,28 @@ impl SupabaseClient {
             return Err(SupabaseRpcError::InvalidResponse(
                 "envelope migration list RPC returned row outside requested scope".to_owned(),
             ));
+        }
+        // SQL 1330 limits the list and reads unique secret_versions identities.
+        // Reject inconsistent sets before preparing or signing any batch rows.
+        let inconsistent_batch = || {
+            SupabaseRpcError::InvalidResponse(
+                "envelope migration list RPC returned inconsistent batch".to_owned(),
+            )
+        };
+        if rows.len() > batch_size as usize {
+            return Err(inconsistent_batch());
+        }
+        let mut version_ids = HashSet::with_capacity(rows.len());
+        let mut secret_versions = HashSet::with_capacity(rows.len());
+        for row in &rows {
+            let version_id = SecretVersionId::parse(&row.id).map_err(|_| inconsistent_batch())?;
+            let secret = SecretId::parse(&row.secret_id).map_err(|_| inconsistent_batch())?;
+            if row.version <= 0
+                || !version_ids.insert(version_id)
+                || !secret_versions.insert((secret, row.version))
+            {
+                return Err(inconsistent_batch());
+            }
         }
         Ok(rows)
     }
