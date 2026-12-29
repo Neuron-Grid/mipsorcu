@@ -1001,12 +1001,21 @@ mod tests {
             bad.extend_from_slice(suffix);
             bad_descriptors.push(bad);
         }
+        // Fixed v1 byte ranges: preserve the architecture and every
+        // reference when substituting only the deferred route field.
+        assert_eq!(launch[28], 2);
+        assert_eq!(&launch[29..39], b"--seccomp\0");
+        assert_eq!(&launch[103..111], &8_u64.to_le_bytes());
         let mut eager = launch.to_vec();
-        eager.splice(28..38, b"--add-seccomp-fd\0".iter().copied());
+        let eager_route = b"--add-seccomp-fd\0";
+        eager.splice(29..39, eager_route.iter().copied());
+        assert_eq!(&eager[..29], &launch[..29]);
+        assert_eq!(&eager[29..29 + eager_route.len()], eager_route);
+        assert_eq!(&eager[29 + eager_route.len()..], &launch[39..]);
         bad_descriptors.push(eager);
-        // Unknown version, wrong architecture, wrong route, runtime/policy
-        // pins, length and normative rule digest (one bit changed each).
-        for offset in [25, 27, 28, 38, 70, 102, 111] {
+        // Preserve the previous bit controls and cover the version,
+        // actual route, runtime/policy pins, length and rule digest.
+        for offset in [25, 26, 27, 28, 29, 38, 39, 70, 71, 102, 103, 111] {
             let mut bad = launch.to_vec();
             bad[offset] ^= 1;
             bad_descriptors.push(bad);
