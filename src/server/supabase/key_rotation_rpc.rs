@@ -214,11 +214,23 @@ impl SupabaseClient {
             .post_rpc("rpc_list_envelope_migration_batch", &params)
             .await?;
 
-        ensure_success(response)
+        let rows: Vec<EnvelopeMigrationBatchRow> = ensure_success(response)
             .await?
             .json()
             .await
-            .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))
+            .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?;
+        // The apply RPC has no separate scope argument. Verify the entire
+        // selected batch against the scoped list request before preparing rows.
+        if let Some(expected) = secret_id
+            && rows
+                .iter()
+                .any(|row| SecretId::parse(&row.secret_id).as_ref().ok() != Some(expected))
+        {
+            return Err(SupabaseRpcError::InvalidResponse(
+                "envelope migration list RPC returned row outside requested scope".to_owned(),
+            ));
+        }
+        Ok(rows)
     }
 
     pub async fn call_apply_envelope_migration_batch(

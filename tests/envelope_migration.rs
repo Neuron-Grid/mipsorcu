@@ -1552,3 +1552,229 @@ async fn envelope_status_partition_conflicting() -> Result<(), Box<dyn std::erro
 async fn envelope_status_partition_empty() -> Result<(), Box<dyn std::error::Error>> {
     assert_envelope_status_partition(json!([]), None, "empty").await
 }
+
+#[derive(Clone, Copy)]
+enum ScopedListCase {
+    Exact,
+    Uppercase,
+    Unscoped,
+    Foreign,
+    Mixed,
+    MalformedDryRun,
+}
+
+async fn assert_envelope_list_scope(
+    case: ScopedListCase,
+    label: &'static str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let fixture = legacy_fixture()?;
+    let foreign_scope = "850e8400-e29b-41d4-a716-446655440000";
+    assert_ne!(fixture.secret_id, foreign_scope);
+    let server = MockServer::start().await;
+    let batch_body = legacy_batch_body(&fixture)?;
+    let mut batch: Vec<Value> = serde_json::from_str(&batch_body)?;
+    let scope = match case {
+        ScopedListCase::Unscoped => None,
+        ScopedListCase::Foreign => Some(foreign_scope.to_owned()),
+        _ => Some(fixture.secret_id.clone()),
+    };
+    match case {
+        ScopedListCase::Uppercase => {
+            batch[0]["secret_id"] = json!(fixture.secret_id.to_uppercase())
+        }
+        ScopedListCase::Mixed => {
+            let mut other = batch[0].clone();
+            other["id"] = json!("650e8400-e29b-41d4-a716-446655440012");
+            other["secret_id"] = json!(foreign_scope);
+            // Well-formed foreign identity with mismatched AAD would be recorded as a preparation failure.
+            batch.push(other);
+        }
+        ScopedListCase::MalformedDryRun => batch[0]["secret_id"] = json!("not-a-uuid"),
+        _ => {}
+    }
+    let expected_success = matches!(
+        case,
+        ScopedListCase::Exact | ScopedListCase::Uppercase | ScopedListCase::Unscoped
+    );
+    let dry_run = matches!(case, ScopedListCase::MalformedDryRun);
+    Mock::given(method("POST"))
+        .and(path(
+            "/rest/v1/rpc/rpc_get_ledger_signing_public_key_status",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(ledger_signing_public_key_status_body(), "application/json"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/v1/ledger_chain_state"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(ledger_chain_head_body(), "application/json"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_list_envelope_migration_batch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(batch))
+        .mount(&server)
+        .await;
+    let fail_count = u64::from(matches!(case, ScopedListCase::Mixed));
+    Mock::given(method("POST")).and(path("/rest/v1/rpc/rpc_apply_envelope_migration_batch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"success_count":1,"failure_count":fail_count,"remaining_legacy_rows":fail_count}]))).mount(&server).await;
+    Mock::given(method("POST")).and(path("/rest/v1/rpc/rpc_envelope_migration_status"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"total_legacy_rows":fail_count,"migratable_legacy_rows":0,"blocked_failure_rows":fail_count}]))).mount(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_incident_recently_seen"))
+        .respond_with(
+            ResponseTemplate::new(500)
+                .set_body_json(json!({"message":"synthetic incident failure"})),
+        )
+        .mount(&server)
+        .await;
+    let url = server.uri();
+    let cli_scope = scope.clone();
+    let run = tokio::task::spawn_blocking(move || {
+        let mut args = vec![
+            "key-rotation",
+            "--migrate-envelope",
+            "--batch-size",
+            "2",
+            "--max-batches",
+            "1",
+            "--format",
+            "json",
+        ];
+        if let Some(ref scope) = cli_scope {
+            args.extend(["--secret-id", scope.as_str()]);
+        }
+        if dry_run {
+            args.push("--dry-run");
+        }
+        run_key_rotation_migrate_with_args(&url, label, &args).expect("test CLI")
+    })
+    .await?;
+    let requests = server.received_requests().await.expect("captured requests");
+    let lists: Vec<_> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_list_envelope_migration_batch")
+        .collect();
+    let applies: Vec<_> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_apply_envelope_migration_batch")
+        .collect();
+    let statuses = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_envelope_migration_status")
+        .count();
+    let chains = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/ledger_chain_state")
+        .count();
+    let incidents = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_incident_recently_seen")
+        .count();
+    let stdout = String::from_utf8_lossy(&run.output.stdout);
+    let stderr = String::from_utf8_lossy(&run.output.stderr);
+    let result = stdout.contains("\"envelope_migration\":");
+    let mut foreign_success = 0;
+    let mut foreign_failure = 0;
+    for apply in &applies {
+        let body: Value = serde_json::from_slice(&apply.body)?;
+        if let Some(expected) = scope.as_deref() {
+            foreign_success += body["p_rows"]
+                .as_array()
+                .expect("row array")
+                .iter()
+                .filter(|r| r["secret_id"] != expected)
+                .count();
+            foreign_failure += body["p_failure_rows"]
+                .as_array()
+                .expect("failure array")
+                .iter()
+                .filter(|r| r["secret_id"] != expected)
+                .count();
+        }
+        // Confirm that any accepted valid synthetic row is actually migrated and decryptable.
+        let success_rows = body["p_rows"].as_array().expect("success rows");
+        assert_eq!(success_rows.len(), 1);
+        let plaintext = decrypt_apply_row(&success_rows[0], &fixture)?;
+        assert!(
+            plaintext.as_bytes() == fixture.plaintext_utf8.as_bytes(),
+            "synthetic migrated plaintext mismatch"
+        );
+    }
+    eprintln!(
+        "envelope list {label}: exit={:?}, result={result}, list_rpc={}, apply_rpc={}, foreign_success={foreign_success}, foreign_failure={foreign_failure}, status_rpc={statuses}, chain_rpc={chains}, incident_rpc={incidents}, stdout_bytes={}, stderr_bytes={}",
+        run.output.status.code(),
+        lists.len(),
+        applies.len(),
+        run.output.stdout.len(),
+        run.output.stderr.len()
+    );
+    fs::remove_dir_all(&run.temp_dir)?;
+    assert_eq!(lists.len(), 1);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&lists[0].body)?,
+        json!({"p_limit":2,"p_secret_id":scope,"p_include_failed":false})
+    );
+    assert_no_cli_secret_material(&format!("{stdout}{stderr}"), &fixture)?;
+    if expected_success {
+        assert_eq!(run.output.status.code(), Some(0));
+        assert!(result);
+        assert_eq!(applies.len(), 1);
+        assert_eq!(chains, 1);
+        assert_eq!(statuses, 1);
+        assert_eq!(incidents, 0);
+        assert_eq!(foreign_success + foreign_failure, 0);
+    } else {
+        assert_eq!(run.output.status.code(), Some(2));
+        assert!(!result);
+        assert!(applies.is_empty());
+        assert_eq!(chains, 0);
+        assert_eq!(statuses, usize::from(dry_run));
+        assert_eq!(incidents, 1);
+        assert!(stdout.contains("key rotation incident recording failed"));
+        assert!(
+            stderr.contains("envelope migration list RPC returned row outside requested scope")
+        );
+        assert!(!stderr.contains(foreign_scope));
+        assert!(!stderr.contains("not-a-uuid"));
+    }
+    assert!(!stdout.contains("synthetic incident failure"));
+    assert!(!stderr.contains("synthetic incident failure"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelope_list_scope_exact() -> Result<(), Box<dyn std::error::Error>> {
+    assert_envelope_list_scope(ScopedListCase::Exact, "exact").await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelope_list_scope_uppercase() -> Result<(), Box<dyn std::error::Error>> {
+    assert_envelope_list_scope(ScopedListCase::Uppercase, "uppercase").await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelope_list_scope_unscoped() -> Result<(), Box<dyn std::error::Error>> {
+    assert_envelope_list_scope(ScopedListCase::Unscoped, "unscoped").await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelope_list_scope_foreign() -> Result<(), Box<dyn std::error::Error>> {
+    assert_envelope_list_scope(ScopedListCase::Foreign, "foreign").await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelope_list_scope_mixed() -> Result<(), Box<dyn std::error::Error>> {
+    assert_envelope_list_scope(ScopedListCase::Mixed, "mixed").await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelope_list_scope_malformed_dry_run() -> Result<(), Box<dyn std::error::Error>> {
+    assert_envelope_list_scope(ScopedListCase::MalformedDryRun, "malformed_dry_run").await
+}
