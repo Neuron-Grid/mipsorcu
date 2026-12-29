@@ -1040,3 +1040,239 @@ fn write_http_response(
     );
     stream.write_all(response.as_bytes())
 }
+
+async fn assert_envelope_apply_receipt(
+    response: Value,
+    success: bool,
+    label: &'static str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let fixture = legacy_fixture()?;
+    let server = MockServer::start().await;
+    let success_id = "650e8400-e29b-41d4-a716-446655440011";
+    let failure_id = "650e8400-e29b-41d4-a716-446655440012";
+    let good_body = legacy_batch_body_with_id_and_aad_context(
+        &fixture,
+        success_id,
+        fixture.aad_context.clone(),
+    )?;
+    let fail_body = legacy_batch_body_with_id_and_aad_context(
+        &fixture,
+        failure_id,
+        mismatched_aad_context(&fixture),
+    )?;
+    let mut good: Vec<Value> = serde_json::from_str(&good_body)?;
+    let mut bad: Vec<Value> = serde_json::from_str(&fail_body)?;
+    let failure_version = fixture.version + 1;
+    bad[0]["version"] = json!(failure_version);
+    good.extend(bad);
+    Mock::given(method("POST"))
+        .and(path(
+            "/rest/v1/rpc/rpc_get_ledger_signing_public_key_status",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(ledger_signing_public_key_status_body(), "application/json"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/v1/ledger_chain_state"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(ledger_chain_head_body(), "application/json"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_list_envelope_migration_batch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(good))
+        .with_priority(1)
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_list_envelope_migration_batch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_apply_envelope_migration_batch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(response.clone()))
+        .mount(&server)
+        .await;
+    // Global remaining from the apply receipt need not equal a later scoped status.
+    Mock::given(method("POST")).and(path("/rest/v1/rpc/rpc_envelope_migration_status"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"total_legacy_rows":1,"migratable_legacy_rows":0,"blocked_failure_rows":1,"last_run_at":null,"last_batch_size":null,"last_success_count":null,"last_failure_count":null}]))).mount(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_incident_recently_seen"))
+        .respond_with(
+            ResponseTemplate::new(500)
+                .set_body_json(json!({"message":"synthetic incident failure"})),
+        )
+        .mount(&server)
+        .await;
+    let url = server.uri();
+    let scope = fixture.secret_id.clone();
+    let run = tokio::task::spawn_blocking(move || {
+        run_key_rotation_migrate_with_args(
+            &url,
+            label,
+            &[
+                "key-rotation",
+                "--migrate-envelope",
+                "--batch-size",
+                "2",
+                "--max-batches",
+                "2",
+                "--secret-id",
+                &scope,
+                "--format",
+                "json",
+            ],
+        )
+        .expect("test CLI")
+    })
+    .await?;
+    let requests = server.received_requests().await.expect("captured requests");
+    let applies: Vec<_> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_apply_envelope_migration_batch")
+        .collect();
+    let lists: Vec<_> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_list_envelope_migration_batch")
+        .collect();
+    let statuses: Vec<_> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_envelope_migration_status")
+        .collect();
+    let chains = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/ledger_chain_state")
+        .count();
+    let incidents = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_incident_recently_seen")
+        .count();
+    let stdout = String::from_utf8_lossy(&run.output.stdout);
+    let stderr = String::from_utf8_lossy(&run.output.stderr);
+    let result = stdout.contains("\"envelope_migration\":");
+    eprintln!(
+        "envelope apply {label}: exit={:?}, result={result}, apply_rpc={}, list_rpc={}, status_rpc={}, chain_rpc={chains}, incident_rpc={incidents}, stdout_bytes={}, stderr_bytes={}",
+        run.output.status.code(),
+        applies.len(),
+        lists.len(),
+        statuses.len(),
+        run.output.stdout.len(),
+        run.output.stderr.len()
+    );
+    fs::remove_dir_all(&run.temp_dir)?;
+    assert_eq!(applies.len(), 1);
+    assert_eq!(chains, 1);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&lists[0].body)?,
+        json!({"p_limit":2,"p_secret_id":fixture.secret_id,"p_include_failed":false})
+    );
+    let body: Value = serde_json::from_slice(&applies[0].body)?;
+    let success_rows = body["p_rows"].as_array().expect("success rows");
+    let failure_rows = body["p_failure_rows"].as_array().expect("failure rows");
+    assert_eq!(success_rows.len(), 1);
+    assert_eq!(failure_rows.len(), 1);
+    assert_eq!(success_rows[0]["id"], success_id);
+    assert_eq!(failure_rows[0]["id"], failure_id);
+    assert_eq!(failure_rows[0]["version"], failure_version);
+    assert_eq!(failure_rows[0]["error_code"], "aad_context_mismatch");
+    let plaintext = decrypt_apply_row(&success_rows[0], &fixture)?;
+    assert!(
+        plaintext.as_bytes() == fixture.plaintext_utf8.as_bytes(),
+        "synthetic migrated plaintext mismatch"
+    );
+    assert_eq!(
+        body["p_ledger_entry"]["p_entry_type"],
+        "envelope_migration_batch_completed"
+    );
+    assert_eq!(
+        body["p_ledger_entry"]["p_payload"],
+        json!({"batch_size":2,"success_count":1,"failure_count":1})
+    );
+    assert_eq!(body["p_ledger_entry"]["p_request_id"], body["p_request_id"]);
+    assert_eq!(
+        body["p_ledger_entry"]["p_source_event_id"],
+        body["p_audit_event_id"]
+    );
+    assert_no_cli_secret_material(&format!("{stdout}{stderr}"), &fixture)?;
+    if success {
+        assert_eq!(run.output.status.code(), Some(0));
+        assert!(result);
+        assert_eq!(lists.len(), 2);
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&statuses[0].body)?,
+            json!({"p_secret_id":fixture.secret_id})
+        );
+        let summary: Value = serde_json::from_str(&stdout)?;
+        let summary = &summary["envelope_migration"];
+        assert_eq!(summary["selected_count"], 2);
+        assert_eq!(summary["success_count"], 1);
+        assert_eq!(summary["failure_count"], 1);
+        assert_eq!(summary["remaining_legacy_rows"], 1);
+        assert_eq!(incidents, 0);
+    } else {
+        assert_eq!(run.output.status.code(), Some(2));
+        assert!(!result);
+        assert_eq!(lists.len(), 1);
+        assert!(statuses.is_empty());
+        if response.as_array().is_some_and(|r| !r.is_empty()) {
+            assert!(stderr.contains("envelope migration apply RPC returned inconsistent receipt"));
+        } else {
+            assert!(stderr.contains("supabase RPC returned no rows"));
+        }
+        assert_eq!(incidents, 1);
+        assert!(stdout.contains("key rotation incident recording failed"));
+    }
+    assert!(!stdout.contains("synthetic incident failure"));
+    assert!(!stderr.contains("synthetic incident failure"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelope_apply_receipt_mixed() -> Result<(), Box<dyn std::error::Error>> {
+    assert_envelope_apply_receipt(json!([{"success_count":1,"failure_count":1,"remaining_legacy_rows":7,"retry_secret_version_ids":[]}]),true,"mixed").await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelope_apply_receipt_empty() -> Result<(), Box<dyn std::error::Error>> {
+    assert_envelope_apply_receipt(json!([]), false, "empty").await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelope_apply_receipt_success_excess() -> Result<(), Box<dyn std::error::Error>> {
+    assert_envelope_apply_receipt(json!([{"success_count":2,"failure_count":1,"remaining_legacy_rows":7,"retry_secret_version_ids":[]}]),false,"success_excess").await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelope_apply_receipt_failure_short() -> Result<(), Box<dyn std::error::Error>> {
+    assert_envelope_apply_receipt(json!([{"success_count":1,"failure_count":0,"remaining_legacy_rows":7,"retry_secret_version_ids":[]}]),false,"failure_short").await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelope_apply_receipt_same_sum_wrong_split() -> Result<(), Box<dyn std::error::Error>> {
+    assert_envelope_apply_receipt(json!([{"success_count":2,"failure_count":0,"remaining_legacy_rows":7,"retry_secret_version_ids":[]}]),false,"same_sum_wrong_split").await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelope_apply_receipt_remaining_negative() -> Result<(), Box<dyn std::error::Error>> {
+    assert_envelope_apply_receipt(json!([{"success_count":1,"failure_count":1,"remaining_legacy_rows":-1,"retry_secret_version_ids":[]}]),false,"remaining_negative").await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelope_apply_receipt_duplicate() -> Result<(), Box<dyn std::error::Error>> {
+    assert_envelope_apply_receipt(json!([{"success_count":1,"failure_count":1,"remaining_legacy_rows":7,"retry_secret_version_ids":[]},{"success_count":1,"failure_count":1,"remaining_legacy_rows":7,"retry_secret_version_ids":[]}]),false,"duplicate").await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelope_apply_receipt_conflicting() -> Result<(), Box<dyn std::error::Error>> {
+    assert_envelope_apply_receipt(json!([{"success_count":1,"failure_count":1,"remaining_legacy_rows":7,"retry_secret_version_ids":[]},{"success_count":2,"failure_count":0,"remaining_legacy_rows":7,"retry_secret_version_ids":[]}]),false,"conflicting").await
+}

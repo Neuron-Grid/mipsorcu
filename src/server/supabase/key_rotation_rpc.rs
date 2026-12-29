@@ -235,10 +235,22 @@ impl SupabaseClient {
             .await
             .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?;
 
-        rows.into_iter()
-            .next()
-            .ok_or(SupabaseRpcError::EmptyResult)
-            .map(EnvelopeMigrationApplyOutcome::from)
+        let mut rows = rows.into_iter();
+        let row = rows.next().ok_or(SupabaseRpcError::EmptyResult)?;
+        // SQL 1340 binds both outcome counts to every submitted row and the signed payload.
+        // Remaining legacy rows is a global count, not part of the signed batch summary.
+        if rows.next().is_some()
+            || usize::try_from(row.success_count).ok() != Some(params.p_rows.len())
+            || usize::try_from(row.failure_count).ok() != Some(params.p_failure_rows.len())
+            || row.remaining_legacy_rows < 0
+            || params.p_ledger_entry.p_payload["success_count"].as_i64() != Some(row.success_count)
+            || params.p_ledger_entry.p_payload["failure_count"].as_i64() != Some(row.failure_count)
+        {
+            return Err(SupabaseRpcError::InvalidResponse(
+                "envelope migration apply RPC returned inconsistent receipt".to_owned(),
+            ));
+        }
+        Ok(EnvelopeMigrationApplyOutcome::from(row))
     }
 
     /// envelope migration の適用 RPC エラーが 40001 retryable conflict かを判定する。
