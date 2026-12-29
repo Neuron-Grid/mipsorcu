@@ -421,6 +421,7 @@ pub struct NtsElfInput<'a> {
 /// libraries must be independently justified before actual launch.
 pub struct NtsElfClosureInspection {
     manifest_digest: [u8; 32],
+    architecture: NtsRuntimeArch,
     referenced_libraries: Vec<String>,
     additional_pinned_libraries: Vec<String>,
 }
@@ -433,6 +434,10 @@ impl NtsElfClosureInspection {
     pub fn manifest_digest(&self) -> &[u8; 32] {
         &self.manifest_digest
     }
+    /// Architecture of the parsed ELF declarations, not the host machine.
+    pub fn architecture(&self) -> NtsRuntimeArch {
+        self.architecture
+    }
     pub fn referenced_libraries(&self) -> &[String] {
         &self.referenced_libraries
     }
@@ -442,6 +447,28 @@ impl NtsElfClosureInspection {
 }
 
 impl PinnedNtsRuntimeManifest {
+    /// Correlate a parsed manifest and its parser-issued ELF declaration
+    /// report against separately fixed manifest and architecture pins.
+    /// This does not establish the actual machine, page size, dynamic
+    /// loader resolution, mutable filesystem state or launch authority.
+    /// No gate or execution path is connected to this check.
+    pub fn check_elf_declaration(
+        &self,
+        expected_manifest: [u8; 32],
+        expected_architecture: NtsRuntimeArch,
+        closure: &NtsElfClosureInspection,
+    ) -> Checked<()> {
+        if expected_manifest == [0; 32]
+            || self.digest != expected_manifest
+            || self.arch != expected_architecture
+            || closure.manifest_digest != expected_manifest
+            || closure.architecture != expected_architecture
+        {
+            return Err(BAD);
+        }
+        Ok(())
+    }
+
     pub fn inspect_elf_closure(
         &self,
         inputs: &[NtsElfInput<'_>],
@@ -509,6 +536,7 @@ impl PinnedNtsRuntimeManifest {
         )
         .map(|(referenced, additional)| NtsElfClosureInspection {
             manifest_digest: self.digest,
+            architecture: self.arch,
             referenced_libraries: referenced,
             additional_pinned_libraries: additional,
         })
@@ -909,6 +937,42 @@ mod tests {
             .collect();
         let result = m.inspect_elf_closure(&inputs).unwrap();
         assert_eq!(result.manifest_digest(), &[5; 32]);
+        assert_eq!(result.architecture(), arch);
+        m.check_elf_declaration([5; 32], arch, &result).unwrap();
+        for wrong in [[0; 32], [7; 32]] {
+            assert!(m.check_elf_declaration(wrong, arch, &result).is_err());
+        }
+        assert!(
+            m.check_elf_declaration([5; 32], NtsRuntimeArch::X86_64, &result)
+                .is_err()
+        );
+
+        // Different pinned manifest identity with identical synthetic ELF
+        // bytes yields a parser-issued but unrelated closure report.
+        let mut other = fixture_manifest(arch, &files);
+        other.digest = [7; 32];
+        let other_result = other.inspect_elf_closure(&inputs).unwrap();
+        other
+            .check_elf_declaration([7; 32], arch, &other_result)
+            .unwrap();
+        assert!(
+            m.check_elf_declaration([5; 32], arch, &other_result)
+                .is_err()
+        );
+        assert!(other.check_elf_declaration([7; 32], arch, &result).is_err());
+
+        // Test-only construction: detect a contradictory architecture label
+        // in a closure even if manifest identity and expected arch agree.
+        let contradictory = NtsElfClosureInspection {
+            manifest_digest: [5; 32],
+            architecture: NtsRuntimeArch::X86_64,
+            referenced_libraries: result.referenced_libraries.clone(),
+            additional_pinned_libraries: result.additional_pinned_libraries.clone(),
+        };
+        assert!(
+            m.check_elf_declaration([5; 32], arch, &contradictory)
+                .is_err()
+        );
         assert_eq!(result.required_page_size(), 4096);
         assert_eq!(result.referenced_libraries().len(), 2);
         assert_eq!(

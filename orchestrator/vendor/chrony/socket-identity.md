@@ -840,3 +840,24 @@ target metadata pin and the separate run-time common coordinate
 check have different purposes. This binding still compares only
 static claims; it does not consume/verify observed VFS target evidence,
 join a creator-held FD, or authorize a real gate operation.
+
+The common credential coordinate's user_namespace label specifically
+denotes the 64-bit namespace ID returned by NS_GET_ID on the active user
+namespace, not the reusable nsfs inode. It is still only a claim.
+A host-root-owned bind may appear unmapped under RootlessKit (for
+example as UID/GID 65534 when that is the overflow value). The existing
+fail-closed overflow rule must reject it even when numeric values
+otherwise agree. Mapped binds are not categorically excluded, and
+sandbox-created mounts are not assumed safe merely by creation method.
+Actual common userns mappings, unambiguous mapped owners and overflow
+settings require separate qualification.
+
+A separate declaration check compares a parsed runtime manifest and its
+parser-issued ELF closure report to independent expected manifest
+digest and architecture. The closure report records its inspection
+architecture; a matching manifest digest alone is insufficient.
+This is only cross-checking parsed declarations, not proof of the host
+machine, page size, ld.so search/runtime resolution, actual file state
+or launch authority. It is not wired to the gate; future integration
+must obtain the expected pins independently from the qualified static
+configuration, never from the inspected result itself.

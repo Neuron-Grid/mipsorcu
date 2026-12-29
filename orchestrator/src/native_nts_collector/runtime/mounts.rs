@@ -373,6 +373,8 @@ pub fn target_metadata_digest(normative: &[NtsMountTargetRule]) -> Checked<[u8; 
 /// its mappings or the live overflowuid/overflowgid kernel settings.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NtsMountCredentialCoordinate {
+    /// Claimed 64-bit ns_id returned by NS_GET_ID for the active user
+    /// namespace, not a reusable nsfs inode or an authenticated FD.
     pub user_namespace: u64,
     pub overflow_uid: u32,
     pub overflow_gid: u32,
@@ -386,6 +388,9 @@ impl NtsMountCredentialCoordinate {
             && self.overflow_gid != u32::MAX
     }
 
+    // Host-root bind owners may appear unmapped inside a rootless userns.
+    // Never accept overflow as evidence of a legitimate owner or infer
+    // that a sandbox-created mount is mapped without qualification.
     fn unambiguous(self, uid: u32, gid: u32) -> bool {
         uid != u32::MAX && gid != u32::MAX && uid != self.overflow_uid && gid != self.overflow_gid
     }
