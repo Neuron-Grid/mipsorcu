@@ -115,23 +115,7 @@ fn namespace_info(fd: &OwnedFd, expected: u64) -> Checked<NtsMountNamespaceInfo>
     decode_namespace_info(&raw, expected)
 }
 
-/// Independent VFS identity of one real visible mount root. Source device,
-/// inode and rdev identities must come from held creator objects, not
-/// from this after-the-fact observation. The guest bind gets a new mount
-/// ID; the source root's device/inode are the stable matching facts.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct NtsEffectiveMountTarget {
-    pub point: String,
-    pub id: u64,
-    pub device_major: u32,
-    pub device_minor: u32,
-    pub inode: u64,
-    pub mode: u32,
-    pub uid: u32,
-    pub gid: u32,
-    pub rdev_major: u32,
-    pub rdev_minor: u32,
-}
+pub use super::NtsEffectiveMountTarget;
 fn check_target(fd: impl AsFd, target: &NtsEffectiveMountTarget) -> Checked<()> {
     let st = fstat(&fd).map_err(|_| BAD)?;
     let fields = StatxFlags::TYPE

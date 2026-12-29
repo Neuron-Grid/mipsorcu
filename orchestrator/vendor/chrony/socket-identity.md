@@ -800,3 +800,18 @@ an independently supplied claim, not proof of the machine or of the
 opaque runtime manifest's contents. This record is not actual argv,
 process identity, trusted observation, policy installation or launch
 authority. No execution path is connected.
+
+The separate target-claims consistency check requires a complete normative
+destination/metadata map (mode, uid, gid, rdev), separately supplied creator
+identity claims and separately supplied observer identity claims. All
+three sets must match the decoded statmount inventory, including root,
+namespace and mount-ID/device associations; creator and observer must
+match all fields, including inode. Unsupported mode/type and non-device
+rdev combinations are rejected. Statmount does not report the target's
+inode, owner, mode or rdev; these are distinct VFS-stat claims.
+Equal fabricated nonzero inode claims can still pass. This pure check
+does not verify that the claims came from statx or held creator FDs,
+does not connect to the gate audit or change its static digest, and
+does not return launch authority. Live target evidence acquisition,
+the separate normative digest and trusted creator/observer association
+remain to be connected and qualified.

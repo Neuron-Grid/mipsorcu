@@ -281,6 +281,63 @@ impl NtsExpectedMount {
     }
 }
 
+/// Supplied VFS identity fields for one visible mount root. A qualified
+/// creator and independent observer must establish provenance separately.
+/// A guest bind receives a new mount ID; source device/inode are matching
+/// facts only once independently qualified. These fields are not authority.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NtsEffectiveMountTarget {
+    pub point: String,
+    pub id: u64,
+    pub device_major: u32,
+    pub device_minor: u32,
+    pub inode: u64,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub rdev_major: u32,
+    pub rdev_minor: u32,
+}
+/// Normative target metadata, independent of creation and observation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NtsMountTargetRule {
+    pub point: String,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub rdev_major: u32,
+    pub rdev_minor: u32,
+}
+
+impl NtsMountTargetRule {
+    fn valid(&self) -> bool {
+        valid_path(&self.point)
+            && self.mode & !0o177777 == 0
+            && matches!(self.mode & 0o170000, 0o040000 | 0o100000 | 0o020000)
+            && (self.point != "/" || self.mode == 0o040555)
+            && self.rdev_major <= 0xfff
+            && self.rdev_minor <= 0xfffff
+            && (self.mode & 0o170000 == 0o020000 || (self.rdev_major == 0 && self.rdev_minor == 0))
+    }
+
+    fn matches(&self, t: &NtsEffectiveMountTarget) -> bool {
+        self.point == t.point
+            && self.mode == t.mode
+            && self.uid == t.uid
+            && self.gid == t.gid
+            && self.rdev_major == t.rdev_major
+            && self.rdev_minor == t.rdev_minor
+    }
+}
+
+/// Labels of supplied target claims; not evidence of a held namespace FD.
+#[derive(Clone, Copy)]
+pub struct NtsMountTargetClaims<'a> {
+    pub namespace: u64,
+    pub root_id: u64,
+    pub targets: &'a [NtsEffectiveMountTarget],
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NtsMountInventory {
     namespace: u64,
@@ -370,6 +427,50 @@ impl NtsMountInventory {
             records,
         })
     }
+    /// Check separately supplied normative metadata, creator target
+    /// identity claims and observer target claims against this decoded
+    /// statmount inventory. Statmount does not supply inode, mode, uid,
+    /// gid or rdev; the independent target channel must supply them.
+    /// Exact agreement of public claims is not proof of VFS observation,
+    /// freshness, held FDs or creation provenance; returns no authority.
+    pub fn check_target_claims(
+        &self,
+        normative: &[NtsMountTargetRule],
+        creator: NtsMountTargetClaims<'_>,
+        observed: NtsMountTargetClaims<'_>,
+    ) -> Checked<()> {
+        let count = self.records.len();
+        if normative.len() != count
+            || creator.targets.len() != count
+            || observed.targets.len() != count
+            || (creator.namespace, creator.root_id) != self.identity_labels()
+            || (observed.namespace, observed.root_id) != self.identity_labels()
+        {
+            return Err(BAD);
+        }
+        let rules: BTreeMap<_, _> = normative.iter().map(|r| (r.point.as_str(), r)).collect();
+        let expected: BTreeMap<_, _> = creator.targets.iter().map(|t| (t.id, t)).collect();
+        let actual: BTreeMap<_, _> = observed.targets.iter().map(|t| (t.id, t)).collect();
+        if rules.len() != count || expected.len() != count || actual.len() != count {
+            return Err(BAD);
+        }
+        for (&id, record) in &self.records {
+            let target = *expected.get(&id).ok_or(BAD)?;
+            let rule = rules.get(record.point.as_str()).ok_or(BAD)?;
+            if !rule.valid()
+                || !rule.matches(target)
+                || target.point != record.point
+                || target.device_major != record.device_major
+                || target.device_minor != record.device_minor
+                || target.inode == 0
+                || actual.get(&id) != Some(&target)
+            {
+                return Err(BAD);
+            }
+        }
+        Ok(())
+    }
+
     /// Identity labels from the supplied observation; not held namespace authority.
     pub(super) fn identity_labels(&self) -> (u64, u64) {
         (self.namespace, self.root_id)
@@ -1197,6 +1298,210 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn native_nts_mount_target_claims_require_independent_complete_metadata() {
+        let f = [
+            fixture(ROOT, ROOT, 0, 0, "/"),
+            fixture(CHILD, ROOT, 1, 0, "/dev"),
+        ];
+        let expected = [spec(ROOT, ROOT, "/"), spec(CHILD, ROOT, "/dev")];
+        let inventory =
+            NtsMountInventory::check(ns_info(2), ROOT, &complete(&[ROOT, CHILD]), &f, &expected)
+                .unwrap();
+        // Normative metadata and dynamic identity fixtures are specified
+        // separately from the statmount record bytes.
+        let rules = [
+            NtsMountTargetRule {
+                point: "/".into(),
+                mode: 0o040555,
+                uid: 10001,
+                gid: 10001,
+                rdev_major: 0,
+                rdev_minor: 0,
+            },
+            NtsMountTargetRule {
+                point: "/dev".into(),
+                mode: 0o040755,
+                uid: 10001,
+                gid: 10001,
+                rdev_major: 0,
+                rdev_minor: 0,
+            },
+        ];
+        let targets = [
+            NtsEffectiveMountTarget {
+                point: "/".into(),
+                id: ROOT,
+                device_major: 8,
+                device_minor: 1,
+                inode: 20,
+                mode: 0o040555,
+                uid: 10001,
+                gid: 10001,
+                rdev_major: 0,
+                rdev_minor: 0,
+            },
+            NtsEffectiveMountTarget {
+                point: "/dev".into(),
+                id: CHILD,
+                device_major: 8,
+                device_minor: 1,
+                inode: 21,
+                mode: 0o040755,
+                uid: 10001,
+                gid: 10001,
+                rdev_major: 0,
+                rdev_minor: 0,
+            },
+        ];
+        fn claims(targets: &[NtsEffectiveMountTarget]) -> NtsMountTargetClaims<'_> {
+            NtsMountTargetClaims {
+                namespace: 77,
+                root_id: ROOT,
+                targets,
+            }
+        }
+        let actual = targets.clone();
+        inventory
+            .check_target_claims(&rules, claims(&targets), claims(&actual))
+            .unwrap();
+        // Reordering is not a mismatch; complete keys are what matter.
+        let reversed = [actual[1].clone(), actual[0].clone()];
+        inventory
+            .check_target_claims(&rules, claims(&targets), claims(&reversed))
+            .unwrap();
+        for index in 0..2 {
+            for mutation in 0..10 {
+                let mut bad = targets.clone();
+                let t = &mut bad[index];
+                match mutation {
+                    0 => t.inode += 1,
+                    1 => t.mode ^= 1,
+                    2 => t.uid += 1,
+                    3 => t.gid += 1,
+                    4 => t.rdev_major = 1,
+                    5 => t.rdev_minor = 1,
+                    6 => t.device_major += 1,
+                    7 => t.device_minor += 1,
+                    8 => t.id += 10,
+                    _ => t.point = "/other".into(),
+                }
+                assert!(
+                    inventory
+                        .check_target_claims(&rules, claims(&targets), claims(&bad))
+                        .is_err()
+                );
+                assert!(
+                    inventory
+                        .check_target_claims(&rules, claims(&bad), claims(&targets))
+                        .is_err()
+                );
+                if mutation != 0 {
+                    assert!(
+                        inventory
+                            .check_target_claims(&rules, claims(&bad), claims(&bad))
+                            .is_err()
+                    );
+                }
+            }
+        }
+        // Equal nonzero fabricated dynamic inode claims are not provenance.
+        let mut relabeled = targets.clone();
+        relabeled[1].inode += 1;
+        inventory
+            .check_target_claims(&rules, claims(&relabeled), claims(&relabeled))
+            .unwrap();
+        let mut zero = targets.clone();
+        zero[1].inode = 0;
+        assert!(
+            inventory
+                .check_target_claims(&rules, claims(&zero), claims(&zero))
+                .is_err()
+        );
+        for index in 0..2 {
+            let mut bad = rules.clone();
+            bad[index].mode = 0o140755; // socket disallowed by the live profile
+            let mut same = targets.clone();
+            same[index].mode = bad[index].mode;
+            assert!(
+                inventory
+                    .check_target_claims(&bad, claims(&same), claims(&same))
+                    .is_err()
+            );
+        }
+        let mut bad = rules.clone();
+        bad[0].mode = 0o040755;
+        let mut same = targets.clone();
+        same[0].mode = bad[0].mode;
+        assert!(
+            inventory
+                .check_target_claims(&bad, claims(&same), claims(&same))
+                .is_err()
+        );
+        let mut bad = rules.clone();
+        bad[1].rdev_minor = 1;
+        let mut same = targets.clone();
+        same[1].rdev_minor = 1;
+        assert!(
+            inventory
+                .check_target_claims(&bad, claims(&same), claims(&same))
+                .is_err()
+        );
+        // Character-device metadata is permitted in the existing narrow
+        // live profile, with independently specified rdev and target mode.
+        bad[1].mode = 0o020444;
+        same[1].mode = bad[1].mode;
+        inventory
+            .check_target_claims(&bad, claims(&same), claims(&same))
+            .unwrap();
+        let duplicate = [targets[0].clone(), targets[0].clone()];
+        let duplicate_rules = [rules[0].clone(), rules[0].clone()];
+        let extra = [targets[0].clone(), targets[1].clone(), targets[1].clone()];
+        assert!(
+            inventory
+                .check_target_claims(&duplicate_rules, claims(&targets), claims(&targets))
+                .is_err()
+        );
+        assert!(
+            inventory
+                .check_target_claims(&rules[..1], claims(&targets), claims(&targets))
+                .is_err()
+        );
+        for bad in [&duplicate[..], &extra[..], &targets[..1]] {
+            assert!(
+                inventory
+                    .check_target_claims(&rules, claims(bad), claims(&targets))
+                    .is_err()
+            );
+            assert!(
+                inventory
+                    .check_target_claims(&rules, claims(&targets), claims(bad))
+                    .is_err()
+            );
+        }
+        for bad in [
+            NtsMountTargetClaims {
+                namespace: 78,
+                ..claims(&targets)
+            },
+            NtsMountTargetClaims {
+                root_id: CHILD,
+                ..claims(&targets)
+            },
+        ] {
+            assert!(
+                inventory
+                    .check_target_claims(&rules, bad, claims(&targets))
+                    .is_err()
+            );
+            assert!(
+                inventory
+                    .check_target_claims(&rules, claims(&targets), bad)
+                    .is_err()
+            );
+        }
     }
 
     #[test]
