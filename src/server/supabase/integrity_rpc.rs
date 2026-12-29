@@ -15,10 +15,12 @@ impl SupabaseClient {
             .await
             .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?;
 
-        rows.into_iter()
+        let row = rows
+            .into_iter()
             .next()
-            .ok_or(SupabaseRpcError::EmptyResult)
-            .map(IntegrityCheckSummary::from)
+            .ok_or(SupabaseRpcError::EmptyResult)?;
+        row.validate_violation_count()?;
+        Ok(IntegrityCheckSummary::from(row))
     }
 }
 
@@ -30,6 +32,41 @@ struct IntegrityCheckResponse {
     checked_audit_event_count: u64,
     violation_count: u64,
     violation_summary: IntegrityCheckViolationSummary,
+}
+
+impl IntegrityCheckResponse {
+    fn validate_violation_count(&self) -> Result<(), SupabaseRpcError> {
+        // rpc_integrity_check defines violation_count as the sum of all 16
+        // categories. A contradictory summary cannot establish that the check
+        // completed; in particular, a zero total must not hide violations.
+        let summary = &self.violation_summary;
+        let total = [
+            summary.current_version_invalid,
+            summary.version_invalid,
+            summary.retention_exceeded,
+            summary.ciphertext_empty,
+            summary.encrypted_data_key_empty,
+            summary.nonce_length_invalid,
+            summary.algorithm_invalid,
+            summary.nonce_duplicate,
+            summary.aad_keys_invalid,
+            summary.aad_row_mismatch,
+            summary.created_at_mismatch,
+            summary.audit_action_invalid,
+            summary.audit_result_invalid,
+            summary.audit_metadata_not_object,
+            summary.audit_metadata_forbidden_key,
+            summary.audit_source_event_at_invalid,
+        ]
+        .into_iter()
+        .try_fold(0u64, u64::checked_add);
+        if total != Some(self.violation_count) {
+            return Err(SupabaseRpcError::InvalidResponse(
+                "integrity check RPC returned inconsistent violation counts".to_owned(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl From<IntegrityCheckResponse> for IntegrityCheckSummary {

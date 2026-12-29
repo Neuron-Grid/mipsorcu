@@ -6143,3 +6143,190 @@ async fn restore_sample_set_preserves_invalid_row_failure() -> Result<(), Box<dy
     )
     .await
 }
+
+#[derive(Debug, Clone, Copy)]
+enum IntegritySumCase {
+    Zero,
+    Multiple,
+    HiddenViolation,
+    InflatedTotal,
+    Overflow,
+    NegativeCategory,
+    NegativeTotal,
+}
+
+async fn assert_integrity_summary_sum(
+    case: IntegritySumCase,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+    let mut row = integrity_summary_json(0);
+    let (total, valid) = match case {
+        IntegritySumCase::Zero => (0u64, true),
+        IntegritySumCase::Multiple => {
+            let categories = row["violation_summary"]
+                .as_object_mut()
+                .expect("summary categories");
+            for value in categories.values_mut() {
+                *value = json!(1);
+            }
+            assert_eq!(categories.len(), 16);
+            (16, true)
+        }
+        IntegritySumCase::HiddenViolation => {
+            row["violation_summary"]["algorithm_invalid"] = json!(1);
+            (0, false)
+        }
+        IntegritySumCase::InflatedTotal => {
+            row["violation_summary"]["algorithm_invalid"] = json!(1);
+            (2, false)
+        }
+        IntegritySumCase::Overflow => {
+            row["violation_summary"]["algorithm_invalid"] = json!(u64::MAX);
+            row["violation_summary"]["nonce_duplicate"] = json!(1);
+            (0, false)
+        }
+        IntegritySumCase::NegativeCategory => {
+            row["violation_summary"]["algorithm_invalid"] = json!(-1);
+            (0, false)
+        }
+        IntegritySumCase::NegativeTotal => (0, false),
+    };
+    row["violation_count"] = if matches!(case, IntegritySumCase::NegativeTotal) {
+        json!(-1)
+    } else {
+        json!(total)
+    };
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_integrity_check"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([row])))
+        .mount(&upstream)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/v1/ledger_chain_state"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(ledger_chain_head_body(), "application/json"),
+        )
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_append_audit_event_with_ledger"))
+        .respond_with(|request: &Request| {
+            let body: Value = serde_json::from_slice(&request.body).expect("signed ledger request");
+            ResponseTemplate::new(200).set_body_json(json!([{
+                "ledger_entry_id": body["p_ledger_entry_id"],
+                "sequence_no": body["p_sequence_no"],
+                "entry_hash": body["p_entry_hash"],
+                "chain_last_sequence_no": body["p_sequence_no"],
+                "chain_last_entry_hash": body["p_entry_hash"],
+                "replayed": false,
+            }]))
+        })
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_append_audit_event"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"status":"synthetic"})))
+        .mount(&upstream)
+        .await;
+    let fallback = temp_path("integrity-summary-sum");
+    let state = test_app_state(&upstream.uri(), fallback.clone())?;
+    use mipsorcu::server::integrity_check::{IntegrityCheckError, run_integrity_check_once};
+    let outcome = run_integrity_check_once(&state, AuditTrigger::Cli).await;
+    let requests = upstream.received_requests().await.expect("capture");
+    let fetch = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_integrity_check")
+        .count();
+    let chain = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/ledger_chain_state")
+        .count();
+    let ledger = requests
+        .iter()
+        .find(|r| r.url.path() == "/rest/v1/rpc/rpc_append_audit_event_with_ledger");
+    let audit_only = requests
+        .iter()
+        .find(|r| r.url.path() == "/rest/v1/rpc/rpc_append_audit_event");
+    let terminal = ledger.or(audit_only).expect("terminal audit");
+    let audit: Value = serde_json::from_slice(&terminal.body)?;
+    let signed = audit["p_signature"]
+        .as_str()
+        .is_some_and(|sig| sig.starts_with("\\x") && sig.len() == 130);
+    eprintln!(
+        "{case:?}: ok={}, detected={}, rpc_failed={}, signed={signed}, audit_result={}, payload_total={}, audit_only={}",
+        outcome.is_ok(),
+        matches!(outcome, Err(IntegrityCheckError::ViolationDetected { .. })),
+        matches!(outcome, Err(IntegrityCheckError::RpcFailed)),
+        audit["p_result"],
+        audit["p_payload"]["violation_count"],
+        audit_only.is_some()
+    );
+    assert_eq!(fetch, 1);
+    assert_eq!(audit["p_action"], "integrity_check");
+    assert!(!fallback.exists());
+    if valid {
+        if total == 0 {
+            assert!(outcome.is_ok());
+            assert_eq!(audit["p_result"], "success");
+        } else {
+            assert!(
+                matches!(outcome, Err(IntegrityCheckError::ViolationDetected { violation_count }) if violation_count == total)
+            );
+            assert_eq!(audit["p_result"], "failure");
+            assert_eq!(
+                audit["p_metadata_json"]["error_code"],
+                "integrity_violation_detected"
+            );
+        }
+        assert_eq!(chain, 1);
+        assert!(ledger.is_some() && audit_only.is_none() && signed);
+        assert_eq!(audit["p_payload"]["violation_count"], total);
+        assert_eq!(audit["p_metadata_json"]["violation_count"], total);
+        assert_eq!(requests.len(), 3);
+    } else {
+        assert!(matches!(outcome, Err(IntegrityCheckError::RpcFailed)));
+        assert_eq!(chain, 0);
+        assert!(ledger.is_none() && audit_only.is_some() && !signed);
+        assert_eq!(requests.len(), 2);
+        assert_eq!(audit["p_result"], "failure");
+        assert_eq!(audit["p_metadata_json"]["error_code"], "rpc_failed");
+        assert_eq!(audit["p_metadata_json"]["violation_count"], 0);
+        assert_eq!(
+            audit["p_metadata_json"]["violation_summary"],
+            json!(mipsorcu::types::supabase::IntegrityCheckViolationSummary::zero())
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn integrity_summary_sum_accepts_correct_zero_and_multiple()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_integrity_summary_sum(IntegritySumCase::Zero).await?;
+    assert_integrity_summary_sum(IntegritySumCase::Multiple).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn integrity_summary_sum_rejects_hidden_violation() -> Result<(), Box<dyn std::error::Error>>
+{
+    assert_integrity_summary_sum(IntegritySumCase::HiddenViolation).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn integrity_summary_sum_rejects_inflated_total() -> Result<(), Box<dyn std::error::Error>> {
+    assert_integrity_summary_sum(IntegritySumCase::InflatedTotal).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn integrity_summary_sum_rejects_overflow() -> Result<(), Box<dyn std::error::Error>> {
+    assert_integrity_summary_sum(IntegritySumCase::Overflow).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn integrity_summary_sum_preserves_negative_rejection()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_integrity_summary_sum(IntegritySumCase::NegativeCategory).await?;
+    assert_integrity_summary_sum(IntegritySumCase::NegativeTotal).await
+}
