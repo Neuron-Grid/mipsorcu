@@ -2,8 +2,12 @@
 //! Inputs are claims, not kernel evidence. No executable policy, descriptor,
 //! launch grant, or indication that a gate may be released is returned.
 
-use super::{BAD, Checked, mounts::NtsMountInventory};
+use super::{
+    BAD, Checked,
+    mounts::{NtsMountInventory, valid_path},
+};
 use sha3::{Digest, Sha3_256};
+use std::collections::BTreeMap;
 
 const MAX_POLICY_BYTES: usize = 4096 * 8;
 const MAX_BRACKET_NS: u64 = 5_000_000_000;
@@ -59,7 +63,41 @@ pub struct NtsGateSampleOrder {
 pub struct NtsGateMountSample<'a> {
     pub label: [u8; 32],
     pub boottime_ns: u64,
+    pub profile_binding: [u8; 32],
     pub inventory: &'a NtsMountInventory,
+}
+
+/// Static expectation selected separately from creation and observation.
+/// Dynamic mount IDs, parent IDs and device labels are not normative.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NtsGateMountRule {
+    pub point: String,
+    pub root: String,
+    pub filesystem: String,
+    pub filesystem_magic: u64,
+    pub superblock_flags: u32,
+    pub attributes: u64,
+}
+
+struct GateProfile {
+    order: NtsGateSampleOrder,
+    rules: BTreeMap<String, NtsGateMountRule>,
+    digest: [u8; 32],
+}
+
+impl GateProfile {
+    fn matches(&self, inventory: &NtsMountInventory) -> bool {
+        inventory.records().len() == self.rules.len()
+            && inventory.records().values().all(|r| {
+                self.rules.get(&r.point).is_some_and(|e| {
+                    e.root == r.root
+                        && e.filesystem == r.filesystem
+                        && e.filesystem_magic == r.filesystem_magic
+                        && e.superblock_flags == r.superblock_flags
+                        && e.attributes == r.attributes
+                })
+            })
+    }
 }
 
 /// Independently pinned policy metadata and a bounded observation bracket.
@@ -71,6 +109,7 @@ pub struct NtsGateAuditPlan {
     policy_bytes: usize,
     opened_ns: u64,
     deadline_ns: u64,
+    profile: Option<GateProfile>,
 }
 
 impl NtsGateAuditPlan {
@@ -107,6 +146,7 @@ impl NtsGateAuditPlan {
             policy_bytes: expected_policy_bytes,
             opened_ns,
             deadline_ns,
+            profile: None,
         })
     }
 
@@ -143,6 +183,91 @@ impl NtsGateAuditPlan {
         Ok(())
     }
 
+    /// Bind exact opaque descriptor bytes to independently supplied pins
+    /// and a static expected mount set. No observation is an input here.
+    /// This is not authentication of actual argv, runtime or provenance.
+    pub fn bind_profile(
+        mut self,
+        launch: &[u8],
+        runtime: &[u8],
+        expected: &[NtsGateMountRule],
+        order: NtsGateSampleOrder,
+    ) -> Checked<Self> {
+        const MAX_DESCRIPTOR: usize = 128 * 1024;
+        if self.profile.is_some()
+            || launch.is_empty()
+            || launch.len() > MAX_DESCRIPTOR
+            || runtime.is_empty()
+            || runtime.len() > MAX_DESCRIPTOR
+            || <[u8; 32]>::from(Sha3_256::digest(launch)) != self.correlation.launch_plan
+            || <[u8; 32]>::from(Sha3_256::digest(runtime)) != self.correlation.runtime_manifest
+            || order.before == [0; 32]
+            || order.after == [0; 32]
+            || order.before == order.after
+            || expected.is_empty()
+            || expected.len() > 128
+        {
+            return Err(BAD);
+        }
+        let rules: BTreeMap<_, _> = expected
+            .iter()
+            .map(|r| (r.point.clone(), r.clone()))
+            .collect();
+        if rules.len() != expected.len()
+            || !rules.contains_key("/")
+            || rules.values().any(|r| {
+                !valid_path(&r.point)
+                    || !valid_path(&r.root)
+                    || r.filesystem.is_empty()
+                    || r.filesystem.len() > 64
+                    || !r
+                        .filesystem
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                    || r.filesystem_magic == 0
+            })
+        {
+            return Err(BAD);
+        }
+        let mut h = Sha3_256::new();
+        h.update(b"mipsorcu/nts/static-gate-profile/v1\0");
+        h.update([1]); // deferred route only
+        h.update(self.correlation.subject);
+        h.update(self.correlation.launch_plan);
+        h.update(self.correlation.runtime_manifest);
+        h.update(self.policy_digest);
+        h.update((self.policy_bytes as u64).to_le_bytes());
+        // Claimed correlation labels, not normative mount facts.
+        h.update(self.correlation.mount_namespace.to_le_bytes());
+        h.update(self.correlation.root_mount.to_le_bytes());
+        h.update(self.opened_ns.to_le_bytes());
+        h.update(self.deadline_ns.to_le_bytes());
+        h.update(order.before);
+        h.update(order.after);
+        h.update((rules.len() as u64).to_le_bytes());
+        // Canonical destination order and byte-length-prefixed strings.
+        for r in rules.values() {
+            for s in [&r.point, &r.root, &r.filesystem] {
+                h.update((s.len() as u64).to_le_bytes());
+                h.update(s.as_bytes());
+            }
+            h.update(r.filesystem_magic.to_le_bytes());
+            h.update(r.superblock_flags.to_le_bytes());
+            h.update(r.attributes.to_le_bytes());
+        }
+        self.profile = Some(GateProfile {
+            order,
+            rules,
+            digest: h.finalize().into(),
+        });
+        Ok(self)
+    }
+
+    /// Canonical identifier of supplied claims only. Not an authority token.
+    pub fn profile_binding(&self) -> Checked<[u8; 32]> {
+        Ok(self.profile.as_ref().ok_or(BAD)?.digest)
+    }
+
     /// Rejects inconsistent claimed pre-transmission state on either side of
     /// two supplied, completely decoded mount inventories. The inventories
     /// themselves are not authenticated. An unchanged pair is not an atomic
@@ -159,11 +284,17 @@ impl NtsGateAuditPlan {
     ) -> Checked<()> {
         self.check_policy_identity(policy)?;
         self.check_claims(before, after)?;
+        let profile = self.profile.as_ref().ok_or(BAD)?;
         let expected = (
             self.correlation.mount_namespace,
             self.correlation.root_mount,
         );
-        if order.before != before.sample_label
+        if profile.order != order
+            || mounts_before.profile_binding != profile.digest
+            || mounts_after.profile_binding != profile.digest
+            || !profile.matches(mounts_before.inventory)
+            || !profile.matches(mounts_after.inventory)
+            || order.before != before.sample_label
             || order.after != after.sample_label
             || mounts_before.label != order.before
             || mounts_after.label != order.after

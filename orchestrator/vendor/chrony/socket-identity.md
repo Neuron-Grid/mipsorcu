@@ -764,3 +764,16 @@ rejected. Two separate values with identical contents, invented labels
 or timestamps still do not establish provenance, freshness or atomicity;
 this checker cannot authorize release. The future issuer must bind the
 real observer, original held objects and authoritative clock observations.
+
+The checklist now refuses an unbound profile. It checks exact opaque
+launch and runtime descriptor bytes against their expected SHA3 labels,
+then binds the policy pin/length, clock bracket, claimed correlation
+labels, ordered sample labels and independently supplied static mount
+profile in a domain-separated SHA3 digest. The profile uses canonical
+destination ordering and length-prefixed strings; both inventory claims
+must carry the binding and match all static rule fields. Dynamic
+mount/parent IDs and device numbers are not normative rule fields and
+must be independently correlated later. The existing decoder still
+requires PRIVATE. All inputs remain claims: byte and digest equality
+does not authenticate actual argv, the runtime, creator, or observation.
+No authority or live operation is added.
