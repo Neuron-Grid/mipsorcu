@@ -27,6 +27,12 @@ const ATTR_FLAGS: u64 = 0x0f | 0x10 | 0x20 | 0x80 | 0x20_0000;
 const ATIME: u64 = 0x70;
 const MAX_PATH: usize = 4096;
 
+pub(super) fn valid_mount_flags(superblock_flags: u32, attributes: u64) -> bool {
+    superblock_flags & !SB_FLAGS == 0
+        && attributes & !ATTR_FLAGS == 0
+        && matches!(attributes & ATIME, 0 | 0x10 | 0x20)
+}
+
 fn unique(id: u64) -> bool {
     id > UNIQUE_OFFSET && id != u64::MAX
 }
@@ -124,9 +130,7 @@ pub fn decode_statmount(raw: &[u8], expected_id: u64, namespace: u64) -> Checked
         || device_major > 0xfff
         || device_minor > 0xfffff
         || filesystem_magic == 0
-        || superblock_flags & !SB_FLAGS != 0
-        || attributes & !ATTR_FLAGS != 0
-        || !matches!(attributes & ATIME, 0 | 0x10 | 0x20)
+        || !valid_mount_flags(superblock_flags, attributes)
         || u64_at(raw, 72)? != PRIVATE
         || u64_at(raw, 80)? != 0
         || u64_at(raw, 88)? != 0
@@ -535,7 +539,7 @@ mod tests {
     fn native_nts_gate_audit_checks_distinct_ordered_sample_claims() {
         use crate::native_nts_collector::runtime::gate_audit::{
             NtsGateAuditPlan, NtsGateClaim, NtsGateCorrelation, NtsGateMountRule,
-            NtsGateMountSample, NtsGatePolicyRoute, NtsGateSampleOrder,
+            NtsGateMountSample, NtsGatePolicyRoute, NtsGateSampleOrder, static_profile_digest,
         };
         use sha3::{Digest, Sha3_256};
         let policy = [123; 8];
@@ -572,10 +576,29 @@ mod tests {
         };
         // This normative profile is supplied separately from the fixtures.
         let rules = [rule("/"), rule("/dev")];
+        let policy_pin = Sha3_256::digest(policy).into();
+        let pin_for = |c: NtsGateCorrelation, policy_pin, len, rules: &[NtsGateMountRule]| {
+            static_profile_digest(c.launch_plan, c.runtime_manifest, policy_pin, len, rules)
+        };
+        // Independent Python hashlib/struct fixed synthetic vectors.
+        let static_pin = [
+            212, 221, 56, 111, 214, 237, 193, 125, 162, 254, 166, 184, 103, 97, 183, 89, 110, 4,
+            16, 92, 118, 150, 170, 220, 91, 218, 10, 77, 135, 6, 86, 144,
+        ];
+        let expected_run = [
+            118, 117, 144, 133, 14, 23, 225, 35, 170, 205, 224, 172, 33, 141, 67, 231, 218, 147,
+            169, 157, 209, 2, 158, 119, 153, 8, 55, 151, 23, 92, 164, 48,
+        ];
+        assert_eq!(
+            pin_for(correlation, policy_pin, 8, &rules).unwrap(),
+            static_pin
+        );
         let plan = build()
-            .bind_profile(launch, runtime, &rules, order)
+            .bind_profile(launch, runtime, &rules, order, static_pin)
             .unwrap();
+        assert_eq!(plan.static_profile_binding().unwrap(), static_pin);
         let binding = plan.profile_binding().unwrap();
+        assert_eq!(binding, expected_run);
         let before = NtsGateClaim {
             correlation,
             policy_route: NtsGatePolicyRoute::DeferredSeccomp,
@@ -613,6 +636,95 @@ mod tests {
             inventory: &second,
         };
         assert!(build().profile_binding().is_err());
+        assert!(build().static_profile_binding().is_err());
+        for wrong_pin in [[0; 32], [9; 32]] {
+            assert!(
+                build()
+                    .bind_profile(launch, runtime, &rules, order, wrong_pin)
+                    .is_err()
+            );
+        }
+        assert!(
+            build()
+                .bind_profile(launch, runtime, &rules, order, static_pin)
+                .unwrap()
+                .bind_profile(launch, runtime, &rules, order, static_pin)
+                .is_err()
+        );
+        // Run-only fields leave the static pin unchanged.
+        for (c, start, deadline, sample_order) in [
+            (
+                NtsGateCorrelation {
+                    subject: [2; 32],
+                    ..correlation
+                },
+                1,
+                10,
+                order,
+            ),
+            (
+                NtsGateCorrelation {
+                    mount_namespace: 78,
+                    ..correlation
+                },
+                1,
+                10,
+                order,
+            ),
+            (
+                NtsGateCorrelation {
+                    root_mount: ROOT + 10,
+                    ..correlation
+                },
+                1,
+                10,
+                order,
+            ),
+            (correlation, 2, 10, order),
+            (correlation, 1, 11, order),
+            (
+                correlation,
+                1,
+                10,
+                NtsGateSampleOrder {
+                    before: [13; 32],
+                    ..order
+                },
+            ),
+            (
+                correlation,
+                1,
+                10,
+                NtsGateSampleOrder {
+                    after: [14; 32],
+                    ..order
+                },
+            ),
+        ] {
+            let other = NtsGateAuditPlan::new(c, policy_pin, 8, start, deadline)
+                .unwrap()
+                .bind_profile(launch, runtime, &rules, sample_order, static_pin)
+                .unwrap();
+            assert_eq!(other.static_profile_binding().unwrap(), static_pin);
+            assert_ne!(other.profile_binding().unwrap(), binding);
+        }
+        assert_ne!(
+            pin_for(correlation, policy_pin, 16, &rules).unwrap(),
+            static_pin
+        );
+        // Reject unsupported flag bits and invalid combinations up front,
+        // not only after a contradictory decoder response.
+        for (flags, attributes) in [(2, 7), (0, 7 | 0x10_0000), (0, 7 | 0x40), (0, 7 | 0x30)] {
+            let mut bad = rules.clone();
+            bad[1].superblock_flags = flags;
+            bad[1].attributes = attributes;
+            assert!(pin_for(correlation, policy_pin, 8, &bad).is_err());
+            assert!(
+                build()
+                    .bind_profile(launch, runtime, &bad, order, static_pin)
+                    .is_err()
+            );
+        }
         assert!(
             build()
                 .check_consistency(&policy, order, before, a, after, b)
@@ -620,24 +732,24 @@ mod tests {
         );
         assert!(
             build()
-                .bind_profile(b"wrong launch", runtime, &rules, order)
+                .bind_profile(b"wrong launch", runtime, &rules, order, static_pin)
                 .is_err()
         );
         assert!(
             build()
-                .bind_profile(launch, b"wrong runtime", &rules, order)
+                .bind_profile(launch, b"wrong runtime", &rules, order, static_pin)
                 .is_err()
         );
         assert!(
             build()
-                .bind_profile(launch, runtime, &[rule("/"), rule("/")], order)
+                .bind_profile(launch, runtime, &[rule("/"), rule("/")], order, static_pin)
                 .is_err()
         );
         let reversed = [rules[1].clone(), rules[0].clone()];
         assert_eq!(
             binding,
             build()
-                .bind_profile(launch, runtime, &reversed, order)
+                .bind_profile(launch, runtime, &reversed, order, static_pin)
                 .unwrap()
                 .profile_binding()
                 .unwrap()
@@ -645,7 +757,13 @@ mod tests {
         let mut different = rules.clone();
         different[1].attributes = 6;
         let other = build()
-            .bind_profile(launch, runtime, &different, order)
+            .bind_profile(
+                launch,
+                runtime,
+                &different,
+                order,
+                pin_for(correlation, policy_pin, 8, &different).unwrap(),
+            )
             .unwrap();
         let other_digest = other.profile_binding().unwrap();
         assert_ne!(binding, other_digest);
@@ -683,7 +801,13 @@ mod tests {
         );
         let other_pin = NtsGateAuditPlan::new(correlation, [9; 32], 8, 1, 10)
             .unwrap()
-            .bind_profile(launch, runtime, &rules, order)
+            .bind_profile(
+                launch,
+                runtime,
+                &rules,
+                order,
+                pin_for(correlation, [9; 32], 8, &rules).unwrap(),
+            )
             .unwrap();
         assert_ne!(binding, other_pin.profile_binding().unwrap());
         let new_launch = b"changed synthetic launch";
@@ -708,9 +832,56 @@ mod tests {
         ] {
             let other = NtsGateAuditPlan::new(c, Sha3_256::digest(policy).into(), 8, 1, 10)
                 .unwrap()
-                .bind_profile(launch_bytes, runtime_bytes, &rules, order)
+                .bind_profile(
+                    launch_bytes,
+                    runtime_bytes,
+                    &rules,
+                    order,
+                    pin_for(c, policy_pin, 8, &rules).unwrap(),
+                )
                 .unwrap();
             assert_ne!(binding, other.profile_binding().unwrap());
+        }
+
+        // Valid alternative static profiles cannot be substituted under
+        // the original independent pin, nor accept the original inventory
+        // after receiving their own correct run binding.
+        let mut changed_root = rules.to_vec();
+        changed_root[1].root = "/alternate".into();
+        let mut extra = rules.to_vec();
+        extra.push(rule("/tmp"));
+        let mut changed_sb = rules.to_vec();
+        changed_sb[1].superblock_flags = 1;
+        for alternative in [changed_root, extra, changed_sb] {
+            let alternative_pin = pin_for(correlation, policy_pin, 8, &alternative).unwrap();
+            assert_ne!(alternative_pin, static_pin);
+            assert!(
+                build()
+                    .bind_profile(launch, runtime, &alternative, order, static_pin)
+                    .is_err()
+            );
+            let other = build()
+                .bind_profile(launch, runtime, &alternative, order, alternative_pin)
+                .unwrap();
+            let other_binding = other.profile_binding().unwrap();
+            assert!(
+                other
+                    .check_consistency(
+                        &policy,
+                        order,
+                        before,
+                        NtsGateMountSample {
+                            profile_binding: other_binding,
+                            ..a
+                        },
+                        after,
+                        NtsGateMountSample {
+                            profile_binding: other_binding,
+                            ..b
+                        },
+                    )
+                    .is_err()
+            );
         }
 
         // This success is synthetic consistency only, never fresh evidence.

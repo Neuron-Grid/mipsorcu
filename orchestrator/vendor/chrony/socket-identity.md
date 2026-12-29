@@ -767,11 +767,15 @@ real observer, original held objects and authoritative clock observations.
 
 The checklist now refuses an unbound profile. It checks exact opaque
 launch and runtime descriptor bytes against their expected SHA3 labels,
-then binds the policy pin/length, clock bracket, claimed correlation
-labels, ordered sample labels and independently supplied static mount
-profile in a domain-separated SHA3 digest. The profile uses canonical
-destination ordering and length-prefixed strings; both inventory claims
-must carry the binding and match all static rule fields. Dynamic
+then compares an independently pinned static-profile digest (v2) covering
+the descriptor pins, policy pin/length, deferred route and normative
+mount rules. This digest is computable before run identities exist; it
+uses canonical destination ordering, length-prefixed strings and the
+decoder's supported mount flags. Computing it from the submitted claims
+is not an independent pin. A separate domain-separated run binding (v1)
+covers the static digest, subject, namespace/root identity labels,
+clock bracket and ordered sample labels. Both inventory claims must
+carry the run binding and match all static rule fields. Dynamic
 mount/parent IDs and device numbers are not normative rule fields and
 must be independently correlated later. The existing decoder still
 requires PRIVATE. All inputs remain claims: byte and digest equality

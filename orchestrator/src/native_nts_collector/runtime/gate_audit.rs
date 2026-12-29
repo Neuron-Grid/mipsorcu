@@ -4,7 +4,7 @@
 
 use super::{
     BAD, Checked,
-    mounts::{NtsMountInventory, valid_path},
+    mounts::{NtsMountInventory, valid_mount_flags, valid_path},
 };
 use sha3::{Digest, Sha3_256};
 use std::collections::BTreeMap;
@@ -82,7 +82,89 @@ pub struct NtsGateMountRule {
 struct GateProfile {
     order: NtsGateSampleOrder,
     rules: BTreeMap<String, NtsGateMountRule>,
+    static_digest: [u8; 32],
     digest: [u8; 32],
+}
+
+fn checked_rules(expected: &[NtsGateMountRule]) -> Checked<BTreeMap<String, NtsGateMountRule>> {
+    if expected.is_empty() || expected.len() > 128 {
+        return Err(BAD);
+    }
+    let rules: BTreeMap<_, _> = expected
+        .iter()
+        .map(|r| (r.point.clone(), r.clone()))
+        .collect();
+    if rules.len() != expected.len()
+        || rules.get("/").is_none_or(|r| r.attributes & 0xf != 7)
+        || rules.values().any(|r| {
+            !valid_path(&r.point)
+                || !valid_path(&r.root)
+                || r.filesystem.is_empty()
+                || r.filesystem.len() > 64
+                || !r
+                    .filesystem
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                || r.filesystem_magic == 0
+                || !valid_mount_flags(r.superblock_flags, r.attributes)
+        })
+    {
+        return Err(BAD);
+    }
+    Ok(rules)
+}
+
+fn static_digest(
+    launch_pin: [u8; 32],
+    runtime_pin: [u8; 32],
+    policy_pin: [u8; 32],
+    policy_bytes: usize,
+    rules: &BTreeMap<String, NtsGateMountRule>,
+) -> Checked<[u8; 32]> {
+    if [launch_pin, runtime_pin, policy_pin].contains(&[0; 32])
+        || policy_bytes == 0
+        || policy_bytes > MAX_POLICY_BYTES
+        || !policy_bytes.is_multiple_of(8)
+    {
+        return Err(BAD);
+    }
+    let mut h = Sha3_256::new();
+    h.update(b"mipsorcu/nts/static-gate-profile/v2\0");
+    h.update([1]); // deferred route only
+    h.update(launch_pin);
+    h.update(runtime_pin);
+    h.update(policy_pin);
+    h.update((policy_bytes as u64).to_le_bytes());
+    h.update((rules.len() as u64).to_le_bytes());
+    for r in rules.values() {
+        for s in [&r.point, &r.root, &r.filesystem] {
+            h.update((s.len() as u64).to_le_bytes());
+            h.update(s.as_bytes());
+        }
+        h.update(r.filesystem_magic.to_le_bytes());
+        h.update(r.superblock_flags.to_le_bytes());
+        h.update(r.attributes.to_le_bytes());
+    }
+    Ok(h.finalize().into())
+}
+
+/// Canonical static profile identifier, computable before any run exists.
+/// A separately trusted configuration source must pin this identifier;
+/// computing it from the untrusted input under test is not authentication.
+pub fn static_profile_digest(
+    launch_pin: [u8; 32],
+    runtime_pin: [u8; 32],
+    policy_pin: [u8; 32],
+    policy_bytes: usize,
+    expected: &[NtsGateMountRule],
+) -> Checked<[u8; 32]> {
+    static_digest(
+        launch_pin,
+        runtime_pin,
+        policy_pin,
+        policy_bytes,
+        &checked_rules(expected)?,
+    )
 }
 
 impl GateProfile {
@@ -184,14 +266,17 @@ impl NtsGateAuditPlan {
     }
 
     /// Bind exact opaque descriptor bytes to independently supplied pins
-    /// and a static expected mount set. No observation is an input here.
-    /// This is not authentication of actual argv, runtime or provenance.
+    /// and an independently pinned static expected mount profile.
+    /// No observation is an input here. The static pin must not be derived
+    /// from the submitted claims. This does not authenticate actual argv,
+    /// runtime or provenance.
     pub fn bind_profile(
         mut self,
         launch: &[u8],
         runtime: &[u8],
         expected: &[NtsGateMountRule],
         order: NtsGateSampleOrder,
+        expected_static_digest: [u8; 32],
     ) -> Checked<Self> {
         const MAX_DESCRIPTOR: usize = 128 * 1024;
         if self.profile.is_some()
@@ -204,66 +289,48 @@ impl NtsGateAuditPlan {
             || order.before == [0; 32]
             || order.after == [0; 32]
             || order.before == order.after
-            || expected.is_empty()
-            || expected.len() > 128
+            || expected_static_digest == [0; 32]
         {
             return Err(BAD);
         }
-        let rules: BTreeMap<_, _> = expected
-            .iter()
-            .map(|r| (r.point.clone(), r.clone()))
-            .collect();
-        if rules.len() != expected.len()
-            || !rules.contains_key("/")
-            || rules.values().any(|r| {
-                !valid_path(&r.point)
-                    || !valid_path(&r.root)
-                    || r.filesystem.is_empty()
-                    || r.filesystem.len() > 64
-                    || !r
-                        .filesystem
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-                    || r.filesystem_magic == 0
-            })
-        {
+        let rules = checked_rules(expected)?;
+        let static_digest = static_digest(
+            self.correlation.launch_plan,
+            self.correlation.runtime_manifest,
+            self.policy_digest,
+            self.policy_bytes,
+            &rules,
+        )?;
+        if static_digest != expected_static_digest {
             return Err(BAD);
         }
         let mut h = Sha3_256::new();
-        h.update(b"mipsorcu/nts/static-gate-profile/v1\0");
-        h.update([1]); // deferred route only
+        h.update(b"mipsorcu/nts/gate-run-binding/v1\0");
+        h.update(static_digest);
+        // Claimed per-run correlation labels, not normative mount facts.
         h.update(self.correlation.subject);
-        h.update(self.correlation.launch_plan);
-        h.update(self.correlation.runtime_manifest);
-        h.update(self.policy_digest);
-        h.update((self.policy_bytes as u64).to_le_bytes());
-        // Claimed correlation labels, not normative mount facts.
         h.update(self.correlation.mount_namespace.to_le_bytes());
         h.update(self.correlation.root_mount.to_le_bytes());
         h.update(self.opened_ns.to_le_bytes());
         h.update(self.deadline_ns.to_le_bytes());
         h.update(order.before);
         h.update(order.after);
-        h.update((rules.len() as u64).to_le_bytes());
-        // Canonical destination order and byte-length-prefixed strings.
-        for r in rules.values() {
-            for s in [&r.point, &r.root, &r.filesystem] {
-                h.update((s.len() as u64).to_le_bytes());
-                h.update(s.as_bytes());
-            }
-            h.update(r.filesystem_magic.to_le_bytes());
-            h.update(r.superblock_flags.to_le_bytes());
-            h.update(r.attributes.to_le_bytes());
-        }
         self.profile = Some(GateProfile {
             order,
             rules,
+            static_digest,
             digest: h.finalize().into(),
         });
         Ok(self)
     }
 
-    /// Canonical identifier of supplied claims only. Not an authority token.
+    /// Static identifier compared with the supplied independent pin.
+    /// No per-run observation or identity is included.
+    pub fn static_profile_binding(&self) -> Checked<[u8; 32]> {
+        Ok(self.profile.as_ref().ok_or(BAD)?.static_digest)
+    }
+
+    /// Canonical per-run identifier of supplied claims only, not authority.
     pub fn profile_binding(&self) -> Checked<[u8; 32]> {
         Ok(self.profile.as_ref().ok_or(BAD)?.digest)
     }
