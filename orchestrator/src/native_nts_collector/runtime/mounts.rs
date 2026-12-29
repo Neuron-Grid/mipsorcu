@@ -6,6 +6,7 @@
 //! backing immutability. Never infer a normative plan from the readback.
 
 use super::{BAD, Checked};
+use sha3::{Digest, Sha3_256};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(all(
@@ -313,6 +314,9 @@ impl NtsMountTargetRule {
     fn valid(&self) -> bool {
         valid_path(&self.point)
             && self.mode & !0o177777 == 0
+            && self.mode & 0o6000 == 0
+            && self.uid != u32::MAX
+            && self.gid != u32::MAX
             && matches!(self.mode & 0o170000, 0o040000 | 0o100000 | 0o020000)
             && (self.point != "/" || self.mode == 0o040555)
             && self.rdev_major <= 0xfff
@@ -330,11 +334,69 @@ impl NtsMountTargetRule {
     }
 }
 
+/// Canonical static normative target-metadata identifier. No mount IDs,
+/// inode, device identity, or dynamic user namespace is part of this pin.
+/// An independent trusted configuration must supply the expected digest;
+/// recomputing it from submitted claims is not authentication.
+pub fn target_metadata_digest(normative: &[NtsMountTargetRule]) -> Checked<[u8; 32]> {
+    if normative.is_empty() || normative.len() > MAX_MOUNTS {
+        return Err(BAD);
+    }
+    let rules: BTreeMap<_, _> = normative.iter().map(|r| (r.point.as_str(), r)).collect();
+    if rules.len() != normative.len()
+        || !rules.contains_key("/")
+        || rules.values().any(|rule| !rule.valid())
+    {
+        return Err(BAD);
+    }
+    let mut h = Sha3_256::new();
+    h.update(b"mipsorcu/nts/target-metadata/v1\0");
+    h.update((rules.len() as u64).to_le_bytes());
+    for rule in rules.values() {
+        h.update((rule.point.len() as u64).to_le_bytes());
+        h.update(rule.point.as_bytes());
+        for value in [
+            rule.mode,
+            rule.uid,
+            rule.gid,
+            rule.rdev_major,
+            rule.rdev_minor,
+        ] {
+            h.update(value.to_le_bytes());
+        }
+    }
+    Ok(h.finalize().into())
+}
+
+/// Common UID/GID observation coordinate, independently selected at run
+/// time. These are supplied labels, not evidence of the actual userns,
+/// its mappings or the live overflowuid/overflowgid kernel settings.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NtsMountCredentialCoordinate {
+    pub user_namespace: u64,
+    pub overflow_uid: u32,
+    pub overflow_gid: u32,
+}
+
+impl NtsMountCredentialCoordinate {
+    fn valid(self) -> bool {
+        self.user_namespace != 0
+            && self.user_namespace != u64::MAX
+            && self.overflow_uid != u32::MAX
+            && self.overflow_gid != u32::MAX
+    }
+
+    fn unambiguous(self, uid: u32, gid: u32) -> bool {
+        uid != u32::MAX && gid != u32::MAX && uid != self.overflow_uid && gid != self.overflow_gid
+    }
+}
+
 /// Labels of supplied target claims; not evidence of a held namespace FD.
 #[derive(Clone, Copy)]
 pub struct NtsMountTargetClaims<'a> {
     pub namespace: u64,
     pub root_id: u64,
+    pub coordinate: NtsMountCredentialCoordinate,
     pub targets: &'a [NtsEffectiveMountTarget],
 }
 
@@ -436,11 +498,18 @@ impl NtsMountInventory {
     pub fn check_target_claims(
         &self,
         normative: &[NtsMountTargetRule],
+        expected_metadata_digest: [u8; 32],
+        coordinate: NtsMountCredentialCoordinate,
         creator: NtsMountTargetClaims<'_>,
         observed: NtsMountTargetClaims<'_>,
     ) -> Checked<()> {
         let count = self.records.len();
         if normative.len() != count
+            || expected_metadata_digest == [0; 32]
+            || target_metadata_digest(normative)? != expected_metadata_digest
+            || !coordinate.valid()
+            || creator.coordinate != coordinate
+            || observed.coordinate != coordinate
             || creator.targets.len() != count
             || observed.targets.len() != count
             || (creator.namespace, creator.root_id) != self.identity_labels()
@@ -458,6 +527,7 @@ impl NtsMountInventory {
             let target = *expected.get(&id).ok_or(BAD)?;
             let rule = rules.get(record.point.as_str()).ok_or(BAD)?;
             if !rule.valid()
+                || !coordinate.unambiguous(rule.uid, rule.gid)
                 || !rule.matches(target)
                 || target.point != record.point
                 || target.device_major != record.device_major
@@ -1365,22 +1435,180 @@ mod tests {
                 rdev_minor: 0,
             },
         ];
+        const COORDINATE: NtsMountCredentialCoordinate = NtsMountCredentialCoordinate {
+            user_namespace: 101,
+            overflow_uid: 65534,
+            overflow_gid: 65534,
+        };
         fn claims(targets: &[NtsEffectiveMountTarget]) -> NtsMountTargetClaims<'_> {
             NtsMountTargetClaims {
                 namespace: 77,
                 root_id: ROOT,
+                coordinate: COORDINATE,
                 targets,
             }
         }
-        let actual = targets.clone();
+        // A fixed independent Python hashlib/struct synthetic vector.
+        let pin = [
+            166, 70, 16, 39, 236, 117, 230, 85, 233, 109, 35, 127, 48, 105, 249, 200, 227, 45, 54,
+            86, 206, 50, 31, 19, 139, 54, 5, 49, 28, 125, 245, 251,
+        ];
+        assert_eq!(target_metadata_digest(&rules).unwrap(), pin);
+        assert_eq!(
+            target_metadata_digest(&[rules[1].clone(), rules[0].clone()]).unwrap(),
+            pin
+        );
         inventory
-            .check_target_claims(&rules, claims(&targets), claims(&actual))
+            .check_target_claims(&rules, pin, COORDINATE, claims(&targets), claims(&targets))
             .unwrap();
+        // The old structural negative fixtures use coherent synthetic
+        // metadata pins so the intended record mismatch remains exercised.
+        fn check(
+            inventory: &NtsMountInventory,
+            normative: &[NtsMountTargetRule],
+            creator: NtsMountTargetClaims<'_>,
+            observed: NtsMountTargetClaims<'_>,
+        ) -> Checked<()> {
+            inventory.check_target_claims(
+                normative,
+                target_metadata_digest(normative)?,
+                COORDINATE,
+                creator,
+                observed,
+            )
+        }
+        for bad_pin in [[0; 32], [1; 32]] {
+            assert!(
+                inventory
+                    .check_target_claims(
+                        &rules,
+                        bad_pin,
+                        COORDINATE,
+                        claims(&targets),
+                        claims(&targets)
+                    )
+                    .is_err()
+            );
+        }
+        for bit in [0o4000, 0o2000, 0o6000] {
+            let mut bad = rules.clone();
+            bad[1].mode |= bit;
+            let mut same = targets.clone();
+            same[1].mode = bad[1].mode;
+            assert!(target_metadata_digest(&bad).is_err());
+            assert!(
+                inventory
+                    .check_target_claims(&bad, pin, COORDINATE, claims(&same), claims(&same))
+                    .is_err()
+            );
+        }
+        // Sticky is separately permitted; stale original pin still rejects.
+        let mut sticky = rules.clone();
+        sticky[1].mode |= 0o1000;
+        let mut same = targets.clone();
+        same[1].mode = sticky[1].mode;
+        let sticky_pin = target_metadata_digest(&sticky).unwrap();
+        assert_ne!(sticky_pin, pin);
+        assert!(
+            inventory
+                .check_target_claims(&sticky, pin, COORDINATE, claims(&same), claims(&same))
+                .is_err()
+        );
+        check(&inventory, &sticky, claims(&same), claims(&same)).unwrap();
+        for coordinate in [
+            NtsMountCredentialCoordinate {
+                user_namespace: 102,
+                ..COORDINATE
+            },
+            NtsMountCredentialCoordinate {
+                overflow_uid: 65533,
+                ..COORDINATE
+            },
+            NtsMountCredentialCoordinate {
+                overflow_gid: 65533,
+                ..COORDINATE
+            },
+        ] {
+            let wrong = NtsMountTargetClaims {
+                coordinate,
+                ..claims(&targets)
+            };
+            assert!(
+                inventory
+                    .check_target_claims(&rules, pin, COORDINATE, wrong, claims(&targets))
+                    .is_err()
+            );
+            assert!(
+                inventory
+                    .check_target_claims(&rules, pin, COORDINATE, claims(&targets), wrong)
+                    .is_err()
+            );
+            assert!(
+                inventory
+                    .check_target_claims(&rules, pin, COORDINATE, wrong, wrong)
+                    .is_err()
+            );
+            // Matching independently expected coordinate is consistent,
+            // but still does not prove the actual user namespace or map.
+            inventory
+                .check_target_claims(&rules, pin, coordinate, wrong, wrong)
+                .unwrap();
+        }
+        for coordinate in [
+            NtsMountCredentialCoordinate {
+                user_namespace: 0,
+                ..COORDINATE
+            },
+            NtsMountCredentialCoordinate {
+                user_namespace: u64::MAX,
+                ..COORDINATE
+            },
+            NtsMountCredentialCoordinate {
+                overflow_uid: u32::MAX,
+                ..COORDINATE
+            },
+            NtsMountCredentialCoordinate {
+                overflow_gid: u32::MAX,
+                ..COORDINATE
+            },
+            NtsMountCredentialCoordinate {
+                overflow_uid: rules[0].uid,
+                ..COORDINATE
+            },
+            NtsMountCredentialCoordinate {
+                overflow_gid: rules[0].gid,
+                ..COORDINATE
+            },
+        ] {
+            let bad = NtsMountTargetClaims {
+                coordinate,
+                ..claims(&targets)
+            };
+            assert!(
+                inventory
+                    .check_target_claims(&rules, pin, coordinate, bad, bad)
+                    .is_err()
+            );
+        }
+        for (uid, gid) in [
+            (65534, 10001),
+            (10001, 65534),
+            (u32::MAX, 10001),
+            (10001, u32::MAX),
+        ] {
+            let mut bad = rules.clone();
+            let mut same = targets.clone();
+            bad[1].uid = uid;
+            bad[1].gid = gid;
+            same[1].uid = uid;
+            same[1].gid = gid;
+            assert!(check(&inventory, &bad, claims(&same), claims(&same)).is_err());
+        }
+        let actual = targets.clone();
+        check(&inventory, &rules, claims(&targets), claims(&actual)).unwrap();
         // Reordering is not a mismatch; complete keys are what matter.
         let reversed = [actual[1].clone(), actual[0].clone()];
-        inventory
-            .check_target_claims(&rules, claims(&targets), claims(&reversed))
-            .unwrap();
+        check(&inventory, &rules, claims(&targets), claims(&reversed)).unwrap();
         for index in 0..2 {
             for mutation in 0..10 {
                 let mut bad = targets.clone();
@@ -1397,98 +1625,58 @@ mod tests {
                     8 => t.id += 10,
                     _ => t.point = "/other".into(),
                 }
-                assert!(
-                    inventory
-                        .check_target_claims(&rules, claims(&targets), claims(&bad))
-                        .is_err()
-                );
-                assert!(
-                    inventory
-                        .check_target_claims(&rules, claims(&bad), claims(&targets))
-                        .is_err()
-                );
+                assert!(check(&inventory, &rules, claims(&targets), claims(&bad)).is_err());
+                assert!(check(&inventory, &rules, claims(&bad), claims(&targets)).is_err());
                 if mutation != 0 {
-                    assert!(
-                        inventory
-                            .check_target_claims(&rules, claims(&bad), claims(&bad))
-                            .is_err()
-                    );
+                    assert!(check(&inventory, &rules, claims(&bad), claims(&bad)).is_err());
                 }
             }
         }
         // Equal nonzero fabricated dynamic inode claims are not provenance.
         let mut relabeled = targets.clone();
         relabeled[1].inode += 1;
-        inventory
-            .check_target_claims(&rules, claims(&relabeled), claims(&relabeled))
-            .unwrap();
+        check(&inventory, &rules, claims(&relabeled), claims(&relabeled)).unwrap();
         let mut zero = targets.clone();
         zero[1].inode = 0;
-        assert!(
-            inventory
-                .check_target_claims(&rules, claims(&zero), claims(&zero))
-                .is_err()
-        );
+        assert!(check(&inventory, &rules, claims(&zero), claims(&zero)).is_err());
         for index in 0..2 {
             let mut bad = rules.clone();
             bad[index].mode = 0o140755; // socket disallowed by the live profile
             let mut same = targets.clone();
             same[index].mode = bad[index].mode;
-            assert!(
-                inventory
-                    .check_target_claims(&bad, claims(&same), claims(&same))
-                    .is_err()
-            );
+            assert!(check(&inventory, &bad, claims(&same), claims(&same)).is_err());
         }
         let mut bad = rules.clone();
         bad[0].mode = 0o040755;
         let mut same = targets.clone();
         same[0].mode = bad[0].mode;
-        assert!(
-            inventory
-                .check_target_claims(&bad, claims(&same), claims(&same))
-                .is_err()
-        );
+        assert!(check(&inventory, &bad, claims(&same), claims(&same)).is_err());
         let mut bad = rules.clone();
         bad[1].rdev_minor = 1;
         let mut same = targets.clone();
         same[1].rdev_minor = 1;
-        assert!(
-            inventory
-                .check_target_claims(&bad, claims(&same), claims(&same))
-                .is_err()
-        );
+        assert!(check(&inventory, &bad, claims(&same), claims(&same)).is_err());
         // Character-device metadata is permitted in the existing narrow
         // live profile, with independently specified rdev and target mode.
         bad[1].mode = 0o020444;
         same[1].mode = bad[1].mode;
-        inventory
-            .check_target_claims(&bad, claims(&same), claims(&same))
-            .unwrap();
+        check(&inventory, &bad, claims(&same), claims(&same)).unwrap();
         let duplicate = [targets[0].clone(), targets[0].clone()];
         let duplicate_rules = [rules[0].clone(), rules[0].clone()];
         let extra = [targets[0].clone(), targets[1].clone(), targets[1].clone()];
         assert!(
-            inventory
-                .check_target_claims(&duplicate_rules, claims(&targets), claims(&targets))
-                .is_err()
+            check(
+                &inventory,
+                &duplicate_rules,
+                claims(&targets),
+                claims(&targets)
+            )
+            .is_err()
         );
-        assert!(
-            inventory
-                .check_target_claims(&rules[..1], claims(&targets), claims(&targets))
-                .is_err()
-        );
+        assert!(check(&inventory, &rules[..1], claims(&targets), claims(&targets)).is_err());
         for bad in [&duplicate[..], &extra[..], &targets[..1]] {
-            assert!(
-                inventory
-                    .check_target_claims(&rules, claims(bad), claims(&targets))
-                    .is_err()
-            );
-            assert!(
-                inventory
-                    .check_target_claims(&rules, claims(&targets), claims(bad))
-                    .is_err()
-            );
+            assert!(check(&inventory, &rules, claims(bad), claims(&targets)).is_err());
+            assert!(check(&inventory, &rules, claims(&targets), claims(bad)).is_err());
         }
         for bad in [
             NtsMountTargetClaims {
@@ -1500,16 +1688,8 @@ mod tests {
                 ..claims(&targets)
             },
         ] {
-            assert!(
-                inventory
-                    .check_target_claims(&rules, bad, claims(&targets))
-                    .is_err()
-            );
-            assert!(
-                inventory
-                    .check_target_claims(&rules, claims(&targets), bad)
-                    .is_err()
-            );
+            assert!(check(&inventory, &rules, bad, claims(&targets)).is_err());
+            assert!(check(&inventory, &rules, claims(&targets), bad).is_err());
         }
     }
 

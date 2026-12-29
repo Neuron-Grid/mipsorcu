@@ -815,3 +815,16 @@ does not connect to the gate audit or change its static digest, and
 does not return launch authority. Live target evidence acquisition,
 the separate normative digest and trusted creator/observer association
 remain to be connected and qualified.
+
+The target-claims check now compares an independently supplied canonical
+static metadata SHA3 pin (domain `mipsorcu/nts/target-metadata/v1\0`,
+LE64 rule count, sorted path length/bytes and LE32 mode/uid/gid/rdev
+major/minor). Dynamic identities are not included. Set-ID mode bits
+are rejected; sticky remains separate. UID/GID values require one
+independently expected common userns coordinate claim and matching
+creator/observer coordinate claims, including overflowuid/overflowgid.
+Any value equal to the expected overflow value, even if legitimately
+mapped, is ambiguous and rejected, as is all-ones UID/GID. A matching
+claim cannot establish the actual user namespace, mapping, or sysctl
+values. No actual statx evidence issuance, gate integration or authority
+is added.
