@@ -1,0 +1,278 @@
+//! Read-only own-namespace statmount/listmount transport. Never setns,
+//! mount, enumerate other namespaces, or accept an observation as launch
+//! authority. The caller must already hold a separately qualified private
+//! namespace FD, immutable source-root and independently selected exact
+//! target identities. An external watchdog must bound synchronous reads.
+//! No real syscall is made by the synthetic tests.
+
+use super::{
+    BAD, Checked, FIXED, MASK, MAX_RESPONSE, NtsExpectedMount, NtsMountInventory, NtsMountList,
+    NtsMountNamespaceInfo, NtsMountPages, PAGE, decode_namespace_info, unique, valid_path,
+};
+use rustix::{
+    fd::{AsFd, AsRawFd, OwnedFd},
+    fs::{
+        AtFlags, CWD, Mode, OFlags, ResolveFlags, StatxAttributes, StatxFlags, fstat, fstatfs,
+        makedev, openat2, statx,
+    },
+    io::{FdFlags, fcntl_getfd},
+};
+use std::collections::BTreeMap;
+
+// Fixed ba32401d1a42 x86_64 and asm-generic AArch64 syscall tables.
+const STATMOUNT: libc::c_long = 457;
+const LISTMOUNT: libc::c_long = 458;
+const LSMT_ROOT: u64 = u64::MAX;
+const MNT_ID_UNIQUE: u32 = 0x4000;
+const NSFS_MAGIC: u64 = 0x6e73_6673;
+const NS_GET_NSTYPE: libc::c_ulong = 0xb703;
+const NS_MNT_GET_INFO: libc::c_ulong = 0x8010_b70a;
+const CLONE_NEWNS: libc::c_int = 0x0002_0000;
+
+#[repr(C)]
+struct Request {
+    size: u32,
+    namespace_fd: u32,
+    id: u64,
+    param: u64,
+    namespace_id: u64,
+}
+const _: () = assert!(std::mem::size_of::<Request>() == 32);
+impl Request {
+    fn own(id: u64, param: u64) -> Self {
+        Self {
+            size: 32,
+            namespace_fd: 0,
+            id,
+            param,
+            namespace_id: 0,
+        }
+    }
+}
+
+fn list() -> Checked<NtsMountList> {
+    let mut p = NtsMountPages::default();
+    loop {
+        let cursor = p.cursor()?;
+        let req = Request::own(LSMT_ROOT, cursor);
+        let mut ids = [0u64; PAGE];
+        // SAFETY: exact fixed little-endian 64-bit kernel ABI and writable
+        // PAGE-element array; request is borrowed only during the call.
+        let ret = unsafe { libc::syscall(LISTMOUNT, &req, ids.as_mut_ptr(), ids.len(), 0u32) };
+        let n = usize::try_from(ret).map_err(|_| BAD)?;
+        if n > PAGE || ids[n..].iter().any(|id| *id != 0) {
+            return Err(BAD);
+        }
+        p.push_page(cursor, &ids[..n])?;
+        if n == 0 {
+            return p.finish();
+        }
+    }
+}
+
+fn stat(id: u64) -> Checked<Vec<u8>> {
+    if !unique(id) {
+        return Err(BAD);
+    }
+    let req = Request::own(id, MASK);
+    let mut raw = vec![0u8; MAX_RESPONSE];
+    // SAFETY: exact fixed little-endian ABI, initialized bounded output
+    // allocation, live for the syscall. No fallback on any error.
+    let ret = unsafe { libc::syscall(STATMOUNT, &req, raw.as_mut_ptr(), raw.len(), 0u32) };
+    if ret != 0 {
+        return Err(BAD);
+    }
+    let n = usize::try_from(super::u32_at(&raw, 0)?).map_err(|_| BAD)?;
+    if n <= FIXED || n >= MAX_RESPONSE || raw[n..].iter().any(|b| *b != 0) {
+        return Err(BAD);
+    }
+    raw.truncate(n);
+    Ok(raw)
+}
+
+fn namespace_info(fd: &OwnedFd, expected: u64) -> Checked<NtsMountNamespaceInfo> {
+    if expected == 0
+        || fcntl_getfd(fd).map_err(|_| BAD)? != FdFlags::CLOEXEC
+        || u64::try_from(fstatfs(fd).map_err(|_| BAD)?.f_type).ok() != Some(NSFS_MAGIC)
+    {
+        return Err(BAD);
+    }
+    // SAFETY: exact no-data NS_GET_NSTYPE ioctl on the held nsfs FD.
+    let typ = unsafe { libc::ioctl(fd.as_raw_fd(), NS_GET_NSTYPE, 0u32) };
+    if typ != CLONE_NEWNS {
+        return Err(BAD);
+    }
+    let mut aligned = [0u64; 2];
+    // SAFETY: exact _IOR(nsfs, 10, 16-byte struct) and live writable
+    // 16-byte output with native 64-bit alignment. No NEXT/PREV ioctl.
+    let ret = unsafe { libc::ioctl(fd.as_raw_fd(), NS_MNT_GET_INFO, aligned.as_mut_ptr()) };
+    if ret != 0 {
+        return Err(BAD);
+    }
+    let mut raw = [0u8; 16];
+    raw[..8].copy_from_slice(&aligned[0].to_le_bytes());
+    raw[8..].copy_from_slice(&aligned[1].to_le_bytes());
+    decode_namespace_info(&raw, expected)
+}
+
+/// Independent VFS identity of one real visible mount root. Source device,
+/// inode and rdev identities must come from held creator objects, not
+/// from this after-the-fact observation. The guest bind gets a new mount
+/// ID; the source root's device/inode are the stable matching facts.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NtsEffectiveMountTarget {
+    pub point: String,
+    pub id: u64,
+    pub device_major: u32,
+    pub device_minor: u32,
+    pub inode: u64,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub rdev_major: u32,
+    pub rdev_minor: u32,
+}
+fn check_target(fd: impl AsFd, target: &NtsEffectiveMountTarget) -> Checked<()> {
+    let st = fstat(&fd).map_err(|_| BAD)?;
+    let fields = StatxFlags::TYPE
+        | StatxFlags::MODE
+        | StatxFlags::UID
+        | StatxFlags::GID
+        | StatxFlags::NLINK
+        | StatxFlags::INO
+        | StatxFlags::from_bits_retain(MNT_ID_UNIQUE);
+    let sx =
+        statx(&fd, "", AtFlags::EMPTY_PATH | AtFlags::NO_AUTOMOUNT, fields).map_err(|_| BAD)?;
+    if !unique(target.id)
+        || target.inode == 0
+        || fcntl_getfd(&fd).map_err(|_| BAD)? != FdFlags::CLOEXEC
+        || !StatxFlags::from_bits_retain(sx.stx_mask).contains(fields)
+        || !sx.stx_attributes_mask.contains(StatxAttributes::MOUNT_ROOT)
+        || !sx.stx_attributes.contains(StatxAttributes::MOUNT_ROOT)
+        || sx.stx_attributes.contains(StatxAttributes::AUTOMOUNT)
+        || sx.stx_mnt_id != target.id
+        || sx.stx_dev_major != target.device_major
+        || sx.stx_dev_minor != target.device_minor
+        || makedev(sx.stx_dev_major, sx.stx_dev_minor) != st.st_dev
+        || sx.stx_ino != target.inode
+        || sx.stx_ino != st.st_ino
+        || sx.stx_nlink == 0
+        || u128::from(sx.stx_nlink) != u128::from(st.st_nlink)
+        || u32::from(sx.stx_mode) != target.mode
+        || u32::from(sx.stx_mode) != st.st_mode
+        || sx.stx_uid != target.uid
+        || sx.stx_uid != st.st_uid
+        || sx.stx_gid != target.gid
+        || sx.stx_gid != st.st_gid
+        || sx.stx_rdev_major != target.rdev_major
+        || sx.stx_rdev_minor != target.rdev_minor
+        || makedev(sx.stx_rdev_major, sx.stx_rdev_minor) != st.st_rdev
+        || !matches!(target.mode & 0o170000, 0o040000 | 0o100000 | 0o020000)
+    {
+        return Err(BAD);
+    }
+    Ok(())
+}
+fn root() -> Checked<OwnedFd> {
+    openat2(
+        CWD,
+        "/",
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_MAGICLINKS | ResolveFlags::NO_SYMLINKS,
+    )
+    .map_err(|_| BAD)
+}
+fn target_from(root: &OwnedFd, target: &NtsEffectiveMountTarget) -> Checked<OwnedFd> {
+    if !valid_path(&target.point) {
+        return Err(BAD);
+    }
+    if target.point == "/" {
+        return self::root();
+    }
+    // Deliberately cross only the independently enumerated and expected
+    // mount boundaries. O_PATH never opens a character device for I/O.
+    openat2(
+        root,
+        &target.point[1..],
+        OFlags::PATH | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS | ResolveFlags::NO_SYMLINKS,
+    )
+    .map_err(|_| BAD)
+}
+fn sample(
+    nsfd: &OwnedFd,
+    expected_ns: u64,
+    root_id: u64,
+    expected: &[NtsExpectedMount],
+) -> Checked<NtsMountInventory> {
+    let before = namespace_info(nsfd, expected_ns)?;
+    let ids = list()?;
+    let raw = ids
+        .ids()
+        .iter()
+        .map(|id| stat(*id))
+        .collect::<Checked<Vec<_>>>()?;
+    if namespace_info(nsfd, expected_ns)? != before {
+        return Err(BAD);
+    }
+    NtsMountInventory::check(before, root_id, &ids, &raw, expected)
+}
+
+/// Actual read-only adapter for a separately trusted, already-constructed
+/// own mount namespace. This must run in that own namespace with the
+/// independently held nsfs handle. Every statmount result is bound to
+/// its exact namespace ID and count. No hidden/unreachable extra mounts
+/// are accepted beyond the kernel's excluded namespace root. Detached
+/// FDs remain outside the scope and require independent FD hygiene.
+/// Not called from production and not executed by tests.
+pub fn inspect_effective_mounts(
+    nsfd: &OwnedFd,
+    expected_ns: u64,
+    root_id: u64,
+    expected: &[NtsExpectedMount],
+    targets: &[NtsEffectiveMountTarget],
+) -> Checked<NtsMountInventory> {
+    if expected.len() != targets.len() || expected.is_empty() || expected.len() > super::MAX_MOUNTS
+    {
+        return Err(BAD);
+    }
+    let targets: BTreeMap<_, _> = targets.iter().map(|t| (t.id, t)).collect();
+    if targets.len() != expected.len() {
+        return Err(BAD);
+    }
+    let root_target = targets.get(&root_id).ok_or(BAD)?;
+    if root_target.point != "/" || root_target.mode != 0o040555 {
+        return Err(BAD);
+    }
+    let root = self::root()?;
+    check_target(&root, root_target)?;
+    let mut held = Vec::new();
+    for e in expected {
+        let target = *targets.get(&e.id).ok_or(BAD)?;
+        if e.point != target.point
+            || e.device_major != target.device_major
+            || e.device_minor != target.device_minor
+        {
+            return Err(BAD);
+        }
+        let fd = target_from(&root, target)?;
+        check_target(&fd, target)?;
+        held.push((fd, target));
+    }
+    let first = sample(nsfd, expected_ns, root_id, expected)?;
+    for (fd, target) in &held {
+        check_target(fd, target)?;
+        check_target(target_from(&root, target)?, target)?;
+    }
+    let second = sample(nsfd, expected_ns, root_id, expected)?;
+    for (fd, target) in &held {
+        check_target(fd, target)?;
+        check_target(target_from(&root, target)?, target)?;
+    }
+    check_target(&root, root_target)?;
+    check_target(self::root()?, root_target)?;
+    first.recheck(&second)?;
+    Ok(first)
+}

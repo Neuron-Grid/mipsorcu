@@ -1,0 +1,585 @@
+//! Exact Linux 6.18 statmount/listmount observation contract.
+//! These records are read-only observations, not launch or clock authority.
+//! LSMT_ROOT only enumerates mounts reachable from the calling fs root.
+//! The trusted launcher must separately establish the private mount
+//! namespace, original root identity, no competing mount mutators, and
+//! backing immutability. Never infer a normative plan from the readback.
+
+use super::{BAD, Checked};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[cfg(all(
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub mod live;
+
+const FIXED: usize = 512;
+const MAX_RESPONSE: usize = 16 * 1024;
+const MASK: u64 = 0x107f; // exact fields plus SUPPORTED_MASK
+const SUPPORTED: u64 = 0x7fff;
+const UNIQUE_OFFSET: u64 = 1 << 31;
+const MAX_MOUNTS: usize = 128;
+const PAGE: usize = 32;
+const PRIVATE: u64 = 1 << 18;
+const SB_FLAGS: u32 = (1 << 0) | (1 << 4) | (1 << 7) | (1 << 25);
+const ATTR_FLAGS: u64 = 0x0f | 0x10 | 0x20 | 0x80 | 0x20_0000;
+const ATIME: u64 = 0x70;
+const MAX_PATH: usize = 4096;
+
+fn unique(id: u64) -> bool {
+    id > UNIQUE_OFFSET && id != u64::MAX
+}
+fn u32_at(raw: &[u8], i: usize) -> Checked<u32> {
+    Ok(u32::from_le_bytes(
+        raw.get(i..i + 4).ok_or(BAD)?.try_into().map_err(|_| BAD)?,
+    ))
+}
+fn u64_at(raw: &[u8], i: usize) -> Checked<u64> {
+    Ok(u64::from_le_bytes(
+        raw.get(i..i + 8).ok_or(BAD)?.try_into().map_err(|_| BAD)?,
+    ))
+}
+fn zeros(raw: &[u8]) -> bool {
+    raw.iter().all(|b| *b == 0)
+}
+fn valid_path(s: &str) -> bool {
+    s == "/"
+        || (s.starts_with('/')
+            && s.len() < MAX_PATH
+            && s[1..].split('/').all(|p| {
+                !matches!(p, "" | "." | "..")
+                    && p.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            }))
+}
+fn string_at<'a>(strings: &'a [u8], offset: u32, cursor: &mut usize) -> Checked<&'a str> {
+    let offset = usize::try_from(offset).map_err(|_| BAD)?;
+    if offset != *cursor || offset == 0 {
+        return Err(BAD);
+    }
+    let tail = strings.get(offset..).ok_or(BAD)?;
+    let n = tail.iter().position(|b| *b == 0).ok_or(BAD)?;
+    if n == 0 || n >= MAX_PATH {
+        return Err(BAD);
+    }
+    *cursor = offset.checked_add(n + 1).ok_or(BAD)?;
+    std::str::from_utf8(&tail[..n]).map_err(|_| BAD)
+}
+
+/// Exact selected fields of a single statmount response, not an identity
+/// or permission to mount or execute. Legacy IDs are only consistency
+/// indicators; the 64-bit unique IDs are the identity within this bracket.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NtsMountRecord {
+    pub id: u64,
+    pub parent_id: u64,
+    pub legacy_id: u32,
+    pub legacy_parent_id: u32,
+    pub namespace: u64,
+    pub device_major: u32,
+    pub device_minor: u32,
+    pub filesystem_magic: u64,
+    pub superblock_flags: u32,
+    pub attributes: u64,
+    pub filesystem: String,
+    pub root: String,
+    pub point: String,
+}
+
+/// The pinned little-endian ABI: statmount mask 0x107f, fixed 512-byte
+/// struct, then reserved NUL, FS_TYPE, MNT_ROOT and MNT_POINT in that
+/// kernel emission order. Unrequested fields must be zero. The narrow
+/// initial profile rejects idmapped, shared, slave and unbindable mounts;
+/// it also rejects unknown flags, path aliases and incomplete strings.
+pub fn decode_statmount(raw: &[u8], expected_id: u64, namespace: u64) -> Checked<NtsMountRecord> {
+    if !unique(expected_id)
+        || namespace == 0
+        || raw.len() <= FIXED
+        || raw.len() > MAX_RESPONSE
+        || usize::try_from(u32_at(raw, 0)?).ok() != Some(raw.len())
+        || u32_at(raw, 4)? != 0
+        || u64_at(raw, 8)? != MASK
+        || !zeros(&raw[120..144])
+        || u64_at(raw, 144)? != SUPPORTED
+        || !zeros(&raw[152..FIXED])
+    {
+        return Err(BAD);
+    }
+    let id = u64_at(raw, 40)?;
+    let parent_id = u64_at(raw, 48)?;
+    let legacy_id = u32_at(raw, 56)?;
+    let legacy_parent_id = u32_at(raw, 60)?;
+    let attributes = u64_at(raw, 64)?;
+    let superblock_flags = u32_at(raw, 32)?;
+    let device_major = u32_at(raw, 16)?;
+    let device_minor = u32_at(raw, 20)?;
+    let filesystem_magic = u64_at(raw, 24)?;
+    if id != expected_id
+        || !unique(parent_id)
+        || legacy_id > i32::MAX as u32
+        || legacy_parent_id > i32::MAX as u32
+        || (id == parent_id && legacy_id != legacy_parent_id)
+        || u64_at(raw, 112)? != namespace
+        || device_major > 0xfff
+        || device_minor > 0xfffff
+        || filesystem_magic == 0
+        || superblock_flags & !SB_FLAGS != 0
+        || attributes & !ATTR_FLAGS != 0
+        || !matches!(attributes & ATIME, 0 | 0x10 | 0x20)
+        || u64_at(raw, 72)? != PRIVATE
+        || u64_at(raw, 80)? != 0
+        || u64_at(raw, 88)? != 0
+        || u64_at(raw, 96)? != 0
+    {
+        return Err(BAD);
+    }
+    let strings = &raw[FIXED..];
+    if strings.first() != Some(&0) {
+        return Err(BAD);
+    }
+    let mut cursor = 1;
+    let filesystem = string_at(strings, u32_at(raw, 36)?, &mut cursor)?;
+    let root = string_at(strings, u32_at(raw, 104)?, &mut cursor)?;
+    let point = string_at(strings, u32_at(raw, 108)?, &mut cursor)?;
+    if cursor != strings.len()
+        || filesystem.len() > 64
+        || !filesystem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        || !valid_path(root)
+        || !valid_path(point)
+    {
+        return Err(BAD);
+    }
+    Ok(NtsMountRecord {
+        id,
+        parent_id,
+        legacy_id,
+        legacy_parent_id,
+        namespace,
+        device_major,
+        device_minor,
+        filesystem_magic,
+        superblock_flags,
+        attributes,
+        filesystem: filesystem.to_owned(),
+        root: root.to_owned(),
+        point: point.to_owned(),
+    })
+}
+
+/// Forward-only listmount page accumulator. Only the explicit zero-result
+/// page completes a listing, not a short nonempty page. No reuse after EOF.
+#[derive(Default)]
+pub struct NtsMountPages {
+    ids: Vec<u64>,
+    complete: bool,
+    invalid: bool,
+}
+impl NtsMountPages {
+    pub fn cursor(&self) -> Checked<u64> {
+        if self.complete || self.invalid {
+            return Err(BAD);
+        }
+        Ok(self.ids.last().copied().unwrap_or(0))
+    }
+    pub fn push_page(&mut self, cursor: u64, ids: &[u64]) -> Checked<()> {
+        if self.cursor() != Ok(cursor)
+            || ids.len() > PAGE
+            || self.ids.len() + ids.len() > MAX_MOUNTS
+            || ids.iter().any(|id| !unique(*id))
+            || ids.first().is_some_and(|id| *id <= cursor)
+            || ids.windows(2).any(|w| w[0] >= w[1])
+        {
+            self.invalid = true;
+            return Err(BAD);
+        }
+        if ids.is_empty() {
+            self.complete = true;
+        } else {
+            self.ids.extend_from_slice(ids);
+        }
+        Ok(())
+    }
+    pub fn finish(self) -> Checked<NtsMountList> {
+        if !self.complete || self.invalid || self.ids.is_empty() {
+            return Err(BAD);
+        }
+        Ok(NtsMountList(self.ids))
+    }
+}
+
+/// Completed, bounded reachable-mount enumeration.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NtsMountList(Vec<u64>);
+impl NtsMountList {
+    pub fn ids(&self) -> &[u64] {
+        &self.0
+    }
+}
+
+/// Fixed NS_MNT_GET_INFO v0 sample (excludes the kernel namespace root
+/// mount). Separately held nsfs FD provenance is required before use.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NtsMountNamespaceInfo {
+    id: u64,
+    mounts: u32,
+}
+pub fn decode_namespace_info(raw: &[u8], expected_id: u64) -> Checked<NtsMountNamespaceInfo> {
+    if raw.len() != 16
+        || u32_at(raw, 0)? != 16
+        || expected_id == 0
+        || u64_at(raw, 8)? != expected_id
+    {
+        return Err(BAD);
+    }
+    let mounts = u32_at(raw, 4)?;
+    if mounts == 0 || mounts as usize > MAX_MOUNTS {
+        return Err(BAD);
+    }
+    Ok(NtsMountNamespaceInfo {
+        id: expected_id,
+        mounts,
+    })
+}
+
+/// One independently specified expected effective mount. The unique ID
+/// and source details must come from held objects/qualified creator, and
+/// the flags and destinations from a separately fixed normative profile.
+/// Do not populate these from the statmount result being validated.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NtsExpectedMount {
+    pub id: u64,
+    pub parent_id: u64,
+    pub device_major: u32,
+    pub device_minor: u32,
+    pub filesystem_magic: u64,
+    pub superblock_flags: u32,
+    pub attributes: u64,
+    pub filesystem: String,
+    pub root: String,
+    pub point: String,
+}
+
+impl NtsExpectedMount {
+    fn matches(&self, r: &NtsMountRecord) -> bool {
+        self.id == r.id
+            && self.parent_id == r.parent_id
+            && self.device_major == r.device_major
+            && self.device_minor == r.device_minor
+            && self.filesystem_magic == r.filesystem_magic
+            && self.superblock_flags == r.superblock_flags
+            && self.attributes == r.attributes
+            && self.filesystem == r.filesystem
+            && self.root == r.root
+            && self.point == r.point
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NtsMountInventory {
+    namespace: u64,
+    root_id: u64,
+    records: BTreeMap<u64, NtsMountRecord>,
+}
+impl NtsMountInventory {
+    /// Pairs a fully terminated listmount sequence with exactly one
+    /// independently decoded statmount response per listed ID. Requiring
+    /// the root mount itself and exact visible parent/legacy-parent
+    /// topology guards against substitution and stacked mountpoints.
+    /// The root parent may be outside the visible root; the qualified
+    /// creator must independently declare its exact ID in the plan.
+    pub fn check(
+        ns: NtsMountNamespaceInfo,
+        root_id: u64,
+        list: &NtsMountList,
+        responses: &[Vec<u8>],
+        expected: &[NtsExpectedMount],
+    ) -> Checked<Self> {
+        let namespace = ns.id;
+        let ids = list.ids();
+        if namespace == 0
+            || ns.mounts as usize != ids.len()
+            || !unique(root_id)
+            || ids.is_empty()
+            || ids.len() > MAX_MOUNTS
+            || ids.len() != responses.len()
+            || ids.len() != expected.len()
+            || ids.windows(2).any(|w| w[0] >= w[1])
+        {
+            return Err(BAD);
+        }
+        let expected: BTreeMap<_, _> = expected.iter().map(|e| (e.id, e)).collect();
+        if expected.len() != ids.len() {
+            return Err(BAD);
+        }
+        let mut records = BTreeMap::new();
+        let mut by_point = BTreeMap::new();
+        let mut legacy = BTreeSet::new();
+        for (&id, raw) in ids.iter().zip(responses) {
+            let r = decode_statmount(raw, id, namespace)?;
+            if !expected.get(&id).is_some_and(|e| e.matches(&r))
+                || !legacy.insert(r.legacy_id)
+                || by_point.insert(r.point.clone(), id).is_some()
+            {
+                return Err(BAD);
+            }
+            records.insert(id, r);
+        }
+        let root = records.get(&root_id).ok_or(BAD)?;
+        if root.point != "/"
+            || root.attributes & 0xf != 7
+            || (root.parent_id != root_id
+                && (records.contains_key(&root.parent_id)
+                    || legacy.contains(&root.legacy_parent_id)))
+        {
+            return Err(BAD);
+        }
+        for (&id, r) in &records {
+            if id == root_id {
+                continue;
+            }
+            // An ordinary visible mount is under the nearest visible
+            // ancestor mount point. Stacked mounts and hidden ancestor
+            // substitutions are forbidden by this narrow profile.
+            let mut p = r.point.as_str();
+            let found = loop {
+                let (prefix, _) = p.rsplit_once('/').ok_or(BAD)?;
+                p = if prefix.is_empty() { "/" } else { prefix };
+                if let Some(parent) = by_point.get(p) {
+                    break *parent;
+                }
+                if p == "/" {
+                    return Err(BAD);
+                }
+            };
+            if found != r.parent_id
+                || records.get(&found).ok_or(BAD)?.legacy_id != r.legacy_parent_id
+            {
+                return Err(BAD);
+            }
+        }
+        Ok(Self {
+            namespace,
+            root_id,
+            records,
+        })
+    }
+    pub fn records(&self) -> &BTreeMap<u64, NtsMountRecord> {
+        &self.records
+    }
+    /// Equality of two complete samples, not an atomic snapshot or proof
+    /// of absence of a mount change that was reverted in between.
+    pub fn recheck(&self, after: &Self) -> Checked<()> {
+        if self != after {
+            return Err(BAD);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn put32(v: &mut [u8], i: usize, value: u32) {
+        v[i..i + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    fn put64(v: &mut [u8], i: usize, value: u64) {
+        v[i..i + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    const ROOT: u64 = UNIQUE_OFFSET + 1;
+    const CHILD: u64 = UNIQUE_OFFSET + 2;
+    fn fixture(id: u64, prev: u64, legacy: u32, prev_legacy: u32, point: &str) -> Vec<u8> {
+        let mut v = vec![0; FIXED];
+        v.extend_from_slice(b"\0ext4\0/\0");
+        let point_off = v.len() - FIXED;
+        v.extend_from_slice(point.as_bytes());
+        v.push(0);
+        let len = v.len() as u32;
+        put32(&mut v, 0, len);
+        put64(&mut v, 8, MASK);
+        put32(&mut v, 16, 8);
+        put32(&mut v, 20, 1);
+        put64(&mut v, 24, 0xef53);
+        put32(&mut v, 32, 0); // readonly bind on writable superblock
+        put32(&mut v, 36, 1);
+        put64(&mut v, 40, id);
+        put64(&mut v, 48, prev);
+        put32(&mut v, 56, legacy);
+        put32(&mut v, 60, prev_legacy);
+        put64(&mut v, 64, 7);
+        put64(&mut v, 72, PRIVATE);
+        put32(&mut v, 104, 6);
+        put32(&mut v, 108, point_off as u32);
+        put64(&mut v, 112, 77);
+        put64(&mut v, 144, SUPPORTED);
+        v
+    }
+    fn spec(id: u64, parent_id: u64, point: &str) -> NtsExpectedMount {
+        NtsExpectedMount {
+            id,
+            parent_id,
+            device_major: 8,
+            device_minor: 1,
+            filesystem_magic: 0xef53,
+            superblock_flags: 0,
+            attributes: 7,
+            filesystem: "ext4".into(),
+            root: "/".into(),
+            point: point.into(),
+        }
+    }
+    #[test]
+    fn native_nts_statmount_exact_abi_and_private_profile() {
+        let v = fixture(ROOT, ROOT, 0, 0, "/"); // xa_limit_31b includes 0
+        let r = decode_statmount(&v, ROOT, 77).unwrap();
+        assert_eq!(r.superblock_flags, 0);
+        assert_eq!(r.attributes, 7);
+        assert_eq!(r.legacy_id, 0);
+        for (off, val) in [
+            (4, 1),
+            (8, 0x3f),
+            (16, 4096),
+            (32, 2),
+            (36, 0),
+            (56, 0x8000_0000),
+            (64, 7 | 0x10_0000),
+            (72, 1 << 19),
+            (80, 1),
+            (88, 1),
+            (96, 1),
+            (104, 1),
+            (108, 6),
+            (112, 78),
+            (120, 1),
+            (144, 0),
+            (152, 1),
+        ] {
+            let mut bad = v.clone();
+            put32(&mut bad, off, val);
+            assert!(decode_statmount(&bad, ROOT, 77).is_err(), "off={off}");
+        }
+        let mut bad = v.clone();
+        bad.push(0);
+        let len = bad.len() as u32;
+        put32(&mut bad, 0, len);
+        assert!(decode_statmount(&bad, ROOT, 77).is_err());
+        assert!(decode_statmount(&fixture(ROOT, ROOT, 0, 0, "/a/../b"), ROOT, 77).is_err());
+        assert!(decode_statmount(&v[..v.len() - 1], ROOT, 77).is_err());
+        assert!(decode_statmount(&v, CHILD, 77).is_err());
+    }
+    #[test]
+    fn native_nts_listmount_requires_complete_strict_pages() {
+        let mut p = NtsMountPages::default();
+        p.push_page(0, &[ROOT]).unwrap();
+        p.push_page(ROOT, &[CHILD]).unwrap();
+        assert_eq!(p.cursor().unwrap(), CHILD);
+        p.push_page(CHILD, &[]).unwrap();
+        assert_eq!(p.finish().unwrap().ids(), &[ROOT, CHILD]);
+        let mut p = NtsMountPages::default();
+        p.push_page(0, &[ROOT]).unwrap();
+        assert!(p.finish().is_err());
+        for bad in [vec![ROOT, ROOT], vec![CHILD, ROOT], vec![1], vec![u64::MAX]] {
+            let mut p = NtsMountPages::default();
+            assert!(p.push_page(0, &bad).is_err());
+            assert!(p.finish().is_err());
+        }
+        let mut p = NtsMountPages::default();
+        p.push_page(0, &[ROOT]).unwrap();
+        assert!(p.push_page(0, &[CHILD]).is_err());
+        let mut p = NtsMountPages::default();
+        p.push_page(0, &[ROOT]).unwrap();
+        p.push_page(ROOT, &[]).unwrap();
+        assert!(p.push_page(ROOT, &[CHILD]).is_err());
+        assert!(p.finish().is_err());
+        let mut bounded = NtsMountPages::default();
+        for page in 0..4 {
+            let start = ROOT + (page * PAGE) as u64;
+            let values: Vec<_> = (start..start + PAGE as u64).collect();
+            bounded
+                .push_page(bounded.cursor().unwrap(), &values)
+                .unwrap();
+        }
+        assert!(
+            bounded
+                .push_page(bounded.cursor().unwrap(), &[ROOT + MAX_MOUNTS as u64])
+                .is_err()
+        );
+        assert!(bounded.finish().is_err());
+    }
+
+    fn complete(ids: &[u64]) -> NtsMountList {
+        let mut p = NtsMountPages::default();
+        p.push_page(0, ids).unwrap();
+        p.push_page(*ids.last().unwrap(), &[]).unwrap();
+        p.finish().unwrap()
+    }
+    fn ns_info(n: u32) -> NtsMountNamespaceInfo {
+        let mut raw = [0; 16];
+        put32(&mut raw, 0, 16);
+        put32(&mut raw, 4, n);
+        put64(&mut raw, 8, 77);
+        decode_namespace_info(&raw, 77).unwrap()
+    }
+
+    #[test]
+    fn native_nts_mount_inventory_rejects_extra_missing_alias_and_changed_flags() {
+        let f = vec![
+            fixture(ROOT, ROOT, 0, 0, "/"),
+            fixture(CHILD, ROOT, 1, 0, "/dev"),
+        ];
+        let expected = [spec(ROOT, ROOT, "/"), spec(CHILD, ROOT, "/dev")];
+        let ids = complete(&[ROOT, CHILD]);
+        let ns = ns_info(2);
+        let first = NtsMountInventory::check(ns, ROOT, &ids, &f, &expected).unwrap();
+        first.recheck(&first).unwrap();
+        assert!(NtsMountInventory::check(ns_info(3), ROOT, &ids, &f, &expected).is_err());
+        assert!(decode_namespace_info(&[0; 16], 77).is_err());
+        // Even an erroneous supplied plan for a writable root is refused.
+        let mut writable = f.clone();
+        put64(&mut writable[0], 64, 6);
+        let mut wrong_plan = expected.clone();
+        wrong_plan[0].attributes = 6;
+        assert!(NtsMountInventory::check(ns, ROOT, &ids, &writable, &wrong_plan).is_err());
+        // A hidden parent cannot claim a legacy ID already used by a visible mount.
+        let external = UNIQUE_OFFSET + 10;
+        let invalid = vec![fixture(ROOT, external, 0, 1, "/"), f[1].clone()];
+        let mut wrong_plan = expected.clone();
+        wrong_plan[0].parent_id = external;
+        assert!(NtsMountInventory::check(ns, ROOT, &ids, &invalid, &wrong_plan).is_err());
+        assert!(
+            NtsMountInventory::check(ns, ROOT, &complete(&[ROOT]), &f[..1], &expected).is_err()
+        );
+        assert!(NtsMountInventory::check(ns, ROOT, &ids, &f, &expected[..1]).is_err());
+        assert!(
+            NtsMountInventory::check(
+                ns,
+                ROOT,
+                &ids,
+                &f,
+                &[expected[0].clone(), spec(CHILD, ROOT, "/proc")]
+            )
+            .is_err()
+        );
+        let other_f = vec![f[0].clone(), fixture(CHILD, ROOT, 2, 0, "/dev")];
+        let second = NtsMountInventory::check(ns, ROOT, &ids, &other_f, &expected).unwrap();
+        assert!(first.recheck(&second).is_err());
+        let bad = vec![f[0].clone(), fixture(CHILD, ROOT, 1, 1, "/dev")];
+        assert!(NtsMountInventory::check(ns, ROOT, &ids, &bad, &expected).is_err());
+        let stacked = vec![f[0].clone(), fixture(CHILD, ROOT, 1, 0, "/")];
+        assert!(
+            NtsMountInventory::check(
+                ns,
+                ROOT,
+                &ids,
+                &stacked,
+                &[expected[0].clone(), spec(CHILD, ROOT, "/")]
+            )
+            .is_err()
+        );
+        let mut changed = f.clone();
+        put64(&mut changed[1], 64, 6);
+        assert!(NtsMountInventory::check(ns, ROOT, &ids, &changed, &expected).is_err());
+    }
+}

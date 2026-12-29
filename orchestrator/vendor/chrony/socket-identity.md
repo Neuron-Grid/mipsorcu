@@ -664,3 +664,54 @@ observation must connect the source root using the filesystem device,
 root inode and mount root, not the newly allocated bind mount ID, and
 verify only the exact intended guest overlays. No actual rootfs or guest
 mount has been observed by this change.
+
+### Effective guest mount observation (not a launch grant)
+
+Pinned rpi-6.18.y ba32401d1a42 `include/uapi/linux/mount.h`,
+`fs/namespace.c` (statmount/listmount), `include/uapi/linux/nsfs.h` and
+`fs/nsfs.c`: require the exact fixed little-endian ABI, request 32 bytes,
+statmount structure 512 bytes plus exactly the selected NUL-terminated
+strings, mask 0x107f and supported mask 0x7fff. Unknown/missing flags,
+fields, string offset aliases, truncated data, unsupported/idmapped or
+non-private mounts, duplicate or stacked visible mountpoints, unexpected
+parentage, or a disagreement with independently supplied expected
+identities are refusal. Legacy IDs (including zero) are not unique
+identity evidence; use statx unique mount IDs (>2^31). Compare the exact
+mount flags separately from superblock flags. A read-only bind may use a
+writable superblock. The qualified root itself must be readonly, nosuid,
+nodev and executable.
+
+The adapter requests only the caller's own mount namespace (no ns ID,
+foreign namespace fd or setns), with an independently held original nsfs
+FD for NS_MNT_GET_INFO v0 (0x8010b70a, size 16). Its namespace ID and count
+must match all statmount records and a bounded strictly increasing
+listmount enumeration through explicit zero result. The count excludes
+the kernel namespace root mount; reject disagreement, not infer a
+normative count from an actual host observation. Compare two full samples
+and bracket all mount roots with held O_PATH and fresh root-relative
+openat2 NO_SYMLINKS/NO_MAGICLINKS/BENEATH observations (intended mount
+crossings only), statx unique ID, fstat concordance, device and inode,
+owner/type/mode and device-node rdev. The independent expected targets
+must identify each visible mount root; the source root must match the
+pre-overlay qualified source device/inode, not its old mount ID.
+
+The caller's fs root may hide other mounts; count equality helps detect
+hidden namespace members but is not global enumeration and cannot see
+detached mounts held through FDs. Neither two samples nor namespace
+semaphore read-locking proves an atomic snapshot or rules out an
+intervening change. Need private propagation, no competing privileged
+mount mutator, no reachable outside-root/foreign FD or proc magic-link
+route, and independent host-owner/backing trust. No MNT_LOCK flags are
+visible. No actual syscall, mount or launch was performed in the tests.
+
+The final normative bubblewrap v0.13.1 mount list still needs separate
+qualification: `--ro-bind` is recursive; `--dev` creates tmpfs, six device
+binds and devpts (plus console if stdout is a tty); `--proc` must unshare
+PID and may add conditional read-only covers. The second pivot_root moves
+the actual top new mount, then old base is detached; do not assume its
+covered tmpfs persists (kernel fs/namespace.c 4681–4770, bwrap.c 3357–3371).
+Reject extra/stacked visible mounts and any count mismatch. Pin the
+precise launch argv, source mounts/identity, non-terminal stdout and
+cover behavior separately. Do not auto-qualify a topology from the first
+observation. Synchronous observation needs the external bounded monitor
+before any actual run. No current caller or execution authority is added.
