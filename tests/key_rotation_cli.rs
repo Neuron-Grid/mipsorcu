@@ -1317,21 +1317,21 @@ async fn assert_rotation_list_set(
         .await;
     let url = server.uri();
     let run = tokio::task::spawn_blocking(move || {
-        run_key_rotation_with_args(
-            &url,
-            label,
-            &[
-                "key-rotation",
-                "rewrap",
-                "--old-key-version",
-                "1",
-                "--new-key-version",
-                "2",
-                "--batch-limit",
-                &limit.to_string(),
-            ],
-        )
-        .expect("test CLI")
+        let limit_text = limit.to_string();
+        let mut args = vec![
+            "key-rotation",
+            "rewrap",
+            "--batch-limit",
+            &limit_text,
+            "--new-key-version",
+            "2",
+            "--old-key-version",
+            "1",
+        ];
+        if label == "dry_run_extra" {
+            args.extend(["--dry-run", "true"]);
+        }
+        run_key_rotation_with_args(&url, label, &args).expect("test CLI")
     })
     .await?;
     let requests = server.received_requests().await.expect("captured requests");
@@ -1391,6 +1391,16 @@ async fn assert_rotation_list_set(
         applies.len()
     );
     fs::remove_dir_all(&run.temp_dir)?;
+    if label == "dry_run_extra" {
+        assert_eq!(run.output.status.code(), Some(2));
+        assert!(!result);
+        assert!(
+            requests.is_empty(),
+            "unsupported flag must be refused before any RPC"
+        );
+        assert!(stderr.contains("unsupported option for key rotation command"));
+        return Ok(());
+    }
     assert_eq!(lists.len(), 1);
     assert_eq!(
         serde_json::from_slice::<Value>(&lists[0].body)?,
@@ -1457,4 +1467,112 @@ async fn rotation_list_set_invalid_id() -> Result<(), Box<dyn std::error::Error>
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rotation_list_set_wrong_key() -> Result<(), Box<dyn std::error::Error>> {
     assert_rotation_list_set("wrong_key", false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rotation_unknown_flag_rewrap_dry_run() -> Result<(), Box<dyn std::error::Error>> {
+    assert_rotation_list_set("dry_run_extra", false).await
+}
+
+async fn assert_rotation_command_options(
+    command: &'static str,
+    extra: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(
+            "/rest/v1/rpc/rpc_get_ledger_signing_public_key_status",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(ledger_signing_public_key_status_body(), "application/json"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/v1/ledger_chain_state"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(ledger_chain_head_body(), "application/json"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST")).and(path("/rest/v1/rpc/rpc_append_audit_event_with_ledger"))
+       .respond_with(|request:&Request| {
+           let body:Value=serde_json::from_slice(&request.body).expect("request JSON");
+           let entry=&body;
+           ResponseTemplate::new(200).set_body_json(json!([{"ledger_entry_id":entry["p_ledger_entry_id"],"sequence_no":entry["p_sequence_no"],"entry_hash":entry["p_entry_hash"],"chain_last_sequence_no":entry["p_sequence_no"],"chain_last_entry_hash":entry["p_entry_hash"],"replayed":false}]))
+       }).mount(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_complete_key_rotation"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"remaining_count":0}])))
+        .mount(&server)
+        .await;
+    let url = server.uri();
+    let run = tokio::task::spawn_blocking(move || {
+        let mut args = vec![
+            "key-rotation",
+            command,
+            "--new-key-version",
+            "2",
+            "--old-key-version",
+            "1",
+        ];
+        if extra {
+            args.extend(["--batch-limit", "1"]);
+        }
+        run_key_rotation_with_args(&url, command, &args).expect("test CLI")
+    })
+    .await?;
+    let requests = server.received_requests().await.expect("captured requests");
+    let writes: Vec<_> = requests
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.url.path(),
+                "/rest/v1/rpc/rpc_append_audit_event_with_ledger"
+                    | "/rest/v1/rpc/rpc_complete_key_rotation"
+            )
+        })
+        .collect();
+    let stdout = String::from_utf8_lossy(&run.output.stdout);
+    let stderr = String::from_utf8_lossy(&run.output.stderr);
+    let result = stdout
+        .lines()
+        .any(|line| line.starts_with(&format!("key_rotation_{command} request_id=")));
+    eprintln!(
+        "rotation options {command} extra={extra}: exit={:?}, result={result}, all_rpc={}, write_rpc={}",
+        run.output.status.code(),
+        requests.len(),
+        writes.len()
+    );
+    fs::remove_dir_all(&run.temp_dir)?;
+    if extra {
+        assert_eq!(run.output.status.code(), Some(2));
+        assert!(!result);
+        assert!(requests.is_empty());
+        assert!(stderr.contains("unsupported option for key rotation command"));
+    } else {
+        assert_eq!(run.output.status.code(), Some(0));
+        assert!(result);
+        assert_eq!(writes.len(), 1);
+    }
+    Ok(())
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rotation_unknown_flag_start() -> Result<(), Box<dyn std::error::Error>> {
+    assert_rotation_command_options("start", true).await
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rotation_unknown_flag_complete() -> Result<(), Box<dyn std::error::Error>> {
+    assert_rotation_command_options("complete", true).await
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rotation_unknown_flag_normal_start() -> Result<(), Box<dyn std::error::Error>> {
+    assert_rotation_command_options("start", false).await
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rotation_unknown_flag_normal_complete() -> Result<(), Box<dyn std::error::Error>> {
+    assert_rotation_command_options("complete", false).await
 }

@@ -24,6 +24,24 @@ pub async fn run_cli(config: &AppConfig, args: &[String]) -> Result<(), KeyRotat
         return Err(KeyRotationCliError::Usage(usage()));
     }
 
+    // Mutating commands accept only their documented options. Reject unsupported
+    // flags (including a mistaken dry-run request) before any RPC or preparation.
+    let allowed: Option<&[&str]> = match command.as_str() {
+        "start" | "complete" => Some(&["--old-key-version", "--new-key-version"]),
+        "rewrap" => Some(&["--old-key-version", "--new-key-version", "--batch-limit"]),
+        _ => None,
+    };
+    if let Some(allowed) = allowed
+        && command_args
+            .chunks(2)
+            .any(|pair| !allowed.contains(&pair[0].as_str()))
+    {
+        return Err(KeyRotationCliError::Usage(format!(
+            "unsupported option for key rotation command\n{}",
+            usage()
+        )));
+    }
+
     let http_client = crate::server::config::build_outbound_http_client(config)
         .map_err(|error| KeyRotationCliError::Config(error.to_string()))?;
     let supabase_client = Arc::new(SupabaseClient::new(
