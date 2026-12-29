@@ -139,10 +139,15 @@ impl SupabaseClient {
                 .await
                 .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?;
 
-        rows.into_iter()
-            .next()
-            .ok_or(SupabaseRpcError::EmptyResult)
-            .map(KeyRotationCompleteOutcome::from)
+        let mut rows = rows.into_iter();
+        let row = rows.next().ok_or(SupabaseRpcError::EmptyResult)?;
+        // SQL completes only when no versions remain under the old key.
+        if rows.next().is_some() || row.remaining_count != 0 {
+            return Err(SupabaseRpcError::InvalidResponse(
+                "key rotation completion RPC returned inconsistent receipt".to_owned(),
+            ));
+        }
+        Ok(KeyRotationCompleteOutcome::from(row))
     }
 
     pub async fn call_envelope_migration_status(

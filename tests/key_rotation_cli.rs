@@ -800,3 +800,153 @@ async fn key_rotation_status_contract_cli_rejects_wrong_key_and_skips_next_rpc()
     assert!(!stderr.contains("synthetic incident failure"));
     Ok(())
 }
+
+async fn assert_key_rotation_complete_receipt(
+    response: Value,
+    success: bool,
+    label: &'static str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(
+            "/rest/v1/rpc/rpc_get_ledger_signing_public_key_status",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(ledger_signing_public_key_status_body(), "application/json"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/v1/ledger_chain_state"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(ledger_chain_head_body(), "application/json"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_complete_key_rotation"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(response.clone()))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_incident_recently_seen"))
+        .respond_with(
+            ResponseTemplate::new(500)
+                .set_body_json(json!({"message":"synthetic incident failure"})),
+        )
+        .mount(&server)
+        .await;
+    let url = server.uri();
+    let run = tokio::task::spawn_blocking(move || {
+        run_key_rotation_with_args(
+            &url,
+            label,
+            &[
+                "key-rotation",
+                "complete",
+                "--old-key-version",
+                "1",
+                "--new-key-version",
+                "2",
+            ],
+        )
+        .expect("test CLI")
+    })
+    .await?;
+    let requests = server.received_requests().await.expect("captured requests");
+    let complete: Vec<_> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_complete_key_rotation")
+        .collect();
+    let incident = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_incident_recently_seen")
+        .count();
+    let stdout = String::from_utf8_lossy(&run.output.stdout);
+    let stderr = String::from_utf8_lossy(&run.output.stderr);
+    let completion = stdout
+        .lines()
+        .any(|line| line.starts_with("key_rotation_complete request_id="));
+    eprintln!(
+        "complete {label}: exit={:?}, completion={completion}, complete_rpc={}, incident_rpc={incident}, stdout_bytes={}, stderr_bytes={}",
+        run.output.status.code(),
+        complete.len(),
+        run.output.stdout.len(),
+        run.output.stderr.len()
+    );
+    fs::remove_dir_all(&run.temp_dir)?;
+    assert_eq!(complete.len(), 1);
+    let body: Value = serde_json::from_slice(&complete[0].body)?;
+    assert_eq!(body["p_old_key_version"], 1);
+    assert_eq!(body["p_new_key_version"], 2);
+    assert_eq!(
+        body["p_ledger_entry"]["p_entry_type"],
+        "key_rotation_completed"
+    );
+    assert_eq!(
+        body["p_ledger_entry"]["p_payload"],
+        json!({"old_key_version":1,"new_key_version":2,"remaining_count":0})
+    );
+    assert_eq!(body["p_ledger_entry"]["p_request_id"], body["p_request_id"]);
+    assert_eq!(
+        body["p_ledger_entry"]["p_source_event_id"],
+        body["p_audit_event_id"]
+    );
+    if success {
+        assert_eq!(run.output.status.code(), Some(0));
+        assert!(completion);
+        assert!(stdout.contains("remaining_count=0"));
+        assert_eq!(incident, 0);
+    } else {
+        assert_eq!(run.output.status.code(), Some(2));
+        assert!(!completion);
+        if response.as_array().is_some_and(|r| !r.is_empty()) {
+            assert!(stderr.contains("key rotation completion RPC returned inconsistent receipt"));
+        } else {
+            assert!(stderr.contains("supabase RPC returned no rows"));
+        }
+        assert_eq!(incident, 1);
+        assert!(stdout.contains("key rotation incident recording failed"));
+    }
+    assert!(!stdout.contains("synthetic incident failure"));
+    assert!(!stderr.contains("synthetic incident failure"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn key_rotation_complete_receipt_zero() -> Result<(), Box<dyn std::error::Error>> {
+    assert_key_rotation_complete_receipt(json!([{"remaining_count":0}]), true, "zero").await
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn key_rotation_complete_receipt_positive() -> Result<(), Box<dyn std::error::Error>> {
+    assert_key_rotation_complete_receipt(json!([{"remaining_count":3}]), false, "positive").await
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn key_rotation_complete_receipt_negative() -> Result<(), Box<dyn std::error::Error>> {
+    assert_key_rotation_complete_receipt(json!([{"remaining_count":-1}]), false, "negative").await
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn key_rotation_complete_receipt_duplicate() -> Result<(), Box<dyn std::error::Error>> {
+    assert_key_rotation_complete_receipt(
+        json!([{"remaining_count":0},{"remaining_count":0}]),
+        false,
+        "duplicate",
+    )
+    .await
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn key_rotation_complete_receipt_conflicting() -> Result<(), Box<dyn std::error::Error>> {
+    assert_key_rotation_complete_receipt(
+        json!([{"remaining_count":0},{"remaining_count":3}]),
+        false,
+        "conflicting",
+    )
+    .await
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn key_rotation_complete_receipt_empty() -> Result<(), Box<dyn std::error::Error>> {
+    assert_key_rotation_complete_receipt(json!([]), false, "empty").await
+}
