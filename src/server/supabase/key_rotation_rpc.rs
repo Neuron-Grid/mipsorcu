@@ -178,10 +178,25 @@ impl SupabaseClient {
             .await
             .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?;
 
-        rows.into_iter()
-            .next()
-            .ok_or(SupabaseRpcError::EmptyResult)
-            .map(EnvelopeMigrationStatus::from)
+        let mut rows = rows.into_iter();
+        let row = rows.next().ok_or(SupabaseRpcError::EmptyResult)?;
+        // Keep the established missing/null fallback, but require the normalized
+        // counts to represent one valid partition of the SQL aggregate.
+        let status = EnvelopeMigrationStatus::from(row);
+        if rows.next().is_some()
+            || status.total_legacy_rows < 0
+            || status.migratable_legacy_rows < 0
+            || status.blocked_failure_rows < 0
+            || status
+                .migratable_legacy_rows
+                .checked_add(status.blocked_failure_rows)
+                != Some(status.total_legacy_rows)
+        {
+            return Err(SupabaseRpcError::InvalidResponse(
+                "envelope migration status RPC returned inconsistent summary".to_owned(),
+            ));
+        }
+        Ok(status)
     }
 
     pub async fn call_list_envelope_migration_batch(

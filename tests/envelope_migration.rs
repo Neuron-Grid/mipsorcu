@@ -1276,3 +1276,279 @@ async fn envelope_apply_receipt_duplicate() -> Result<(), Box<dyn std::error::Er
 async fn envelope_apply_receipt_conflicting() -> Result<(), Box<dyn std::error::Error>> {
     assert_envelope_apply_receipt(json!([{"success_count":1,"failure_count":1,"remaining_legacy_rows":7,"retry_secret_version_ids":[]},{"success_count":2,"failure_count":0,"remaining_legacy_rows":7,"retry_secret_version_ids":[]}]),false,"conflicting").await
 }
+
+async fn assert_envelope_status_partition(
+    response: Value,
+    expected: Option<(i64, i64, i64)>,
+    label: &'static str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(
+            "/rest/v1/rpc/rpc_get_ledger_signing_public_key_status",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(ledger_signing_public_key_status_body(), "application/json"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_envelope_migration_status"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(response.clone()))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_list_envelope_migration_batch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_incident_recently_seen"))
+        .respond_with(
+            ResponseTemplate::new(500)
+                .set_body_json(json!({"message":"synthetic incident failure"})),
+        )
+        .mount(&server)
+        .await;
+    let url = server.uri();
+    let scope = "550e8400-e29b-41d4-a716-446655440000";
+    let run = tokio::task::spawn_blocking(move || {
+        run_key_rotation_migrate_with_args(
+            &url,
+            label,
+            &[
+                "key-rotation",
+                "--migrate-envelope",
+                "--batch-size",
+                "2",
+                "--max-batches",
+                "2",
+                "--dry-run",
+                "--secret-id",
+                scope,
+                "--format",
+                "json",
+            ],
+        )
+        .expect("test CLI")
+    })
+    .await?;
+    let requests = server.received_requests().await.expect("captured requests");
+    let statuses: Vec<_> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_envelope_migration_status")
+        .collect();
+    let lists: Vec<_> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_list_envelope_migration_batch")
+        .collect();
+    let applies = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_apply_envelope_migration_batch")
+        .count();
+    let incidents = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_incident_recently_seen")
+        .count();
+    let stdout = String::from_utf8_lossy(&run.output.stdout);
+    let stderr = String::from_utf8_lossy(&run.output.stderr);
+    let result = stdout.contains("\"envelope_migration\":");
+    eprintln!(
+        "envelope status {label}: exit={:?}, result={result}, status_rpc={}, list_rpc={}, apply_rpc={applies}, incident_rpc={incidents}, stdout_bytes={}, stderr_bytes={}",
+        run.output.status.code(),
+        statuses.len(),
+        lists.len(),
+        run.output.stdout.len(),
+        run.output.stderr.len()
+    );
+    fs::remove_dir_all(&run.temp_dir)?;
+    assert_eq!(statuses.len(), 1);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&statuses[0].body)?,
+        json!({"p_secret_id":scope})
+    );
+    assert_eq!(applies, 0);
+    if let Some((total, migratable, blocked)) = expected {
+        assert_eq!(run.output.status.code(), Some(0));
+        assert!(result);
+        assert_eq!(lists.len(), 1);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&lists[0].body)?,
+            json!({"p_limit":2,"p_secret_id":scope,"p_include_failed":false})
+        );
+        let parsed: Value = serde_json::from_str(&stdout)?;
+        let summary = &parsed["envelope_migration"];
+        assert_eq!(summary["remaining_legacy_rows"], total);
+        assert_eq!(summary["migratable_legacy_rows"], migratable);
+        assert_eq!(summary["blocked_failure_rows"], blocked);
+        assert_eq!(summary["dry_run"], true);
+        assert_eq!(summary["selected_count"], 0);
+        assert_eq!(incidents, 0);
+    } else {
+        assert_eq!(run.output.status.code(), Some(2));
+        assert!(!result);
+        assert!(lists.is_empty());
+        if response.as_array().is_some_and(|r| !r.is_empty()) {
+            assert!(stderr.contains("envelope migration status RPC returned inconsistent summary"));
+        } else {
+            assert!(stderr.contains("supabase RPC returned no rows"));
+        }
+        assert_eq!(incidents, 1);
+        assert!(stdout.contains("key rotation incident recording failed"));
+    }
+    let fixture = legacy_fixture()?;
+    assert_no_cli_secret_material(&format!("{stdout}{stderr}"), &fixture)?;
+    assert!(!stdout.contains("synthetic incident failure"));
+    assert!(!stderr.contains("synthetic incident failure"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelope_status_partition_split() -> Result<(), Box<dyn std::error::Error>> {
+    assert_envelope_status_partition(
+        json!([{"total_legacy_rows":7,"migratable_legacy_rows":5,"blocked_failure_rows":2}]),
+        Some((7, 5, 2)),
+        "split",
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelope_status_partition_zero() -> Result<(), Box<dyn std::error::Error>> {
+    assert_envelope_status_partition(
+        json!([{"total_legacy_rows":0,"migratable_legacy_rows":0,"blocked_failure_rows":0}]),
+        Some((0, 0, 0)),
+        "zero",
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelope_status_partition_legacy_missing() -> Result<(), Box<dyn std::error::Error>> {
+    assert_envelope_status_partition(
+        json!([{"total_legacy_rows":7}]),
+        Some((7, 7, 0)),
+        "legacy_missing",
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelope_status_partition_legacy_null() -> Result<(), Box<dyn std::error::Error>> {
+    assert_envelope_status_partition(
+        json!([{"total_legacy_rows":7,"migratable_legacy_rows":null,"blocked_failure_rows":null}]),
+        Some((7, 7, 0)),
+        "legacy_null",
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelope_status_partition_partial_consistent() -> Result<(), Box<dyn std::error::Error>> {
+    assert_envelope_status_partition(
+        json!([{"total_legacy_rows":7,"migratable_legacy_rows":7}]),
+        Some((7, 7, 0)),
+        "partial_consistent",
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelope_status_partition_partial_consistent_other()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_envelope_status_partition(
+        json!([{"total_legacy_rows":7,"blocked_failure_rows":0}]),
+        Some((7, 7, 0)),
+        "partial_consistent_other",
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelope_status_partition_max_valid() -> Result<(), Box<dyn std::error::Error>> {
+    assert_envelope_status_partition(json!([{"total_legacy_rows":9223372036854775807i64,"migratable_legacy_rows":9223372036854775806i64,"blocked_failure_rows":1}]),Some((9223372036854775807i64,9223372036854775806i64,1)),"max_valid").await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelope_status_partition_negative_total() -> Result<(), Box<dyn std::error::Error>> {
+    assert_envelope_status_partition(
+        json!([{"total_legacy_rows":-1,"migratable_legacy_rows":-1,"blocked_failure_rows":0}]),
+        None,
+        "negative_total",
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelope_status_partition_negative_migratable() -> Result<(), Box<dyn std::error::Error>> {
+    assert_envelope_status_partition(
+        json!([{"total_legacy_rows":7,"migratable_legacy_rows":-1,"blocked_failure_rows":8}]),
+        None,
+        "negative_migratable",
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelope_status_partition_negative_blocked() -> Result<(), Box<dyn std::error::Error>> {
+    assert_envelope_status_partition(
+        json!([{"total_legacy_rows":7,"migratable_legacy_rows":8,"blocked_failure_rows":-1}]),
+        None,
+        "negative_blocked",
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelope_status_partition_mismatch_sum() -> Result<(), Box<dyn std::error::Error>> {
+    assert_envelope_status_partition(
+        json!([{"total_legacy_rows":7,"migratable_legacy_rows":5,"blocked_failure_rows":1}]),
+        None,
+        "mismatch_sum",
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelope_status_partition_overflow() -> Result<(), Box<dyn std::error::Error>> {
+    assert_envelope_status_partition(json!([{"total_legacy_rows":9223372036854775807i64,"migratable_legacy_rows":9223372036854775807i64,"blocked_failure_rows":1}]),None,"overflow").await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelope_status_partition_partial_conflict() -> Result<(), Box<dyn std::error::Error>> {
+    assert_envelope_status_partition(
+        json!([{"total_legacy_rows":7,"blocked_failure_rows":2}]),
+        None,
+        "partial_conflict",
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelope_status_partition_partial_conflict_other() -> Result<(), Box<dyn std::error::Error>>
+{
+    assert_envelope_status_partition(
+        json!([{"total_legacy_rows":7,"migratable_legacy_rows":5}]),
+        None,
+        "partial_conflict_other",
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelope_status_partition_duplicate() -> Result<(), Box<dyn std::error::Error>> {
+    assert_envelope_status_partition(json!([{"total_legacy_rows":7,"migratable_legacy_rows":5,"blocked_failure_rows":2},{"total_legacy_rows":7,"migratable_legacy_rows":5,"blocked_failure_rows":2}]),None,"duplicate").await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelope_status_partition_conflicting() -> Result<(), Box<dyn std::error::Error>> {
+    assert_envelope_status_partition(json!([{"total_legacy_rows":0,"migratable_legacy_rows":0,"blocked_failure_rows":0},{"total_legacy_rows":7,"migratable_legacy_rows":5,"blocked_failure_rows":2}]),None,"conflicting").await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn envelope_status_partition_empty() -> Result<(), Box<dyn std::error::Error>> {
+    assert_envelope_status_partition(json!([]), None, "empty").await
+}
