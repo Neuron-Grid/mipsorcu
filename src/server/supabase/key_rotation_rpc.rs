@@ -39,10 +39,19 @@ impl SupabaseClient {
             .await
             .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?;
 
-        rows.into_iter()
-            .next()
-            .ok_or(SupabaseRpcError::EmptyResult)
-            .map(KeyRotationStatus::from)
+        let mut rows = rows.into_iter();
+        let row = rows.next().ok_or(SupabaseRpcError::EmptyResult)?;
+        // The RPC returns one aggregate for the requested key version.
+        // An unrelated or ambiguous result is not evidence of key retirement.
+        if rows.next().is_some()
+            || u32::try_from(row.key_version).ok() != Some(key_version.get())
+            || row.remaining_count < 0
+        {
+            return Err(SupabaseRpcError::InvalidResponse(
+                "key rotation status RPC returned inconsistent summary".to_owned(),
+            ));
+        }
+        Ok(KeyRotationStatus::from(row))
     }
 
     pub async fn call_list_key_rotation_batch(

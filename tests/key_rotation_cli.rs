@@ -152,6 +152,25 @@ fn run_key_rotation_start(
     supabase_url: &str,
     test_name: &str,
 ) -> Result<KeyRotationCliRun, Box<dyn std::error::Error>> {
+    run_key_rotation_with_args(
+        supabase_url,
+        test_name,
+        &[
+            "key-rotation",
+            "start",
+            "--old-key-version",
+            "1",
+            "--new-key-version",
+            "2",
+        ],
+    )
+}
+
+fn run_key_rotation_with_args(
+    supabase_url: &str,
+    test_name: &str,
+    args: &[&str],
+) -> Result<KeyRotationCliRun, Box<dyn std::error::Error>> {
     let temp_dir = temp_dir(test_name);
     let key_dir = temp_dir.join("keys");
     let fallback_path = temp_dir.join("audit-fallback-current.jsonl");
@@ -188,14 +207,7 @@ fn run_key_rotation_start(
         .env("MIPSORCU_JWKS_URL", "http://127.0.0.1:1/jwks")
         .env("MIPSORCU_AUDIT_FALLBACK_PATH", &fallback_path)
         .env("MIPSORCU_AUDIT_FALLBACK_ARCHIVE_DIR", &fallback_archive_dir)
-        .args([
-            "key-rotation",
-            "start",
-            "--old-key-version",
-            "1",
-            "--new-key-version",
-            "2",
-        ])
+        .args(args)
         .output()?;
 
     Ok(KeyRotationCliRun {
@@ -685,4 +697,106 @@ fn write_http_response(
         body.len()
     );
     stream.write_all(response.as_bytes())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn key_rotation_status_contract_cli_rejects_wrong_key_and_skips_next_rpc()
+-> Result<(), Box<dyn std::error::Error>> {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(
+            "/rest/v1/rpc/rpc_get_ledger_signing_public_key_status",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(ledger_signing_public_key_status_body(), "application/json"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_key_rotation_status"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!([{"key_version":2,"remaining_count":0}])),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_envelope_migration_status"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"total_legacy_rows":0,"migratable_legacy_rows":0,"blocked_failure_rows":0,"last_run_at":null,"last_batch_size":null,"last_success_count":null}])))
+        .mount(&server).await;
+    // Existing incident recording is independent from the status result.
+    // An explicitly failing synthetic dedupe RPC exercises its error log.
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_incident_recently_seen"))
+        .respond_with(
+            ResponseTemplate::new(500)
+                .set_body_json(json!({"message":"synthetic incident failure"})),
+        )
+        .mount(&server)
+        .await;
+    let url = server.uri();
+    let run = tokio::task::spawn_blocking(move || {
+        run_key_rotation_with_args(
+            &url,
+            "wrong-status-key",
+            &[
+                "key-rotation",
+                "status",
+                "--key-version",
+                "1",
+                "--format",
+                "json",
+            ],
+        )
+        .expect("test CLI")
+    })
+    .await?;
+    let requests = server.received_requests().await.expect("captured requests");
+    let status_requests: Vec<_> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_key_rotation_status")
+        .collect();
+    let next = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_envelope_migration_status")
+        .count();
+    let stdout = String::from_utf8_lossy(&run.output.stdout);
+    let reported_wrong_version = serde_json::from_str::<Value>(&stdout)
+        .ok()
+        .is_some_and(|v| v["key_rotation"]["key_version"] == 2);
+    eprintln!(
+        "CLI status exit={:?}, stdout_bytes={}, reported_wrong_version={}, followup_rpc={next}",
+        run.output.status.code(),
+        run.output.stdout.len(),
+        reported_wrong_version
+    );
+    fs::remove_dir_all(&run.temp_dir)?;
+    assert_eq!(status_requests.len(), 1);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&status_requests[0].body)?,
+        json!({"p_key_version":1})
+    );
+    let incident_attempts = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_incident_recently_seen")
+        .count();
+    let status_result_emitted = stdout.contains("\"key_rotation\":");
+    let stderr = String::from_utf8_lossy(&run.output.stderr);
+    eprintln!(
+        "CLI status result emitted={status_result_emitted}, incident_attempts={incident_attempts}, incident_log={}",
+        stdout.contains("key rotation incident recording failed")
+    );
+    assert_eq!(run.output.status.code(), Some(2));
+    assert!(!status_result_emitted);
+    assert!(!reported_wrong_version);
+    assert_eq!(next, 0);
+    assert_eq!(incident_attempts, 1);
+    assert!(stdout.contains("key rotation incident recording failed"));
+    assert!(stderr.contains("key rotation status RPC returned inconsistent summary"));
+    assert!(!stdout.contains("synthetic incident failure"));
+    assert!(!stderr.contains("synthetic incident failure"));
+    Ok(())
 }

@@ -1317,3 +1317,83 @@ fn write_http_response(stream: &mut TcpStream, status: u16, body: &str) -> std::
     );
     stream.write_all(response.as_bytes())
 }
+
+async fn assert_key_rotation_status_contract(
+    rows: Value,
+    expected: Option<i64>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (url, receiver, thread) = spawn_capture_server(200, &rows.to_string())?;
+    let client = SupabaseClient::new(
+        reqwest::Client::new(),
+        url,
+        "synthetic-service-role",
+        "synthetic-publishable",
+    );
+    let result = client.call_key_rotation_status(KeyVersion::new(1)?).await;
+    let request = receiver.recv_timeout(std::time::Duration::from_secs(2))?;
+    thread.join().expect("synthetic server thread")?;
+    assert_eq!(request.path, "/rest/v1/rpc/rpc_key_rotation_status");
+    assert_eq!(
+        serde_json::from_str::<Value>(&request.body)?,
+        json!({"p_key_version":1})
+    );
+    eprintln!(
+        "status rows={} accepted={} key_version={:?} remaining_count={:?}",
+        rows.as_array().expect("rows").len(),
+        result.is_ok(),
+        result.as_ref().ok().map(|r| r.key_version),
+        result.as_ref().ok().map(|r| r.remaining_count)
+    );
+    if let Some(count) = expected {
+        let row = result?;
+        assert_eq!(row.key_version, 1);
+        assert_eq!(row.remaining_count, count);
+    } else if rows.as_array().expect("rows").is_empty() {
+        assert!(matches!(result, Err(SupabaseRpcError::EmptyResult)));
+    } else {
+        assert!(matches!(result, Err(SupabaseRpcError::InvalidResponse(_))));
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn key_rotation_status_contract_accepts_exact_and_empty_rejected()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_key_rotation_status_contract(json!([{"key_version":1,"remaining_count":0}]), Some(0))
+        .await?;
+    assert_key_rotation_status_contract(json!([{"key_version":1,"remaining_count":12}]), Some(12))
+        .await?;
+    assert_key_rotation_status_contract(json!([]), None).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn key_rotation_status_contract_rejects_other_key_version()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_key_rotation_status_contract(json!([{"key_version":2,"remaining_count":0}]), None).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn key_rotation_status_contract_rejects_negative_count()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_key_rotation_status_contract(json!([{"key_version":1,"remaining_count":-1}]), None).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn key_rotation_status_contract_rejects_ambiguous_rows()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_key_rotation_status_contract(
+        json!([{"key_version":1,"remaining_count":0},{"key_version":1,"remaining_count":5}]),
+        None,
+    )
+    .await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn key_rotation_status_contract_rejects_duplicate_rows()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_key_rotation_status_contract(
+        json!([{"key_version":1,"remaining_count":0},{"key_version":1,"remaining_count":0}]),
+        None,
+    )
+    .await
+}
