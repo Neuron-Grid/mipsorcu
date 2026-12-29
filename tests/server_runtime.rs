@@ -6153,6 +6153,11 @@ enum IntegritySumCase {
     Overflow,
     NegativeCategory,
     NegativeTotal,
+    EmptyRows,
+    DuplicateZeroRows,
+    ZeroThenViolation,
+    ViolationThenZero,
+    DuplicateViolationRows,
 }
 
 async fn assert_integrity_summary_sum(
@@ -6190,17 +6195,34 @@ async fn assert_integrity_summary_sum(
             row["violation_summary"]["algorithm_invalid"] = json!(-1);
             (0, false)
         }
-        IntegritySumCase::NegativeTotal => (0, false),
+        IntegritySumCase::NegativeTotal
+        | IntegritySumCase::EmptyRows
+        | IntegritySumCase::DuplicateZeroRows
+        | IntegritySumCase::ZeroThenViolation
+        | IntegritySumCase::ViolationThenZero
+        | IntegritySumCase::DuplicateViolationRows => (0, false),
     };
     row["violation_count"] = if matches!(case, IntegritySumCase::NegativeTotal) {
         json!(-1)
     } else {
         json!(total)
     };
+    // Every row in the cardinality cases is individually arithmetically valid.
+    // The SQL RPC has only one RETURN NEXT, not a list of summaries.
+    let rows = match case {
+        IntegritySumCase::EmptyRows => json!([]),
+        IntegritySumCase::DuplicateZeroRows => json!([row.clone(), row]),
+        IntegritySumCase::ZeroThenViolation => json!([row, integrity_summary_json(1)]),
+        IntegritySumCase::ViolationThenZero => json!([integrity_summary_json(1), row]),
+        IntegritySumCase::DuplicateViolationRows => {
+            json!([integrity_summary_json(1), integrity_summary_json(1)])
+        }
+        _ => json!([row]),
+    };
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/rest/v1/rpc/rpc_integrity_check"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([row])))
+        .respond_with(ResponseTemplate::new(200).set_body_json(rows))
         .mount(&upstream)
         .await;
     Mock::given(method("GET"))
@@ -6329,4 +6351,34 @@ async fn integrity_summary_sum_preserves_negative_rejection()
 -> Result<(), Box<dyn std::error::Error>> {
     assert_integrity_summary_sum(IntegritySumCase::NegativeCategory).await?;
     assert_integrity_summary_sum(IntegritySumCase::NegativeTotal).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn integrity_summary_cardinality_preserves_empty_rejection()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_integrity_summary_sum(IntegritySumCase::EmptyRows).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn integrity_summary_cardinality_rejects_duplicate_zero()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_integrity_summary_sum(IntegritySumCase::DuplicateZeroRows).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn integrity_summary_cardinality_rejects_hidden_violation()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_integrity_summary_sum(IntegritySumCase::ZeroThenViolation).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn integrity_summary_cardinality_rejects_hidden_zero()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_integrity_summary_sum(IntegritySumCase::ViolationThenZero).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn integrity_summary_cardinality_rejects_duplicate_violation()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_integrity_summary_sum(IntegritySumCase::DuplicateViolationRows).await
 }

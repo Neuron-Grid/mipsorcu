@@ -15,6 +15,13 @@ impl SupabaseClient {
             .await
             .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?;
 
+        // The RPC returns one aggregate summary, not a list. Do not let the
+        // first row conceal an additional (possibly conflicting) summary.
+        if rows.len() > 1 {
+            return Err(SupabaseRpcError::InvalidResponse(
+                "integrity check RPC returned multiple summaries".to_owned(),
+            ));
+        }
         let row = rows
             .into_iter()
             .next()
