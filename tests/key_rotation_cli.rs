@@ -1726,3 +1726,227 @@ async fn signature_write_options_create_duplicate_public() -> Result<(), Box<dyn
 async fn signature_write_options_activate_inapplicable() -> Result<(), Box<dyn std::error::Error>> {
     assert_signature_write_options("activate", "inapplicable", false).await
 }
+
+async fn assert_signature_status_contract(
+    case: &'static str,
+    success: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use wiremock::matchers::{body_json, method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+    let server = MockServer::start().await;
+    let mut good: Vec<Value> = serde_json::from_str(&ledger_signing_public_key_status_body())?;
+    let fingerprint = good[0]["public_key_fingerprint"]
+        .as_str()
+        .expect("fingerprint")
+        .to_owned();
+    let wrong_fp = "00".repeat(32);
+    assert_ne!(fingerprint, wrong_fp);
+    let mut response = good.clone();
+    match case {
+        "wrong_version" | "active_wrong_version" => response[0]["key_version"] = json!(2),
+        "wrong_fingerprint" => response[0]["public_key_fingerprint"] = json!(wrong_fp),
+        "uppercase_fingerprint" => {
+            response[0]["public_key_fingerprint"] = json!(fingerprint.to_uppercase())
+        }
+        "duplicate" => response.push(response[0].clone()),
+        "conflicting" => {
+            let mut other = response[0].clone();
+            other["key_version"] = json!(2);
+            response.push(other);
+        }
+        "empty" => response.clear(),
+        _ => {}
+    }
+    let retire = case == "retire_bad_fingerprint";
+    if retire {
+        response = good.clone();
+    }
+    Mock::given(method("POST"))
+        .and(path(
+            "/rest/v1/rpc/rpc_get_ledger_signing_public_key_status",
+        ))
+        .and(body_json(json!({"p_key_version":1})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(response))
+        .mount(&server)
+        .await;
+    if retire {
+        // The target row claims an unrelated fingerprint for the decoded public key.
+        good[0]["key_version"] = json!(2);
+        good[0]["public_key_fingerprint"] = json!(wrong_fp);
+        Mock::given(method("POST"))
+            .and(path(
+                "/rest/v1/rpc/rpc_get_ledger_signing_public_key_status",
+            ))
+            .and(body_json(json!({"p_key_version":2})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(good))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/v1/ledger_chain_state"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(ledger_chain_head_body(), "application/json"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST")).and(path("/rest/v1/rpc/rpc_retire_ledger_signing_public_key_with_ledger"))
+          .respond_with(|r:&Request|{
+              let body:Value=serde_json::from_slice(&r.body).expect("request JSON");
+              ResponseTemplate::new(200).set_body_json(json!([{"ledger_entry_id":body["p_ledger_entry_id"],"sequence_no":body["p_sequence_no"],"entry_hash":body["p_entry_hash"],"chain_last_sequence_no":body["p_sequence_no"],"chain_last_entry_hash":body["p_entry_hash"],"replayed":false}]))
+          }).mount(&server).await;
+    }
+    let active = case == "active_wrong_version";
+    if active {
+        Mock::given(method("POST"))
+            .and(path("/rest/v1/rpc/rpc_list_key_rotation_batch"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/v1/rpc/rpc_incident_recently_seen"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+    }
+    let url = server.uri();
+    let run = tokio::task::spawn_blocking(move || {
+        let args = if retire {
+            vec!["signature-key", "retire", "--key-version", "2"]
+        } else if active {
+            vec![
+                "key-rotation",
+                "rewrap",
+                "--old-key-version",
+                "1",
+                "--new-key-version",
+                "2",
+                "--batch-limit",
+                "1",
+            ]
+        } else {
+            vec![
+                "signature-key",
+                "status",
+                "--key-version",
+                "1",
+                "--format",
+                "json",
+            ]
+        };
+        run_key_rotation_with_args(&url, case, &args).expect("test CLI")
+    })
+    .await?;
+    let requests = server.received_requests().await.expect("captured requests");
+    let statuses: Vec<_> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_get_ledger_signing_public_key_status")
+        .collect();
+    let writes: Vec<_> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_retire_ledger_signing_public_key_with_ledger")
+        .collect();
+    let lists = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_list_key_rotation_batch")
+        .count();
+    let chains = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/ledger_chain_state")
+        .count();
+    let stdout = String::from_utf8_lossy(&run.output.stdout);
+    let stderr = String::from_utf8_lossy(&run.output.stderr);
+    let parsed = serde_json::from_str::<Value>(&stdout).ok();
+    let result = parsed
+        .as_ref()
+        .is_some_and(|v| v.get("key_version").is_some())
+        || stdout.lines().any(|line| {
+            line.starts_with("signature_key_retired ") || line.starts_with("key_rotation_rewrap ")
+        });
+    for write in &writes {
+        let body: Value = serde_json::from_slice(&write.body)?;
+        assert_eq!(body["p_payload"]["signature_key_version"], 2);
+        assert_eq!(body["p_payload"]["public_key_fingerprint"], wrong_fp);
+        assert_eq!(body["p_metadata_json"]["public_key_fingerprint"], wrong_fp);
+    }
+    eprintln!(
+        "signature status {case}: exit={:?}, result={result}, status_rpc={}, list_rpc={lists}, chain_rpc={chains}, write_rpc={}",
+        run.output.status.code(),
+        statuses.len(),
+        writes.len()
+    );
+    fs::remove_dir_all(&run.temp_dir)?;
+    assert_eq!(statuses.len(), if retire { 2 } else { 1 });
+    assert_eq!(
+        serde_json::from_slice::<Value>(&statuses[0].body)?,
+        json!({"p_key_version":1})
+    );
+    if success {
+        assert_eq!(run.output.status.code(), Some(0));
+        assert!(result);
+        let parsed = parsed.expect("status JSON");
+        assert_eq!(parsed["key_version"], 1);
+        assert_eq!(parsed["public_key_fingerprint"], fingerprint);
+    } else {
+        assert_eq!(run.output.status.code(), Some(2));
+        assert!(!result);
+        assert_eq!(lists, 0);
+        assert_eq!(chains, 0);
+        assert!(writes.is_empty());
+        if case == "empty" {
+            assert!(stderr.contains("supabase RPC returned no rows"));
+        } else {
+            assert!(
+                stderr.contains("ledger signing public key status returned inconsistent summary")
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signature_status_contract_normal() -> Result<(), Box<dyn std::error::Error>> {
+    assert_signature_status_contract("normal", true).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signature_status_contract_wrong_version() -> Result<(), Box<dyn std::error::Error>> {
+    assert_signature_status_contract("wrong_version", false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signature_status_contract_wrong_fingerprint() -> Result<(), Box<dyn std::error::Error>> {
+    assert_signature_status_contract("wrong_fingerprint", false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signature_status_contract_uppercase_fingerprint() -> Result<(), Box<dyn std::error::Error>>
+{
+    assert_signature_status_contract("uppercase_fingerprint", false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signature_status_contract_duplicate() -> Result<(), Box<dyn std::error::Error>> {
+    assert_signature_status_contract("duplicate", false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signature_status_contract_conflicting() -> Result<(), Box<dyn std::error::Error>> {
+    assert_signature_status_contract("conflicting", false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signature_status_contract_empty() -> Result<(), Box<dyn std::error::Error>> {
+    assert_signature_status_contract("empty", false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signature_status_contract_active_wrong_version() -> Result<(), Box<dyn std::error::Error>>
+{
+    assert_signature_status_contract("active_wrong_version", false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signature_status_contract_retire_bad_fingerprint() -> Result<(), Box<dyn std::error::Error>>
+{
+    assert_signature_status_contract("retire_bad_fingerprint", false).await
+}

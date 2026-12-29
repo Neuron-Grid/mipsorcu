@@ -49,10 +49,20 @@ impl SupabaseClient {
             .await
             .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?;
 
-        rows.into_iter()
-            .next()
-            .ok_or(SupabaseRpcError::EmptyResult)
-            .and_then(LedgerSigningPublicKeyStatus::try_from)
+        let mut rows = rows.into_iter();
+        let row = rows.next().ok_or(SupabaseRpcError::EmptyResult)?;
+        let status = LedgerSigningPublicKeyStatus::try_from(row)?;
+        // SQL 1000 returns one row for the requested version and computes the
+        // lowercase SHA-256 fingerprint from the returned public key bytes.
+        if rows.next().is_some()
+            || status.key_version != key_version
+            || status.public_key_fingerprint != status.public_key.fingerprint_hex()
+        {
+            return Err(SupabaseRpcError::InvalidResponse(
+                "ledger signing public key status returned inconsistent summary".to_owned(),
+            ));
+        }
+        Ok(status)
     }
 
     pub async fn ensure_active_ledger_signing_public_key(

@@ -181,10 +181,14 @@ fn configured_public_key_hex() -> Result<String, Box<dyn std::error::Error>> {
 
 /// JSON body for `rpc_get_ledger_signing_public_key_status` (active, matching key).
 fn active_key_status_body(public_key_hex: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let fingerprint = hex::encode(Sha256::digest(
+        hex::decode(public_key_hex).expect("public key hex"),
+    ));
     json!([{
         "key_version": 1i32,
         "public_key": format!("\\x{public_key_hex}"),
-        "public_key_fingerprint": "test-fingerprint",
+        "public_key_fingerprint": fingerprint,
         "algorithm": "ed25519",
         "status": "active",
         "created_at": "2026-01-01T00:00:00Z",
