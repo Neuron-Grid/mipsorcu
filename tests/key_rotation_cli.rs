@@ -1576,3 +1576,153 @@ async fn rotation_unknown_flag_normal_start() -> Result<(), Box<dyn std::error::
 async fn rotation_unknown_flag_normal_complete() -> Result<(), Box<dyn std::error::Error>> {
     assert_rotation_command_options("complete", false).await
 }
+
+async fn assert_signature_write_options(
+    command: &'static str,
+    case: &'static str,
+    success: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use wiremock::matchers::{body_json, method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+    let server = MockServer::start().await;
+    let mut bytes = [0u8; LEDGER_ED25519_SECRET_KEY_LENGTH];
+    getrandom::fill(&mut bytes)?;
+    let new_key =
+        LedgerSigningKey::from_secret_key_bytes(LedgerSignatureKeyVersion::new(2)?, &bytes)?
+            .verification_key();
+    let target_hex = hex::encode(new_key.as_bytes());
+    Mock::given(method("POST"))
+        .and(path(
+            "/rest/v1/rpc/rpc_get_ledger_signing_public_key_status",
+        ))
+        .and(body_json(json!({"p_key_version":1})))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(ledger_signing_public_key_status_body(), "application/json"),
+        )
+        .mount(&server)
+        .await;
+    let status = if command == "activate" {
+        "created"
+    } else {
+        "active"
+    };
+    Mock::given(method("POST")).and(path("/rest/v1/rpc/rpc_get_ledger_signing_public_key_status")).and(body_json(json!({"p_key_version":2})))
+       .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"key_version":2,"public_key":format!("\\x{target_hex}"),"public_key_fingerprint":new_key.fingerprint_hex(),"algorithm":"ed25519","status":status,"created_at":"2026-05-13T00:00:00Z","activated_at":null,"retired_at":null}]))).mount(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/rest/v1/ledger_chain_state"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(ledger_chain_head_body(), "application/json"),
+        )
+        .mount(&server)
+        .await;
+    let write_path = format!("/rest/v1/rpc/rpc_{command}_ledger_signing_public_key_with_ledger");
+    Mock::given(method("POST")).and(path(&write_path))
+       .respond_with(|r:&Request|{
+           let body:Value=serde_json::from_slice(&r.body).expect("request JSON");
+           ResponseTemplate::new(200).set_body_json(json!([{"ledger_entry_id":body["p_ledger_entry_id"],"sequence_no":body["p_sequence_no"],"entry_hash":body["p_entry_hash"],"chain_last_sequence_no":body["p_sequence_no"],"chain_last_entry_hash":body["p_entry_hash"],"replayed":false}]))
+       }).mount(&server).await;
+    let url = server.uri();
+    let run = tokio::task::spawn_blocking(move || {
+        let mut args = vec!["signature-key", command];
+        if case == "duplicate_version" {
+            args.extend(["--key-version", "1"])
+        }
+        if command == "create" {
+            args.extend(["--public-key-hex", target_hex.as_str()]);
+        }
+        args.extend(["--key-version", "2"]);
+        match case {
+            "dry_run" => args.extend(["--dry-run", "true"]),
+            "duplicate_public" => args.extend(["--public-key-hex", target_hex.as_str()]),
+            "inapplicable" => args.extend(["--public-key-hex", target_hex.as_str()]),
+            _ => {}
+        }
+        run_key_rotation_with_args(&url, case, &args).expect("test CLI")
+    })
+    .await?;
+    let requests = server.received_requests().await.expect("captured requests");
+    let writes: Vec<_> = requests
+        .iter()
+        .filter(|r| r.url.path() == write_path)
+        .collect();
+    let stdout = String::from_utf8_lossy(&run.output.stdout);
+    let stderr = String::from_utf8_lossy(&run.output.stderr);
+    let result = stdout
+        .lines()
+        .any(|line| line.starts_with("signature_key_") && line.contains("key_version=2"));
+    for req in &writes {
+        let body: Value = serde_json::from_slice(&req.body)?;
+        assert_eq!(body["p_payload"]["signature_key_version"], 2);
+        assert_eq!(body["p_metadata_json"]["signature_key_version"], 2);
+        assert_eq!(
+            body["p_payload"]["public_key_fingerprint"],
+            new_key.fingerprint_hex()
+        );
+    }
+    eprintln!(
+        "signature write {command}/{case}: exit={:?}, result={result}, rpc={}, write_rpc={}",
+        run.output.status.code(),
+        requests.len(),
+        writes.len()
+    );
+    fs::remove_dir_all(&run.temp_dir)?;
+    if success {
+        assert_eq!(run.output.status.code(), Some(0));
+        assert!(result);
+        assert_eq!(writes.len(), 1);
+    } else {
+        assert_eq!(run.output.status.code(), Some(2));
+        assert!(!result);
+        assert!(requests.is_empty());
+        assert!(stderr.contains("invalid option for signature key command"));
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signature_write_options_create_normal() -> Result<(), Box<dyn std::error::Error>> {
+    assert_signature_write_options("create", "normal", true).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signature_write_options_activate_normal() -> Result<(), Box<dyn std::error::Error>> {
+    assert_signature_write_options("activate", "normal", true).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signature_write_options_retire_normal() -> Result<(), Box<dyn std::error::Error>> {
+    assert_signature_write_options("retire", "normal", true).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signature_write_options_create_dry_run() -> Result<(), Box<dyn std::error::Error>> {
+    assert_signature_write_options("create", "dry_run", false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signature_write_options_activate_dry_run() -> Result<(), Box<dyn std::error::Error>> {
+    assert_signature_write_options("activate", "dry_run", false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signature_write_options_retire_dry_run() -> Result<(), Box<dyn std::error::Error>> {
+    assert_signature_write_options("retire", "dry_run", false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signature_write_options_retire_duplicate_version() -> Result<(), Box<dyn std::error::Error>>
+{
+    assert_signature_write_options("retire", "duplicate_version", false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signature_write_options_create_duplicate_public() -> Result<(), Box<dyn std::error::Error>>
+{
+    assert_signature_write_options("create", "duplicate_public", false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signature_write_options_activate_inapplicable() -> Result<(), Box<dyn std::error::Error>> {
+    assert_signature_write_options("activate", "inapplicable", false).await
+}

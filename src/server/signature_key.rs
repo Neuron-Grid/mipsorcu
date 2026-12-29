@@ -69,6 +69,28 @@ pub async fn run_cli(config: AppConfig, args: &[String]) -> Result<(), Signature
         return Err(SignatureKeyCliError::Usage(usage()));
     };
 
+    // Lifecycle writes must not ignore unknown options or resolve duplicates by
+    // taking the last value. Validate the command's option shape before any RPC.
+    let allowed: Option<&[&str]> = match command.as_str() {
+        "create" => Some(&["--key-version", "--public-key-hex"]),
+        "activate" | "retire" => Some(&["--key-version"]),
+        _ => None,
+    };
+    if let Some(allowed) = allowed {
+        let mut seen = std::collections::HashSet::new();
+        if command_args.chunks(2).any(|pair| {
+            pair.len() != 2
+                || !allowed.contains(&pair[0].as_str())
+                || pair[1].starts_with("--")
+                || !seen.insert(pair[0].as_str())
+        }) {
+            return Err(SignatureKeyCliError::Usage(format!(
+                "invalid option for signature key command\n{}",
+                usage()
+            )));
+        }
+    }
+
     match command.as_str() {
         "public-key" => public_key(&config, command_args),
         "status" => status(&config, command_args).await,
