@@ -616,3 +616,51 @@ all symbol/relocation behavior, prove absence of dlopen or actual
 resolved/mapped files, or establish filesystem immutability. The original
 held files, complete tree and qualified mounts remain required. The
 synthetic ELF tests are never executed.
+
+### Pre-overlay runtime tree observation (not an authority)
+
+The independently pinned runtime manifest is checked against one separately
+identified source mount before installing the guest proc/dev/cmd overlays.
+The initial kernel filesystem magic profile permits ext-family, EROFS and
+SquashFS, requires the mount to be read-only, nodev, nosuid and executable,
+requires directory mode 0555 and independently specified owner IDs distinct
+from the collector IDs in the qualified observing user namespace, and rejects
+visible extended attributes, nested/bind mounts, symlinks, special files and
+regular hard links. The ext-family magic does not distinguish ext2/3/4.
+No filesystem is automatically accepted from a live observation. The root
+mount ID, device, inode, filesystem profile and owner must come from the
+separate trusted creator. Filesystem type and readonly flags are not proof of
+the origin, global backing immutability or writable aliases.
+
+The observer holds every expected directory and regular-file FD, checks
+statx unique mount ID (not legacy ID), attributes, owner, type/mode, nlink,
+device/inode, size and change/modification timestamps against fstat, and
+opens each child with NO_XDEV/NO_SYMLINKS/NO_MAGICLINKS/BENEATH. Its first
+regular-file open is metadata-only; the prequalified nodev immutable source
+is a precondition of a subsequent read-only open. It independently scans
+each directory via fresh getdents64 to actual EOF, compares the entire
+unordered name/type/inode inventory twice (including dot and dotdot),
+and verifies content and exact EOF twice, with the pinned ELF closure
+inspected from the first observed contents. Reopening the root and each
+child and comparing with held FDs detects replacement, not every possible
+concurrent mutation. The observation retains the original FDs but exposes
+no execution FD or launch/UTC authority. Synchronous file operations still
+require an outer independently bounded monitor before any live use.
+
+A read-only bind does not imply SB_RDONLY, nor does it exclude different
+mount namespaces or already-open writers. EROFS and SquashFS have no VFS
+write path but do not authenticate their image/device; fs-verity authenticates
+file contents, not names, modes or the directory tree; dm-verity authenticates
+the complete block backing with a separately trusted root hash. The pinned
+rpi-6.18.y bcm2711/2712 defconfigs select EROFS, SquashFS and dm-verity as
+modules but do not select FS_VERITY; actual installed kernel unqualified.
+EROFS/SquashFS lack FS_USERNS_MOUNT and a rootless process cannot create
+these mounts by itself. No privileged preparation or mount is authorized
+by this observer. A trusted host must exclude mutable backing, open writers,
+writable aliases and mount propagation changes. Rootless cannot prove
+global absence of aliases via listmount/statmount when it lacks authority
+over other mount namespaces. A later separately qualified guest mount
+observation must connect the source root using the filesystem device,
+root inode and mount root, not the newly allocated bind mount ID, and
+verify only the exact intended guest overlays. No actual rootfs or guest
+mount has been observed by this change.

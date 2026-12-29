@@ -6,6 +6,7 @@
 //! and open writers. ELF dependency/loader qualification is separate.
 
 pub mod elf;
+pub mod observer;
 
 use super::{NTS_GROUP, NTS_PASSWD, NtsCollectorError, NtsCollectorPlan, PinnedNtsCollector, pin};
 use crate::native_nts_transport::{EMPTY_RESOLV_CONF, FILES_ONLY_NSSWITCH};
