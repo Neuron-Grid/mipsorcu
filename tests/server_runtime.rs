@@ -5947,3 +5947,199 @@ async fn alias_delete_receipt_rejects_empty_or_invalid_fingerprint()
     assert_alias_delete_receipt(AliasDeleteReceiptCase::InvalidFingerprint, false).await?;
     assert_alias_delete_receipt(AliasDeleteReceiptCase::InvalidLength, false).await
 }
+
+#[derive(Clone, Copy, Debug)]
+enum RestoreSampleSetCase {
+    Distinct,
+    Empty,
+    Duplicate,
+    SameSecretDifferentId,
+    SameVersionDifferentSecret,
+    OverLimit,
+    InvalidRow,
+}
+
+async fn assert_restore_sample_set(
+    case: RestoreSampleSetCase,
+    accepted: bool,
+    expected_count: u64,
+    error_code: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+    let (_, row) = prepared_restore_test_row(b"synthetic restore sample set first".to_vec())?;
+    let (_, second) = prepared_restore_test_row(b"synthetic restore sample set second".to_vec())?;
+    assert_ne!(row.secret_id, second.secret_id);
+    let first = restore_test_row_json(&row);
+    let mut distinct = restore_test_row_json(&second);
+    distinct["id"] = json!("650e8400-e29b-41d4-a716-446655440001");
+    let mut same_secret = first.clone();
+    same_secret["id"] = json!("650e8400-e29b-41d4-a716-446655440002");
+    same_secret["secret_id"] = json!(row.secret_id.to_uppercase());
+    let mut same_version = restore_test_row_json(&second);
+    same_version["id"] = json!(row.id.to_uppercase());
+    let mut invalid = first.clone();
+    invalid["id"] = json!("not-an-id");
+    let (limit, rows) = match case {
+        RestoreSampleSetCase::Distinct => (2, json!([first, distinct])),
+        RestoreSampleSetCase::Empty => (2, json!([])),
+        RestoreSampleSetCase::Duplicate => (2, json!([first.clone(), first])),
+        RestoreSampleSetCase::SameSecretDifferentId => (2, json!([first, same_secret])),
+        RestoreSampleSetCase::SameVersionDifferentSecret => (2, json!([first, same_version])),
+        RestoreSampleSetCase::OverLimit => (1, json!([first, distinct])),
+        RestoreSampleSetCase::InvalidRow => (2, json!([invalid])),
+    };
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_sample_restore_test"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(rows))
+        .mount(&upstream)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/v1/ledger_chain_state"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(ledger_chain_head_body(), "application/json"),
+        )
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST")).and(path("/rest/v1/rpc/rpc_append_audit_event_with_ledger"))
+        .respond_with(|request:&Request| {
+            let body:Value=serde_json::from_slice(&request.body).expect("signed ledger request");
+            ResponseTemplate::new(200).set_body_json(json!([{
+                "ledger_entry_id":body["p_ledger_entry_id"],"sequence_no":body["p_sequence_no"],"entry_hash":body["p_entry_hash"],
+                "chain_last_sequence_no":body["p_sequence_no"],"chain_last_entry_hash":body["p_entry_hash"],"replayed":false,
+            }]))
+        }).mount(&upstream).await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_append_audit_event"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"status":"synthetic"})))
+        .mount(&upstream)
+        .await;
+    let fallback = temp_path("restore-sample-set");
+    let state = test_app_state(&upstream.uri(), fallback.clone())?;
+    let result = mipsorcu::server::runtime::run_restore_test_once(&state, limit).await;
+    let requests = upstream.received_requests().await.expect("capture");
+    let fetch: Vec<_> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_sample_restore_test")
+        .collect();
+    let chains: Vec<_> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/ledger_chain_state")
+        .collect();
+    let successful = requests
+        .iter()
+        .find(|r| r.url.path() == "/rest/v1/rpc/rpc_append_audit_event_with_ledger");
+    let failed = requests
+        .iter()
+        .find(|r| r.url.path() == "/rest/v1/rpc/rpc_append_audit_event");
+    let terminal = successful.or(failed).expect("terminal audit");
+    let audit: Value = serde_json::from_slice(&terminal.body)?;
+    let signed = audit["p_signature"]
+        .as_str()
+        .is_some_and(|sig| sig.starts_with("\\x") && sig.len() == 130);
+    eprintln!(
+        "{case:?}: limit={limit}, restore_ok={result}, sample_count={}, signed_success={signed}, failure_audit={}",
+        audit["p_metadata_json"]["sample_count"],
+        failed.is_some()
+    );
+    assert_eq!(fetch.len(), 1);
+    let payload: Value = serde_json::from_slice(&fetch[0].body)?;
+    assert_eq!(payload["p_limit"], limit);
+    assert_eq!(audit["p_action"], "restore_test");
+    assert!(!fallback.exists());
+    assert!(!audit.to_string().contains("synthetic restore sample set"));
+    assert_eq!(result, accepted);
+    assert_eq!(audit["p_metadata_json"]["sample_count"], expected_count);
+    if accepted {
+        assert_eq!(chains.len(), 1);
+        assert_eq!(requests.len(), 3);
+        assert!(successful.is_some());
+        assert!(failed.is_none());
+        assert!(signed);
+        assert_eq!(audit["p_result"], "success");
+        assert_eq!(audit["p_entry_type"], "restore_test_completed");
+        assert_eq!(audit["p_payload"]["sample_count"], expected_count);
+        assert_eq!(audit["p_payload"]["success_count"], expected_count);
+        if matches!(case, RestoreSampleSetCase::Empty) {
+            assert_eq!(
+                audit["p_metadata_json"]["reason"],
+                "no_current_secret_versions"
+            );
+        }
+    } else {
+        assert!(chains.is_empty());
+        assert_eq!(requests.len(), 2);
+        assert!(successful.is_none());
+        assert!(failed.is_some());
+        assert!(!signed);
+        assert_eq!(audit["p_result"], "failure");
+        assert_eq!(
+            audit["p_metadata_json"]["error_code"],
+            error_code.expect("failure code")
+        );
+        if error_code == Some("sample_fetch_failed") {
+            assert_eq!(audit["p_target_secret_id"], Value::Null);
+            assert_eq!(audit["p_key_version"], Value::Null);
+        }
+    }
+    Ok(())
+}
+#[tokio::test(flavor = "current_thread")]
+async fn restore_sample_set_accepts_distinct_and_empty() -> Result<(), Box<dyn std::error::Error>> {
+    assert_restore_sample_set(RestoreSampleSetCase::Distinct, true, 2, None).await?;
+    assert_restore_sample_set(RestoreSampleSetCase::Empty, true, 0, None).await
+}
+#[tokio::test(flavor = "current_thread")]
+async fn restore_sample_set_rejects_exact_duplicate() -> Result<(), Box<dyn std::error::Error>> {
+    assert_restore_sample_set(
+        RestoreSampleSetCase::Duplicate,
+        false,
+        0,
+        Some("sample_fetch_failed"),
+    )
+    .await
+}
+#[tokio::test(flavor = "current_thread")]
+async fn restore_sample_set_rejects_same_secret_different_id()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_restore_sample_set(
+        RestoreSampleSetCase::SameSecretDifferentId,
+        false,
+        0,
+        Some("sample_fetch_failed"),
+    )
+    .await
+}
+#[tokio::test(flavor = "current_thread")]
+async fn restore_sample_set_rejects_same_version_different_secret()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_restore_sample_set(
+        RestoreSampleSetCase::SameVersionDifferentSecret,
+        false,
+        0,
+        Some("sample_fetch_failed"),
+    )
+    .await
+}
+#[tokio::test(flavor = "current_thread")]
+async fn restore_sample_set_rejects_excess_over_limit() -> Result<(), Box<dyn std::error::Error>> {
+    assert_restore_sample_set(
+        RestoreSampleSetCase::OverLimit,
+        false,
+        0,
+        Some("sample_fetch_failed"),
+    )
+    .await
+}
+#[tokio::test(flavor = "current_thread")]
+async fn restore_sample_set_preserves_invalid_row_failure() -> Result<(), Box<dyn std::error::Error>>
+{
+    assert_restore_sample_set(
+        RestoreSampleSetCase::InvalidRow,
+        false,
+        1,
+        Some("row_validation_failed"),
+    )
+    .await
+}
