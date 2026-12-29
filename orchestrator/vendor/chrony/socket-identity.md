@@ -873,3 +873,19 @@ remain unchanged. This is a static declaration check only: it is not
 a host machine or page-size observation, actual loader resolution,
 proof of live executable or VFS identity, or permission to release
 the gate.
+
+The standalone static chrony argv claim comparison requires independently
+selected daemon or complete batch-monitor role and canonical independent
+SHA3 pin. The digest domain is `mipsorcu/nts/chrony-argv/v1\0`, followed
+by the role byte (daemon 1, monitor 2), manifest and executable SHA3,
+length-prefixed absolute executable path, and count and length-prefixed
+argv items including exact argv[0] (LE64 lengths). The manifest and
+collector plan must agree on root and authority, and the declared
+role-specific file entry must be 0555 with the plan's executable pin.
+Arguments are compared individually, in order, to the fixed plan
+daemon or monitor batch vector. No PATH search, shell splitting, single
+monitor query or fallback socket is permitted by this pure contract.
+This is static declaration consistency, not actual process argv or a
+qualified held executable path/FD. No launch or gate release authority
+is added; future integration must separately bind the independent pin
+and qualify actual execution identity.

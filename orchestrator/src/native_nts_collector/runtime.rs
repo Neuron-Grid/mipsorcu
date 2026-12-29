@@ -5,6 +5,7 @@
 //! and a trusted creator must exclude writable aliases in other namespaces
 //! and open writers. ELF dependency/loader qualification is separate.
 
+pub mod argv;
 pub mod elf;
 pub mod gate_audit;
 pub mod mounts;
