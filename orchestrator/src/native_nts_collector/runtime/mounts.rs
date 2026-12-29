@@ -530,7 +530,7 @@ mod tests {
     #[test]
     fn native_nts_gate_audit_checks_mount_labels_and_complete_inventory_pair() {
         use crate::native_nts_collector::runtime::gate_audit::{
-            NtsGateAuditPlan, NtsGateClaim, NtsGateCorrelation,
+            NtsGateAuditPlan, NtsGateClaim, NtsGateCorrelation, NtsGatePolicyRoute,
         };
         use sha3::{Digest, Sha3_256};
         let policy = [123; 8];
@@ -551,6 +551,7 @@ mod tests {
         .unwrap();
         let before = NtsGateClaim {
             correlation,
+            policy_route: NtsGatePolicyRoute::DeferredSeccomp,
             boottime_ns: 2,
             queued_policy_bytes: 0,
             reader_held: true,

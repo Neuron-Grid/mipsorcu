@@ -21,12 +21,21 @@ pub struct NtsGateCorrelation {
     pub root_mount: u64,
 }
 
+/// Supplied policy-loading route, not an observation of actual argv.
+/// Only deferred --seccomp can enter this pre-transmission checklist.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NtsGatePolicyRoute {
+    DeferredSeccomp,
+    EagerAddSeccompFd,
+}
+
 /// A claimed observation before policy transmission. Empty queued bytes and
 /// held endpoints do NOT establish that a reader is blocked, that nothing was
 /// previously transmitted, that aliases are absent, or that EOF is impossible.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NtsGateClaim {
     pub correlation: NtsGateCorrelation,
+    pub policy_route: NtsGatePolicyRoute,
     pub boottime_ns: u64,
     pub queued_policy_bytes: u32,
     pub reader_held: bool,
@@ -100,6 +109,7 @@ impl NtsGateAuditPlan {
             || after.boottime_ns >= self.deadline_ns
             || [before, after].iter().any(|claim| {
                 claim.correlation != self.correlation
+                    || claim.policy_route != NtsGatePolicyRoute::DeferredSeccomp
                     || claim.queued_policy_bytes != 0
                     || !claim.reader_held
                     || !claim.writer_held
@@ -165,6 +175,7 @@ mod tests {
     fn claim(time: u64) -> NtsGateClaim {
         NtsGateClaim {
             correlation: correlation(),
+            policy_route: NtsGatePolicyRoute::DeferredSeccomp,
             boottime_ns: time,
             queued_policy_bytes: 0,
             reader_held: true,
@@ -216,6 +227,25 @@ mod tests {
         for (start, stop) in [(0, 100), (100, 100), (100, 99), (1, MAX_BRACKET_NS + 2)] {
             assert!(NtsGateAuditPlan::new(correlation(), [4; 32], 8, start, stop).is_err());
         }
+    }
+
+    #[test]
+    fn native_nts_gate_audit_refuses_eager_policy_route_in_either_sample() {
+        let p = plan();
+        let before = claim(10);
+        let after = claim(99);
+        assert!(p.check_claims(before, after).is_ok());
+        let eager_before = NtsGateClaim {
+            policy_route: NtsGatePolicyRoute::EagerAddSeccompFd,
+            ..before
+        };
+        let eager_after = NtsGateClaim {
+            policy_route: NtsGatePolicyRoute::EagerAddSeccompFd,
+            ..after
+        };
+        assert!(p.check_claims(eager_before, after).is_err());
+        assert!(p.check_claims(before, eager_after).is_err());
+        assert!(p.check_claims(eager_before, eager_after).is_err());
     }
 
     #[test]

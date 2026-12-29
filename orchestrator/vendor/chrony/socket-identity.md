@@ -748,3 +748,10 @@ observer/process/namespace/root, authoritative clock samples and
 deadline, exact qualified filter semantics and complete transmission,
 and persistence/stop evidence. No caller is connected and no actual
 filter or runtime is exercised by these tests.
+
+The pre-transmission checklist also requires the supplied policy-loading
+route to be deferred `--seccomp` in both claimed samples. Bubblewrap
+v0.13.1 parses and loads `--add-seccomp-fd` eagerly during argument
+parsing (`bubblewrap.c:2407–2423`), so that route is rejected. The route
+is only a claim; it does not prove the actual argv, held descriptor,
+freshness, or that no policy was transmitted. No authority is added.
