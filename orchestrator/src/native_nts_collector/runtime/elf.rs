@@ -928,32 +928,13 @@ pub(super) mod tests {
         ])
     }
 
-    /// Test-only fixture preserving the fixed launch-descriptor digest
-    /// vectors used by mount tests. The manifest fields are constructed
-    /// here, not parsed from the synthetic opaque fixture bytes. The ELF
-    /// closure is issued by the real declaration parser.
-    pub(in crate::native_nts_collector::runtime) fn synthetic_declaration(
-        arch: NtsRuntimeArch,
-        bytes: &[u8],
-    ) -> (PinnedNtsRuntimeManifest, NtsElfClosureInspection) {
-        let files = declaration_files(arch);
-        let mut manifest = fixture_manifest(arch, &files);
-        manifest.digest = hash(bytes);
-        let inputs: Vec<_> = files
-            .iter()
-            .map(|(path, bytes)| NtsElfInput { path, bytes })
-            .collect();
-        let closure = manifest.inspect_elf_closure(&inputs).unwrap();
-        (manifest, closure)
-    }
-
     #[test]
     fn native_nts_gate_requires_parsed_manifest_and_matching_elf_declaration() {
         use super::super::{
             gate_audit::{
-                NtsGateAuditPlan, NtsGateCorrelation, NtsGateMountProfile, NtsGateMountRule,
-                NtsGateRuntimeDeclaration, NtsGateSampleOrder, canonical_launch_descriptor,
-                static_profile_digest,
+                NtsGateArgvPins, NtsGateAuditPlan, NtsGateCorrelation, NtsGateMountProfile,
+                NtsGateMountRule, NtsGateRuntimeDeclaration, NtsGateSampleOrder,
+                canonical_launch_descriptor, static_profile_digest,
             },
             mounts::{NtsMountTargetRule, target_metadata_digest},
             tests as runtime_tests,
@@ -1022,9 +1003,62 @@ pub(super) mod tests {
             expected_target_metadata_digest: target_metadata_digest(&metadata).unwrap(),
             target_metadata: metadata,
         };
+        use crate::native_nts_collector::{NtsChronyExecutable, runtime::argv::NtsChronyArgvClaim};
+        let daemon_path = "/private/nts/chronyd";
+        let monitor_path = "/private/nts/chronyc";
+        // Independent literal argument expectations, not plan-generated vectors.
+        assert!(collector.plan(Path::new("/private/nts,127.0.0.1")).is_err());
+        let daemon_args = [
+            daemon_path,
+            "-4",
+            "-U",
+            "-x",
+            "-d",
+            "-f",
+            "/private/nts/chrony.conf",
+            "-t",
+            "90",
+        ]
+        .map(str::to_owned);
+        let monitor_args = [
+            monitor_path,
+            "-n",
+            "-c",
+            "-h",
+            "/private/nts/cmd/chronyd.sock",
+            "-m",
+            "tracking",
+            "ntpdata",
+            "authdata -a",
+            "sources -a",
+            "ntpdata",
+            "authdata -a",
+            "sources -a",
+            "tracking",
+        ]
+        .map(str::to_owned);
+        let daemon = NtsChronyArgvClaim {
+            role: NtsChronyExecutable::Daemon,
+            executable_path: daemon_path,
+            executable_sha3: collector.chronyd_sha3,
+            manifest_sha3: manifest_pin,
+            argv: &daemon_args,
+        };
+        let monitor = NtsChronyArgvClaim {
+            role: NtsChronyExecutable::Monitor,
+            executable_path: monitor_path,
+            executable_sha3: collector.chronyc_sha3,
+            manifest_sha3: manifest_pin,
+            argv: &monitor_args,
+        };
+        // Pins fixed from the independently specified fixture, before testing mutations.
+        let pins = NtsGateArgvPins {
+            daemon: daemon.digest().unwrap(),
+            monitor: monitor.digest().unwrap(),
+        };
         let policy_pin = hash(&[123; 8]);
         let launch =
-            canonical_launch_descriptor(arch, manifest_pin, policy_pin, 8, &profile).unwrap();
+            canonical_launch_descriptor(arch, manifest_pin, policy_pin, 8, &profile, pins).unwrap();
         let correlation = NtsGateCorrelation {
             subject: [1; 32],
             runtime_manifest: manifest_pin,
@@ -1038,6 +1072,7 @@ pub(super) mod tests {
             policy_pin,
             8,
             &profile,
+            pins,
         )
         .unwrap();
         let order = NtsGateSampleOrder {
@@ -1047,15 +1082,146 @@ pub(super) mod tests {
         let bind = |declaration: NtsGateRuntimeDeclaration<'_>| {
             NtsGateAuditPlan::new(correlation, policy_pin, 8, 1, 10)
                 .unwrap()
-                .bind_profile(&launch, declaration, &profile, order, static_pin)
+                .bind_profile(&launch, declaration, &profile, order, static_pin, pins)
         };
         let good = NtsGateRuntimeDeclaration {
             bytes: &bytes,
             manifest: &manifest,
             closure: &closure,
             expected_arch: arch,
+            collector_plan: &collector_plan,
+            daemon,
+            monitor,
         };
         bind(good).unwrap();
+        assert!(
+            bind(NtsGateRuntimeDeclaration {
+                daemon: monitor,
+                monitor: daemon,
+                ..good
+            })
+            .is_err()
+        );
+        // Repin the entire descriptor and static profile, not merely the
+        // changed argv. The role-specific policy must still reject each.
+        let mut altered = monitor_args.clone();
+        altered.swap(6, 7);
+        let mut fallback = monitor_args.clone();
+        fallback[4].push_str(",127.0.0.1");
+        let mut changed_daemon = daemon_args.clone();
+        changed_daemon[8] = "91".into();
+        for (d, m) in [
+            (
+                daemon,
+                NtsChronyArgvClaim {
+                    argv: &altered,
+                    ..monitor
+                },
+            ),
+            (
+                daemon,
+                NtsChronyArgvClaim {
+                    argv: &fallback,
+                    ..monitor
+                },
+            ),
+            (
+                NtsChronyArgvClaim {
+                    argv: &changed_daemon,
+                    ..daemon
+                },
+                monitor,
+            ),
+        ] {
+            assert!(
+                bind(NtsGateRuntimeDeclaration {
+                    daemon: d,
+                    monitor: m,
+                    ..good
+                })
+                .is_err()
+            );
+            let bad_pins = NtsGateArgvPins {
+                daemon: d.digest().unwrap(),
+                monitor: m.digest().unwrap(),
+            };
+            let bad_launch =
+                canonical_launch_descriptor(arch, manifest_pin, policy_pin, 8, &profile, bad_pins)
+                    .unwrap();
+            let bad_c = NtsGateCorrelation {
+                launch_plan: hash(&bad_launch),
+                ..correlation
+            };
+            let bad_static = static_profile_digest(
+                bad_c.launch_plan,
+                manifest_pin,
+                policy_pin,
+                8,
+                &profile,
+                bad_pins,
+            )
+            .unwrap();
+            assert!(
+                NtsGateAuditPlan::new(bad_c, policy_pin, 8, 1, 10)
+                    .unwrap()
+                    .bind_profile(
+                        &bad_launch,
+                        NtsGateRuntimeDeclaration {
+                            daemon: d,
+                            monitor: m,
+                            ..good
+                        },
+                        &profile,
+                        order,
+                        bad_static,
+                        bad_pins
+                    )
+                    .is_err()
+            );
+        }
+        for wrong_pins in [
+            NtsGateArgvPins {
+                daemon: [0; 32],
+                ..pins
+            },
+            NtsGateArgvPins {
+                monitor: pins.daemon,
+                ..pins
+            },
+            NtsGateArgvPins {
+                daemon: pins.monitor,
+                monitor: pins.daemon,
+            },
+        ] {
+            assert!(
+                NtsGateAuditPlan::new(correlation, policy_pin, 8, 1, 10)
+                    .unwrap()
+                    .bind_profile(&launch, good, &profile, order, static_pin, wrong_pins)
+                    .is_err()
+            );
+        }
+        let mut old = launch[..175].to_vec();
+        old[26] = b'2';
+        let old_c = NtsGateCorrelation {
+            launch_plan: hash(&old),
+            ..correlation
+        };
+        let old_static = static_profile_digest(
+            old_c.launch_plan,
+            manifest_pin,
+            policy_pin,
+            8,
+            &profile,
+            pins,
+        )
+        .unwrap();
+        assert!(
+            NtsGateAuditPlan::new(old_c, policy_pin, 8, 1, 10)
+                .unwrap()
+                .bind_profile(&old, good, &profile, order, old_static, pins)
+                .is_err()
+        );
+
         for wrong in [
             NtsGateRuntimeDeclaration {
                 bytes: &alternate_bytes,
@@ -1085,14 +1251,21 @@ pub(super) mod tests {
         // still cannot bind an AArch64 parsed manifest and ELF report.
         let bad_arch = NtsRuntimeArch::X86_64;
         let wrong_launch =
-            canonical_launch_descriptor(bad_arch, manifest_pin, policy_pin, 8, &profile).unwrap();
+            canonical_launch_descriptor(bad_arch, manifest_pin, policy_pin, 8, &profile, pins)
+                .unwrap();
         let wrong_c = NtsGateCorrelation {
             launch_plan: hash(&wrong_launch),
             ..correlation
         };
-        let wrong_static =
-            static_profile_digest(wrong_c.launch_plan, manifest_pin, policy_pin, 8, &profile)
-                .unwrap();
+        let wrong_static = static_profile_digest(
+            wrong_c.launch_plan,
+            manifest_pin,
+            policy_pin,
+            8,
+            &profile,
+            pins,
+        )
+        .unwrap();
         assert!(
             NtsGateAuditPlan::new(wrong_c, policy_pin, 8, 1, 10)
                 .unwrap()
@@ -1104,7 +1277,8 @@ pub(super) mod tests {
                     },
                     &profile,
                     order,
-                    wrong_static
+                    wrong_static,
+                    pins,
                 )
                 .is_err()
         );

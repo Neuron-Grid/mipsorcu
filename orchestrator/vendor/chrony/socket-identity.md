@@ -767,7 +767,7 @@ real observer, original held objects and authoritative clock observations.
 
 The checklist now refuses an unbound profile. It checks the exact
 canonical launch descriptor and opaque runtime bytes against independently
-supplied SHA3 labels, then compares an independently pinned static-profile digest (v3) covering
+supplied SHA3 labels, then compares an independently pinned static-profile digest (v4) covering
 the descriptor pins, policy pin/length, deferred route, normative
 mount rules and independently pinned target metadata digest. This digest is computable before run identities exist; it
 uses canonical destination ordering, length-prefixed strings and the
@@ -782,12 +782,13 @@ requires PRIVATE. All inputs remain claims: byte and digest equality
 does not authenticate actual argv, the runtime, creator, or observation.
 No authority or live operation is added.
 
-The proposed launch descriptor is a fixed 175-byte v2 binary record, not
-an argv vector: domain/version bytes `mipsorcu/nts/gate-launch/v2\0`,
+The proposed launch descriptor is a fixed 239-byte v3 binary record, not
+an argv vector: domain/version bytes `mipsorcu/nts/gate-launch/v3\0`,
 one architecture byte (1 x86_64, 2 aarch64), the single route field
 `--seccomp\0`, 32-byte runtime-manifest pin, 32-byte policy pin,
 8-byte little-endian policy length, 32-byte canonical mount-rules
-digest, and 32-byte canonical target-metadata digest. The rules digest uses a separate domain
+digest, 32-byte canonical target-metadata digest, and two separate 32-byte
+chrony argv declaration pins (daemon then monitor). The rules digest uses a separate domain
 `mipsorcu/nts/launch-mount-rules/v1\0` and the static profile's
 canonical rule encoding (count and length-prefixed strings, exact
 filesystem magic, superblock flags and attributes). It excludes the
@@ -832,7 +833,7 @@ is added.
 Gate static configuration now requires the same complete canonical
 destination set in mount rules and normative target metadata. The
 target metadata digest must match a separately fixed pin; descriptor
-v2 appends that digest and static profile v3 includes it directly.
+v3 includes that digest and static profile v4 includes it directly.
 Prior descriptor/static versions are not accepted. None of these
 static digests include dynamic namespace, mount or inode identities,
 or claimed UID/GID observation coordinates. The independent static
@@ -889,3 +890,18 @@ This is static declaration consistency, not actual process argv or a
 qualified held executable path/FD. No launch or gate release authority
 is added; future integration must separately bind the independent pin
 and qualify actual execution identity.
+
+
+The static gate binding requires both role-specific chrony declarations
+and separately fixed daemon/monitor pins. It checks each claim against the
+same parsed manifest and collector plan as the ELF declaration, including
+the exact executable references and complete ordered argv. The v3
+descriptor appends the daemon and monitor pins, in that order; the v4
+static digest also includes them directly. Zero or equal pins, old v2
+descriptors, prior static identifiers, swapped claims and changed vectors
+are rejected. A coherently re-pinned wrong vector still fails the
+role-specific contract. The collector root and manifest path grammar
+excludes commas; the monitor socket cannot specify a comma-delimited
+fallback host list. Neither the descriptor nor these checks establish
+the actual executed argument vector, held executable, process identity,
+or trusted observation. No launching, policy transmission or authority.

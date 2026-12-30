@@ -714,15 +714,18 @@ mod tests {
     #[test]
     fn native_nts_gate_audit_checks_distinct_ordered_sample_claims() {
         use crate::native_nts_collector::runtime::NtsRuntimeArch;
-        use crate::native_nts_collector::runtime::elf::tests::synthetic_declaration;
         use crate::native_nts_collector::runtime::gate_audit::{
-            NtsGateAuditPlan, NtsGateClaim, NtsGateCorrelation, NtsGateMountProfile,
-            NtsGateMountRule, NtsGateMountSample, NtsGatePolicyRoute, NtsGateRuntimeDeclaration,
+            NtsGateArgvPins, NtsGateAuditPlan, NtsGateClaim, NtsGateCorrelation,
+            NtsGateMountProfile, NtsGateMountRule, NtsGateMountSample, NtsGatePolicyRoute,
             NtsGateSampleOrder, canonical_launch_descriptor, static_profile_digest,
         };
         use sha3::{Digest, Sha3_256};
-        // Test-only adapter preserves all existing fixed descriptor vectors.
-        // Production binding has no byte-only path.
+        // Explicitly synthetic test-only adapter for static comparison only.
+        // Production requires parsed manifest, ELF and both argv claims.
+        const ARGV_PINS: NtsGateArgvPins = NtsGateArgvPins {
+            daemon: [21; 32],
+            monitor: [22; 32],
+        };
         trait BindFixture: Sized {
             fn bind_fixture(
                 self,
@@ -744,18 +747,13 @@ mod tests {
                 order: NtsGateSampleOrder,
                 pin: [u8; 32],
             ) -> Checked<Self> {
-                let (manifest, closure) = synthetic_declaration(expected_arch, bytes);
-                self.bind_profile(
+                self.bind_mount_fixture(
                     launch,
-                    NtsGateRuntimeDeclaration {
-                        bytes,
-                        manifest: &manifest,
-                        closure: &closure,
-                        expected_arch,
-                    },
+                    (bytes, expected_arch),
                     expected,
                     order,
                     pin,
+                    ARGV_PINS,
                 )
             }
         }
@@ -812,10 +810,13 @@ mod tests {
             policy_pin,
             8,
             &profile_for(&rules),
+            ARGV_PINS,
         )
         .unwrap();
         let launch = launch_bytes.as_slice();
-        assert_eq!(launch.len(), 175);
+        assert_eq!(launch.len(), 239);
+        assert_eq!(&launch[175..207], &ARGV_PINS.daemon);
+        assert_eq!(&launch[207..239], &ARGV_PINS.monitor);
         assert_eq!(&launch[143..175], &target_pin);
         for (rpin, ppin, len) in [
             ([0; 32], policy_pin, 8),
@@ -825,7 +826,8 @@ mod tests {
             (Sha3_256::digest(runtime).into(), policy_pin, 32_776),
         ] {
             assert!(
-                canonical_launch_descriptor(arch, rpin, ppin, len, &profile_for(&rules)).is_err()
+                canonical_launch_descriptor(arch, rpin, ppin, len, &profile_for(&rules), ARGV_PINS)
+                    .is_err()
             );
         }
 
@@ -833,8 +835,8 @@ mod tests {
         assert_eq!(
             <[u8; 32]>::from(Sha3_256::digest(launch)),
             [
-                170, 80, 110, 215, 74, 141, 31, 15, 30, 172, 195, 177, 87, 199, 251, 132, 246, 55,
-                142, 70, 12, 164, 43, 147, 22, 252, 151, 95, 161, 248, 253, 96,
+                93, 15, 35, 244, 72, 11, 46, 230, 209, 14, 54, 230, 207, 6, 146, 13, 151, 224, 194,
+                190, 47, 145, 179, 153, 2, 151, 160, 112, 120, 106, 235, 45
             ]
         );
         let correlation = NtsGateCorrelation {
@@ -865,16 +867,17 @@ mod tests {
                 policy_pin,
                 len,
                 &profile_for(rules),
+                ARGV_PINS,
             )
         };
         // Independent Python hashlib/struct fixed synthetic vectors.
         let static_pin = [
-            138, 35, 99, 201, 135, 132, 7, 215, 106, 13, 24, 249, 249, 177, 166, 15, 251, 8, 201,
-            96, 250, 105, 236, 250, 47, 228, 10, 55, 66, 24, 80, 22,
+            127, 53, 97, 190, 174, 226, 244, 183, 251, 191, 250, 147, 92, 194, 211, 73, 110, 169,
+            119, 233, 248, 236, 243, 77, 52, 155, 225, 208, 137, 196, 240, 105,
         ];
         let expected_run = [
-            19, 157, 179, 129, 81, 167, 207, 195, 236, 199, 222, 84, 71, 246, 140, 2, 118, 28, 186,
-            70, 99, 2, 221, 147, 225, 202, 0, 228, 174, 48, 236, 20,
+            45, 132, 134, 24, 41, 20, 57, 51, 242, 155, 215, 108, 102, 182, 53, 156, 133, 20, 199,
+            27, 16, 255, 152, 203, 71, 40, 175, 237, 74, 1, 99, 165,
         ];
         assert_eq!(
             pin_for(correlation, policy_pin, 8, &rules).unwrap(),
@@ -893,10 +896,10 @@ mod tests {
         assert_eq!(plan.static_profile_binding().unwrap(), static_pin);
         let binding = plan.profile_binding().unwrap();
         assert_eq!(binding, expected_run);
-        // Old static v2 identifier is not interchangeable with v3.
+        // Old static identifier is not interchangeable with v4.
         let old_static = [
-            68, 24, 191, 44, 29, 220, 39, 21, 218, 244, 83, 199, 245, 98, 198, 205, 25, 198, 164,
-            121, 169, 133, 62, 59, 230, 83, 228, 59, 245, 72, 51, 207,
+            138, 35, 99, 201, 135, 132, 7, 215, 106, 13, 24, 249, 249, 177, 166, 15, 251, 8, 201,
+            96, 250, 105, 236, 250, 47, 228, 10, 55, 66, 24, 80, 22,
         ];
         assert!(
             build()
@@ -919,7 +922,8 @@ mod tests {
                     correlation.runtime_manifest,
                     policy_pin,
                     8,
-                    &wrong
+                    &wrong,
+                    ARGV_PINS
                 )
                 .is_err()
             );
@@ -947,7 +951,8 @@ mod tests {
                     correlation.runtime_manifest,
                     policy_pin,
                     8,
-                    &wrong
+                    &wrong,
+                    ARGV_PINS
                 )
                 .is_err()
             );
@@ -957,7 +962,8 @@ mod tests {
                     correlation.runtime_manifest,
                     policy_pin,
                     8,
-                    &wrong
+                    &wrong,
+                    ARGV_PINS
                 )
                 .is_err()
             );
@@ -970,7 +976,8 @@ mod tests {
                 correlation.runtime_manifest,
                 policy_pin,
                 8,
-                &changed_metadata
+                &changed_metadata,
+                ARGV_PINS
             )
             .is_err()
         );
@@ -982,6 +989,7 @@ mod tests {
             policy_pin,
             8,
             &changed_metadata,
+            ARGV_PINS,
         )
         .unwrap();
         assert_ne!(alternate, launch);
@@ -991,6 +999,7 @@ mod tests {
             policy_pin,
             8,
             &changed_metadata,
+            ARGV_PINS,
         )
         .unwrap();
         // Re-pinning only static claims cannot excuse an inconsistent descriptor.
@@ -1016,6 +1025,7 @@ mod tests {
             policy_pin,
             8,
             &changed_metadata,
+            ARGV_PINS,
         )
         .unwrap();
         assert_ne!(alternate_pin, static_pin);
@@ -1255,23 +1265,26 @@ mod tests {
                 .profile_binding()
                 .unwrap()
         );
-        let make_profile = |new_arch,
-                            runtime_bytes: &[u8],
-                            ppin,
-                            len,
-                            rules: &[NtsGateMountRule]| {
-            let runtime_pin = Sha3_256::digest(runtime_bytes).into();
-            let descriptor =
-                canonical_launch_descriptor(new_arch, runtime_pin, ppin, len, &profile_for(rules))
-                    .unwrap();
-            let c = NtsGateCorrelation {
-                launch_plan: Sha3_256::digest(&descriptor).into(),
-                runtime_manifest: runtime_pin,
-                ..correlation
+        let make_profile =
+            |new_arch, runtime_bytes: &[u8], ppin, len, rules: &[NtsGateMountRule]| {
+                let runtime_pin = Sha3_256::digest(runtime_bytes).into();
+                let descriptor = canonical_launch_descriptor(
+                    new_arch,
+                    runtime_pin,
+                    ppin,
+                    len,
+                    &profile_for(rules),
+                    ARGV_PINS,
+                )
+                .unwrap();
+                let c = NtsGateCorrelation {
+                    launch_plan: Sha3_256::digest(&descriptor).into(),
+                    runtime_manifest: runtime_pin,
+                    ..correlation
+                };
+                let static_pin = pin_for(c, ppin, len, rules).unwrap();
+                (c, descriptor, static_pin)
             };
-            let static_pin = pin_for(c, ppin, len, rules).unwrap();
-            (c, descriptor, static_pin)
-        };
         let mut different = rules.clone();
         different[1].attributes = 6;
         let (other_c, other_launch, other_pin) =
@@ -1369,15 +1382,17 @@ mod tests {
         // Content negatives deliberately re-pin the bad submitted bytes
         // and the corresponding static digest, isolating canonical content
         // rejection from the ordinary SHA3 mismatch path.
+        let mut previous = launch[..175].to_vec();
+        previous[26] = b'2';
         let mut old_version = launch[..143].to_vec();
         old_version[26] = b'1';
-        let mut bad_descriptors = vec![launch[..launch.len() - 1].to_vec(), old_version];
+        let mut bad_descriptors = vec![launch[..launch.len() - 1].to_vec(), old_version, previous];
         for suffix in [b"--seccomp\0".as_slice(), b"--add-seccomp-fd\0", b"unknown"] {
             let mut bad = launch.to_vec();
             bad.extend_from_slice(suffix);
             bad_descriptors.push(bad);
         }
-        // Fixed v2 byte ranges: preserve the architecture and every
+        // Fixed v3 byte ranges: preserve the architecture and every
         // reference when substituting only the deferred route field.
         assert_eq!(launch[28], 2);
         assert_eq!(&launch[29..39], b"--seccomp\0");
@@ -1391,7 +1406,9 @@ mod tests {
         bad_descriptors.push(eager);
         // Preserve the previous bit controls and cover the version,
         // actual route, runtime/policy pins, length and rule digest.
-        for offset in [25, 26, 27, 28, 29, 38, 39, 70, 71, 102, 103, 111, 143] {
+        for offset in [
+            25, 26, 27, 28, 29, 38, 39, 70, 71, 102, 103, 111, 143, 174, 175, 206, 207, 238,
+        ] {
             let mut bad = launch.to_vec();
             bad[offset] ^= 1;
             bad_descriptors.push(bad);

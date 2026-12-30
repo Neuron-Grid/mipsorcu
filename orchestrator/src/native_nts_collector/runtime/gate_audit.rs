@@ -2,6 +2,7 @@
 //! Inputs are claims, not kernel evidence. No executable policy, live file
 //! descriptor, launch grant, or indication a gate may be released is returned.
 
+use super::argv::NtsChronyArgvClaim;
 use super::{
     BAD, Checked, NtsRuntimeArch, PinnedNtsRuntimeManifest,
     elf::NtsElfClosureInspection,
@@ -10,6 +11,7 @@ use super::{
         valid_path,
     },
 };
+use crate::native_nts_collector::{NtsChronyExecutable, NtsCollectorPlan};
 use sha3::{Digest, Sha3_256};
 use std::collections::BTreeMap;
 
@@ -164,6 +166,17 @@ fn valid_policy_pin(policy_pin: [u8; 32], policy_bytes: usize) -> bool {
         && policy_bytes.is_multiple_of(8)
 }
 
+/// Independently fixed role-specific declaration pins, not observed argv.
+#[derive(Clone, Copy)]
+pub struct NtsGateArgvPins {
+    pub daemon: [u8; 32],
+    pub monitor: [u8; 32],
+}
+impl NtsGateArgvPins {
+    fn valid(self) -> bool {
+        self.daemon != [0; 32] && self.monitor != [0; 32] && self.daemon != self.monitor
+    }
+}
 fn launch_descriptor(
     arch: NtsRuntimeArch,
     runtime_pin: [u8; 32],
@@ -171,16 +184,17 @@ fn launch_descriptor(
     policy_bytes: usize,
     rules: &BTreeMap<String, NtsGateMountRule>,
     target_metadata_pin: [u8; 32],
+    argv_pins: NtsGateArgvPins,
 ) -> Checked<Vec<u8>> {
-    if runtime_pin == [0; 32] || !valid_policy_pin(policy_pin, policy_bytes) {
+    if runtime_pin == [0; 32] || !valid_policy_pin(policy_pin, policy_bytes) || !argv_pins.valid() {
         return Err(BAD);
     }
     let mut rule_hash = Sha3_256::new();
     rule_hash.update(b"mipsorcu/nts/launch-mount-rules/v1\0");
     hash_rules(&mut rule_hash, rules);
-    // Fixed v2 binary schema. Exactly one route field; no free-form argv.
+    // Fixed v3 binary schema. Exactly one route field; no free-form argv.
     // The descriptor is not executable and cannot represent a live FD.
-    let mut bytes = b"mipsorcu/nts/gate-launch/v2\0".to_vec();
+    let mut bytes = b"mipsorcu/nts/gate-launch/v3\0".to_vec();
     bytes.push(match arch {
         NtsRuntimeArch::X86_64 => 1,
         NtsRuntimeArch::Aarch64 => 2,
@@ -191,6 +205,8 @@ fn launch_descriptor(
     bytes.extend_from_slice(&(policy_bytes as u64).to_le_bytes());
     bytes.extend_from_slice(&rule_hash.finalize());
     bytes.extend_from_slice(&target_metadata_pin);
+    bytes.extend_from_slice(&argv_pins.daemon);
+    bytes.extend_from_slice(&argv_pins.monitor);
     Ok(bytes)
 }
 
@@ -206,6 +222,7 @@ pub fn canonical_launch_descriptor(
     policy_pin: [u8; 32],
     policy_bytes: usize,
     expected: &NtsGateMountProfile,
+    argv_pins: NtsGateArgvPins,
 ) -> Checked<Vec<u8>> {
     launch_descriptor(
         arch,
@@ -214,6 +231,7 @@ pub fn canonical_launch_descriptor(
         policy_bytes,
         &expected.checked()?,
         expected.expected_target_metadata_digest,
+        argv_pins,
     )
 }
 
@@ -224,12 +242,16 @@ fn static_digest(
     policy_bytes: usize,
     rules: &BTreeMap<String, NtsGateMountRule>,
     target_metadata_pin: [u8; 32],
+    argv_pins: NtsGateArgvPins,
 ) -> Checked<[u8; 32]> {
-    if [launch_pin, runtime_pin].contains(&[0; 32]) || !valid_policy_pin(policy_pin, policy_bytes) {
+    if [launch_pin, runtime_pin].contains(&[0; 32])
+        || !valid_policy_pin(policy_pin, policy_bytes)
+        || !argv_pins.valid()
+    {
         return Err(BAD);
     }
     let mut h = Sha3_256::new();
-    h.update(b"mipsorcu/nts/static-gate-profile/v3\0");
+    h.update(b"mipsorcu/nts/static-gate-profile/v4\0");
     h.update([1]); // deferred route only
     h.update(launch_pin);
     h.update(runtime_pin);
@@ -237,6 +259,8 @@ fn static_digest(
     h.update((policy_bytes as u64).to_le_bytes());
     hash_rules(&mut h, rules);
     h.update(target_metadata_pin);
+    h.update(argv_pins.daemon);
+    h.update(argv_pins.monitor);
     Ok(h.finalize().into())
 }
 
@@ -249,6 +273,7 @@ pub fn static_profile_digest(
     policy_pin: [u8; 32],
     policy_bytes: usize,
     expected: &NtsGateMountProfile,
+    argv_pins: NtsGateArgvPins,
 ) -> Checked<[u8; 32]> {
     static_digest(
         launch_pin,
@@ -257,6 +282,7 @@ pub fn static_profile_digest(
         policy_bytes,
         &expected.checked()?,
         expected.expected_target_metadata_digest,
+        argv_pins,
     )
 }
 
@@ -284,6 +310,9 @@ pub struct NtsGateRuntimeDeclaration<'a> {
     pub manifest: &'a PinnedNtsRuntimeManifest,
     pub closure: &'a NtsElfClosureInspection,
     pub expected_arch: NtsRuntimeArch,
+    pub collector_plan: &'a NtsCollectorPlan,
+    pub daemon: NtsChronyArgvClaim<'a>,
+    pub monitor: NtsChronyArgvClaim<'a>,
 }
 
 /// Independently pinned policy metadata and a bounded observation bracket.
@@ -369,29 +398,69 @@ impl NtsGateAuditPlan {
         Ok(())
     }
 
-    /// Check exact canonical v2 launch descriptor content, expected
+    /// Check exact canonical v3 launch descriptor content, expected
     /// architecture claim, exact runtime bytes, parsed manifest and its
-    /// parser-issued ELF declaration report against independent pins
+    /// parser-issued ELF declaration report and both chrony argv claims against independent pins
     /// and an independently pinned static expected mount profile.
     /// No observation is an input here. The static pin must not be derived
     /// from the submitted claims. This does not authenticate actual argv,
     /// runtime or provenance.
     pub fn bind_profile(
-        mut self,
+        self,
         launch: &[u8],
         runtime: NtsGateRuntimeDeclaration<'_>,
         expected: &NtsGateMountProfile,
         order: NtsGateSampleOrder,
         expected_static_digest: [u8; 32],
+        argv_pins: NtsGateArgvPins,
     ) -> Checked<Self> {
+        runtime.manifest.check_elf_declaration(
+            self.correlation.runtime_manifest,
+            runtime.expected_arch,
+            runtime.closure,
+        )?;
+        runtime.manifest.check_chrony_argv_claim(
+            runtime.collector_plan,
+            NtsChronyExecutable::Daemon,
+            &runtime.daemon,
+            argv_pins.daemon,
+        )?;
+        runtime.manifest.check_chrony_argv_claim(
+            runtime.collector_plan,
+            NtsChronyExecutable::Monitor,
+            &runtime.monitor,
+            argv_pins.monitor,
+        )?;
+        self.bind_static_claims(
+            launch,
+            (runtime.bytes, runtime.expected_arch),
+            expected,
+            order,
+            expected_static_digest,
+            argv_pins,
+        )
+    }
+
+    // Internal pure comparison after all production declarations are checked.
+    // Synthetic mount tests exercise the static stage independently.
+    fn bind_static_claims(
+        mut self,
+        launch: &[u8],
+        runtime: (&[u8], NtsRuntimeArch),
+        expected: &NtsGateMountProfile,
+        order: NtsGateSampleOrder,
+        expected_static_digest: [u8; 32],
+        argv_pins: NtsGateArgvPins,
+    ) -> Checked<Self> {
+        let (runtime_bytes, expected_arch) = runtime;
         const MAX_DESCRIPTOR: usize = 128 * 1024;
         if self.profile.is_some()
             || launch.is_empty()
             || launch.len() > MAX_DESCRIPTOR
-            || runtime.bytes.is_empty()
-            || runtime.bytes.len() > MAX_DESCRIPTOR
+            || runtime_bytes.is_empty()
+            || runtime_bytes.len() > MAX_DESCRIPTOR
             || <[u8; 32]>::from(Sha3_256::digest(launch)) != self.correlation.launch_plan
-            || <[u8; 32]>::from(Sha3_256::digest(runtime.bytes))
+            || <[u8; 32]>::from(Sha3_256::digest(runtime_bytes))
                 != self.correlation.runtime_manifest
             || order.before == [0; 32]
             || order.after == [0; 32]
@@ -400,20 +469,16 @@ impl NtsGateAuditPlan {
         {
             return Err(BAD);
         }
-        runtime.manifest.check_elf_declaration(
-            self.correlation.runtime_manifest,
-            runtime.expected_arch,
-            runtime.closure,
-        )?;
         let rules = expected.checked()?;
         if launch
             != launch_descriptor(
-                runtime.expected_arch,
+                expected_arch,
                 self.correlation.runtime_manifest,
                 self.policy_digest,
                 self.policy_bytes,
                 &rules,
                 expected.expected_target_metadata_digest,
+                argv_pins,
             )?
         {
             return Err(BAD);
@@ -425,6 +490,7 @@ impl NtsGateAuditPlan {
             self.policy_bytes,
             &rules,
             expected.expected_target_metadata_digest,
+            argv_pins,
         )?;
         if static_digest != expected_static_digest {
             return Err(BAD);
@@ -447,6 +513,19 @@ impl NtsGateAuditPlan {
             digest: h.finalize().into(),
         });
         Ok(self)
+    }
+
+    #[cfg(test)]
+    pub(super) fn bind_mount_fixture(
+        self,
+        launch: &[u8],
+        runtime: (&[u8], NtsRuntimeArch),
+        expected: &NtsGateMountProfile,
+        order: NtsGateSampleOrder,
+        pin: [u8; 32],
+        argv_pins: NtsGateArgvPins,
+    ) -> Checked<Self> {
+        self.bind_static_claims(launch, runtime, expected, order, pin, argv_pins)
     }
 
     /// Static identifier compared with the supplied independent pin.
