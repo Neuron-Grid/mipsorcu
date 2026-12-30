@@ -1397,3 +1397,203 @@ async fn key_rotation_status_contract_rejects_duplicate_rows()
     )
     .await
 }
+
+async fn assert_incident_receipt_contract(case: &'static str, expected: Option<bool>) {
+    use mipsorcu::incident::{
+        IncidentRecordError, IncidentRecordInput, IncidentRecorder, IncidentSeverity, IncidentType,
+        NotificationResult,
+    };
+    use mipsorcu::server::ledger_appender::LedgerAppender;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_incident_recently_seen"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(false))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/v1/ledger_chain_state"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+            "last_sequence_no": 0,
+            "last_entry_hash": format!("\\x{}", "00".repeat(32)),
+        }])))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_record_incident"))
+        .respond_with(move |request: &Request| {
+            let request: Value = serde_json::from_slice(&request.body).expect("request JSON");
+            let mut row = json!({
+                "audit_event_id": request["p_audit_event_id"],
+                "ledger_entry_id": request["p_ledger_entry"]["p_ledger_entry_id"],
+                "suppressed": false,
+            });
+            match case {
+                "suppressed" | "suppressed_foreign_audit" => {
+                    row["suppressed"] = json!(true);
+                    row["ledger_entry_id"] = Value::Null;
+                }
+                "suppressed_with_ledger" => row["suppressed"] = json!(true),
+                "foreign_ledger" => row["ledger_entry_id"] = json!(AUDIT_EVENT_ID),
+                "invalid_ledger" => row["ledger_entry_id"] = json!("invalid-ledger-id"),
+                "missing_ledger" => row["ledger_entry_id"] = Value::Null,
+                "normalized_ids" => {
+                    row["audit_event_id"] =
+                        json!(row["audit_event_id"].as_str().unwrap().to_ascii_uppercase());
+                    row["ledger_entry_id"] = json!(
+                        row["ledger_entry_id"]
+                            .as_str()
+                            .unwrap()
+                            .to_ascii_uppercase()
+                    );
+                }
+                _ => {}
+            }
+            if matches!(case, "foreign_audit" | "suppressed_foreign_audit") {
+                row["audit_event_id"] = json!(AUDIT_EVENT_ID);
+            }
+            let rows = match case {
+                "empty" => json!([]),
+                "duplicate" => json!([row.clone(), row]),
+                "conflict" => {
+                    let mut second = row.clone();
+                    second["suppressed"] = json!(true);
+                    second["ledger_entry_id"] = Value::Null;
+                    json!([row, second])
+                }
+                _ => json!([row]),
+            };
+            ResponseTemplate::new(200).set_body_json(rows)
+        })
+        .mount(&server)
+        .await;
+    let client = Arc::new(SupabaseClient::new(
+        reqwest::Client::new(),
+        server.uri(),
+        "synthetic-service-role",
+        "synthetic-publishable",
+    ));
+    let appender = Arc::new(LedgerAppender::new(
+        client.clone(),
+        ledger_signing_key_for_tests(),
+    ));
+    let recorder = IncidentRecorder::new(client, appender, "none");
+    let outcome = recorder
+        .record(IncidentRecordInput::new(
+            IncidentType::HashChainMismatch,
+            IncidentSeverity::High,
+            "test-receipt",
+            "test-receipt",
+            "ledger_hash_chain_mismatch",
+        ))
+        .await;
+    let requests = server.received_requests().await.expect("captured requests");
+    let writes: Vec<_> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_record_incident")
+        .collect();
+    eprintln!(
+        "incident receipt {case}: accepted={}, suppressed={:?}, rpc={}, record_rpc={}",
+        outcome.is_ok(),
+        outcome.as_ref().ok().map(|v| v.suppressed),
+        requests.len(),
+        writes.len()
+    );
+    assert_eq!(writes.len(), 1);
+    assert_eq!(requests.len(), 3);
+    let body: Value = serde_json::from_slice(&writes[0].body).expect("request JSON");
+    assert_eq!(
+        body["p_ledger_entry"]["p_source_event_id"],
+        body["p_audit_event_id"]
+    );
+    match expected {
+        Some(suppressed) => {
+            let result = outcome.expect("correct receipt");
+            assert_eq!(result.suppressed, suppressed);
+            assert_eq!(
+                result.notification_result,
+                NotificationResult::NotConfigured
+            );
+            assert_eq!(
+                result.audit_event_id,
+                Some(AuditEventId::parse(body["p_audit_event_id"].as_str().unwrap()).unwrap())
+            );
+        }
+        None => {
+            let error = outcome.expect_err("contradictory receipt must be rejected");
+            if case == "empty" {
+                assert!(matches!(
+                    error,
+                    IncidentRecordError::Supabase(SupabaseRpcError::EmptyResult)
+                ));
+            } else {
+                assert!(matches!(
+                    error,
+                    IncidentRecordError::Supabase(SupabaseRpcError::InvalidResponse(_))
+                ));
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn incident_receipt_contract_normal() {
+    assert_incident_receipt_contract("normal", Some(false)).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn incident_receipt_contract_suppressed() {
+    assert_incident_receipt_contract("suppressed", Some(true)).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn incident_receipt_contract_normalized_ids() {
+    assert_incident_receipt_contract("normalized_ids", Some(false)).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn incident_receipt_contract_foreign_audit() {
+    assert_incident_receipt_contract("foreign_audit", None).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn incident_receipt_contract_suppressed_foreign_audit() {
+    assert_incident_receipt_contract("suppressed_foreign_audit", None).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn incident_receipt_contract_foreign_ledger() {
+    assert_incident_receipt_contract("foreign_ledger", None).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn incident_receipt_contract_invalid_ledger() {
+    assert_incident_receipt_contract("invalid_ledger", None).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn incident_receipt_contract_missing_ledger() {
+    assert_incident_receipt_contract("missing_ledger", None).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn incident_receipt_contract_suppressed_with_ledger() {
+    assert_incident_receipt_contract("suppressed_with_ledger", None).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn incident_receipt_contract_empty() {
+    assert_incident_receipt_contract("empty", None).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn incident_receipt_contract_duplicate() {
+    assert_incident_receipt_contract("duplicate", None).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn incident_receipt_contract_conflict() {
+    assert_incident_receipt_contract("conflict", None).await;
+}
