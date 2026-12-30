@@ -40,7 +40,7 @@ class SecurityWorkflowTest < Minitest::Test
     assert_includes jobs.fetch('cargo_deny').fetch('steps').map { |step| step['run'] }.compact,
                     'cargo deny --locked check'
     vet_commands = jobs.fetch('cargo_vet').fetch('steps').map { |step| step['run'] }.compact
-    assert_includes vet_commands, 'cargo vet --locked --no-minimize-exemptions'
+    assert_includes vet_commands, 'python3 -B scripts/check-cargo-vet-report.py product'
     assert_includes vet_commands, 'python3 scripts/check-cargo-vet-exemptions.py'
     exemption_step = jobs.fetch('cargo_vet').fetch('steps').find do |step|
       step['run'] == 'python3 scripts/check-cargo-vet-exemptions.py'
@@ -48,6 +48,7 @@ class SecurityWorkflowTest < Minitest::Test
     assert_equal '${{ always() }}', exemption_step.fetch('if')
     validation_commands = jobs.fetch('validation_tests').fetch('steps').map { |step| step['run'] }.compact
     assert_includes validation_commands, 'python3 scripts/tests/test-cargo-vet-exemptions.py'
+    assert_includes validation_commands, 'python3 -B scripts/tests/test-cargo-vet-report.py'
     assert_includes validation_commands, 'python3 scripts/tests/test_ci_policy.py'
     assert_includes validation_commands, 'python3 -B scripts/tests/test-cargo-test-watchdog.py'
     assert_includes validation_commands, 'python3 -B scripts/tests/auditor-boundary-contract-test.py'
@@ -62,7 +63,7 @@ class SecurityWorkflowTest < Minitest::Test
     jobs = workflow
     {
       'cargo_deny' => ['install_deny', 'cargo deny --locked --manifest-path orchestrator/Cargo.toml --config deny.toml check'],
-      'cargo_vet' => ['install_vet', 'cargo vet --locked --no-minimize-exemptions --manifest-path orchestrator/Cargo.toml --store-path supply-chain']
+      'cargo_vet' => ['install_vet', 'python3 -B scripts/check-cargo-vet-report.py orchestrator']
     }.each do |job, (install, command)|
       steps = jobs.fetch(job).fetch('steps')
       installation = steps.index { |step| step['id'] == install }

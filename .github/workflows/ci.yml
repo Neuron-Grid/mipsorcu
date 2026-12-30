@@ -113,10 +113,10 @@ jobs:
       - id: install_vet
         run: cargo install --locked cargo-vet --version 0.10.2
       - name: Vet product dependencies
-        run: cargo vet --locked --no-minimize-exemptions
+        run: python3 -B scripts/check-cargo-vet-report.py product
       - name: Vet orchestrator dependencies
         if: ${{ !cancelled() && steps.install_vet.outcome == 'success' }}
-        run: cargo vet --locked --no-minimize-exemptions --manifest-path orchestrator/Cargo.toml --store-path supply-chain
+        run: python3 -B scripts/check-cargo-vet-report.py orchestrator
       - if: ${{ always() }}
         run: python3 scripts/check-cargo-vet-exemptions.py
 
@@ -178,6 +178,7 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 scripts/tests/test-cargo-vet-exemptions.py
+      - run: python3 -B scripts/tests/test-cargo-vet-report.py
       - run: python3 scripts/tests/test_ci_policy.py
       - run: python3 -B scripts/tests/test-cargo-test-watchdog.py
       - run: python3 -B scripts/tests/auditor-boundary-contract-test.py

@@ -111,6 +111,7 @@ CI のジョブ名・実行順序は [CI workflow](../../.github/workflows/ci.ym
 | `Supabase validation` の `bash scripts/check-core.sh db` | 起動後に実行された pgTAP の結果を確認します。起動成功だけでは DB 検証合格ではありません。 |
 | `Disposable failure injection` の `Prepare fixed failure-injection images` | イメージ取得制限などで失敗した場合、後続のシナリオは skip となり未実施です。製品の検証失敗とも合格とも判定しません。 |
 | `Disposable E2E` の実行ステップ | 使い捨ての製品 E2E の結果を確認します。障害注入とは別の検証です。 |
+| `cargo-vet` | `safe-to-run` の監査不足のみ警告として扱います。ジョブ成功は監査合格を意味しないため JSON の結論と警告を確認します。違反の衝突、ツール異常、例外登録は失敗です。 |
 | `Required validation result` | 必須ジョブすべてが成功したときだけ合格します。未実施・失敗を合格に置き換えません。 |
 
 起動失敗や取得制限が解消した場合も、対象の run で実際に試験が完了したことを確認してください。診断のために別のジョブのコンテナを停止したり、固定イメージや必須検査を省略したりする必要はありません。

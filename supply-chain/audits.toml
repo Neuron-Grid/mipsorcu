@@ -3,6 +3,20 @@
 
 [audits]
 
+[[trusted.async-trait]]
+criteria = "safe-to-run"
+user-id = 3618 # David Tolnay (dtolnay)
+start = "2026-08-08"
+end = "2027-06-01"
+notes = "Publisher trust, not a source audit. crates.io async-trait 0.1.92 publisher dtolnay checked 2026-12-31; upstream https://github.com/dtolnay/async-trait."
+
+[[trusted.bytes]]
+criteria = "safe-to-run"
+user-id = 6741 # Alice Ryhl (Darksonn)
+start = "2026-07-08"
+end = "2027-06-01"
+notes = "Publisher trust, not a source audit. crates.io bytes 1.12.1 publisher Darksonn checked 2026-12-31; upstream https://github.com/tokio-rs/bytes."
+
 [[trusted.hyper]]
 criteria = "safe-to-deploy"
 user-id = 359 # Sean McArthur (seanmonstar)
@@ -14,6 +28,13 @@ criteria = "safe-to-deploy"
 user-id = 189 # Andrew Gallant (BurntSushi)
 start = "2019-07-07"
 end = "2027-06-01"
+
+[[trusted.proc-macro2]]
+criteria = "safe-to-run"
+user-id = 3618 # David Tolnay (dtolnay)
+start = "2026-07-19"
+end = "2027-06-01"
+notes = "Publisher trust, not a source audit. crates.io proc-macro2 1.0.107 publisher dtolnay checked 2026-12-31; upstream https://github.com/dtolnay/proc-macro2."
 
 [[trusted.regex-automata]]
 criteria = "safe-to-deploy"
@@ -33,6 +54,13 @@ user-id = 359 # Sean McArthur (seanmonstar)
 start = "2019-03-04"
 end = "2027-06-01"
 
+[[trusted.rustversion]]
+criteria = "safe-to-run"
+user-id = 3618 # David Tolnay (dtolnay)
+start = "2026-07-07"
+end = "2027-06-01"
+notes = "Publisher trust, not a source audit. crates.io rustversion 1.0.23 publisher dtolnay checked 2026-12-31; upstream https://github.com/dtolnay/rustversion."
+
 [[trusted.serde_json]]
 criteria = "safe-to-deploy"
 user-id = 3618 # David Tolnay (dtolnay)
@@ -50,6 +78,34 @@ criteria = "safe-to-deploy"
 user-id = 3618 # David Tolnay (dtolnay)
 start = "2019-10-09"
 end = "2027-06-01"
+
+[[trusted.thiserror-impl]]
+criteria = "safe-to-run"
+user-id = 3618 # David Tolnay (dtolnay)
+start = "2026-09-23"
+end = "2027-06-01"
+notes = "Publisher trust, not a source audit. crates.io thiserror-impl 2.0.21 publisher dtolnay checked 2026-12-31; upstream https://github.com/dtolnay/thiserror."
+
+[[trusted.tokio]]
+criteria = "safe-to-run"
+user-id = 6741 # Alice Ryhl (Darksonn)
+start = "2026-10-21"
+end = "2027-06-01"
+notes = "Publisher trust, not a source audit. crates.io tokio 1.54.1 publisher Darksonn checked 2026-12-31; upstream https://github.com/tokio-rs/tokio."
+
+[[trusted.tokio-macros]]
+criteria = "safe-to-run"
+user-id = 6741 # Alice Ryhl (Darksonn)
+start = "2026-07-29"
+end = "2027-06-01"
+notes = "Publisher trust, not a source audit. crates.io tokio-macros 2.7.2 publisher Darksonn checked 2026-12-31; upstream https://github.com/tokio-rs/tokio."
+
+[[trusted.tokio-util]]
+criteria = "safe-to-run"
+user-id = 6741 # Alice Ryhl (Darksonn)
+start = "2026-10-09"
+end = "2027-06-01"
+notes = "Publisher trust, not a source audit. crates.io tokio-util 0.7.20 publisher Darksonn checked 2026-12-31; upstream https://github.com/tokio-rs/tokio."
 
 [[trusted.tower-http]]
 criteria = "safe-to-deploy"
