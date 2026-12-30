@@ -1,8 +1,23 @@
-//! Pure consistency checks for a proposed closed-gate observation transcript.
-//! Inputs are claims, not kernel evidence. No executable policy, live file
+//! Consistency checks for a proposed closed-gate observation transcript.
+//! The claim-only path accepts decoded data. The typed path additionally
+//! requires held historical mount inspections; labels, times, coordinate
+//! and creator provenance remain claims. No executable policy, live file
 //! descriptor, launch grant, or indication a gate may be released is returned.
 
 use super::argv::NtsChronyArgvClaim;
+#[cfg(all(
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+use super::mounts::live::NtsEffectiveMountInspection;
+#[cfg(any(
+    test,
+    all(
+        target_endian = "little",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+use super::mounts::{NtsEffectiveMountTarget, NtsMountCredentialCoordinate, NtsMountTargetClaims};
 use super::{
     BAD, Checked, NtsRuntimeArch, PinnedNtsRuntimeManifest,
     elf::NtsElfClosureInspection,
@@ -73,6 +88,53 @@ pub struct NtsGateMountSample<'a> {
     pub inventory: &'a NtsMountInventory,
 }
 
+/// A borrowed, historically inspected mount set and separately supplied
+/// correlation claims. Neither the label, BOOTTIME nor credential coordinate
+/// is acquired by the mount adapter. Holding this value is not authorization.
+///
+/// A decoded inventory alone cannot substitute for the held inspection:
+/// ```compile_fail,E0308
+/// use mipsorcu_orchestrator::native_nts_collector::runtime::{
+///     gate_audit::NtsGateHeldMountSample,
+///     mounts::{NtsMountCredentialCoordinate, NtsMountInventory},
+/// };
+/// fn substitute(inventory: &NtsMountInventory, coordinate: NtsMountCredentialCoordinate)
+///     -> NtsGateHeldMountSample<'_, '_> {
+///     NtsGateHeldMountSample {
+///         label: [1; 32], boottime_ns: 1, profile_binding: [2; 32],
+///         coordinate, inspection: inventory,
+///     }
+/// }
+/// ```
+#[cfg(all(
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[derive(Clone, Copy)]
+pub struct NtsGateHeldMountSample<'a, 'ns> {
+    pub label: [u8; 32],
+    pub boottime_ns: u64,
+    pub profile_binding: [u8; 32],
+    /// Claimed observation coordinate, not a measured namespace/mapping.
+    pub coordinate: NtsMountCredentialCoordinate,
+    pub inspection: &'a NtsEffectiveMountInspection<'ns>,
+}
+
+#[cfg(all(
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+impl NtsGateHeldMountSample<'_, '_> {
+    fn claims(&self) -> NtsGateMountSample<'_> {
+        NtsGateMountSample {
+            label: self.label,
+            boottime_ns: self.boottime_ns,
+            profile_binding: self.profile_binding,
+            inventory: self.inspection.inventory(),
+        }
+    }
+}
+
 /// Static expectation selected separately from creation and observation.
 /// Dynamic mount IDs, parent IDs and device labels are not normative.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -114,6 +176,22 @@ impl NtsGateMountProfile {
 struct GateProfile {
     order: NtsGateSampleOrder,
     rules: BTreeMap<String, NtsGateMountRule>,
+    #[cfg(any(
+        test,
+        all(
+            target_endian = "little",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    target_metadata: Vec<NtsMountTargetRule>,
+    #[cfg(any(
+        test,
+        all(
+            target_endian = "little",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    target_metadata_digest: [u8; 32],
     static_digest: [u8; 32],
     digest: [u8; 32],
 }
@@ -509,6 +587,22 @@ impl NtsGateAuditPlan {
         self.profile = Some(GateProfile {
             order,
             rules,
+            #[cfg(any(
+                test,
+                all(
+                    target_endian = "little",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
+            ))]
+            target_metadata: expected.target_metadata.clone(),
+            #[cfg(any(
+                test,
+                all(
+                    target_endian = "little",
+                    any(target_arch = "x86_64", target_arch = "aarch64")
+                )
+            ))]
+            target_metadata_digest: expected.expected_target_metadata_digest,
             static_digest,
             digest: h.finalize().into(),
         });
@@ -537,6 +631,108 @@ impl NtsGateAuditPlan {
     /// Canonical per-run identifier of supplied claims only, not authority.
     pub fn profile_binding(&self) -> Checked<[u8; 32]> {
         Ok(self.profile.as_ref().ok_or(BAD)?.digest)
+    }
+
+    // Pure comparison, using the normative target metadata already bound
+    // into the static profile and the separately supplied creator claims.
+    #[cfg(any(
+        test,
+        all(
+            target_endian = "little",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    fn check_historical_target_data(
+        &self,
+        inventory: &NtsMountInventory,
+        checked_targets: &BTreeMap<u64, NtsEffectiveMountTarget>,
+        coordinate: NtsMountCredentialCoordinate,
+        creator: NtsMountTargetClaims<'_>,
+        observed_coordinate: NtsMountCredentialCoordinate,
+    ) -> Checked<()> {
+        let profile = self.profile.as_ref().ok_or(BAD)?;
+        let (namespace, root_id) = inventory.identity_labels();
+        if (namespace, root_id)
+            != (
+                self.correlation.mount_namespace,
+                self.correlation.root_mount,
+            )
+            || checked_targets.iter().any(|(&id, target)| id != target.id)
+        {
+            return Err(BAD);
+        }
+        let targets: Vec<_> = checked_targets.values().cloned().collect();
+        inventory.check_target_claims(
+            &profile.target_metadata,
+            profile.target_metadata_digest,
+            coordinate,
+            creator,
+            NtsMountTargetClaims {
+                namespace,
+                root_id,
+                coordinate: observed_coordinate,
+                targets: &targets,
+            },
+        )
+    }
+
+    /// Check two independently obtained held mount inspections against the
+    /// existing claim-only bracket and static normative mount/target profile.
+    /// The same independently supplied creator identity claims and expected
+    /// credential coordinate must match both sets. Labels, times, creator
+    /// claims and actual coordinate/mapping are NOT authenticated by this
+    /// adapter; neither sample proves freshness, atomicity or gate state.
+    /// This is a historical consistency check, not authority, and returns
+    /// only unit. No real deployment calls this path yet.
+    #[cfg(all(
+        target_endian = "little",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub fn check_held_mount_consistency(
+        &self,
+        policy: &[u8],
+        order: NtsGateSampleOrder,
+        before: (NtsGateClaim, NtsGateHeldMountSample<'_, '_>),
+        after: (NtsGateClaim, NtsGateHeldMountSample<'_, '_>),
+        coordinate: NtsMountCredentialCoordinate,
+        creator: NtsMountTargetClaims<'_>,
+    ) -> Checked<()> {
+        self.check_consistency(
+            policy,
+            order,
+            before.0,
+            before.1.claims(),
+            after.0,
+            after.1.claims(),
+        )?;
+        for sample in [before.1, after.1] {
+            self.check_historical_target_data(
+                sample.inspection.inventory(),
+                sample.inspection.checked_targets(),
+                coordinate,
+                creator,
+                sample.coordinate,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn check_historical_target_fixture(
+        &self,
+        inventory: &NtsMountInventory,
+        targets: &BTreeMap<u64, NtsEffectiveMountTarget>,
+        coordinate: NtsMountCredentialCoordinate,
+        creator: NtsMountTargetClaims<'_>,
+        observed_coordinate: NtsMountCredentialCoordinate,
+    ) -> Checked<()> {
+        self.check_historical_target_data(
+            inventory,
+            targets,
+            coordinate,
+            creator,
+            observed_coordinate,
+        )
     }
 
     /// Rejects inconsistent claimed pre-transmission state on either side of

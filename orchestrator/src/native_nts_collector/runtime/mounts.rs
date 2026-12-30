@@ -1078,6 +1078,142 @@ mod tests {
         let ids = complete(&[ROOT, CHILD]);
         let first = NtsMountInventory::check(ns_info(2), ROOT, &ids, &f, &expected).unwrap();
         let second = NtsMountInventory::check(ns_info(2), ROOT, &ids, &f, &expected).unwrap();
+        // Synthetic data exercises the same pure target comparison used
+        // by the held-inspection path. This does not construct an inspection.
+        let coordinate = NtsMountCredentialCoordinate {
+            user_namespace: 5,
+            overflow_uid: 65534,
+            overflow_gid: 65534,
+        };
+        let targets = [
+            NtsEffectiveMountTarget {
+                point: "/".into(),
+                id: ROOT,
+                device_major: 8,
+                device_minor: 1,
+                inode: 20,
+                mode: 0o040555,
+                uid: 10001,
+                gid: 10001,
+                rdev_major: 0,
+                rdev_minor: 0,
+            },
+            NtsEffectiveMountTarget {
+                point: "/dev".into(),
+                id: CHILD,
+                device_major: 8,
+                device_minor: 1,
+                inode: 21,
+                mode: 0o040755,
+                uid: 10001,
+                gid: 10001,
+                rdev_major: 0,
+                rdev_minor: 0,
+            },
+        ];
+        let creator = NtsMountTargetClaims {
+            namespace: 77,
+            root_id: ROOT,
+            coordinate,
+            targets: &targets,
+        };
+        let actual: BTreeMap<_, _> = targets.iter().map(|t| (t.id, t.clone())).collect();
+        for inventory in [&first, &second] {
+            plan.check_historical_target_fixture(
+                inventory, &actual, coordinate, creator, coordinate,
+            )
+            .unwrap();
+        }
+        for id in [ROOT, CHILD] {
+            for field in 0..8 {
+                let mut changed = actual.clone();
+                let target = changed.get_mut(&id).unwrap();
+                match field {
+                    0 => target.inode += 1,
+                    1 => target.mode ^= 0o200,
+                    2 => target.uid += 1,
+                    3 => target.gid += 1,
+                    4 => target.rdev_minor += 1,
+                    5 => target.device_minor += 1,
+                    6 => target.point.push_str("extra"),
+                    _ => target.id += 1,
+                }
+                assert!(
+                    plan.check_historical_target_fixture(
+                        &second, &changed, coordinate, creator, coordinate
+                    )
+                    .is_err()
+                );
+            }
+        }
+        let mut missing = actual.clone();
+        missing.remove(&CHILD);
+        assert!(
+            plan.check_historical_target_fixture(&first, &missing, coordinate, creator, coordinate)
+                .is_err()
+        );
+        assert!(
+            plan.check_historical_target_fixture(
+                &first,
+                &actual,
+                coordinate,
+                creator,
+                NtsMountCredentialCoordinate {
+                    user_namespace: 6,
+                    ..coordinate
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            plan.check_historical_target_fixture(
+                &first,
+                &actual,
+                coordinate,
+                NtsMountTargetClaims {
+                    namespace: 78,
+                    ..creator
+                },
+                coordinate
+            )
+            .is_err()
+        );
+        let overflow = NtsMountCredentialCoordinate {
+            overflow_uid: 10001,
+            ..coordinate
+        };
+        assert!(
+            plan.check_historical_target_fixture(
+                &first,
+                &actual,
+                overflow,
+                NtsMountTargetClaims {
+                    coordinate: overflow,
+                    ..creator
+                },
+                overflow
+            )
+            .is_err()
+        );
+        // A creator and observer agreeing on a changed owner still
+        // cannot override the independently bound normative target rule.
+        let mut changed_targets = targets.clone();
+        changed_targets[1].uid += 1;
+        let changed_map = changed_targets.iter().map(|t| (t.id, t.clone())).collect();
+        assert!(
+            plan.check_historical_target_fixture(
+                &first,
+                &changed_map,
+                coordinate,
+                NtsMountTargetClaims {
+                    targets: &changed_targets,
+                    ..creator
+                },
+                coordinate
+            )
+            .is_err()
+        );
+
         let a = NtsGateMountSample {
             label: order.before,
             boottime_ns: before.boottime_ns,

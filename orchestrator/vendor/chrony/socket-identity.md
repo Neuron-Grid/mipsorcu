@@ -935,3 +935,19 @@ actual namespace or global immutability, creator trust, freshness after
 return, or authorization. A later effective bind has a new mount ID;
 only independently qualified device/inode correlation is appropriate,
 not equality of pre-overlay and effective mount IDs.
+
+
+A separate held-mount consistency path accepts two borrowed
+`NtsEffectiveMountInspection` values rather than arbitrary decoded
+inventories. It reuses the existing ordered, bounded claim checks and
+compares each inspection's complete historical target identity map to the
+same independently supplied creator target claims and to the independently
+pinned normative metadata retained in the bound static gate profile. The
+static descriptor and digest formats are unchanged. A matching claimed
+coordinate is required and ambiguous overflow IDs are rejected; the actual
+coordinate/mappings, creator provenance, sample labels and times, and
+gate state are not authenticated by this check. The reports retain FDs,
+but cannot establish freshness or absence of changes that were reversed.
+The pre-overlay/effective root association and actual observation of clock,
+gate and credential coordinate remain separate. The result is unit, not
+release authorization, and no live caller is wired or tested.
