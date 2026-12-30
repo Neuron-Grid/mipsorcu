@@ -37,12 +37,7 @@ impl SupabaseClient {
             .await
             .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?;
 
-        let outcome = rows
-            .into_iter()
-            .next()
-            .ok_or(SupabaseRpcError::EmptyResult)
-            .and_then(AppendLedgerEntryOutcome::try_from)?;
-        validate_append_receipt(entry, outcome)
+        validate_single_append_receipt(entry, rows)
     }
 
     pub async fn call_append_audit_event_with_ledger(
@@ -60,12 +55,7 @@ impl SupabaseClient {
             .await
             .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?;
 
-        let outcome = rows
-            .into_iter()
-            .next()
-            .ok_or(SupabaseRpcError::EmptyResult)
-            .and_then(AppendLedgerEntryOutcome::try_from)?;
-        validate_append_receipt(entry, outcome)
+        validate_single_append_receipt(entry, rows)
     }
 
     pub async fn fetch_ledger_chain_head(&self) -> Result<LedgerChainHead, SupabaseRpcError> {
@@ -93,6 +83,22 @@ impl SupabaseClient {
             .ok_or(SupabaseRpcError::EmptyResult)
             .and_then(LedgerChainHead::try_from)
     }
+}
+
+// Both append RPCs return one row from rpc_append_ledger_entry, including
+// replay. A matching first row cannot establish an unambiguous receipt.
+fn validate_single_append_receipt(
+    entry: &SignedLedgerEntry,
+    rows: Vec<AppendLedgerEntryResponse>,
+) -> Result<AppendLedgerEntryOutcome, SupabaseRpcError> {
+    let mut rows = rows.into_iter();
+    let row = rows.next().ok_or(SupabaseRpcError::EmptyResult)?;
+    if rows.next().is_some() {
+        return Err(SupabaseRpcError::InvalidResponse(
+            "ledger RPC receipt returned multiple rows".to_owned(),
+        ));
+    }
+    validate_append_receipt(entry, AppendLedgerEntryOutcome::try_from(row)?)
 }
 
 // The SQL RPC binds a successful insert/replay to the submitted entry.

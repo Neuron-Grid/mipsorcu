@@ -496,6 +496,9 @@ enum ReceiptCase {
     FreshWrongHeadHash,
     ReplayEarlier,
     ReplayWrongHeadHash,
+    Duplicate,
+    Conflict,
+    Empty,
 }
 
 async fn assert_ledger_receipt(case: ReceiptCase, atomic: bool) -> TestResult {
@@ -579,8 +582,19 @@ async fn assert_ledger_receipt(case: ReceiptCase, atomic: bool) -> TestResult {
                     receipt["replayed"] = json!(true);
                     receipt["chain_last_entry_hash"] = different_hash;
                 }
+                ReceiptCase::Duplicate | ReceiptCase::Conflict | ReceiptCase::Empty => {}
             }
-            ResponseTemplate::new(200).set_body_json(json!([receipt]))
+            let rows = match case {
+                ReceiptCase::Duplicate => json!([receipt.clone(), receipt]),
+                ReceiptCase::Conflict => {
+                    let mut second = receipt.clone();
+                    second["ledger_entry_id"] = json!("33333333-3333-4333-8333-333333333333");
+                    json!([receipt, second])
+                }
+                ReceiptCase::Empty => json!([]),
+                _ => json!([receipt]),
+            };
+            ResponseTemplate::new(200).set_body_json(rows)
         })
         .mount(&upstream)
         .await;
@@ -756,4 +770,34 @@ async fn ledger_receipt_direct_rejects_replay_wrong_head_hash() -> TestResult {
 #[tokio::test(flavor = "current_thread")]
 async fn ledger_receipt_atomic_rejects_replay_wrong_head_hash() -> TestResult {
     assert_ledger_receipt(ReceiptCase::ReplayWrongHeadHash, true).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ledger_receipt_cardinality_direct_duplicate() -> TestResult {
+    assert_ledger_receipt(ReceiptCase::Duplicate, false).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ledger_receipt_cardinality_direct_conflict() -> TestResult {
+    assert_ledger_receipt(ReceiptCase::Conflict, false).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ledger_receipt_cardinality_direct_empty() -> TestResult {
+    assert_ledger_receipt(ReceiptCase::Empty, false).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ledger_receipt_cardinality_atomic_duplicate() -> TestResult {
+    assert_ledger_receipt(ReceiptCase::Duplicate, true).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ledger_receipt_cardinality_atomic_conflict() -> TestResult {
+    assert_ledger_receipt(ReceiptCase::Conflict, true).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ledger_receipt_cardinality_atomic_empty() -> TestResult {
+    assert_ledger_receipt(ReceiptCase::Empty, true).await
 }
