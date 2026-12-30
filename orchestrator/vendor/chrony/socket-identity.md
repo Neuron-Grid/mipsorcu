@@ -966,3 +966,22 @@ identity is bound here; values cannot establish cross-namespace
 comparability, current freshness or gate state. The gate sample label and
 time claims are still separate; there is no release authorization or
 production invocation. Tests use synthetic clock values only.
+
+The independent clock-coordinate adapter accepts a separately trusted held
+procfs root (which need not be mounted inside the sandbox), expected held
+time-namespace FD, canonical expected boot UUID and 64-bit NS_GET_ID.
+It confirms the current thread through the procfs self/thread-self links
+and fixed numeric PID/task/TID/ns walk, permitting traversal of the final
+active `time` basename only, never `time_for_children`. Before and after
+the open, the link spelling must be exactly `time:[<observed inode>]`
+with a canonical decimal inode. This rejects a static non-link alias
+but does not prove uninterrupted lookup history or detect privileged
+mount changes that were reversed. The actual nsfs type, NS_GET_ID and
+device/inode match the expected held namespace
+on two lookups; the exact boot ID is read from the held procfs root.
+The private report keeps the actual time FD and borrows the proc/expected
+FDs. A different proc PID coordinate fails closed. The proc root is for
+the trusted observer only, not the collector. This is historical
+coordinate data, not a qualified clock sample or proof of later
+namespace membership, freshness or gate state. No bracket or gate
+integration, authorization or live invocation is added; tests are pure.

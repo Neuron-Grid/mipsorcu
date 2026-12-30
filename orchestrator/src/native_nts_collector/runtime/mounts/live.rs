@@ -5,6 +5,8 @@
 //! target identities. An external watchdog must bound synchronous reads.
 //! No real syscall is made by the synthetic tests.
 
+pub mod clock_coordinate;
+
 use super::{
     BAD, Checked, FIXED, MASK, MAX_RESPONSE, NtsExpectedMount, NtsMountInventory, NtsMountList,
     NtsMountNamespaceInfo, NtsMountPages, PAGE, decode_namespace_info, unique, valid_path,
