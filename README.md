@@ -70,12 +70,17 @@ curl -fsS "http://127.0.0.1:3000/ready"
 
 ## テスト
 
+CI と同じ Rust 1.95.0 を使用し、リポジトリのルートで実行します。Rust の検証は `Cargo.lock` を維持したまま実行します。
+
 ```sh
-cargo fmt --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test
-supabase test db
+# CI と同じ Rust の検証
+bash scripts/check-core.sh rust
+
+# ローカルの Supabase が起動している場合のみ
+bash scripts/check-core.sh db
 ```
+
+`rust` は fmt、Clippy（全 target・全 feature、警告をエラー扱い）、locked のテストを順に実行します。DB 検証はローカルの Supabase 専用です。本番 DB に対して実行しないでください。
 
 E2E は [scripts/e2e/README.md](scripts/e2e/README.md)、その他のテストは [テスト](docs/development/testing.md) を参照してください。
 
