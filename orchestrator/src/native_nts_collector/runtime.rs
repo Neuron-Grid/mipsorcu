@@ -10,6 +10,11 @@ pub mod elf;
 pub mod gate_audit;
 pub mod mounts;
 pub mod observer;
+#[cfg(all(
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub mod pipe_metadata;
 
 use super::{NTS_GROUP, NTS_PASSWD, NtsCollectorError, NtsCollectorPlan, PinnedNtsCollector, pin};
 use crate::native_nts_transport::{EMPTY_RESOLV_CONF, FILES_ONLY_NSSWITCH};

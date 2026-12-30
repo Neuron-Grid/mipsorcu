@@ -1020,3 +1020,17 @@ not an observed gate timestamp. Neither the claimed bounds nor the gate
 state or times of any gate events are authenticated; equality is numeric
 consistency only. No live call, freshness proof, watchdog or authorization
 is added. Synthetic tests check the private numeric comparison only.
+
+The standalone held-pipe metadata inspection compares two separately
+borrowed original endpoints against an independently supplied pipe
+device/inode pin. Two matching read-only fstat/fstatfs/fcntl samples
+require pipefs FIFO, distinct descriptor numbers, CLOEXEC, read-only
+and write-only access respectively, no O_PATH, and matching owner,
+group and mode. Status flags are retained as historical data; they
+do not imply a reader is blocked. The private report borrows both
+original handles without creating or transferring descriptors. It
+does not inspect or consume any bytes, prove queue emptiness, EOF,
+absence of aliases, creator provenance, peer identity, prior activity,
+or actual gate association. Host trust and independent creator/FD
+hygiene remain necessary. No gate operation, live call or authorization
+is introduced. Synthetic tests exercise only private metadata checks.
