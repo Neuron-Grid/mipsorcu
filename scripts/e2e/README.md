@@ -101,6 +101,20 @@ runner は owner、別ユーザー、auditor の JWT を生成し、拒否応答
 
 `--failure-injection-auditor-boundary` は本体の監査 API 9 経路で認証と権限、書き込みメソッドの拒否、機密情報の非公開、バックエンドの RPC と監査記録を検証します。外部 UI の guard を確認するシナリオ 10 は別の必須検査です。現行 CI では固定コミットを利用できず、この検査は失敗扱いです。
 
+## CI の結果を確認する
+
+CI のジョブ名・実行順序は [CI workflow](../../.github/workflows/ci.yml) を参照してください。比較には対象コミット SHA と同じ run の結果を使い、別の run の合格を流用しないでください。
+
+| 確認する箇所 | 判定 |
+|---|---|
+| `Supabase validation` の `Start local Supabase` | 起動失敗時は `Report Supabase DB port diagnostics` のコンテナ状態・54322 番の待ち受けを確認します。DB 検証が skip なら未実施です。待ち受けプロセス名を取得できない場合もあるため、診断だけで競合元を断定しません。 |
+| `Supabase validation` の `bash scripts/check-core.sh db` | 起動後に実行された pgTAP の結果を確認します。起動成功だけでは DB 検証合格ではありません。 |
+| `Disposable failure injection` の `Prepare fixed failure-injection images` | イメージ取得制限などで失敗した場合、後続のシナリオは skip となり未実施です。製品の検証失敗とも合格とも判定しません。 |
+| `Disposable E2E` の実行ステップ | 使い捨ての製品 E2E の結果を確認します。障害注入とは別の検証です。 |
+| `Required validation result` | 必須ジョブすべてが成功したときだけ合格します。未実施・失敗を合格に置き換えません。 |
+
+起動失敗や取得制限が解消した場合も、対象の run で実際に試験が完了したことを確認してください。診断のために別のジョブのコンテナを停止したり、固定イメージや必須検査を省略したりする必要はありません。
+
 ## audit-ui の guard
 
 シナリオ 10 は audit-ui の固定コミットから guard と `src/` だけを取り出し、一時コンテナで実行します。元の状態で成功すること、POST を示すテストファイルを追加すると所定の診断を出して失敗すること、削除後に再び成功することを確認します。実行中のネットワークは遮断されます。
