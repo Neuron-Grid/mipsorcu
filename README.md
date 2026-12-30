@@ -45,7 +45,7 @@ mipsorcu/
 
 ## クイックスタート（ローカル開発）
 
-前提: Docker / Docker Compose、Supabase CLI、事前に生成した鍵（Master Key、alias 鍵 2 本、台帳の署名鍵。いずれも 32 byte の hex）。
+前提: Docker / Docker Compose、Supabase CLI 2.122.1（CI と同じ固定版）、事前に生成した鍵（Master Key、alias 鍵 2 本、台帳の署名鍵。いずれも 32 byte の hex）。
 
 ```sh
 # 1. ローカルの Supabase を起動し、migration を適用する（ローカル DB のデータは消えます）
@@ -80,7 +80,7 @@ bash scripts/check-core.sh rust
 bash scripts/check-core.sh db
 ```
 
-`rust` は fmt、Clippy（全 target・全 feature、警告をエラー扱い）、locked のテストを順に実行します。DB 検証はローカルの Supabase 専用です。本番 DB に対して実行しないでください。
+`rust` は fmt、Clippy（全 target・全 feature、警告をエラー扱い）、locked のテストを順に実行します。テストは `RUST_TEST_THREADS` を指定しない場合、既定で直列実行（1 thread）です。DB 検証はローカルの Supabase 専用です。本番 DB に対して実行しないでください。CI は `supabase/config.toml` の `[inbucket]` 設定を維持しているため Supabase CLI 2.122.1 を使用しています。設定を移行するまでは同じ版を使ってください。
 
 E2E は [scripts/e2e/README.md](scripts/e2e/README.md)、その他のテストは [テスト](docs/development/testing.md) を参照してください。
 
