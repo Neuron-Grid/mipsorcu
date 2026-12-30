@@ -200,25 +200,13 @@ impl TryFrom<LedgerRangeResponse> for LedgerRangeForMonth {
             ));
         }
 
-        // SQL 0900 returns min/max/count of one set of rows with unique
-        // sequence numbers. Other months may interleave within the span.
-        let span = end_sequence_no
-            .get()
-            .checked_sub(start_sequence_no.get())
-            .and_then(|distance| distance.checked_add(1))
-            .ok_or_else(|| {
-                SupabaseRpcError::InvalidResponse(
-                    "ledger range RPC returned inverted sequence bounds".to_owned(),
-                )
-            })?;
-        if entry_count > span
-            || (entry_count == 1) != (span == 1)
-            || (span == 1 && start_entry_hash != end_entry_hash)
-        {
-            return Err(SupabaseRpcError::InvalidResponse(
-                "ledger range RPC returned inconsistent aggregate".to_owned(),
-            ));
-        }
+        validate_monthly_range(
+            start_sequence_no,
+            end_sequence_no,
+            start_entry_hash,
+            end_entry_hash,
+            entry_count,
+        )?;
 
         Ok(LedgerRangeForMonth {
             start_sequence_no,
@@ -228,6 +216,36 @@ impl TryFrom<LedgerRangeResponse> for LedgerRangeForMonth {
             entry_count,
         })
     }
+}
+
+pub(super) fn validate_monthly_range(
+    start_sequence_no: LedgerSequenceNo,
+    end_sequence_no: LedgerSequenceNo,
+    start_entry_hash: LedgerHash,
+    end_entry_hash: LedgerHash,
+    entry_count: u64,
+) -> Result<(), SupabaseRpcError> {
+    // SQL 0900 returns min/max/count of one set of rows with unique
+    // sequence numbers. Other months may interleave within the span.
+    let span = end_sequence_no
+        .get()
+        .checked_sub(start_sequence_no.get())
+        .and_then(|distance| distance.checked_add(1))
+        .ok_or_else(|| {
+            SupabaseRpcError::InvalidResponse(
+                "ledger range RPC returned inverted sequence bounds".to_owned(),
+            )
+        })?;
+    if entry_count > span
+        || (entry_count == 1) != (span == 1)
+        || (span == 1 && start_entry_hash != end_entry_hash)
+    {
+        return Err(SupabaseRpcError::InvalidResponse(
+            "ledger range RPC returned inconsistent aggregate".to_owned(),
+        ));
+    }
+
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]

@@ -326,7 +326,7 @@ fn digest_materials_body_wrong_end_hash(m: &ValidTestMaterials) -> String {
         "sbc_signature": m.digest_signature_hex,
         "signature_key_version": 1i32,
         "public_key": format!("\\x{}", m.public_key_hex),
-        "start_entry_hash": format!("\\x{}", m.entry_hash_hex),
+        "start_entry_hash": format!("\\x{zero_hash}"),
         "end_entry_hash": format!("\\x{zero_hash}"),
     }])
     .to_string()

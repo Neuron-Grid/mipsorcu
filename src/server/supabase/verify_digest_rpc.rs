@@ -185,6 +185,16 @@ impl TryFrom<DigestForVerificationResponse> for MonthlyDigestVerificationMateria
             )
         })?;
 
+        // A stored signature authenticates the summary, not its semantic
+        // validity. Apply the same monthly aggregate contract before use.
+        super::digest_rpc::validate_monthly_range(
+            start_sequence_no,
+            end_sequence_no,
+            start_entry_hash,
+            end_entry_hash,
+            stored_entry_count,
+        )?;
+
         Ok(MonthlyDigestVerificationMaterials {
             start_sequence_no,
             end_sequence_no,
