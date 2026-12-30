@@ -7,6 +7,7 @@
 use super::{
     BAD, Checked, MAX_ENTRIES, NtsRuntimeEntryKind, PinnedNtsRuntimeManifest,
     elf::{NtsElfClosureInspection, NtsElfInput},
+    mounts::unique,
     parent, path_valid,
 };
 use crate::native_nts_collector::{NTS_RUN_GID, NTS_RUN_UID};
@@ -39,17 +40,20 @@ pub enum NtsRuntimeFilesystem {
     Squashfs,
 }
 impl NtsRuntimeFilesystem {
-    fn magic(self) -> u64 {
-        match self {
-            Self::ExtFamily => 0xef53,
-            Self::Erofs => 0xe0f5_e1e2,
-            Self::Squashfs => 0x7371_7368,
+    fn from_magic(magic: u64) -> Checked<Self> {
+        match magic {
+            0xef53 => Ok(Self::ExtFamily),
+            0xe0f5_e1e2 => Ok(Self::Erofs),
+            0x7371_7368 => Ok(Self::Squashfs),
+            _ => Err(BAD),
         }
     }
 }
 
-/// Must be supplied by the separately trusted mount creator, not learned
-/// from the tree being inspected. UID/GID are in the observing userns.
+/// Mount-root identity fields. The expected value must be supplied by
+/// the separately trusted creator, not learned from the tree being inspected.
+/// A copy of an observed value alone is data, not observation provenance.
+/// UID/GID are in the observing userns.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NtsRuntimeRootIdentity {
     pub mount_id: u64,
@@ -63,6 +67,7 @@ pub struct NtsRuntimeRootIdentity {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Node {
     mount_id: u64,
+    filesystem: NtsRuntimeFilesystem,
     device: u64,
     inode: u64,
     mode: u32,
@@ -82,11 +87,12 @@ fn check_node(
     kind: &NtsRuntimeEntryKind,
     is_root: bool,
 ) -> Checked<()> {
-    if root.mount_id == 0
+    if !unique(root.mount_id)
         || root.inode == 0
         || matches!(root.uid, NTS_RUN_UID | 65534 | u32::MAX)
         || matches!(root.gid, NTS_RUN_GID | 65534 | u32::MAX)
         || n.mount_id != root.mount_id
+        || n.filesystem != root.filesystem
         || n.device != root.device
         || n.inode == 0
         || n.uid != root.uid
@@ -125,10 +131,13 @@ fn node(fd: impl AsFd, filesystem: NtsRuntimeFilesystem) -> Checked<Node> {
     let sx =
         statx(&fd, "", AtFlags::EMPTY_PATH | AtFlags::NO_AUTOMOUNT, fields).map_err(|_| BAD)?;
     let flags = fstatvfs(&fd).map_err(|_| BAD)?.f_flag;
+    let observed_fs = NtsRuntimeFilesystem::from_magic(
+        u64::try_from(fstatfs(&fd).map_err(|_| BAD)?.f_type).map_err(|_| BAD)?,
+    )?;
     let needed = StatVfsMountFlags::RDONLY | StatVfsMountFlags::NODEV | StatVfsMountFlags::NOSUID;
     if !flags.contains(needed)
         || flags.contains(StatVfsMountFlags::NOEXEC)
-        || u64::try_from(fstatfs(&fd).map_err(|_| BAD)?.f_type).ok() != Some(filesystem.magic())
+        || observed_fs != filesystem
         || fcntl_getfd(&fd).map_err(|_| BAD)? != FdFlags::CLOEXEC
         || !StatxFlags::from_bits_retain(sx.stx_mask).contains(fields)
         || !sx.stx_attributes_mask.contains(StatxAttributes::MOUNT_ROOT)
@@ -149,6 +158,7 @@ fn node(fd: impl AsFd, filesystem: NtsRuntimeFilesystem) -> Checked<Node> {
     }
     Ok(Node {
         mount_id: sx.stx_mnt_id,
+        filesystem: observed_fs,
         device: st.st_dev,
         inode: sx.stx_ino,
         uid: sx.stx_uid,
@@ -160,6 +170,28 @@ fn node(fd: impl AsFd, filesystem: NtsRuntimeFilesystem) -> Checked<Node> {
         ctime: (sx.stx_ctime.tv_sec, sx.stx_ctime.tv_nsec),
         attrs: sx.stx_attributes.bits(),
         root: sx.stx_attributes.contains(StatxAttributes::MOUNT_ROOT),
+    })
+}
+
+// A historical root identity is derived only from matching actual root
+// samples, not echoed from the independently supplied expected identity.
+fn checked_observed_root(
+    initial: Node,
+    held: Node,
+    fresh: Node,
+    expected: NtsRuntimeRootIdentity,
+) -> Checked<NtsRuntimeRootIdentity> {
+    if initial != held || held != fresh {
+        return Err(BAD);
+    }
+    check_node(held, expected, &NtsRuntimeEntryKind::Directory, true)?;
+    Ok(NtsRuntimeRootIdentity {
+        mount_id: fresh.mount_id,
+        device: fresh.device,
+        inode: fresh.inode,
+        filesystem: fresh.filesystem,
+        uid: fresh.uid,
+        gid: fresh.gid,
     })
 }
 
@@ -295,14 +327,40 @@ struct Held {
     node: Node,
 }
 /// Observed pinned tree and ELF declarations only. Deliberately no method
-/// yielding executable FDs or UTC/launch authorization.
+/// yielding executable FDs or UTC/launch authorization. The bound root
+/// observation is historical, not a fresh namespace, path or immutability proof.
+///
+/// The report is not cloneable:
+/// ```compile_fail,E0277
+/// use mipsorcu_orchestrator::native_nts_collector::runtime::observer::NtsRuntimeTreeInspection;
+/// fn require_clone<T: Clone>() {}
+/// require_clone::<NtsRuntimeTreeInspection>();
+/// ```
+/// Its held-object association cannot be replaced by a supplied root claim:
+/// ```compile_fail,E0616
+/// use mipsorcu_orchestrator::native_nts_collector::runtime::observer::{
+///     NtsRuntimeRootIdentity, NtsRuntimeTreeInspection,
+/// };
+/// fn replace(report: &mut NtsRuntimeTreeInspection, root: NtsRuntimeRootIdentity) {
+///     report.observed_root = root;
+/// }
+/// ```
 pub struct NtsRuntimeTreeInspection {
+    observed_root: NtsRuntimeRootIdentity,
     manifest: [u8; 32],
     entries: usize,
     elf: NtsElfClosureInspection,
     _held: BTreeMap<String, Held>,
 }
 impl NtsRuntimeTreeInspection {
+    /// Root identity derived from the final verified held and fresh path
+    /// samples. The root FD remains held with this report. Copying these
+    /// fields carries no inspection provenance, nor does it prove any
+    /// future path, namespace membership, or mount layout.
+    pub fn observed_root(&self) -> &NtsRuntimeRootIdentity {
+        &self.observed_root
+    }
+
     pub fn manifest_digest(&self) -> &[u8; 32] {
         &self.manifest
     }
@@ -431,10 +489,15 @@ impl PinnedNtsRuntimeManifest {
                 }
             }
         }
-        if node(open_root(path)?, root.filesystem)? != held.get("/").ok_or(BAD)?.node {
-            return Err(BAD);
-        }
+        let held_root = held.get("/").ok_or(BAD)?;
+        let observed_root = checked_observed_root(
+            held_root.node,
+            node(&held_root.fd, root.filesystem)?,
+            node(open_root(path)?, root.filesystem)?,
+            root,
+        )?;
         Ok(NtsRuntimeTreeInspection {
+            observed_root,
             manifest: self.digest,
             entries: held.len(),
             elf,
@@ -448,7 +511,7 @@ mod tests {
     use super::*;
     fn root() -> NtsRuntimeRootIdentity {
         NtsRuntimeRootIdentity {
-            mount_id: 99,
+            mount_id: (1 << 31) + 99,
             device: 42,
             inode: 2,
             filesystem: NtsRuntimeFilesystem::Erofs,
@@ -458,7 +521,8 @@ mod tests {
     }
     fn directory() -> Node {
         Node {
-            mount_id: 99,
+            mount_id: (1 << 31) + 99,
+            filesystem: NtsRuntimeFilesystem::Erofs,
             device: 42,
             inode: 2,
             mode: 0o040555,
@@ -496,7 +560,10 @@ mod tests {
             );
         }
         for bad in [
-            Node { mount_id: 98, ..n },
+            Node {
+                mount_id: (1 << 31) + 98,
+                ..n
+            },
             Node { device: 41, ..n },
             Node { inode: 3, ..n },
             Node { root: false, ..n },
@@ -544,9 +611,108 @@ mod tests {
                 ..f
             },
             Node { root: true, ..f },
-            Node { mount_id: 100, ..f },
+            Node {
+                mount_id: (1 << 31) + 100,
+                ..f
+            },
         ] {
             assert!(check_node(bad, r, &k, false).is_err());
+        }
+    }
+    #[test]
+    fn native_nts_runtime_report_root_matches_all_three_actual_samples() {
+        let n = directory();
+        let r = root();
+        assert_eq!(checked_observed_root(n, n, n, r).unwrap(), r);
+        for (magic, filesystem) in [
+            (0xef53, NtsRuntimeFilesystem::ExtFamily),
+            (0xe0f5_e1e2, NtsRuntimeFilesystem::Erofs),
+            (0x7371_7368, NtsRuntimeFilesystem::Squashfs),
+        ] {
+            assert_eq!(NtsRuntimeFilesystem::from_magic(magic).unwrap(), filesystem);
+            let changed = Node { filesystem, ..n };
+            let expected = NtsRuntimeRootIdentity { filesystem, ..r };
+            assert_eq!(
+                checked_observed_root(changed, changed, changed, expected).unwrap(),
+                expected
+            );
+        }
+        assert!(NtsRuntimeFilesystem::from_magic(0).is_err());
+        for bad_id in [0, 99, 1 << 31, u64::MAX] {
+            let same_bad = Node {
+                mount_id: bad_id,
+                ..n
+            };
+            let same_claim = NtsRuntimeRootIdentity {
+                mount_id: bad_id,
+                ..r
+            };
+            assert!(checked_observed_root(same_bad, same_bad, same_bad, same_claim).is_err());
+        }
+        for bad in [
+            Node {
+                mount_id: n.mount_id + 1,
+                ..n
+            },
+            Node {
+                device: n.device + 1,
+                ..n
+            },
+            Node {
+                inode: n.inode + 1,
+                ..n
+            },
+            Node {
+                filesystem: NtsRuntimeFilesystem::Squashfs,
+                ..n
+            },
+            Node {
+                uid: n.uid + 1,
+                ..n
+            },
+            Node {
+                gid: n.gid + 1,
+                ..n
+            },
+            Node { root: false, ..n },
+            Node {
+                mode: 0o040755,
+                ..n
+            },
+            Node { links: 0, ..n },
+            Node { ctime: (2, 0), ..n },
+        ] {
+            assert!(checked_observed_root(bad, n, n, r).is_err());
+            assert!(checked_observed_root(n, bad, n, r).is_err());
+            assert!(checked_observed_root(n, n, bad, r).is_err());
+        }
+        for wrong in [
+            NtsRuntimeRootIdentity {
+                mount_id: r.mount_id + 1,
+                ..r
+            },
+            NtsRuntimeRootIdentity {
+                device: r.device + 1,
+                ..r
+            },
+            NtsRuntimeRootIdentity {
+                inode: r.inode + 1,
+                ..r
+            },
+            NtsRuntimeRootIdentity {
+                filesystem: NtsRuntimeFilesystem::ExtFamily,
+                ..r
+            },
+            NtsRuntimeRootIdentity {
+                uid: r.uid + 1,
+                ..r
+            },
+            NtsRuntimeRootIdentity {
+                gid: r.gid + 1,
+                ..r
+            },
+        ] {
+            assert!(checked_observed_root(n, n, n, wrong).is_err());
         }
     }
     #[test]

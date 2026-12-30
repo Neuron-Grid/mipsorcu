@@ -34,7 +34,7 @@ pub(super) fn valid_mount_flags(superblock_flags: u32, attributes: u64) -> bool 
         && matches!(attributes & ATIME, 0 | 0x10 | 0x20)
 }
 
-fn unique(id: u64) -> bool {
+pub(super) fn unique(id: u64) -> bool {
     id > UNIQUE_OFFSET && id != u64::MAX
 }
 fn u32_at(raw: &[u8], i: usize) -> Checked<u32> {

@@ -920,3 +920,18 @@ metadata or freshness. The separate trusted creator, common credential
 coordinate, watchdog and later qualification remain required. Neither the
 gate audit nor production execution consumes the held inspection yet.
 This change does not add a new syscall or grant authorization.
+
+
+The pre-overlay inspection now returns historical observed root identity
+fields with the existing privately held tree FDs. A final sample from the
+held root and another from a fresh root pathname must match the initial
+root sample; all must match the separately supplied expected mount root.
+The filesystem is derived from the actual fstatfs magic, not copied from
+the expected enum. Zero, legacy-range and reserved all-ones mount IDs are
+rejected even when expected and observed values agree. The private report
+cannot be cloned or have its observed root overwritten by a public claim.
+A copied identity is ordinary data. The report does not establish the
+actual namespace or global immutability, creator trust, freshness after
+return, or authorization. A later effective bind has a new mount ID;
+only independently qualified device/inode correlation is appropriate,
+not equality of pre-overlay and effective mount IDs.
