@@ -951,3 +951,18 @@ but cannot establish freshness or absence of changes that were reversed.
 The pre-overlay/effective root association and actual observation of clock,
 gate and credential coordinate remain separate. The result is unit, not
 release authorization, and no live caller is wired or tested.
+
+
+Each successful effective mount inspection now retains a private measured
+`CLOCK_BOOTTIME` bracket. The fallible clock read immediately precedes
+the first root open, and the final read follows the complete held/fresh
+target and inventory checks. Nanoseconds are checked for sign, range,
+overflow and nonzero value. The interval must increase strictly and be
+at most five seconds, because a longer acquisition cannot fit inside
+the separate gate audit's existing five-second bracket. This is a
+post-read rejection, not a syscall timeout or watchdog. The getter
+exposes historical local clock values only. No actual boot/time namespace
+identity is bound here; values cannot establish cross-namespace
+comparability, current freshness or gate state. The gate sample label and
+time claims are still separate; there is no release authorization or
+production invocation. Tests use synthetic clock values only.

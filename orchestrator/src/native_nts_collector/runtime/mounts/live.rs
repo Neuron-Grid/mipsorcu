@@ -16,6 +16,7 @@ use rustix::{
         makedev, openat2, statx,
     },
     io::{FdFlags, fcntl_getfd},
+    time::{ClockId, DynamicClockId, Timespec, clock_gettime_dynamic},
 };
 use std::collections::BTreeMap;
 
@@ -28,6 +29,62 @@ const NSFS_MAGIC: u64 = 0x6e73_6673;
 const NS_GET_NSTYPE: libc::c_ulong = 0xb703;
 const NS_MNT_GET_INFO: libc::c_ulong = 0x8010_b70a;
 const CLONE_NEWNS: libc::c_int = 0x0002_0000;
+
+const NANO: u64 = 1_000_000_000;
+// An acquisition longer than the gate's existing five-second maximum
+// cannot fit into that later bracket. This is only a post-read bound,
+// not a timeout, watchdog or gate/time-namespace association.
+const MAX_OBSERVATION_NS: u64 = 5 * NANO;
+
+fn timespec_ns(t: Timespec) -> Checked<u64> {
+    if !(0..NANO as i64).contains(&t.tv_nsec) {
+        return Err(BAD);
+    }
+    u64::try_from(t.tv_sec)
+        .ok()
+        .and_then(|seconds| seconds.checked_mul(NANO))
+        .and_then(|ns| ns.checked_add(t.tv_nsec as u64))
+        .filter(|ns| *ns != 0)
+        .ok_or(BAD)
+}
+
+fn boottime_ns() -> Checked<u64> {
+    timespec_ns(clock_gettime_dynamic(DynamicClockId::Known(ClockId::Boottime)).map_err(|_| BAD)?)
+}
+
+/// Historical CLOCK_BOOTTIME interval of one successful mount acquisition.
+/// The clock coordinate is that of the observing process; boot identity
+/// and time namespace are not qualified by this adapter. Copied values
+/// are data, not a freshness, clock-qualification or launch proof.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NtsMountObservationBracket {
+    started_ns: u64,
+    completed_ns: u64,
+}
+
+impl NtsMountObservationBracket {
+    fn from_samples(started_ns: u64, completed_ns: u64) -> Checked<Self> {
+        if started_ns == 0
+            || !completed_ns
+                .checked_sub(started_ns)
+                .is_some_and(|elapsed| (1..=MAX_OBSERVATION_NS).contains(&elapsed))
+        {
+            return Err(BAD);
+        }
+        Ok(Self {
+            started_ns,
+            completed_ns,
+        })
+    }
+
+    pub fn started_ns(&self) -> u64 {
+        self.started_ns
+    }
+
+    pub fn completed_ns(&self) -> u64 {
+        self.completed_ns
+    }
+}
 
 #[repr(C)]
 struct Request {
@@ -226,14 +283,24 @@ fn sample(
 /// ```compile_fail,E0451
 /// use std::{collections::BTreeMap, os::fd::OwnedFd};
 /// use mipsorcu_orchestrator::native_nts_collector::runtime::mounts::{
-///     NtsMountInventory, live::NtsEffectiveMountInspection,
+///     NtsMountInventory, live::{NtsEffectiveMountInspection, NtsMountObservationBracket},
 /// };
-/// fn forge(inventory: NtsMountInventory, ns: &OwnedFd, root: OwnedFd)
+/// fn forge(inventory: NtsMountInventory, ns: &OwnedFd, root: OwnedFd, bracket: NtsMountObservationBracket)
 ///     -> NtsEffectiveMountInspection<'_> {
 ///     NtsEffectiveMountInspection {
-///         inventory, checked_targets: BTreeMap::new(),
+///         inventory, checked_targets: BTreeMap::new(), bracket,
 ///         _namespace: ns, _root: root, _targets: Vec::new(),
 ///     }
+/// }
+/// ```
+///
+/// Its measured interval cannot be replaced by a supplied value:
+/// ```compile_fail,E0616
+/// use mipsorcu_orchestrator::native_nts_collector::runtime::mounts::live::{
+///     NtsEffectiveMountInspection, NtsMountObservationBracket,
+/// };
+/// fn replace(report: &mut NtsEffectiveMountInspection<'_>, bracket: NtsMountObservationBracket) {
+///     report.bracket = bracket;
 /// }
 /// ```
 ///
@@ -244,6 +311,7 @@ fn sample(
 /// require_clone::<NtsEffectiveMountInspection<'static>>();
 /// ```
 pub struct NtsEffectiveMountInspection<'a> {
+    bracket: NtsMountObservationBracket,
     inventory: NtsMountInventory,
     checked_targets: BTreeMap<u64, NtsEffectiveMountTarget>,
     _namespace: &'a OwnedFd,
@@ -252,6 +320,14 @@ pub struct NtsEffectiveMountInspection<'a> {
 }
 
 impl NtsEffectiveMountInspection<'_> {
+    /// Measurements around all live mount/target operations of this
+    /// acquisition, not caller-supplied observations. They are historical
+    /// local BOOTTIME values, not qualified freshness or a cross-time-ns
+    /// correlation. A blocked syscall still requires an external watchdog.
+    pub fn boottime_bracket(&self) -> &NtsMountObservationBracket {
+        &self.bracket
+    }
+
     /// Returns the decoded sample as data; copying it does not preserve this
     /// inspection's held-object association.
     pub fn inventory(&self) -> &NtsMountInventory {
@@ -297,6 +373,7 @@ pub fn inspect_effective_mounts<'a>(
     if root_target.point != "/" || root_target.mode != 0o040555 {
         return Err(BAD);
     }
+    let started_ns = boottime_ns()?;
     let root = self::root()?;
     check_target(&root, root_target)?;
     let mut held = Vec::new();
@@ -325,11 +402,55 @@ pub fn inspect_effective_mounts<'a>(
     check_target(&root, root_target)?;
     check_target(self::root()?, root_target)?;
     first.recheck(&second)?;
+    let bracket = NtsMountObservationBracket::from_samples(started_ns, boottime_ns()?)?;
     Ok(NtsEffectiveMountInspection {
+        bracket,
         inventory: first,
         checked_targets: targets.into_iter().map(|(id, t)| (id, t.clone())).collect(),
         _namespace: nsfd,
         _root: root,
         _targets: held.into_iter().map(|(fd, _)| fd).collect(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_nts_mount_observation_bracket_checks_clock_values_and_duration() {
+        let to_ns = |tv_sec, tv_nsec| timespec_ns(Timespec { tv_sec, tv_nsec });
+        assert_eq!(to_ns(1, 2).unwrap(), NANO + 2);
+        let limit_seconds = (u64::MAX / NANO) as i64;
+        let limit_nanos = (u64::MAX % NANO) as i64;
+        assert_eq!(to_ns(limit_seconds, limit_nanos).unwrap(), u64::MAX);
+        for (seconds, nanos) in [
+            (0, 0),
+            (-1, 0),
+            (1, -1),
+            (1, NANO as i64),
+            (i64::MAX, 0),
+            (limit_seconds, limit_nanos + 1),
+        ] {
+            assert!(to_ns(seconds, nanos).is_err());
+        }
+        for (start, end) in [
+            (1, 2),
+            (1, 1 + MAX_OBSERVATION_NS),
+            (u64::MAX - 1, u64::MAX),
+        ] {
+            let bracket = NtsMountObservationBracket::from_samples(start, end).unwrap();
+            assert_eq!(bracket.started_ns(), start);
+            assert_eq!(bracket.completed_ns(), end);
+        }
+        for (start, end) in [
+            (0, 1),
+            (1, 1),
+            (2, 1),
+            (1, 2 + MAX_OBSERVATION_NS),
+            (1, u64::MAX),
+        ] {
+            assert!(NtsMountObservationBracket::from_samples(start, end).is_err());
+        }
+    }
 }
