@@ -7,6 +7,10 @@
 
 pub mod clock_coordinate;
 
+use clock_coordinate::{
+    NtsHeldMountClockCoordinate, NtsMountClockCoordinateData, inspect_mount_clock_coordinate,
+};
+
 use super::{
     BAD, Checked, FIXED, MASK, MAX_RESPONSE, NtsExpectedMount, NtsMountInventory, NtsMountList,
     NtsMountNamespaceInfo, NtsMountPages, PAGE, decode_namespace_info, unique, valid_path,
@@ -35,7 +39,7 @@ const CLONE_NEWNS: libc::c_int = 0x0002_0000;
 const NANO: u64 = 1_000_000_000;
 // An acquisition longer than the gate's existing five-second maximum
 // cannot fit into that later bracket. This is only a post-read bound,
-// not a timeout, watchdog or gate/time-namespace association.
+// not a timeout, watchdog or gate association.
 const MAX_OBSERVATION_NS: u64 = 5 * NANO;
 
 fn timespec_ns(t: Timespec) -> Checked<u64> {
@@ -55,9 +59,10 @@ fn boottime_ns() -> Checked<u64> {
 }
 
 /// Historical CLOCK_BOOTTIME interval of one successful mount acquisition.
-/// The clock coordinate is that of the observing process; boot identity
-/// and time namespace are not qualified by this adapter. Copied values
-/// are data, not a freshness, clock-qualification or launch proof.
+/// The enclosing inspection holds separately checked historical observer
+/// clock coordinates before and after the measured interval. Copied
+/// bracket values alone do not convey that association, freshness,
+/// clock qualification or launch proof.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NtsMountObservationBracket {
     started_ns: u64,
@@ -285,12 +290,17 @@ fn sample(
 /// ```compile_fail,E0451
 /// use std::{collections::BTreeMap, os::fd::OwnedFd};
 /// use mipsorcu_orchestrator::native_nts_collector::runtime::mounts::{
-///     NtsMountInventory, live::{NtsEffectiveMountInspection, NtsMountObservationBracket},
+///     NtsMountInventory, live::{
+///         NtsEffectiveMountInspection, NtsMountObservationBracket,
+///         clock_coordinate::NtsHeldMountClockCoordinate,
+///     },
 /// };
-/// fn forge(inventory: NtsMountInventory, ns: &OwnedFd, root: OwnedFd, bracket: NtsMountObservationBracket)
-///     -> NtsEffectiveMountInspection<'_> {
+/// fn forge<'a>(inventory: NtsMountInventory, ns: &'a OwnedFd, root: OwnedFd,
+///     bracket: NtsMountObservationBracket, before: NtsHeldMountClockCoordinate<'a>,
+///     after: NtsHeldMountClockCoordinate<'a>) -> NtsEffectiveMountInspection<'a> {
 ///     NtsEffectiveMountInspection {
 ///         inventory, checked_targets: BTreeMap::new(), bracket,
+///         clock_before: before, clock_after: after,
 ///         _namespace: ns, _root: root, _targets: Vec::new(),
 ///     }
 /// }
@@ -306,6 +316,16 @@ fn sample(
 /// }
 /// ```
 ///
+/// The held clock observation cannot be replaced by a caller:
+/// ```compile_fail,E0616
+/// use mipsorcu_orchestrator::native_nts_collector::runtime::mounts::live::{
+///     NtsEffectiveMountInspection, clock_coordinate::NtsHeldMountClockCoordinate,
+/// };
+/// fn replace<'a>(report: &mut NtsEffectiveMountInspection<'a>, observation: NtsHeldMountClockCoordinate<'a>) {
+///     report.clock_before = observation;
+/// }
+/// ```
+///
 /// The inspection is not cloneable:
 /// ```compile_fail,E0277
 /// use mipsorcu_orchestrator::native_nts_collector::runtime::mounts::live::NtsEffectiveMountInspection;
@@ -314,6 +334,8 @@ fn sample(
 /// ```
 pub struct NtsEffectiveMountInspection<'a> {
     bracket: NtsMountObservationBracket,
+    clock_before: NtsHeldMountClockCoordinate<'a>,
+    clock_after: NtsHeldMountClockCoordinate<'a>,
     inventory: NtsMountInventory,
     checked_targets: BTreeMap<u64, NtsEffectiveMountTarget>,
     _namespace: &'a OwnedFd,
@@ -324,10 +346,21 @@ pub struct NtsEffectiveMountInspection<'a> {
 impl NtsEffectiveMountInspection<'_> {
     /// Measurements around all live mount/target operations of this
     /// acquisition, not caller-supplied observations. They are historical
-    /// local BOOTTIME values, not qualified freshness or a cross-time-ns
-    /// correlation. A blocked syscall still requires an external watchdog.
+    /// local BOOTTIME values, bounded by matching historical observer
+    /// coordinate acquisitions. No uninterrupted membership, qualified
+    /// freshness or cross-time-ns correlation is proved. A blocked syscall
+    /// still requires an external watchdog.
     pub fn boottime_bracket(&self) -> &NtsMountObservationBracket {
         &self.bracket
+    }
+
+    /// Matched historical coordinates acquired before/after the measured
+    /// interval. The enclosing report retains both held time FDs; copied
+    /// coordinate data alone do not preserve that association.
+    pub fn clock_coordinates(
+        &self,
+    ) -> (&NtsMountClockCoordinateData, &NtsMountClockCoordinateData) {
+        (self.clock_before.observed(), self.clock_after.observed())
     }
 
     /// Returns the decoded sample as data; copying it does not preserve this
@@ -349,6 +382,25 @@ impl NtsEffectiveMountInspection<'_> {
     }
 }
 
+/// Independently supplied expectation, not an observed clock coordinate.
+pub struct NtsMountClockExpectation<'a> {
+    pub proc_root: &'a OwnedFd,
+    pub time_namespace: &'a OwnedFd,
+    pub boot_id: [u8; 16],
+    pub time_namespace_id: u64,
+}
+
+impl<'a> NtsMountClockExpectation<'a> {
+    fn inspect(&self) -> Checked<NtsHeldMountClockCoordinate<'a>> {
+        inspect_mount_clock_coordinate(
+            self.proc_root,
+            self.time_namespace,
+            self.boot_id,
+            self.time_namespace_id,
+        )
+    }
+}
+
 /// Actual read-only adapter for a separately trusted, already-constructed
 /// own mount namespace. This must run in that own namespace with the
 /// independently held nsfs handle. Every statmount result is bound to
@@ -362,6 +414,7 @@ pub fn inspect_effective_mounts<'a>(
     root_id: u64,
     expected: &[NtsExpectedMount],
     targets: &[NtsEffectiveMountTarget],
+    clock: NtsMountClockExpectation<'a>,
 ) -> Checked<NtsEffectiveMountInspection<'a>> {
     if expected.len() != targets.len() || expected.is_empty() || expected.len() > super::MAX_MOUNTS
     {
@@ -375,6 +428,7 @@ pub fn inspect_effective_mounts<'a>(
     if root_target.point != "/" || root_target.mode != 0o040555 {
         return Err(BAD);
     }
+    let clock_before = clock.inspect()?;
     let started_ns = boottime_ns()?;
     let root = self::root()?;
     check_target(&root, root_target)?;
@@ -405,8 +459,12 @@ pub fn inspect_effective_mounts<'a>(
     check_target(self::root()?, root_target)?;
     first.recheck(&second)?;
     let bracket = NtsMountObservationBracket::from_samples(started_ns, boottime_ns()?)?;
+    let clock_after = clock.inspect()?;
+    clock_before.check_same_observer(&clock_after)?;
     Ok(NtsEffectiveMountInspection {
         bracket,
+        clock_before,
+        clock_after,
         inventory: first,
         checked_targets: targets.into_iter().map(|(id, t)| (id, t.clone())).collect(),
         _namespace: nsfd,

@@ -948,8 +948,8 @@ coordinate is required and ambiguous overflow IDs are rejected; the actual
 coordinate/mappings, creator provenance, sample labels and times, and
 gate state are not authenticated by this check. The reports retain FDs,
 but cannot establish freshness or absence of changes that were reversed.
-The pre-overlay/effective root association and actual observation of clock,
-gate and credential coordinate remain separate. The result is unit, not
+The pre-overlay/effective root association, actual clock association to
+the gate and credential coordinate remain separate. The result is unit, not
 release authorization, and no live caller is wired or tested.
 
 
@@ -961,8 +961,9 @@ overflow and nonzero value. The interval must increase strictly and be
 at most five seconds, because a longer acquisition cannot fit inside
 the separate gate audit's existing five-second bracket. This is a
 post-read rejection, not a syscall timeout or watchdog. The getter
-exposes historical local clock values only. No actual boot/time namespace
-identity is bound here; values cannot establish cross-namespace
+exposes historical local clock values only. The outer clock-coordinate
+checks described below associate both endpoints with the matching observed
+boot/time namespace. Copied values cannot establish cross-namespace
 comparability, current freshness or gate state. The gate sample label and
 time claims are still separate; there is no release authorization or
 production invocation. Tests use synthetic clock values only.
@@ -983,5 +984,22 @@ The private report keeps the actual time FD and borrows the proc/expected
 FDs. A different proc PID coordinate fails closed. The proc root is for
 the trusted observer only, not the collector. This is historical
 coordinate data, not a qualified clock sample or proof of later
-namespace membership, freshness or gate state. No bracket or gate
-integration, authorization or live invocation is added; tests are pure.
+namespace membership, freshness or gate state. Its association with the
+mount bracket is described below; no gate integration, authorization or
+live invocation is added. Tests are pure.
+
+The effective mount adapter now requires the independently supplied clock
+expectation (held trusted proc root/time namespace FDs and expected boot
+UUID/NS_GET_ID). It acquires a held clock-coordinate report before the
+first BOOTTIME read, and independently acquires another after the final
+BOOTTIME read. Both reports must match the independent expectation and
+each other, including actual current PID/TID, boot UUID, time namespace
+ID/device/inode and proc root device/inode/unique mount ID. The private
+mount inspection retains both reports and the two time FDs. The measured
+interval covers mount operations, not the outer coordinate acquisitions.
+These are historical endpoint checks under the trusted-host premise,
+not proof of uninterrupted namespace membership or qualified freshness.
+The synchronous coordinate reads also require the independent watchdog.
+Caller-supplied gate samples remain claims; no live caller, gate
+authorization or actual model/collector invocation is added. Tests use
+synthetic data, never the live adapter.

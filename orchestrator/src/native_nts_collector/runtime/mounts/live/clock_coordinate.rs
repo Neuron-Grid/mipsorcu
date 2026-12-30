@@ -175,8 +175,14 @@ fn time_identity(fd: &OwnedFd) -> Checked<TimeIdentity> {
 pub struct NtsMountClockCoordinateData {
     boot_id: [u8; 16],
     time: TimeIdentity,
+    thread: (i32, i32),
 }
 impl NtsMountClockCoordinateData {
+    /// Process and thread IDs in the matched procfs PID coordinate.
+    /// These are historical labels, not independently reusable handles.
+    pub fn observer_process_thread(&self) -> (i32, i32) {
+        self.thread
+    }
     pub fn boot_id(&self) -> [u8; 16] {
         self.boot_id
     }
@@ -216,7 +222,14 @@ fn observe(proc: &OwnedFd) -> Checked<(NtsMountClockCoordinateData, OwnedFd)> {
     let after = readlinkat(&ns, "time", Vec::new()).map_err(|_| BAD)?;
     check_time_link(time.node.inode, before.as_bytes(), after.as_bytes())?;
     check_current_thread(proc, pid, tid)?;
-    Ok((NtsMountClockCoordinateData { boot_id, time }, fd))
+    Ok((
+        NtsMountClockCoordinateData {
+            boot_id,
+            time,
+            thread: (pid, tid),
+        },
+        fd,
+    ))
 }
 
 fn checked_pair(
@@ -230,6 +243,8 @@ fn checked_pair(
         || matches!(expected_id, 0 | u64::MAX)
         || expected_held.id != expected_id
         || expected_held.node.inode == 0
+        || first.thread.0 <= 0
+        || first.thread.1 <= 0
         || first != second
         || first.boot_id != expected_boot
         || first.time != expected_held
@@ -253,6 +268,7 @@ fn checked_pair(
 /// ```
 pub struct NtsHeldMountClockCoordinate<'a> {
     observed: NtsMountClockCoordinateData,
+    proc_identity: (Node, u64),
     _proc: &'a OwnedFd,
     _expected_time: &'a OwnedFd,
     _observed_time: OwnedFd,
@@ -261,6 +277,29 @@ impl NtsHeldMountClockCoordinate<'_> {
     pub fn observed(&self) -> &NtsMountClockCoordinateData {
         &self.observed
     }
+
+    // Compare two separately acquired historical reports only. Neither
+    // their equality nor held handles prove uninterrupted membership.
+    pub(super) fn check_same_observer(&self, other: &Self) -> Checked<()> {
+        check_observer_pair(
+            self.observed,
+            other.observed,
+            self.proc_identity,
+            other.proc_identity,
+        )
+    }
+}
+
+fn check_observer_pair(
+    before: NtsMountClockCoordinateData,
+    after: NtsMountClockCoordinateData,
+    before_proc: (Node, u64),
+    after_proc: (Node, u64),
+) -> Checked<()> {
+    if before != after || before_proc != after_proc {
+        return Err(BAD);
+    }
+    Ok(())
 }
 
 /// Read the current thread's active time namespace via a separately held
@@ -295,6 +334,7 @@ pub fn inspect_mount_clock_coordinate<'a>(
     )?;
     Ok(NtsHeldMountClockCoordinate {
         observed,
+        proc_identity,
         _proc: proc,
         _expected_time: expected_time,
         _observed_time: held,
@@ -304,6 +344,80 @@ pub fn inspect_mount_clock_coordinate<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_nts_mount_clock_coordinate_requires_same_observer_across_bracket() {
+        let node = Node {
+            device: 1,
+            inode: 2,
+        };
+        let time = checked_time_identity(CLONE_NEWTIME, 0, 1 << 40, node).unwrap();
+        let sample = NtsMountClockCoordinateData {
+            boot_id: [8; 16],
+            time,
+            thread: (123, 456),
+        };
+        let proc = (
+            Node {
+                device: 3,
+                inode: 4,
+            },
+            (1 << 40) + 1,
+        );
+        check_observer_pair(sample, sample, proc, proc).unwrap();
+        for other in [
+            NtsMountClockCoordinateData {
+                thread: (124, 456),
+                ..sample
+            },
+            NtsMountClockCoordinateData {
+                thread: (123, 457),
+                ..sample
+            },
+            NtsMountClockCoordinateData {
+                boot_id: [9; 16],
+                ..sample
+            },
+            NtsMountClockCoordinateData {
+                time: TimeIdentity {
+                    id: time.id + 1,
+                    ..time
+                },
+                ..sample
+            },
+            NtsMountClockCoordinateData {
+                time: TimeIdentity {
+                    node: Node { device: 5, ..node },
+                    ..time
+                },
+                ..sample
+            },
+            NtsMountClockCoordinateData {
+                time: TimeIdentity {
+                    node: Node { inode: 5, ..node },
+                    ..time
+                },
+                ..sample
+            },
+        ] {
+            assert!(check_observer_pair(sample, other, proc, proc).is_err());
+            assert!(check_observer_pair(other, sample, proc, proc).is_err());
+        }
+        for other_proc in [
+            (
+                Node {
+                    device: 5,
+                    ..proc.0
+                },
+                proc.1,
+            ),
+            (Node { inode: 5, ..proc.0 }, proc.1),
+            (proc.0, proc.1 + 1),
+        ] {
+            assert!(check_observer_pair(sample, sample, proc, other_proc).is_err());
+            assert!(check_observer_pair(sample, sample, other_proc, proc).is_err());
+        }
+    }
 
     #[test]
     fn native_nts_mount_clock_coordinate_requires_canonical_active_time_link() {
@@ -370,14 +484,35 @@ mod tests {
         let sample = NtsMountClockCoordinateData {
             boot_id: boot,
             time,
+            thread: (123, 456),
         };
         let observed = checked_pair(boot, time.id, time, sample, sample).unwrap();
         assert_eq!(observed.boot_id(), boot);
+        assert_eq!(observed.observer_process_thread(), (123, 456));
         assert_eq!(observed.time_namespace_id(), 1 << 40);
         assert_eq!(observed.time_namespace_device_inode(), (1, 2));
         assert!(checked_pair([0; 16], time.id, time, sample, sample).is_err());
         assert!(checked_pair(boot, time.id + 1, time, sample, sample).is_err());
+        // A different legitimate thread is not an independently pinned
+        // value. Matching claims alone do not establish an actual thread;
+        // observe() independently checks the real current thread on both
+        // sides, while equality rules out changes between the reports.
+        let other_thread = NtsMountClockCoordinateData {
+            thread: (124, 457),
+            ..sample
+        };
+        assert!(checked_pair(boot, time.id, time, sample, other_thread).is_err());
+        assert!(checked_pair(boot, time.id, time, other_thread, sample).is_err());
+        assert!(checked_pair(boot, time.id, time, other_thread, other_thread).is_ok());
         for wrong in [
+            NtsMountClockCoordinateData {
+                thread: (0, 456),
+                ..sample
+            },
+            NtsMountClockCoordinateData {
+                thread: (123, 0),
+                ..sample
+            },
             NtsMountClockCoordinateData {
                 boot_id: [9; 16],
                 ..sample
