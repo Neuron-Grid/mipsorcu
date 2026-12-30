@@ -204,6 +204,73 @@ fn sample(
     NtsMountInventory::check(before, root_id, &ids, &raw, expected)
 }
 
+/// Result of the actual mount adapter, distinct from the public synthetic
+/// inventory decoder. The namespace handle must outlive this result. The
+/// checked root and target handles remain held until it is dropped.
+///
+/// Holding handles pins the referenced objects, not their future metadata,
+/// namespace membership, mount layout, or path resolution. The creator's
+/// claims, host trust, watchdog, and any later re-observation still require
+/// separate qualification. No launch or gate authorization is conveyed.
+///
+/// The pure decoder cannot be converted into an inspection:
+/// ```compile_fail,E0308
+/// use mipsorcu_orchestrator::native_nts_collector::runtime::mounts::{
+///     NtsMountInventory, live::NtsEffectiveMountInspection,
+/// };
+/// fn counterfeit(inventory: NtsMountInventory) -> NtsEffectiveMountInspection<'static> {
+///     inventory
+/// }
+/// ```
+/// Its fields cannot be supplied by callers, even with owned descriptors:
+/// ```compile_fail,E0451
+/// use std::{collections::BTreeMap, os::fd::OwnedFd};
+/// use mipsorcu_orchestrator::native_nts_collector::runtime::mounts::{
+///     NtsMountInventory, live::NtsEffectiveMountInspection,
+/// };
+/// fn forge(inventory: NtsMountInventory, ns: &OwnedFd, root: OwnedFd)
+///     -> NtsEffectiveMountInspection<'_> {
+///     NtsEffectiveMountInspection {
+///         inventory, checked_targets: BTreeMap::new(),
+///         _namespace: ns, _root: root, _targets: Vec::new(),
+///     }
+/// }
+/// ```
+///
+/// The inspection is not cloneable:
+/// ```compile_fail,E0277
+/// use mipsorcu_orchestrator::native_nts_collector::runtime::mounts::live::NtsEffectiveMountInspection;
+/// fn require_clone<T: Clone>() {}
+/// require_clone::<NtsEffectiveMountInspection<'static>>();
+/// ```
+pub struct NtsEffectiveMountInspection<'a> {
+    inventory: NtsMountInventory,
+    checked_targets: BTreeMap<u64, NtsEffectiveMountTarget>,
+    _namespace: &'a OwnedFd,
+    _root: OwnedFd,
+    _targets: Vec<OwnedFd>,
+}
+
+impl NtsEffectiveMountInspection<'_> {
+    /// Returns the decoded sample as data; copying it does not preserve this
+    /// inspection's held-object association.
+    pub fn inventory(&self) -> &NtsMountInventory {
+        &self.inventory
+    }
+
+    /// Namespace and root ID of the two matching inventory samples.
+    pub fn identity_labels(&self) -> (u64, u64) {
+        self.inventory.identity_labels()
+    }
+
+    /// Exact supplied target identities checked against the held FDs and
+    /// fresh path lookups. These are historical matching fields, not a
+    /// fresh statx result or independent creator provenance.
+    pub fn checked_targets(&self) -> &BTreeMap<u64, NtsEffectiveMountTarget> {
+        &self.checked_targets
+    }
+}
+
 /// Actual read-only adapter for a separately trusted, already-constructed
 /// own mount namespace. This must run in that own namespace with the
 /// independently held nsfs handle. Every statmount result is bound to
@@ -211,13 +278,13 @@ fn sample(
 /// are accepted beyond the kernel's excluded namespace root. Detached
 /// FDs remain outside the scope and require independent FD hygiene.
 /// Not called from production and not executed by tests.
-pub fn inspect_effective_mounts(
-    nsfd: &OwnedFd,
+pub fn inspect_effective_mounts<'a>(
+    nsfd: &'a OwnedFd,
     expected_ns: u64,
     root_id: u64,
     expected: &[NtsExpectedMount],
     targets: &[NtsEffectiveMountTarget],
-) -> Checked<NtsMountInventory> {
+) -> Checked<NtsEffectiveMountInspection<'a>> {
     if expected.len() != targets.len() || expected.is_empty() || expected.len() > super::MAX_MOUNTS
     {
         return Err(BAD);
@@ -258,5 +325,11 @@ pub fn inspect_effective_mounts(
     check_target(&root, root_target)?;
     check_target(self::root()?, root_target)?;
     first.recheck(&second)?;
-    Ok(first)
+    Ok(NtsEffectiveMountInspection {
+        inventory: first,
+        checked_targets: targets.into_iter().map(|(id, t)| (id, t.clone())).collect(),
+        _namespace: nsfd,
+        _root: root,
+        _targets: held.into_iter().map(|(fd, _)| fd).collect(),
+    })
 }

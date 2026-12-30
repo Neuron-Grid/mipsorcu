@@ -905,3 +905,18 @@ excludes commas; the monitor socket cannot specify a comma-delimited
 fallback host list. Neither the descriptor nor these checks establish
 the actual executed argument vector, held executable, process identity,
 or trusted observation. No launching, policy transmission or authority.
+
+
+The own-namespace effective mount adapter returns a distinct
+`NtsEffectiveMountInspection`, not the public decoded inventory. Its
+private fields are constructed only after the existing two-sample checks;
+it retains the checked root and target FDs and borrows the namespace FD.
+The report exposes the matching namespace/root labels, decoded data and
+checked target identity fields. It is not cloneable and has no public
+constructor or conversion from a synthetic decoded inventory. A copied
+inventory remains ordinary claims-only data. Holding FDs preserves their
+object references, not their future mount topology, path identity,
+metadata or freshness. The separate trusted creator, common credential
+coordinate, watchdog and later qualification remain required. Neither the
+gate audit nor production execution consumes the held inspection yet.
+This change does not add a new syscall or grant authorization.
