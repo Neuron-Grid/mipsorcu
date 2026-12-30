@@ -1,0 +1,7 @@
+# Cargo >= 1.100 applies this when resolving new registry versions.
+# Existing Cargo.lock entries are not retroactively excluded.
+[registry]
+global-min-publish-age = "180 days"
+
+[resolver]
+incompatible-publish-age = "deny"
