@@ -948,8 +948,8 @@ coordinate is required and ambiguous overflow IDs are rejected; the actual
 coordinate/mappings, creator provenance, sample labels and times, and
 gate state are not authenticated by this check. The reports retain FDs,
 but cannot establish freshness or absence of changes that were reversed.
-The pre-overlay/effective root association, actual clock association to
-the gate and credential coordinate remain separate. The result is unit, not
+The pre-overlay/effective root association, actual gate-event timing
+and credential coordinate remain separate. The result is unit, not
 release authorization, and no live caller is wired or tested.
 
 
@@ -985,8 +985,8 @@ FDs. A different proc PID coordinate fails closed. The proc root is for
 the trusted observer only, not the collector. This is historical
 coordinate data, not a qualified clock sample or proof of later
 namespace membership, freshness or gate state. Its association with the
-mount bracket is described below; no gate integration, authorization or
-live invocation is added. Tests are pure.
+mount bracket and typed gate audit is described below; no authorization
+or live invocation is added. Tests are pure.
 
 The effective mount adapter now requires the independently supplied clock
 expectation (held trusted proc root/time namespace FDs and expected boot
@@ -1003,3 +1003,20 @@ The synchronous coordinate reads also require the independent watchdog.
 Caller-supplied gate samples remain claims; no live caller, gate
 authorization or actual model/collector invocation is added. Tests use
 synthetic data, never the live adapter.
+
+The typed gate audit now additionally requires a separately acquired, held
+clock-coordinate report as the caller-declared coordinate for its numeric
+time claims. It compares the actual measured effective mount brackets with
+that anchor, requiring the same observed boot UUID and active time namespace
+ID/device/inode at both ends of both inspections. Different observers need
+not share PID/TID; each individual inspection already checks its own thread.
+The measured intervals must be strictly ordered and non-overlapping, fit
+inside the claimed open/deadline bounds (start may equal open, end must
+precede deadline), and each supplied sample BOOTTIME must equal its measured
+interval end. The existing sample/claim equality and independent creator/
+credential claims still apply. The decoded-only claim API and static/run
+digests are unchanged. The clock anchor is historical coordinate evidence,
+not an observed gate timestamp. Neither the claimed bounds nor the gate
+state or times of any gate events are authenticated; equality is numeric
+consistency only. No live call, freshness proof, watchdog or authorization
+is added. Synthetic tests check the private numeric comparison only.

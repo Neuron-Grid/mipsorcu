@@ -1,6 +1,7 @@
 //! Consistency checks for a proposed closed-gate observation transcript.
 //! The claim-only path accepts decoded data. The typed path additionally
-//! requires held historical mount inspections; labels, times, coordinate
+//! requires held historical mount inspections and a separately held clock
+//! coordinate report. Gate-event times, labels, credential coordinate
 //! and creator provenance remain claims. No executable policy, live file
 //! descriptor, launch grant, or indication a gate may be released is returned.
 
@@ -9,7 +10,10 @@ use super::argv::NtsChronyArgvClaim;
     target_endian = "little",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-use super::mounts::live::NtsEffectiveMountInspection;
+use super::mounts::live::{
+    NtsEffectiveMountInspection,
+    clock_coordinate::{NtsHeldMountClockCoordinate, NtsMountClockCoordinateData},
+};
 #[cfg(any(
     test,
     all(
@@ -89,8 +93,10 @@ pub struct NtsGateMountSample<'a> {
 }
 
 /// A borrowed, historically inspected mount set and separately supplied
-/// correlation claims. Neither the label, BOOTTIME nor credential coordinate
-/// is acquired by the mount adapter. Holding this value is not authorization.
+/// correlation claims. In the typed check, the claimed BOOTTIME must be
+/// exactly the measured mount interval's end, not an observed gate event.
+/// The label and credential coordinate are still supplied claims.
+/// Holding this value is not authorization.
 ///
 /// A decoded inventory alone cannot substitute for the held inspection:
 /// ```compile_fail,E0308
@@ -113,6 +119,7 @@ pub struct NtsGateMountSample<'a> {
 #[derive(Clone, Copy)]
 pub struct NtsGateHeldMountSample<'a, 'ns> {
     pub label: [u8; 32],
+    /// Claim of the measured mount interval end, not a gate timestamp.
     pub boottime_ns: u64,
     pub profile_binding: [u8; 32],
     /// Claimed observation coordinate, not a measured namespace/mapping.
@@ -133,6 +140,125 @@ impl NtsGateHeldMountSample<'_, '_> {
             inventory: self.inspection.inventory(),
         }
     }
+
+    fn clock_sample(&self) -> ClockBracketSample {
+        let bracket = self.inspection.boottime_bracket();
+        let (before, after) = self.inspection.clock_coordinates();
+        ClockBracketSample {
+            coordinate: [
+                ClockCoordinate::from_observed(before),
+                ClockCoordinate::from_observed(after),
+            ],
+            started_ns: bracket.started_ns(),
+            completed_ns: bracket.completed_ns(),
+            claimed_end_ns: self.boottime_ns,
+        }
+    }
+}
+
+/// Separately acquired historical clock coordinate and independently
+/// supplied credential coordinate claim. The caller declares that its
+/// numerical gate-time values are expressed in this clock coordinate;
+/// the anchor itself has no measurement of a gate event or its time.
+///
+/// A copied decoded coordinate cannot substitute for a held observation:
+/// ```compile_fail,E0308
+/// use mipsorcu_orchestrator::native_nts_collector::runtime::{
+///     gate_audit::NtsGateHeldCoordinates,
+///     mounts::{NtsMountCredentialCoordinate, live::clock_coordinate::NtsMountClockCoordinateData},
+/// };
+/// fn substitute(clock: &NtsMountClockCoordinateData, credential: NtsMountCredentialCoordinate)
+///     -> NtsGateHeldCoordinates<'_, '_> {
+///     NtsGateHeldCoordinates { clock, credential }
+/// }
+/// ```
+#[cfg(all(
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+pub struct NtsGateHeldCoordinates<'a, 'held> {
+    pub clock: &'a NtsHeldMountClockCoordinate<'held>,
+    pub credential: NtsMountCredentialCoordinate,
+}
+
+// These private numeric values support only comparisons of historical
+// data; the production path derives them from nonconstructible reports.
+#[cfg(any(
+    test,
+    all(
+        target_endian = "little",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ClockCoordinate {
+    boot_id: [u8; 16],
+    time_namespace_id: u64,
+    device_inode: (u64, u64),
+}
+
+#[cfg(all(
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+impl ClockCoordinate {
+    fn from_observed(data: &NtsMountClockCoordinateData) -> Self {
+        Self {
+            boot_id: data.boot_id(),
+            time_namespace_id: data.time_namespace_id(),
+            device_inode: data.time_namespace_device_inode(),
+        }
+    }
+}
+
+#[cfg(any(
+    test,
+    all(
+        target_endian = "little",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+#[derive(Clone, Copy)]
+struct ClockBracketSample {
+    coordinate: [ClockCoordinate; 2],
+    started_ns: u64,
+    completed_ns: u64,
+    claimed_end_ns: u64,
+}
+
+#[cfg(any(
+    test,
+    all(
+        target_endian = "little",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn check_clock_brackets(
+    opened_ns: u64,
+    deadline_ns: u64,
+    anchor: ClockCoordinate,
+    before: ClockBracketSample,
+    after: ClockBracketSample,
+) -> Checked<()> {
+    if anchor.boot_id == [0; 16]
+        || matches!(anchor.time_namespace_id, 0 | u64::MAX)
+        || anchor.device_inode.1 == 0
+        || opened_ns == 0
+        || !deadline_ns
+            .checked_sub(opened_ns)
+            .is_some_and(|duration| (1..=MAX_BRACKET_NS).contains(&duration))
+        || before.started_ns < opened_ns
+        || before.completed_ns >= after.started_ns
+        || after.completed_ns >= deadline_ns
+        || [before, after].iter().any(|sample| {
+            sample.coordinate != [anchor; 2]
+                || sample.started_ns >= sample.completed_ns
+                || sample.claimed_end_ns != sample.completed_ns
+        })
+    {
+        return Err(BAD);
+    }
+    Ok(())
 }
 
 /// Static expectation selected separately from creation and observation.
@@ -677,11 +803,16 @@ impl NtsGateAuditPlan {
     }
 
     /// Check two independently obtained held mount inspections against the
-    /// existing claim-only bracket and static normative mount/target profile.
+    /// existing claimed gate bounds and static normative mount/target profile.
+    /// Both actual historical measured intervals must be strictly ordered,
+    /// non-overlapping, inside the claimed bounds, and in the same observed
+    /// boot and time namespace coordinate as the separately held anchor.
+    /// The claimed sample times must equal the measured interval ends;
+    /// this never authenticates a gate event, its time or the claimed bounds.
     /// The same independently supplied creator identity claims and expected
-    /// credential coordinate must match both sets. Labels, times, creator
-    /// claims and actual coordinate/mapping are NOT authenticated by this
-    /// adapter; neither sample proves freshness, atomicity or gate state.
+    /// credential coordinate must match both sets. Labels, creator claims,
+    /// credential coordinate/mapping, gate state, freshness and atomicity
+    /// are NOT established by this adapter.
     /// This is a historical consistency check, not authority, and returns
     /// only unit. No real deployment calls this path yet.
     #[cfg(all(
@@ -694,7 +825,7 @@ impl NtsGateAuditPlan {
         order: NtsGateSampleOrder,
         before: (NtsGateClaim, NtsGateHeldMountSample<'_, '_>),
         after: (NtsGateClaim, NtsGateHeldMountSample<'_, '_>),
-        coordinate: NtsMountCredentialCoordinate,
+        coordinates: NtsGateHeldCoordinates<'_, '_>,
         creator: NtsMountTargetClaims<'_>,
     ) -> Checked<()> {
         self.check_consistency(
@@ -705,11 +836,18 @@ impl NtsGateAuditPlan {
             after.0,
             after.1.claims(),
         )?;
+        check_clock_brackets(
+            self.opened_ns,
+            self.deadline_ns,
+            ClockCoordinate::from_observed(coordinates.clock.observed()),
+            before.1.clock_sample(),
+            after.1.clock_sample(),
+        )?;
         for sample in [before.1, after.1] {
             self.check_historical_target_data(
                 sample.inspection.inventory(),
                 sample.inspection.checked_targets(),
-                coordinate,
+                coordinates.credential,
                 creator,
                 sample.coordinate,
             )?;
@@ -814,6 +952,168 @@ mod tests {
             eof_observed: false,
             transmission_attempted: false,
         }
+    }
+
+    #[test]
+    fn native_nts_gate_audit_correlates_only_same_clock_bracket_end_data() {
+        let anchor = ClockCoordinate {
+            boot_id: [7; 16],
+            time_namespace_id: 1 << 40,
+            device_inode: (1, 2),
+        };
+        let before = ClockBracketSample {
+            coordinate: [anchor; 2],
+            started_ns: 10,
+            completed_ns: 20,
+            claimed_end_ns: 20,
+        };
+        let after = ClockBracketSample {
+            coordinate: [anchor; 2],
+            started_ns: 21,
+            completed_ns: 99,
+            claimed_end_ns: 99,
+        };
+        let check = |b, a| check_clock_brackets(10, 100, anchor, b, a);
+        check(before, after).unwrap();
+        for foreign in [
+            ClockCoordinate {
+                boot_id: [8; 16],
+                ..anchor
+            },
+            ClockCoordinate {
+                time_namespace_id: anchor.time_namespace_id + 1,
+                ..anchor
+            },
+            ClockCoordinate {
+                device_inode: (2, 2),
+                ..anchor
+            },
+            ClockCoordinate {
+                device_inode: (1, 3),
+                ..anchor
+            },
+        ] {
+            assert!(check_clock_brackets(10, 100, foreign, before, after).is_err());
+            for coordinates in [[foreign, anchor], [anchor, foreign], [foreign; 2]] {
+                assert!(
+                    check(
+                        ClockBracketSample {
+                            coordinate: coordinates,
+                            ..before
+                        },
+                        after
+                    )
+                    .is_err()
+                );
+                assert!(
+                    check(
+                        before,
+                        ClockBracketSample {
+                            coordinate: coordinates,
+                            ..after
+                        }
+                    )
+                    .is_err()
+                );
+            }
+        }
+        for invalid in [
+            ClockCoordinate {
+                boot_id: [0; 16],
+                ..anchor
+            },
+            ClockCoordinate {
+                time_namespace_id: 0,
+                ..anchor
+            },
+            ClockCoordinate {
+                time_namespace_id: u64::MAX,
+                ..anchor
+            },
+            ClockCoordinate {
+                device_inode: (1, 0),
+                ..anchor
+            },
+        ] {
+            let b = ClockBracketSample {
+                coordinate: [invalid; 2],
+                ..before
+            };
+            let a = ClockBracketSample {
+                coordinate: [invalid; 2],
+                ..after
+            };
+            assert!(check_clock_brackets(10, 100, invalid, b, a).is_err());
+        }
+        for wrong in [
+            ClockBracketSample {
+                started_ns: 9,
+                ..before
+            },
+            ClockBracketSample {
+                started_ns: 20,
+                ..before
+            },
+            ClockBracketSample {
+                started_ns: 21,
+                ..before
+            },
+            ClockBracketSample {
+                claimed_end_ns: 19,
+                ..before
+            },
+            ClockBracketSample {
+                claimed_end_ns: 21,
+                ..before
+            },
+            ClockBracketSample {
+                completed_ns: 21,
+                claimed_end_ns: 21,
+                ..before
+            },
+        ] {
+            assert!(check(wrong, after).is_err());
+        }
+        for wrong in [
+            ClockBracketSample {
+                started_ns: 19,
+                ..after
+            },
+            ClockBracketSample {
+                started_ns: 20,
+                ..after
+            },
+            ClockBracketSample {
+                started_ns: 99,
+                ..after
+            },
+            ClockBracketSample {
+                claimed_end_ns: 98,
+                ..after
+            },
+            ClockBracketSample {
+                claimed_end_ns: 100,
+                ..after
+            },
+            ClockBracketSample {
+                completed_ns: 100,
+                claimed_end_ns: 100,
+                ..after
+            },
+            ClockBracketSample {
+                completed_ns: u64::MAX,
+                claimed_end_ns: u64::MAX,
+                ..after
+            },
+        ] {
+            assert!(check(before, wrong).is_err());
+        }
+        assert!(check(after, before).is_err());
+        assert!(check(before, before).is_err());
+        assert!(check(after, after).is_err());
+        assert!(check_clock_brackets(0, 100, anchor, before, after).is_err());
+        assert!(check_clock_brackets(10, 10 + MAX_BRACKET_NS + 1, anchor, before, after).is_err());
+        assert!(check_clock_brackets(100, 10, anchor, before, after).is_err());
     }
 
     #[test]
