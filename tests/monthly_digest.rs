@@ -642,10 +642,42 @@ async fn assert_digest_preflight_cardinality(
         .mount(&server)
         .await;
     let hash = format!("\\x{}", "ab".repeat(32));
-    let row = json!({
+    let mut row = json!({
         "start_sequence_no": 1, "end_sequence_no":40,
         "start_entry_hash": hash, "end_entry_hash":hash, "entry_count":40,
     });
+    match case {
+        "range_reversed" => {
+            row["start_sequence_no"] = json!(41);
+            row["entry_count"] = json!(2);
+        }
+        "range_count_over_span" => row["entry_count"] = json!(41),
+        "range_one_count_distinct" => row["entry_count"] = json!(1),
+        "range_singleton_hash_mismatch" => {
+            row["start_sequence_no"] = json!(40);
+            row["entry_count"] = json!(1);
+            row["start_entry_hash"] = json!(format!("\\x{}", "cd".repeat(32)));
+        }
+        "range_singleton_valid" => {
+            row["start_sequence_no"] = json!(40);
+            row["entry_count"] = json!(1);
+        }
+        "range_singleton_overcount" => {
+            row["start_sequence_no"] = json!(40);
+            row["entry_count"] = json!(2);
+        }
+        "range_interleaved_valid" => {
+            row["entry_count"] = json!(3);
+            row["start_entry_hash"] = json!(format!("\\x{}", "cd".repeat(32)));
+        }
+        "range_max_with_append" => {
+            row["start_sequence_no"] = json!(i64::MAX - 2);
+            row["end_sequence_no"] = json!(i64::MAX - 1);
+            row["entry_count"] = json!(2);
+            row["start_entry_hash"] = json!(format!("\\x{}", "cd".repeat(32)));
+        }
+        _ => {}
+    }
     let range = match case {
         "range_empty" => json!([]),
         "range_duplicate" => json!([row.clone(), row]),
@@ -661,11 +693,16 @@ async fn assert_digest_preflight_cardinality(
         .respond_with(ResponseTemplate::new(200).set_body_json(range))
         .mount(&server)
         .await;
+    let head_sequence = if case == "range_max_with_append" {
+        i64::MAX - 1
+    } else {
+        40
+    };
     Mock::given(method("GET"))
         .and(path("/rest/v1/ledger_chain_state"))
         .respond_with(
             ResponseTemplate::new(200)
-                .set_body_json(json!([{"last_sequence_no":40,"last_entry_hash":hash}])),
+                .set_body_json(json!([{"last_sequence_no":head_sequence,"last_entry_hash":hash}])),
         )
         .mount(&server)
         .await;
@@ -734,6 +771,21 @@ async fn assert_digest_preflight_cardinality(
                 (range_count, head_count, append_count, audits.len()),
                 (1, 1, 1, 0)
             );
+            if case == "range_max_with_append" {
+                let output: Value = serde_json::from_str(&stdout)?;
+                assert_eq!(output["end_sequence_no"], json!(i64::MAX - 1));
+                let append = requests
+                    .iter()
+                    .find(|r| {
+                        r.url
+                            .path()
+                            .ends_with("/rpc_append_audit_event_with_ledger")
+                    })
+                    .unwrap();
+                let request: Value = serde_json::from_slice(&append.body)?;
+                assert_eq!(request["p_sequence_no"], json!(i64::MAX));
+                assert_eq!(output["entry_count"], 2);
+            }
         }
         Some(code) => {
             assert_eq!(run.output.status.code(), Some(2));
@@ -817,4 +869,62 @@ async fn digest_preflight_cardinality_range_duplicate() -> Result<(), Box<dyn st
 async fn digest_preflight_cardinality_range_conflict() -> Result<(), Box<dyn std::error::Error>> {
     assert_digest_preflight_cardinality("range_conflict", Some("monthly_digest_range_fetch_failed"))
         .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn digest_range_semantics_reversed() -> Result<(), Box<dyn std::error::Error>> {
+    assert_digest_preflight_cardinality("range_reversed", Some("monthly_digest_range_fetch_failed"))
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn digest_range_semantics_count_over_span() -> Result<(), Box<dyn std::error::Error>> {
+    assert_digest_preflight_cardinality(
+        "range_count_over_span",
+        Some("monthly_digest_range_fetch_failed"),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn digest_range_semantics_one_count_distinct() -> Result<(), Box<dyn std::error::Error>> {
+    assert_digest_preflight_cardinality(
+        "range_one_count_distinct",
+        Some("monthly_digest_range_fetch_failed"),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn digest_range_semantics_singleton_hash_mismatch() -> Result<(), Box<dyn std::error::Error>>
+{
+    assert_digest_preflight_cardinality(
+        "range_singleton_hash_mismatch",
+        Some("monthly_digest_range_fetch_failed"),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn digest_range_semantics_singleton_overcount() -> Result<(), Box<dyn std::error::Error>> {
+    assert_digest_preflight_cardinality(
+        "range_singleton_overcount",
+        Some("monthly_digest_range_fetch_failed"),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn digest_range_semantics_singleton_valid() -> Result<(), Box<dyn std::error::Error>> {
+    assert_digest_preflight_cardinality("range_singleton_valid", None).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn digest_range_semantics_interleaved_valid() -> Result<(), Box<dyn std::error::Error>> {
+    assert_digest_preflight_cardinality("range_interleaved_valid", None).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn digest_range_semantics_max_with_append() -> Result<(), Box<dyn std::error::Error>> {
+    assert_digest_preflight_cardinality("range_max_with_append", None).await
 }
