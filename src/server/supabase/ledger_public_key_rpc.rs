@@ -99,7 +99,7 @@ impl SupabaseClient {
         let response = self
             .post_rpc("rpc_create_ledger_signing_public_key_with_ledger", &params)
             .await?;
-        parse_lifecycle_outcome(response).await
+        parse_lifecycle_outcome(response, entry).await
     }
 
     pub async fn activate_ledger_signing_public_key_with_ledger(
@@ -114,7 +114,7 @@ impl SupabaseClient {
                 &params,
             )
             .await?;
-        parse_lifecycle_outcome(response).await
+        parse_lifecycle_outcome(response, entry).await
     }
 
     pub async fn retire_ledger_signing_public_key_with_ledger(
@@ -126,7 +126,7 @@ impl SupabaseClient {
         let response = self
             .post_rpc("rpc_retire_ledger_signing_public_key_with_ledger", &params)
             .await?;
-        parse_lifecycle_outcome(response).await
+        parse_lifecycle_outcome(response, entry).await
     }
 }
 
@@ -305,6 +305,7 @@ impl SignatureKeyLifecycleParams {
 
 async fn parse_lifecycle_outcome(
     response: reqwest::Response,
+    entry: &SignedLedgerEntry,
 ) -> Result<AppendLedgerEntryOutcome, SupabaseRpcError> {
     let rows: Vec<super::ledger_rpc::AppendLedgerEntryResponse> = ensure_success(response)
         .await?
@@ -312,10 +313,15 @@ async fn parse_lifecycle_outcome(
         .await
         .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?;
 
-    rows.into_iter()
-        .next()
-        .ok_or(SupabaseRpcError::EmptyResult)
-        .and_then(AppendLedgerEntryOutcome::try_from)
+    let mut rows = rows.into_iter();
+    let row = rows.next().ok_or(SupabaseRpcError::EmptyResult)?;
+    if rows.next().is_some() {
+        return Err(SupabaseRpcError::InvalidResponse(
+            "signature key lifecycle receipt returned multiple rows".to_owned(),
+        ));
+    }
+    // SQL 1000 delegates each lifecycle receipt to rpc_append_ledger_entry.
+    super::ledger_rpc::validate_append_receipt(entry, AppendLedgerEntryOutcome::try_from(row)?)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

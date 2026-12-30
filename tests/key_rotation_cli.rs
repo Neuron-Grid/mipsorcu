@@ -1618,9 +1618,29 @@ async fn assert_signature_write_options(
         .await;
     let write_path = format!("/rest/v1/rpc/rpc_{command}_ledger_signing_public_key_with_ledger");
     Mock::given(method("POST")).and(path(&write_path))
-       .respond_with(|r:&Request|{
+       .respond_with(move |r:&Request|{
            let body:Value=serde_json::from_slice(&r.body).expect("request JSON");
-           ResponseTemplate::new(200).set_body_json(json!([{"ledger_entry_id":body["p_ledger_entry_id"],"sequence_no":body["p_sequence_no"],"entry_hash":body["p_entry_hash"],"chain_last_sequence_no":body["p_sequence_no"],"chain_last_entry_hash":body["p_entry_hash"],"replayed":false}]))
+           let mut row = json!({"ledger_entry_id":body["p_ledger_entry_id"],"sequence_no":body["p_sequence_no"],"entry_hash":body["p_entry_hash"],"chain_last_sequence_no":body["p_sequence_no"],"chain_last_entry_hash":body["p_entry_hash"],"replayed":false});
+           let seq=body["p_sequence_no"].as_u64().expect("sequence");
+           let wrong_hash=json!(format!("\\x{}", "ab".repeat(32)));
+           match case {
+               "receipt_id" => row["ledger_entry_id"]=json!("00000000-0000-4000-8000-000000000001"),
+               "receipt_sequence" => { row["sequence_no"]=json!(seq+1); row["chain_last_sequence_no"]=json!(seq+1); }
+               "receipt_hash" => { row["entry_hash"]=wrong_hash.clone(); row["chain_last_entry_hash"]=wrong_hash.clone(); }
+               "receipt_later_head" => { row["chain_last_sequence_no"]=json!(seq+1); row["chain_last_entry_hash"]=wrong_hash.clone(); }
+               "receipt_bad_head" => row["chain_last_entry_hash"]=wrong_hash.clone(),
+               "receipt_replay_later" => { row["replayed"]=json!(true); row["chain_last_sequence_no"]=json!(seq+1); row["chain_last_entry_hash"]=wrong_hash.clone(); }
+               "receipt_replay_earlier" => { row["replayed"]=json!(true); row["chain_last_sequence_no"]=json!(seq-1); row["chain_last_entry_hash"]=json!(format!("\\x{}", "00".repeat(32))); }
+               "receipt_replay_bad_hash" => { row["replayed"]=json!(true); row["chain_last_entry_hash"]=wrong_hash.clone(); }
+               _ => {}
+           }
+           let rows=match case {
+               "receipt_empty" => json!([]),
+               "receipt_duplicate" => json!([row.clone(),row]),
+               "receipt_conflict" => { let mut second=row.clone(); second["entry_hash"]=wrong_hash; json!([row,second]) },
+               _ => json!([row])
+           };
+           ResponseTemplate::new(200).set_body_json(rows)
        }).mount(&server).await;
     let url = server.uri();
     let run = tokio::task::spawn_blocking(move || {
@@ -1674,8 +1694,24 @@ async fn assert_signature_write_options(
     } else {
         assert_eq!(run.output.status.code(), Some(2));
         assert!(!result);
-        assert!(requests.is_empty());
-        assert!(stderr.contains("invalid option for signature key command"));
+        if case.starts_with("receipt_") {
+            assert_eq!(writes.len(), 1);
+            let expected = match case {
+                "receipt_empty" => "no rows",
+                "receipt_duplicate" | "receipt_conflict" => "multiple rows",
+                "receipt_id" | "receipt_sequence" | "receipt_hash" => {
+                    "does not match submitted entry"
+                }
+                _ => "inconsistent chain head",
+            };
+            assert!(
+                stderr.to_ascii_lowercase().contains(expected),
+                "unexpected diagnostic: {stderr}"
+            );
+        } else {
+            assert!(requests.is_empty());
+            assert!(stderr.contains("invalid option for signature key command"));
+        }
     }
     Ok(())
 }
@@ -1949,4 +1985,59 @@ async fn signature_status_contract_active_wrong_version() -> Result<(), Box<dyn 
 async fn signature_status_contract_retire_bad_fingerprint() -> Result<(), Box<dyn std::error::Error>>
 {
     assert_signature_status_contract("retire_bad_fingerprint", false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signature_lifecycle_receipt_id() -> Result<(), Box<dyn std::error::Error>> {
+    assert_signature_write_options("create", "receipt_id", false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signature_lifecycle_receipt_sequence() -> Result<(), Box<dyn std::error::Error>> {
+    assert_signature_write_options("activate", "receipt_sequence", false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signature_lifecycle_receipt_hash() -> Result<(), Box<dyn std::error::Error>> {
+    assert_signature_write_options("retire", "receipt_hash", false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signature_lifecycle_receipt_later_head() -> Result<(), Box<dyn std::error::Error>> {
+    assert_signature_write_options("create", "receipt_later_head", false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signature_lifecycle_receipt_bad_head() -> Result<(), Box<dyn std::error::Error>> {
+    assert_signature_write_options("activate", "receipt_bad_head", false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signature_lifecycle_receipt_duplicate() -> Result<(), Box<dyn std::error::Error>> {
+    assert_signature_write_options("retire", "receipt_duplicate", false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signature_lifecycle_receipt_conflict() -> Result<(), Box<dyn std::error::Error>> {
+    assert_signature_write_options("create", "receipt_conflict", false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signature_lifecycle_receipt_empty() -> Result<(), Box<dyn std::error::Error>> {
+    assert_signature_write_options("activate", "receipt_empty", false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signature_lifecycle_receipt_replay_later() -> Result<(), Box<dyn std::error::Error>> {
+    assert_signature_write_options("retire", "receipt_replay_later", true).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signature_lifecycle_receipt_replay_earlier() -> Result<(), Box<dyn std::error::Error>> {
+    assert_signature_write_options("activate", "receipt_replay_earlier", false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signature_lifecycle_receipt_replay_bad_hash() -> Result<(), Box<dyn std::error::Error>> {
+    assert_signature_write_options("create", "receipt_replay_bad_hash", false).await
 }
