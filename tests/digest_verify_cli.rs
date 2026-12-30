@@ -1013,3 +1013,190 @@ fn write_http_response(
     );
     stream.write_all(response.as_bytes())
 }
+
+async fn assert_digest_materials_contract(
+    case: &'static str,
+    expected_error: Option<&'static str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let m = make_valid_test_materials()?;
+    let mut row = serde_json::from_str::<Value>(&digest_materials_body(&m))?[0].clone();
+    if case == "wrong_month" {
+        // All cryptographic material remains valid for TEST_YEAR_MONTH.
+        // Only the contradictory SQL target label is changed.
+        row["target_year_month"] = json!("2026-03");
+    }
+    let rows = match case {
+        "empty" => json!([]),
+        "duplicate" => json!([row.clone(), row]),
+        "conflict" => {
+            let mut second = row.clone();
+            second["target_year_month"] = json!("2026-03");
+            json!([row, second])
+        }
+        _ => json!([row]),
+    };
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(
+            "/rest/v1/rpc/rpc_fetch_monthly_digest_for_verification",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(rows))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(
+            "/rest/v1/rpc/rpc_export_ledger_verification_materials",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(chain_export_body(&m), "application/json"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_fetch_ledger_range_for_month"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(range_body(&m), "application/json"))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_append_audit_event"))
+        .respond_with(ResponseTemplate::new(200).set_body_json("ok"))
+        .mount(&server)
+        .await;
+    // Do not record a real incident or notification even if the classification changes.
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_incident_recently_seen"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(true))
+        .mount(&server)
+        .await;
+    let url = server.uri();
+    let run = tokio::task::spawn_blocking(move || {
+        run_digest_verify(&url, case, TEST_YEAR_MONTH).expect("run synthetic CLI")
+    })
+    .await?;
+    let requests = server.received_requests().await.expect("captured RPCs");
+    let count = |suffix: &str| {
+        requests
+            .iter()
+            .filter(|r| r.url.path().ends_with(suffix))
+            .count()
+    };
+    let fetch = count("/rpc_fetch_monthly_digest_for_verification");
+    let chain = count("/rpc_export_ledger_verification_materials");
+    let range = count("/rpc_fetch_ledger_range_for_month");
+    let mut audits = requests
+        .iter()
+        .filter(|r| r.url.path().ends_with("/rpc_append_audit_event"));
+    let audit: Value =
+        serde_json::from_slice(&audits.next().expect("one verification audit").body)?;
+    assert!(audits.next().is_none());
+    // CLI tracing uses JSON on stdout at ERROR level. Parse the complete
+    // stream, accepting only the expected typed trace before one result.
+    let mut output = None;
+    let mut traces = 0;
+    for record in serde_json::Deserializer::from_slice(&run.output.stdout).into_iter::<Value>() {
+        let record = record?;
+        if record["valid"].is_boolean() && record["period"].is_string() {
+            assert!(
+                output.replace(record).is_none(),
+                "exactly one machine result"
+            );
+        } else {
+            assert!(output.is_none(), "trace must precede machine result");
+            assert!(record["timestamp"].is_string());
+            assert_eq!(record["level"], "ERROR");
+            assert_eq!(
+                record["target"],
+                "mipsorcu::server::use_cases::verify_monthly_digest"
+            );
+            assert_eq!(
+                record["fields"]["error_code"],
+                "monthly_digest_verify_materials_fetch_failed"
+            );
+            assert_eq!(record["fields"]["period"], TEST_YEAR_MONTH);
+            assert_eq!(
+                record["fields"]["message"],
+                "failed to fetch monthly digest verification materials"
+            );
+            assert!(record["fields"]["error"].is_string());
+            traces += 1;
+        }
+    }
+    let output = output.expect("one machine result");
+    eprintln!(
+        "verify materials {case}: exit={:?} valid={} fetch={fetch} chain={chain} range={range} audit={} error={}",
+        run.output.status.code(),
+        output["valid"],
+        audit["p_result"],
+        output["error"]["code"]
+    );
+    fs::remove_dir_all(run.temp_dir)?;
+    assert_eq!(fetch, 1);
+    assert_eq!(audit["p_action"], "monthly_digest_verify");
+    assert_eq!(
+        audit["p_metadata_json"]["target_year_month"],
+        TEST_YEAR_MONTH
+    );
+    assert_eq!(output["period"], TEST_YEAR_MONTH);
+    assert_eq!(count("/rpc_record_incident"), 0);
+    match expected_error {
+        None => {
+            assert_eq!(run.output.status.code(), Some(0));
+            assert_eq!(output["valid"], true);
+            assert_eq!((chain, range), (1, 1));
+            assert_eq!(audit["p_result"], "success");
+        }
+        Some(code) => {
+            assert_eq!(run.output.status.code(), Some(2));
+            assert_eq!(output["valid"], false);
+            assert_eq!((chain, range), (0, 0));
+            assert_eq!(output["error"]["code"], code);
+            assert_eq!(audit["p_result"], "failure");
+            assert_eq!(audit["p_metadata_json"]["error_code"], code);
+        }
+    }
+    assert_eq!(
+        traces,
+        usize::from(expected_error == Some("monthly_digest_verify_materials_fetch_failed"))
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn digest_materials_contract_normal() -> Result<(), Box<dyn std::error::Error>> {
+    assert_digest_materials_contract("normal", None).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn digest_materials_contract_empty() -> Result<(), Box<dyn std::error::Error>> {
+    assert_digest_materials_contract("empty", Some("monthly_digest_not_found")).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn digest_materials_contract_duplicate() -> Result<(), Box<dyn std::error::Error>> {
+    assert_digest_materials_contract(
+        "duplicate",
+        Some("monthly_digest_verify_materials_fetch_failed"),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn digest_materials_contract_conflict() -> Result<(), Box<dyn std::error::Error>> {
+    assert_digest_materials_contract(
+        "conflict",
+        Some("monthly_digest_verify_materials_fetch_failed"),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn digest_materials_contract_wrong_month() -> Result<(), Box<dyn std::error::Error>> {
+    assert_digest_materials_contract(
+        "wrong_month",
+        Some("monthly_digest_verify_materials_fetch_failed"),
+    )
+    .await
+}

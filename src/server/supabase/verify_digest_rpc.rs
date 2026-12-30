@@ -61,10 +61,24 @@ impl SupabaseClient {
             .await
             .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?;
 
-        rows.into_iter()
-            .next()
-            .map(MonthlyDigestVerificationMaterials::try_from)
-            .transpose()
+        let mut rows = rows.into_iter();
+        let Some(row) = rows.next() else {
+            return Ok(None);
+        };
+        // SQL 0900 selects the requested month; the unique month index
+        // (1420) and unique join keys permit at most one result.
+        if rows.next().is_some() {
+            return Err(SupabaseRpcError::InvalidResponse(
+                "digest verification RPC returned multiple rows".to_owned(),
+            ));
+        }
+        let materials = MonthlyDigestVerificationMaterials::try_from(row)?;
+        if materials.target_year_month.as_str() != year_month {
+            return Err(SupabaseRpcError::InvalidResponse(
+                "digest verification RPC returned a different target_year_month".to_owned(),
+            ));
+        }
+        Ok(Some(materials))
     }
 }
 

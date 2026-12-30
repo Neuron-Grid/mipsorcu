@@ -11,7 +11,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::jobs::{
     fetch_signed_digest, map_envelope_migration_error, persist_timestamping_token_to_archive,
-    run_job_body, run_monthly_timestamping_obtain_job,
+    run_job_body_for_slot, run_monthly_timestamping_obtain_job,
 };
 use super::*;
 use crate::archive::{AnyArchiveBackend, LocalFileArchiveBackend};
@@ -633,7 +633,7 @@ async fn fetch_signed_digest_invalid_hash_prevents_timestamping_externalization(
         .find(|spec| spec.name == ScheduledJobName::MonthlyTimestampingObtain)
         .expect("timestamping spec exists");
 
-    let result = run_job_body(&state, &config, spec).await;
+    let result = run_job_body_for_slot(&state, &config, spec, dt(2026, Month::June, 1, 3)).await;
 
     assert!(matches!(result, Err("monthly_digest_hash_mismatch")));
     assert!(
@@ -666,7 +666,7 @@ async fn fetch_signed_digest_invalid_hash_prevents_archive_externalization()
         .find(|spec| spec.name == ScheduledJobName::MonthlyArchiveUpload)
         .expect("archive spec exists");
 
-    let result = run_job_body(&state, &config, spec).await;
+    let result = run_job_body_for_slot(&state, &config, spec, dt(2026, Month::June, 1, 3)).await;
 
     assert!(matches!(result, Err("monthly_digest_hash_mismatch")));
     assert!(

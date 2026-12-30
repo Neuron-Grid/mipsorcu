@@ -68,15 +68,6 @@ impl JobExecutionSummary {
     }
 }
 
-#[cfg(test)]
-pub(crate) async fn run_job_body(
-    state: &AppState,
-    config: &SchedulerConfig,
-    spec: ScheduledJobSpec,
-) -> Result<JobExecutionSummary, &'static str> {
-    run_job_body_for_slot(state, config, spec, OffsetDateTime::now_utc()).await
-}
-
 pub(crate) async fn run_job_body_for_slot(
     state: &AppState,
     config: &SchedulerConfig,
