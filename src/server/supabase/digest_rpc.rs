@@ -69,10 +69,15 @@ impl SupabaseClient {
             .await
             .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?;
 
-        rows.into_iter()
-            .next()
-            .map(LedgerRangeForMonth::try_from)
-            .transpose()
+        let mut rows = rows.into_iter();
+        let row = rows.next();
+        // SQL 0900 returns zero or one aggregate row for a month.
+        if rows.next().is_some() {
+            return Err(SupabaseRpcError::InvalidResponse(
+                "ledger range RPC returned multiple rows".to_owned(),
+            ));
+        }
+        row.map(LedgerRangeForMonth::try_from).transpose()
     }
 
     /// 指定年月（`"YYYY-MM"` 形式）の `monthly_digest` エントリが既に存在するか確認する。
@@ -94,7 +99,16 @@ impl SupabaseClient {
             .await
             .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?;
 
-        Ok(rows.into_iter().next().is_some_and(|r| r.exists))
+        // SQL 0900 SELECT EXISTS returns exactly one boolean row;
+        // an empty response is not evidence that a digest is absent.
+        let mut rows = rows.into_iter();
+        let row = rows.next().ok_or(SupabaseRpcError::EmptyResult)?;
+        if rows.next().is_some() {
+            return Err(SupabaseRpcError::InvalidResponse(
+                "monthly digest exists RPC returned multiple rows".to_owned(),
+            ));
+        }
+        Ok(row.exists)
     }
 
     /// 記録済みの月次 digest 一覧を取得する（年月順）。
