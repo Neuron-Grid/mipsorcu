@@ -14,6 +14,8 @@ mipsorcu-cli get --alias <alias>
 mipsorcu-cli create --classification confidential --device-id dev-machine < secret-file
 mipsorcu-cli rotate <secret-uuid> --device-id dev-machine < secret-file
 mipsorcu-cli run --env API_KEY=alias:app-key -- /absolute/path/to/app
+mipsorcu-cli alias list
+mipsorcu-cli alias list --limit 25 --offset 25
 ```
 
 - `MIPSORCU_SERVER_URL`: 信頼するサーバーのルート URL。
@@ -57,12 +59,19 @@ mipsorcu-cli run --env API_KEY=alias:app-key -- /absolute/path/to/app
   保証しない。シェルによる引数の展開や環境ファイルの書込みは行わない。
   Windows の `run` は未対応。
 
+- `alias list` は所有者スコープの既存一覧 API から一ページだけ取得する。
+  既定は limit=100、offset=0。指定時は両方を明示し、limit は1〜1000、
+  offset は0〜2147483647。応答のページ指定・件数・UUID・alias の形式と
+  重複を検査し、正常な応答だけを JSON として出力する。
+  alias 名や ID は機密性のあるメタデータとして扱い、ログへ不用意に流さない。
+  ページ間の同時変更を固定する機能や自動全件取得はない。
+
 HTTP のリダイレクト、プロキシ自動設定、リトライを無効にする。
 サーバーの TLS 証明書の検証を無効にするオプションは用意しない。
 異常な状態コード、過大な応答、期待した UUID と異なる応答、形式が
 不正な応答は採用しない。CLI 自身は明示的な取得コマンドだけで平文を標準出力へ書く。
 
-この初期段階ではログイン・トークンの発行／保存、alias 管理は未実装。実サービス相手の通信試験は未実施。
+この初期段階ではログイン・トークンの発行／保存、alias の作成・名前変更・削除は未実装。実サービス相手の通信試験は未実施。
 管理用バイナリの運用手順は従来どおり。
 
 ## 検証

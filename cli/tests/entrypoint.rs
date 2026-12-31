@@ -427,3 +427,180 @@ async fn run_rejects_total_environment_limit_before_start() {
     assert!(!r.status.success());
     assert!(r.stdout.is_empty());
 }
+
+async fn alias_command(uri: String, args: Vec<&'static str>) -> std::process::Output {
+    tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_mipsorcu-cli"))
+            .env_clear()
+            .env("MIPSORCU_SERVER_URL", uri)
+            .env("MIPSORCU_USER_JWT", TOKEN)
+            .args(args)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+fn alias_page() -> serde_json::Value {
+    serde_json::json!({
+        "limit": 2, "offset": 4, "total_returned": 1,
+        "aliases": [{
+            "secret_alias_id": OTHER, "secret_id": ID, "alias": "Synthetic_alias",
+            "created_at": "2026-12-17T12:00:00+00:00",
+            "updated_at": "2026-12-17T12:01:00+00:00"
+        }]
+    })
+}
+
+#[tokio::test]
+async fn alias_list_uses_exact_page_and_prints_only_checked_metadata() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/aliases"))
+        .and(header("authorization", format!("Bearer {TOKEN}").as_str()))
+        .and(wiremock::matchers::query_param("limit", "2"))
+        .and(wiremock::matchers::query_param("offset", "4"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(alias_page())
+                .insert_header("Cache-Control", "no-store"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let r = alias_command(
+        server.uri(),
+        vec!["alias", "list", "--limit", "2", "--offset", "4"],
+    )
+    .await;
+    assert!(r.status.success(), "{:?}", r.stderr);
+    assert!(r.stderr.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&r.stdout).unwrap(),
+        alias_page()
+    );
+}
+
+#[tokio::test]
+async fn alias_list_rejects_invalid_pages_without_printing_partial_metadata() {
+    let mut cases = vec![];
+    for (key, value) in [
+        ("limit", serde_json::json!(3)),
+        ("offset", serde_json::json!(5)),
+        ("total_returned", serde_json::json!(2)),
+        ("unexpected", serde_json::json!("synthetic")),
+    ] {
+        let mut page = alias_page();
+        page[key] = value;
+        cases.push(page);
+    }
+    for (key, value) in [
+        ("secret_alias_id", serde_json::json!("bad-id")),
+        ("secret_id", serde_json::json!("bad-id")),
+        ("alias", serde_json::json!("bad\nname")),
+        ("updated_at", serde_json::json!("")),
+        ("plaintext_hex", serde_json::json!("synthetic")),
+    ] {
+        let mut page = alias_page();
+        page["aliases"][0][key] = value;
+        cases.push(page);
+    }
+    let mut duplicate = alias_page();
+    let row = duplicate["aliases"][0].clone();
+    duplicate["aliases"].as_array_mut().unwrap().push(row);
+    duplicate["total_returned"] = serde_json::json!(2);
+    cases.push(duplicate);
+    let mut duplicate_name = alias_page();
+    let mut row = duplicate_name["aliases"][0].clone();
+    row["secret_alias_id"] = serde_json::json!(VERSION_ID);
+    row["secret_id"] = serde_json::json!("44444444-4444-4444-8444-444444444444");
+    duplicate_name["aliases"].as_array_mut().unwrap().push(row);
+    duplicate_name["total_returned"] = serde_json::json!(2);
+    cases.push(duplicate_name);
+    let mut duplicate_secret = alias_page();
+    let mut row = duplicate_secret["aliases"][0].clone();
+    row["secret_alias_id"] = serde_json::json!(VERSION_ID);
+    row["alias"] = serde_json::json!("Second_alias");
+    duplicate_secret["aliases"]
+        .as_array_mut()
+        .unwrap()
+        .push(row);
+    duplicate_secret["total_returned"] = serde_json::json!(2);
+    cases.push(duplicate_secret);
+    for page in cases {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/aliases"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(page)
+                    .insert_header("Cache-Control", "no-store"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let r = alias_command(
+            server.uri(),
+            vec!["alias", "list", "--limit", "2", "--offset", "4"],
+        )
+        .await;
+        assert!(!r.status.success());
+        assert!(r.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&r.stderr).contains("Synthetic_alias"));
+    }
+}
+
+#[tokio::test]
+async fn alias_list_requires_no_store_and_valid_arguments() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/aliases"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(alias_page()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    for args in [
+        vec!["alias", "list", "--limit", "0", "--offset", "0"],
+        vec!["alias", "list", "--limit", "1001", "--offset", "0"],
+        vec!["alias", "list", "--limit", "2", "--offset", "2147483648"],
+        vec!["alias", "list", "--limit", "02", "--offset", "0"],
+        vec!["alias", "list", "--limit", "1"],
+    ] {
+        let r = alias_command(server.uri(), args).await;
+        assert!(!r.status.success());
+        assert!(r.stdout.is_empty());
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+    let r = alias_command(
+        server.uri(),
+        vec!["alias", "list", "--limit", "2", "--offset", "4"],
+    )
+    .await;
+    assert!(!r.status.success());
+    assert!(r.stdout.is_empty());
+}
+
+#[tokio::test]
+async fn alias_list_empty_page_and_default_bounds() {
+    let server = MockServer::start().await;
+    let page = serde_json::json!({"aliases":[],"limit":100,"offset":0,"total_returned":0});
+    Mock::given(method("GET"))
+        .and(path("/v1/aliases"))
+        .and(wiremock::matchers::query_param("limit", "100"))
+        .and(wiremock::matchers::query_param("offset", "0"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(page.clone())
+                .insert_header("Cache-Control", "no-store"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let r = alias_command(server.uri(), vec!["alias", "list"]).await;
+    assert!(r.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&r.stdout).unwrap(),
+        page
+    );
+}

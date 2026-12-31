@@ -1,6 +1,6 @@
 use reqwest::{Client as HttpClient, StatusCode, Url, header};
 use serde::{Deserialize, Serialize};
-use std::{fmt, time::Duration};
+use std::{collections::HashSet, fmt, time::Duration};
 use uuid::{Uuid, Version};
 use zeroize::Zeroizing;
 
@@ -65,14 +65,21 @@ pub fn secret_id(value: &str) -> Result<Uuid, Error> {
     Ok(id)
 }
 
-pub fn validate_alias(value: &str) -> Result<(), Error> {
+fn validate_alias_syntax(value: &str) -> Result<(), Error> {
     if value.is_empty()
         || value.len() > 128
         || !value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        || Uuid::parse_str(value).is_ok()
     {
+        return Err(Error::Usage);
+    }
+    Ok(())
+}
+
+pub fn validate_alias(value: &str) -> Result<(), Error> {
+    validate_alias_syntax(value)?;
+    if Uuid::parse_str(value).is_ok() {
         return Err(Error::Usage);
     }
     Ok(())
@@ -114,6 +121,63 @@ pub struct Client {
 struct AliasReply<'a> {
     secret_alias_id: &'a str,
     secret_id: &'a str,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct AliasSummary {
+    secret_alias_id: String,
+    secret_id: String,
+    alias: String,
+    created_at: String,
+    updated_at: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AliasPage {
+    aliases: Vec<AliasSummary>,
+    limit: u32,
+    offset: u32,
+    total_returned: u32,
+}
+
+pub fn validate_page(limit: u32, offset: u32) -> Result<(), Error> {
+    // The existing PostgreSQL RPC takes signed integer parameters.
+    if !(1..=1000).contains(&limit) || offset > i32::MAX as u32 {
+        return Err(Error::Usage);
+    }
+    Ok(())
+}
+
+fn decode_alias_page(body: &[u8], limit: u32, offset: u32) -> Result<AliasPage, Error> {
+    let page: AliasPage = serde_json::from_slice(body).map_err(|_| Error::InvalidResponse)?;
+    if page.limit != limit
+        || page.offset != offset
+        || page.total_returned > limit
+        || page.aliases.len() != page.total_returned as usize
+    {
+        return Err(Error::InvalidResponse);
+    }
+    let mut ids = HashSet::new();
+    let mut secrets = HashSet::new();
+    let mut aliases = HashSet::new();
+    for item in &page.aliases {
+        let id = secret_id(&item.secret_alias_id).map_err(|_| Error::InvalidResponse)?;
+        let secret = secret_id(&item.secret_id).map_err(|_| Error::InvalidResponse)?;
+        // Unlike lookup arguments, listing can represent any normalized server alias.
+        validate_alias_syntax(&item.alias).map_err(|_| Error::InvalidResponse)?;
+        if !ids.insert(id)
+            || !secrets.insert(secret)
+            || !aliases.insert(item.alias.as_str())
+            || [&item.created_at, &item.updated_at].iter().any(|value| {
+                value.is_empty() || value.len() > 128 || value.chars().any(char::is_control)
+            })
+        {
+            return Err(Error::InvalidResponse);
+        }
+    }
+    Ok(page)
 }
 
 #[derive(Deserialize)]
@@ -202,6 +266,10 @@ impl Client {
         if let Some(alias) = alias {
             request = request.json(&serde_json::json!({ "alias": alias }));
         }
+        Self::read_json(request).await
+    }
+
+    async fn read_json(request: reqwest::RequestBuilder) -> Result<Zeroizing<Vec<u8>>, Error> {
         let mut response = request.send().await.map_err(|_| Error::Transport)?;
         if response.status() != StatusCode::OK {
             return Err(Error::Http(response.status().as_u16()));
@@ -335,6 +403,25 @@ impl Client {
             Some(id),
         )
         .await
+    }
+
+    pub async fn list_aliases(&self, limit: u32, offset: u32) -> Result<AliasPage, Error> {
+        validate_page(limit, offset)?;
+        let mut url = self
+            .base
+            .join("/v1/aliases")
+            .map_err(|_| Error::Configuration)?;
+        url.query_pairs_mut()
+            .append_pair("limit", &limit.to_string())
+            .append_pair("offset", &offset.to_string());
+        let body = Self::read_json(
+            self.http
+                .get(url)
+                .header(header::AUTHORIZATION, self.authorization.clone())
+                .header(header::ACCEPT, "application/json"),
+        )
+        .await?;
+        decode_alias_page(&body, limit, offset)
     }
 
     pub async fn resolve(&self, alias: &str) -> Result<Uuid, Error> {

@@ -17,6 +17,7 @@ const USAGE: &str = "Usage: mipsorcu-cli get <secret-uuid> | get --alias <alias>
        mipsorcu-cli create --classification <classification> --device-id <device-id>\n\
        mipsorcu-cli rotate <secret-uuid> --device-id <device-id>\n\
        mipsorcu-cli run --env NAME=<secret-uuid|alias:alias> [...] -- /absolute/app [args] (Unix)\n\
+       mipsorcu-cli alias list [--limit <1..1000> --offset <0..2147483647>]\n\
 Set MIPSORCU_SERVER_URL (HTTPS, or explicit numeric loopback HTTP for development) and MIPSORCU_USER_JWT.\n\
 get writes the authorized current secret's raw bytes to stdout; do not log stdout.\n\
 create/rotate read raw secret bytes from non-terminal stdin and write only receipt metadata.\n";
@@ -26,6 +27,10 @@ enum Command {
     Version,
     Get(Uuid),
     GetAlias(String),
+    ListAliases {
+        limit: u32,
+        offset: u32,
+    },
     #[cfg(unix)]
     Run(run::Run),
     Create {
@@ -38,6 +43,14 @@ enum Command {
     },
 }
 
+fn parse_page_number(value: &str) -> Result<u32, client::Error> {
+    let number: u32 = value.parse().map_err(|_| client::Error::Usage)?;
+    if number.to_string() != value {
+        return Err(client::Error::Usage);
+    }
+    Ok(number)
+}
+
 fn parse(args: &[String]) -> Result<Command, client::Error> {
     match args {
         [one] if one == "--help" || one == "-h" => Ok(Command::Help),
@@ -46,6 +59,18 @@ fn parse(args: &[String]) -> Result<Command, client::Error> {
         [get, flag, alias] if get == "get" && flag == "--alias" => {
             client::validate_alias(alias)?;
             Ok(Command::GetAlias(alias.clone()))
+        }
+        [alias, list] if alias == "alias" && list == "list" => Ok(Command::ListAliases {
+            limit: 100,
+            offset: 0,
+        }),
+        [alias, list, lf, limit, of, offset]
+            if alias == "alias" && list == "list" && lf == "--limit" && of == "--offset" =>
+        {
+            let limit = parse_page_number(limit)?;
+            let offset = parse_page_number(offset)?;
+            client::validate_page(limit, offset)?;
+            Ok(Command::ListAliases { limit, offset })
         }
         [create, cf, classification, df, device_id]
             if create == "create" && cf == "--classification" && df == "--device-id" =>
@@ -116,6 +141,16 @@ async fn execute(command: Command) -> Result<u8, client::Error> {
             .map_err(|_| client::Error::Output),
         #[cfg(unix)]
         Command::Run(plan) => run::execute(plan, configured_client()?).await,
+        Command::ListAliases { limit, offset } => {
+            let page = configured_client()?.list_aliases(limit, offset).await?;
+            let mut output = io::stdout().lock();
+            serde_json::to_writer(&mut output, &page).map_err(|_| client::Error::Output)?;
+            output
+                .write_all(b"\n")
+                .and_then(|()| output.flush())
+                .map(|()| 0)
+                .map_err(|_| client::Error::Output)
+        }
         Command::Get(_)
         | Command::GetAlias(_)
         | Command::Create { .. }
