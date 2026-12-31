@@ -125,6 +125,44 @@ struct AliasReply<'a> {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct AliasCreateReceipt {
+    secret_alias_id: String,
+    secret_id: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AliasRenameReceipt {
+    secret_alias_id: String,
+}
+
+#[derive(Serialize)]
+struct AliasWriteRequest<'a> {
+    alias: &'a str,
+}
+
+fn decode_alias_create(body: &[u8], expected: Uuid) -> Result<AliasCreateReceipt, Error> {
+    let receipt: AliasCreateReceipt =
+        serde_json::from_slice(body).map_err(|_| Error::WriteUnconfirmed)?;
+    let id = secret_id(&receipt.secret_alias_id).map_err(|_| Error::WriteUnconfirmed)?;
+    let secret = secret_id(&receipt.secret_id).map_err(|_| Error::WriteUnconfirmed)?;
+    if secret != expected || id == secret {
+        return Err(Error::WriteUnconfirmed);
+    }
+    Ok(receipt)
+}
+
+fn decode_alias_rename(body: &[u8], expected: Uuid) -> Result<AliasRenameReceipt, Error> {
+    let receipt: AliasRenameReceipt =
+        serde_json::from_slice(body).map_err(|_| Error::WriteUnconfirmed)?;
+    if secret_id(&receipt.secret_alias_id).map_err(|_| Error::WriteUnconfirmed)? != expected {
+        return Err(Error::WriteUnconfirmed);
+    }
+    Ok(receipt)
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct AliasSummary {
     secret_alias_id: String,
     secret_id: String,
@@ -318,18 +356,26 @@ impl Client {
         expected: Option<Uuid>,
     ) -> Result<WriteReceipt, Error> {
         let url = self.base.join(path).map_err(|_| Error::Configuration)?;
-        // The request has a bounded plaintext payload. No redirect or automatic
-        // retry is allowed, even if the response is lost after the server commits.
-        let mut response = self
-            .http
-            .post(url)
+        let body = self
+            .write_json(self.http.post(url).json(request), StatusCode::CREATED)
+            .await?;
+        decode_receipt(&body, expected)
+    }
+
+    async fn write_json(
+        &self,
+        request: reqwest::RequestBuilder,
+        status: StatusCode,
+    ) -> Result<Zeroizing<Vec<u8>>, Error> {
+        // No redirect or automatic retry is allowed, even if a committed write
+        // loses its response. Metadata-only receipts do not require no-store.
+        let mut response = request
             .header(header::AUTHORIZATION, self.authorization.clone())
             .header(header::ACCEPT, "application/json")
-            .json(request)
             .send()
             .await
             .map_err(|_| Error::WriteUnconfirmed)?;
-        if response.status() != StatusCode::CREATED
+        if response.status() != status
             || !response
                 .headers()
                 .get(header::CONTENT_TYPE)
@@ -356,7 +402,7 @@ impl Client {
             }
             body.extend_from_slice(&chunk);
         }
-        decode_receipt(&body, expected)
+        Ok(body)
     }
 
     pub async fn create(
@@ -403,6 +449,62 @@ impl Client {
             Some(id),
         )
         .await
+    }
+
+    pub async fn create_alias(&self, id: Uuid, alias: &str) -> Result<AliasCreateReceipt, Error> {
+        validate_alias(alias)?;
+        let url = self
+            .base
+            .join(&format!("/v1/secrets/{id}/aliases"))
+            .map_err(|_| Error::Configuration)?;
+        let body = self
+            .write_json(
+                self.http.post(url).json(&AliasWriteRequest { alias }),
+                StatusCode::CREATED,
+            )
+            .await?;
+        decode_alias_create(&body, id)
+    }
+
+    pub async fn rename_alias(&self, id: Uuid, alias: &str) -> Result<AliasRenameReceipt, Error> {
+        validate_alias(alias)?;
+        let url = self
+            .base
+            .join(&format!("/v1/aliases/{id}"))
+            .map_err(|_| Error::Configuration)?;
+        let body = self
+            .write_json(
+                self.http.put(url).json(&AliasWriteRequest { alias }),
+                StatusCode::OK,
+            )
+            .await?;
+        decode_alias_rename(&body, id)
+    }
+
+    pub async fn delete_alias(&self, id: Uuid) -> Result<(), Error> {
+        let url = self
+            .base
+            .join(&format!("/v1/aliases/{id}"))
+            .map_err(|_| Error::Configuration)?;
+        let mut response = self
+            .http
+            .delete(url)
+            .header(header::AUTHORIZATION, self.authorization.clone())
+            .send()
+            .await
+            .map_err(|_| Error::WriteUnconfirmed)?;
+        // The API confirms only by HTTP 204; no receipt body or returned ID.
+        if response.status() != StatusCode::NO_CONTENT
+            || response.content_length().is_some_and(|length| length != 0)
+            || response
+                .chunk()
+                .await
+                .map_err(|_| Error::WriteUnconfirmed)?
+                .is_some()
+        {
+            return Err(Error::WriteUnconfirmed);
+        }
+        Ok(())
     }
 
     pub async fn list_aliases(&self, limit: u32, offset: u32) -> Result<AliasPage, Error> {

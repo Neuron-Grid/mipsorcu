@@ -18,6 +18,9 @@ const USAGE: &str = "Usage: mipsorcu-cli get <secret-uuid> | get --alias <alias>
        mipsorcu-cli rotate <secret-uuid> --device-id <device-id>\n\
        mipsorcu-cli run --env NAME=<secret-uuid|alias:alias> [...] -- /absolute/app [args] (Unix)\n\
        mipsorcu-cli alias list [--limit <1..1000> --offset <0..2147483647>]\n\
+       mipsorcu-cli alias create <secret-uuid> <alias>\n\
+       mipsorcu-cli alias rename <alias-uuid> <alias>\n\
+       mipsorcu-cli alias delete <alias-uuid> --confirm\n\
 Set MIPSORCU_SERVER_URL (HTTPS, or explicit numeric loopback HTTP for development) and MIPSORCU_USER_JWT.\n\
 get writes the authorized current secret's raw bytes to stdout; do not log stdout.\n\
 create/rotate read raw secret bytes from non-terminal stdin and write only receipt metadata.\n";
@@ -27,6 +30,15 @@ enum Command {
     Version,
     Get(Uuid),
     GetAlias(String),
+    CreateAlias {
+        id: Uuid,
+        alias: String,
+    },
+    RenameAlias {
+        id: Uuid,
+        alias: String,
+    },
+    DeleteAlias(Uuid),
     ListAliases {
         limit: u32,
         offset: u32,
@@ -72,6 +84,25 @@ fn parse(args: &[String]) -> Result<Command, client::Error> {
             client::validate_page(limit, offset)?;
             Ok(Command::ListAliases { limit, offset })
         }
+        [alias, create, id, name] if alias == "alias" && create == "create" => {
+            client::validate_alias(name)?;
+            Ok(Command::CreateAlias {
+                id: client::secret_id(id)?,
+                alias: name.clone(),
+            })
+        }
+        [alias, rename, id, name] if alias == "alias" && rename == "rename" => {
+            client::validate_alias(name)?;
+            Ok(Command::RenameAlias {
+                id: client::secret_id(id)?,
+                alias: name.clone(),
+            })
+        }
+        [alias, delete, id, flag]
+            if alias == "alias" && delete == "delete" && flag == "--confirm" =>
+        {
+            Ok(Command::DeleteAlias(client::secret_id(id)?))
+        }
         [create, cf, classification, df, device_id]
             if create == "create" && cf == "--classification" && df == "--device-id" =>
         {
@@ -112,7 +143,7 @@ fn read_secret() -> Result<Zeroizing<Vec<u8>>, client::Error> {
     Ok(bytes)
 }
 
-fn output_receipt(receipt: client::WriteReceipt) -> Result<(), client::Error> {
+fn output_receipt(receipt: impl serde::Serialize) -> Result<(), client::Error> {
     let mut output = io::stdout().lock();
     serde_json::to_writer(&mut output, &receipt).map_err(|_| client::Error::ReceiptOutput)?;
     output
@@ -141,6 +172,16 @@ async fn execute(command: Command) -> Result<u8, client::Error> {
             .map_err(|_| client::Error::Output),
         #[cfg(unix)]
         Command::Run(plan) => run::execute(plan, configured_client()?).await,
+        Command::CreateAlias { id, alias } => {
+            output_receipt(configured_client()?.create_alias(id, &alias).await?).map(|()| 0)
+        }
+        Command::RenameAlias { id, alias } => {
+            output_receipt(configured_client()?.rename_alias(id, &alias).await?).map(|()| 0)
+        }
+        Command::DeleteAlias(id) => {
+            configured_client()?.delete_alias(id).await?;
+            Ok(0)
+        }
         Command::ListAliases { limit, offset } => {
             let page = configured_client()?.list_aliases(limit, offset).await?;
             let mut output = io::stdout().lock();

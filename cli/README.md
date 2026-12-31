@@ -16,6 +16,9 @@ mipsorcu-cli rotate <secret-uuid> --device-id dev-machine < secret-file
 mipsorcu-cli run --env API_KEY=alias:app-key -- /absolute/path/to/app
 mipsorcu-cli alias list
 mipsorcu-cli alias list --limit 25 --offset 25
+mipsorcu-cli alias create <secret-uuid> <alias>
+mipsorcu-cli alias rename <alias-uuid> <alias>
+mipsorcu-cli alias delete <alias-uuid> --confirm
 ```
 
 - `MIPSORCU_SERVER_URL`: 信頼するサーバーのルート URL。
@@ -66,12 +69,23 @@ mipsorcu-cli alias list --limit 25 --offset 25
   alias 名や ID は機密性のあるメタデータとして扱い、ログへ不用意に流さない。
   ページ間の同時変更を固定する機能や自動全件取得はない。
 
+- `alias create` はシークレット UUID に対して一つの alias を登録する。
+  `alias rename` と `alias delete` は一覧に表示された alias UUID を指定する。
+  `delete` は alias だけを削除し、シークレットは削除しない。
+  誤操作を避けるため `--confirm` を明示する。
+  名前は1〜128バイトの英数字・下線・ハイフン、UUIDとして解釈できる名前は不可。
+  alias 名はコマンド履歴等で観測され得るため、秘密値を名前に使用しない。
+- 作成は HTTP 201 と指定シークレット UUID、変更は HTTP 200 と指定 alias UUID
+  を照合して受領情報だけを JSON 出力する。名前自体はサーバーから返らない。
+  削除は HTTP 204 で成功、stdout は空（サーバーから ID や受領票は返らない）。
+  応答を失った場合、失敗と断定して再試行せず、一覧で状態を再確認する。
+
 HTTP のリダイレクト、プロキシ自動設定、リトライを無効にする。
 サーバーの TLS 証明書の検証を無効にするオプションは用意しない。
 異常な状態コード、過大な応答、期待した UUID と異なる応答、形式が
-不正な応答は採用しない。CLI 自身は明示的な取得コマンドだけで平文を標準出力へ書く。
+不正な応答は採用しない。CLI 自身は明示的な取得コマンドだけでシークレットの平文を標準出力へ書く。
 
-この初期段階ではログイン・トークンの発行／保存、alias の作成・名前変更・削除は未実装。実サービス相手の通信試験は未実施。
+この初期段階ではログイン・トークンの発行／保存は未実装。実サービス相手の通信試験は未実施。
 管理用バイナリの運用手順は従来どおり。
 
 ## 検証

@@ -604,3 +604,167 @@ async fn alias_list_empty_page_and_default_bounds() {
         page
     );
 }
+
+#[tokio::test]
+async fn alias_create_checks_secret_and_receipt() {
+    for (status, body, accepted) in [
+        (
+            201,
+            serde_json::json!({"secret_alias_id":OTHER,"secret_id":ID}),
+            true,
+        ),
+        (
+            200,
+            serde_json::json!({"secret_alias_id":OTHER,"secret_id":ID}),
+            false,
+        ),
+        (
+            201,
+            serde_json::json!({"secret_alias_id":OTHER,"secret_id":VERSION_ID}),
+            false,
+        ),
+        (
+            201,
+            serde_json::json!({"secret_alias_id":ID,"secret_id":ID}),
+            false,
+        ),
+        (
+            201,
+            serde_json::json!({"secret_alias_id":"bad","secret_id":ID}),
+            false,
+        ),
+        (
+            201,
+            serde_json::json!({"secret_alias_id":OTHER,"secret_id":ID,"unexpected":true}),
+            false,
+        ),
+        (
+            409,
+            serde_json::json!({"message":"synthetic server details"}),
+            false,
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/secrets/{ID}/aliases").as_str()))
+            .and(header("authorization", format!("Bearer {TOKEN}").as_str()))
+            .and(wiremock::matchers::body_json(
+                serde_json::json!({"alias":"SyntheticNew"}),
+            ))
+            .respond_with(ResponseTemplate::new(status).set_body_json(body.clone()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let r = alias_command(server.uri(), vec!["alias", "create", ID, "SyntheticNew"]).await;
+        assert_eq!(r.status.success(), accepted);
+        if accepted {
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&r.stdout).unwrap(),
+                body
+            );
+            assert!(r.stderr.is_empty());
+        } else {
+            assert!(r.stdout.is_empty());
+            let err = String::from_utf8_lossy(&r.stderr);
+            assert!(err.contains("do not retry blindly"));
+            assert!(!err.contains("synthetic server details"));
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn alias_rename_checks_alias_id_and_exact_receipt_shape() {
+    for (status, body, accepted) in [
+        (200, serde_json::json!({"secret_alias_id":OTHER}), true),
+        (201, serde_json::json!({"secret_alias_id":OTHER}), false),
+        (200, serde_json::json!({"secret_alias_id":ID}), false),
+        (
+            200,
+            serde_json::json!({"secret_alias_id":OTHER,"secret_id":ID}),
+            false,
+        ),
+        (
+            403,
+            serde_json::json!({"message":"synthetic server details"}),
+            false,
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path(format!("/v1/aliases/{OTHER}").as_str()))
+            .and(header("authorization", format!("Bearer {TOKEN}").as_str()))
+            .and(wiremock::matchers::body_json(
+                serde_json::json!({"alias":"RenamedAlias"}),
+            ))
+            .respond_with(ResponseTemplate::new(status).set_body_json(body.clone()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let r = alias_command(server.uri(), vec!["alias", "rename", OTHER, "RenamedAlias"]).await;
+        assert_eq!(r.status.success(), accepted);
+        if accepted {
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&r.stdout).unwrap(),
+                body
+            );
+            assert!(r.stderr.is_empty());
+        } else {
+            assert!(r.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&r.stderr).contains("do not retry blindly"));
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn alias_delete_requires_confirmation_and_204_without_retry() {
+    for status in [204, 200, 404, 500] {
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path(format!("/v1/aliases/{OTHER}").as_str()))
+            .and(header("authorization", format!("Bearer {TOKEN}").as_str()))
+            .respond_with(ResponseTemplate::new(status))
+            .expect(1)
+            .mount(&server)
+            .await;
+        for args in [
+            vec!["alias", "delete", OTHER],
+            vec!["alias", "delete", "alias-name", "--confirm"],
+        ] {
+            let r = alias_command(server.uri(), args).await;
+            assert!(!r.status.success());
+            assert!(r.stdout.is_empty());
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+        let r = alias_command(server.uri(), vec!["alias", "delete", OTHER, "--confirm"]).await;
+        assert_eq!(r.status.success(), status == 204);
+        assert!(r.stdout.is_empty());
+        if status == 204 {
+            assert!(r.stderr.is_empty());
+        } else {
+            assert!(String::from_utf8_lossy(&r.stderr).contains("do not retry blindly"));
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].body.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn invalid_alias_write_arguments_never_contact_server() {
+    let server = MockServer::start().await;
+    for args in [
+        vec!["alias", "create", "not-uuid", "Name"],
+        vec!["alias", "create", ID, "bad/name"],
+        vec!["alias", "create", ID, OTHER],
+        vec!["alias", "rename", OTHER, "bad name"],
+        vec!["alias", "rename", "bad", "New"],
+        vec!["alias", "delete", OTHER, "--force"],
+    ] {
+        let r = alias_command(server.uri(), args).await;
+        assert!(!r.status.success());
+        assert!(r.stdout.is_empty());
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
