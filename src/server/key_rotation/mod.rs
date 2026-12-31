@@ -28,7 +28,9 @@ pub async fn run_cli(config: &AppConfig, args: &[String]) -> Result<(), KeyRotat
     // flags (including a mistaken dry-run request) before any RPC or preparation.
     let allowed: Option<&[&str]> = match command.as_str() {
         "start" | "complete" => Some(&["--old-key-version", "--new-key-version"]),
-        "rewrap" => Some(&["--old-key-version", "--new-key-version", "--batch-limit"]),
+        "rewrap" | "rewrap-v02" => {
+            Some(&["--old-key-version", "--new-key-version", "--batch-limit"])
+        }
         _ => None,
     };
     if let Some(allowed) = allowed
@@ -68,6 +70,9 @@ pub async fn run_cli(config: &AppConfig, args: &[String]) -> Result<(), KeyRotat
             command::start_with_ledger(supabase_client, ledger_appender, config, command_args).await
         }
         "rewrap" => command::rewrap(supabase_client, ledger_appender, config, command_args).await,
+        "rewrap-v02" => {
+            command::rewrap_v02(supabase_client, ledger_appender, config, command_args).await
+        }
         "complete" => command::complete(supabase_client, ledger_appender, command_args).await,
         _ => Err(KeyRotationCliError::Usage(usage())),
     }
@@ -81,6 +86,7 @@ pub fn usage() -> String {
         "  mipsorcu key-rotation --migrate-envelope [--batch-size <n>] [--max-batches <n>] [--dry-run] [--retry-failed] [--secret-id <uuid>] [--format text|json]",
         "  mipsorcu key-rotation start --old-key-version <old> --new-key-version <new>",
         "  mipsorcu key-rotation rewrap --old-key-version <old> --new-key-version <new> --batch-limit <n>",
+        "  mipsorcu key-rotation rewrap-v02 --old-key-version <old> --new-key-version <new> --batch-limit <n>",
         "  mipsorcu key-rotation complete --old-key-version <old> --new-key-version <new>",
     ]
     .join("\n")

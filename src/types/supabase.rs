@@ -199,6 +199,25 @@ pub struct KeyRotationApplyRow {
     pub encrypted_data_key: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct V02KeyRotationBatchRow {
+    pub id: String,
+    pub secret_id: String,
+    pub version: i32,
+    pub wrapped_dek: String,
+    pub dek_wrap_algorithm: String,
+    pub key_version: i32,
+    pub kek_version: i32,
+}
+
+#[derive(Clone, Serialize)]
+pub struct V02KeyRotationApplyRow {
+    pub id: String,
+    pub old_wrapped_dek: String,
+    pub new_wrapped_dek: String,
+}
+
 #[derive(Clone, Deserialize)]
 pub struct EnvelopeMigrationBatchRow {
     pub id: String,

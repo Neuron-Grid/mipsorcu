@@ -8,7 +8,7 @@ use crate::types::supabase::{
     EnvelopeMigrationApplyOutcome, EnvelopeMigrationApplyRow, EnvelopeMigrationBatchRow,
     EnvelopeMigrationFailureRow, EnvelopeMigrationStatus, KeyRotationApplyOutcome,
     KeyRotationApplyRow, KeyRotationBatchRow, KeyRotationCompleteOutcome, KeyRotationStatus,
-    LedgerEntryRpcParams,
+    LedgerEntryRpcParams, V02KeyRotationApplyRow, V02KeyRotationBatchRow,
 };
 use crate::{KeyVersion, SecretId, SecretVersionId};
 
@@ -99,6 +99,53 @@ impl SupabaseClient {
         Ok(rows)
     }
 
+    pub async fn call_list_v02_key_rotation_batch(
+        &self,
+        old_key_version: KeyVersion,
+        batch_limit: u32,
+    ) -> Result<Vec<V02KeyRotationBatchRow>, SupabaseRpcError> {
+        let inconsistent_batch = || {
+            SupabaseRpcError::InvalidResponse(
+                "v0.2 key rotation list RPC returned inconsistent batch".to_owned(),
+            )
+        };
+        if batch_limit == 0 || batch_limit > 1000 || i32::try_from(old_key_version.get()).is_err() {
+            return Err(inconsistent_batch());
+        }
+        let params = KeyRotationBatchParams {
+            p_old_key_version: old_key_version.get(),
+            p_limit: batch_limit,
+        };
+        let response = self
+            .post_rpc("rpc_list_v02_key_rotation_batch", &params)
+            .await?;
+        let rows: Vec<V02KeyRotationBatchRow> = ensure_success(response)
+            .await?
+            .json()
+            .await
+            .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?;
+        if rows.len() > batch_limit as usize {
+            return Err(inconsistent_batch());
+        }
+        let mut version_ids = HashSet::with_capacity(rows.len());
+        let mut secret_versions = HashSet::with_capacity(rows.len());
+        for row in &rows {
+            let version_id = SecretVersionId::parse(&row.id).map_err(|_| inconsistent_batch())?;
+            let secret = SecretId::parse(&row.secret_id).map_err(|_| inconsistent_batch())?;
+            if row.version <= 0
+                || u32::try_from(row.key_version).ok() != Some(old_key_version.get())
+                || u32::try_from(row.kek_version).ok() != Some(old_key_version.get())
+                || row.dek_wrap_algorithm != "envvar-xchacha-v2"
+                || !valid_v02_wrapped_dek(&row.wrapped_dek)
+                || !version_ids.insert(version_id)
+                || !secret_versions.insert((secret, row.version))
+            {
+                return Err(inconsistent_batch());
+            }
+        }
+        Ok(rows)
+    }
+
     pub async fn call_apply_key_rotation_batch(
         &self,
         event: &AuditEvent,
@@ -106,6 +153,71 @@ impl SupabaseClient {
         old_key_version: KeyVersion,
         new_key_version: KeyVersion,
         rows: Vec<KeyRotationApplyRow>,
+    ) -> Result<KeyRotationApplyOutcome, SupabaseRpcError> {
+        self.call_apply_rotation_batch(
+            "rpc_apply_key_rotation_batch",
+            event,
+            ledger_entry,
+            old_key_version,
+            new_key_version,
+            rows,
+        )
+        .await
+    }
+
+    pub async fn call_apply_v02_key_rotation_batch(
+        &self,
+        event: &AuditEvent,
+        ledger_entry: &SignedLedgerEntry,
+        old_key_version: KeyVersion,
+        new_key_version: KeyVersion,
+        rows: Vec<V02KeyRotationApplyRow>,
+    ) -> Result<KeyRotationApplyOutcome, SupabaseRpcError> {
+        let invalid = || {
+            SupabaseRpcError::InvalidResponse(
+                "v0.2 rotation apply input is inconsistent".to_owned(),
+            )
+        };
+        if rows.is_empty()
+            || rows.len() > 1000
+            || old_key_version == new_key_version
+            || i32::try_from(old_key_version.get()).is_err()
+            || i32::try_from(new_key_version.get()).is_err()
+        {
+            return Err(invalid());
+        }
+        let mut ids = HashSet::with_capacity(rows.len());
+        for row in &rows {
+            let id = SecretVersionId::parse(&row.id).map_err(|_| invalid())?;
+            if !ids.insert(id)
+                || !valid_v02_wrapped_dek(&row.old_wrapped_dek)
+                || !valid_v02_wrapped_dek(&row.new_wrapped_dek)
+                || row
+                    .old_wrapped_dek
+                    .eq_ignore_ascii_case(&row.new_wrapped_dek)
+            {
+                return Err(invalid());
+            }
+        }
+        self.call_apply_rotation_batch(
+            "rpc_apply_v02_key_rotation_batch",
+            event,
+            ledger_entry,
+            old_key_version,
+            new_key_version,
+            rows,
+        )
+        .await
+    }
+
+    async fn call_apply_rotation_batch<Row: Serialize>(
+        &self,
+        rpc: &str,
+        event: &AuditEvent,
+        ledger_entry: &SignedLedgerEntry,
+        old_key_version: KeyVersion,
+        new_key_version: KeyVersion,
+        rows: Vec<Row>,
     ) -> Result<KeyRotationApplyOutcome, SupabaseRpcError> {
         let source_event_at = event.source_event_at().map_err(|error| {
             SupabaseRpcError::InvalidResponse(format!(
@@ -121,9 +233,7 @@ impl SupabaseClient {
             p_source_event_at: source_event_at.as_str().to_owned(),
             p_ledger_entry: LedgerEntryRpcParams::from_signed_entry(ledger_entry),
         };
-        let response = self
-            .post_rpc("rpc_apply_key_rotation_batch", &params)
-            .await?;
+        let response = self.post_rpc(rpc, &params).await?;
         let rows: Vec<KeyRotationApplyResponse> = ensure_success(response)
             .await?
             .json()
@@ -340,6 +450,12 @@ impl SupabaseClient {
     }
 }
 
+fn valid_v02_wrapped_dek(value: &str) -> bool {
+    value
+        .strip_prefix("\\x")
+        .is_some_and(|hex| hex.len() == 144 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
 #[derive(Serialize)]
 struct KeyRotationStatusParams {
     p_key_version: u32,
@@ -352,11 +468,11 @@ struct KeyRotationBatchParams {
 }
 
 #[derive(Serialize)]
-struct ApplyKeyRotationBatchParams {
+struct ApplyKeyRotationBatchParams<Row> {
     p_request_id: String,
     p_old_key_version: u32,
     p_new_key_version: u32,
-    p_rows: Vec<KeyRotationApplyRow>,
+    p_rows: Vec<Row>,
     p_audit_event_id: String,
     p_source_event_at: String,
     p_ledger_entry: LedgerEntryRpcParams,

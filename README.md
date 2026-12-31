@@ -69,6 +69,24 @@ curl -fsS "http://127.0.0.1:3000/ready"
 
 詳細は [デプロイ](docs/operations/deployment.md) と [環境変数](docs/reference/configuration.md) を参照してください。
 
+## Master Key / KEK 更新（管理 CLI）
+
+v0.2 の KEK 更新では新旧鍵を同時に保持し、書込み側を新しい
+active key version に切り替えてから管理 CLI を使用します。旧形式の
+`rewrap` と v0.2 の `rewrap-v02` は処理対象を区別します。`rewrap-v02`
+は既存の DEK を新しい active KEK へ再ラップし、秘密値の ciphertext、
+nonce、AAD、version ID は変更しません。更新対象の元の wrapped DEK と
+両方の version を DB でも照合し、監査イベント・署名台帳の追加と一つの
+トランザクションで確定します。migration 1530 の適用が必要です。
+
+- 新旧の key version を明示し、`--batch-limit` は 1〜1000。移行中は
+  旧鍵を削除せず、旧鍵での新規書込みが発生しない運用にしてください。
+- `key-rotation status --key-version <old>` の remaining_count は両形式の
+  合計です。形式別の空バッチは全体の完了を意味しません。
+- `key-rotation complete` は残存がないことを確認します。異常な応答や
+  競合時は再試行を自動化せず、保存状態と監査記録を確認してから再開します。
+  CLI は鍵ファイルを削除しません。実環境での切替・復元手順の検証は別途必要です。
+
 ## 利用者向け CLI（初期実装）
 
 独立した `mipsorcu-cli` は利用者 JWT と既存 HTTP API だけを使います。現時点では current secret の取得（UUID または alias）、標準入力からの登録・更新、Unixでの明示的な環境変数注入によるアプリ起動、エイリアスの一覧・作成・名前変更・削除、接続先の readiness 確認を提供します。使用方法と制約は [CLI の README](cli/README.md) を参照してください。

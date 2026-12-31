@@ -1410,7 +1410,10 @@ async fn assert_rotation_list_set(
         assert_eq!(run.output.status.code(), Some(0));
         assert!(result);
         assert_eq!(applies.len(), usize::from(count > 0));
-        assert_eq!(status, usize::from(count > 0));
+        assert_eq!(status, 1);
+        if count == 0 {
+            assert!(stdout.contains("processed_count=0 remaining_count=5"));
+        }
         assert_eq!(chain, usize::from(count > 0));
         assert_eq!(incident, 0);
     } else {
@@ -2040,4 +2043,178 @@ async fn signature_lifecycle_receipt_replay_earlier() -> Result<(), Box<dyn std:
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn signature_lifecycle_receipt_replay_bad_hash() -> Result<(), Box<dyn std::error::Error>> {
     assert_signature_write_options("create", "receipt_replay_bad_hash", false).await
+}
+
+#[derive(Clone, Copy)]
+enum V02RotationCase {
+    Success,
+    WrongVersion,
+    DuplicateReceipt,
+    EmptyBatch,
+}
+
+async fn assert_v02_rotation(case: V02RotationCase) -> Result<(), Box<dyn std::error::Error>> {
+    use mipsorcu::{DekPlaintext, EnvVarKek, KekProvider, KekVersion, MasterKey, WrappedDek};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    let old_version = KekVersion::new(1)?;
+    let new_version = KekVersion::new(2)?;
+    let old = EnvVarKek::single(old_version, MasterKey::from_bytes(OLD_MASTER_KEY_BYTES))?;
+    let new = EnvVarKek::single(new_version, MasterKey::from_bytes(NEW_MASTER_KEY_BYTES))?;
+    let dek = DekPlaintext::generate()?;
+    let original = old.wrap_dek(&dek)?;
+    let old_bytea = format!("\\x{}", hex::encode(original.as_bytes()));
+    let mut batch = json!([{"id":"750e8400-e29b-41d4-a716-446655440000",
+        "secret_id":"550e8400-e29b-41d4-a716-446655440000","version":1,
+        "wrapped_dek":old_bytea,"dek_wrap_algorithm":"envvar-xchacha-v2","key_version":1,"kek_version":1}]);
+    if matches!(case, V02RotationCase::WrongVersion) {
+        batch[0]["kek_version"] = json!(2);
+    }
+    if matches!(case, V02RotationCase::EmptyBatch) {
+        batch = json!([]);
+    }
+    Mock::given(method("POST"))
+        .and(path(
+            "/rest/v1/rpc/rpc_get_ledger_signing_public_key_status",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(ledger_signing_public_key_status_body(), "application/json"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_list_v02_key_rotation_batch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(batch))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_key_rotation_status"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!([{"key_version":1,"remaining_count":2}])),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/v1/ledger_chain_state"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(ledger_chain_head_body(), "application/json"),
+        )
+        .mount(&server)
+        .await;
+    let result = if matches!(case, V02RotationCase::DuplicateReceipt) {
+        json!([{"processed_count":1,"remaining_count":1},{"processed_count":1,"remaining_count":1}])
+    } else {
+        json!([{"processed_count":1,"remaining_count":1}])
+    };
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_apply_v02_key_rotation_batch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(result))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_incident_recently_seen"))
+        .respond_with(
+            ResponseTemplate::new(500)
+                .set_body_json(json!({"message":"synthetic incident failure"})),
+        )
+        .mount(&server)
+        .await;
+    let url = server.uri();
+    let run = tokio::task::spawn_blocking(move || {
+        run_key_rotation_with_args(
+            &url,
+            "v02-rotation",
+            &[
+                "key-rotation",
+                "rewrap-v02",
+                "--old-key-version",
+                "1",
+                "--new-key-version",
+                "2",
+                "--batch-limit",
+                "3",
+            ],
+        )
+        .expect("test CLI")
+    })
+    .await?;
+    let requests = server.received_requests().await.expect("captured requests");
+    let applies: Vec<_> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_apply_v02_key_rotation_batch")
+        .collect();
+    let stdout = String::from_utf8_lossy(&run.output.stdout);
+    assert_eq!(
+        run.output.status.success(),
+        matches!(case, V02RotationCase::Success | V02RotationCase::EmptyBatch)
+    );
+    assert!(!stdout.contains(&old_bytea));
+    match case {
+        V02RotationCase::Success | V02RotationCase::DuplicateReceipt => {
+            assert_eq!(applies.len(), 1);
+            let body: Value = serde_json::from_slice(&applies[0].body)?;
+            assert_eq!(body["p_rows"][0]["old_wrapped_dek"], old_bytea);
+            assert_eq!(
+                body["p_rows"][0]["id"],
+                "750e8400-e29b-41d4-a716-446655440000"
+            );
+            let new_bytea = required_str(&body["p_rows"][0]["new_wrapped_dek"], "new wrapped DEK")?;
+            let wrapped = WrappedDek::parse(
+                new_version,
+                &hex::decode(
+                    new_bytea
+                        .strip_prefix("\\x")
+                        .ok_or_else(|| std::io::Error::other("missing bytea prefix"))?,
+                )?,
+            )?;
+            assert_eq!(new.unwrap_dek(&wrapped)?.as_bytes(), dek.as_bytes());
+            assert_eq!(
+                body["p_ledger_entry"]["p_payload"],
+                json!({"old_key_version":1,"new_key_version":2,"batch_size":1,"processed_count":1,"remaining_count":1})
+            );
+            assert!(!serde_json::to_string(&body["p_ledger_entry"])?.contains(new_bytea));
+            assert!(!stdout.contains(new_bytea));
+            assert_eq!(
+                stdout.contains("key_rotation_rewrap_v02 request_id="),
+                matches!(case, V02RotationCase::Success)
+            );
+        }
+        V02RotationCase::WrongVersion => {
+            assert!(applies.is_empty());
+            assert!(!stdout.contains("key_rotation_rewrap_v02"));
+        }
+        V02RotationCase::EmptyBatch => {
+            assert!(applies.is_empty());
+            assert!(stdout.contains("processed_count=0 remaining_count=2"));
+        }
+    }
+    fs::remove_dir_all(run.temp_dir)?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn key_rotation_v02_cli_rewraps_and_checks_audited_receipt()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_v02_rotation(V02RotationCase::Success).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn key_rotation_v02_cli_rejects_wrong_version_without_apply()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_v02_rotation(V02RotationCase::WrongVersion).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn key_rotation_v02_cli_rejects_duplicate_receipt() -> Result<(), Box<dyn std::error::Error>>
+{
+    assert_v02_rotation(V02RotationCase::DuplicateReceipt).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn key_rotation_v02_cli_empty_batch_reports_global_remaining_count()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_v02_rotation(V02RotationCase::EmptyBatch).await
 }

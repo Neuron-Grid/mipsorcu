@@ -10,15 +10,16 @@ use crate::server::supabase::SupabaseClient;
 use crate::types::KeyVersion;
 use crate::types::supabase::{
     EnvelopeMigrationStatus, KeyRotationApplyRow, KeyRotationBatchRow, KeyRotationStatus,
+    V02KeyRotationApplyRow,
 };
-use crate::{LedgerEntryType, MasterKey};
+use crate::{LedgerEntryType, MasterKey, SecretVersionId, WrappedDek};
 
 use super::KeyRotationCliError;
 use super::audit_event::{
     build_key_rotation_complete_event, build_key_rotation_reencrypt_event,
     build_key_rotation_start_event,
 };
-use super::bytea::encode_bytea;
+use super::bytea::{decode_bytea, encode_bytea};
 use super::flags::{parse_key_version_flag, parse_positive_u32_flag};
 use super::ledger::{build_key_rotation_ledger_draft, sign_single_ledger_entry};
 use super::rotation_row::parse_rotation_batch_row;
@@ -233,8 +234,13 @@ pub(super) async fn rewrap(
         .await?;
 
     if batch_rows.is_empty() {
+        // A format-specific empty batch does not prove all old-key rows were rotated.
+        let status = supabase_client
+            .call_key_rotation_status(old_key_version)
+            .await?;
         println!(
-            "key_rotation_rewrap processed_count=0 remaining_count=0 old_key_version={} new_key_version={}",
+            "key_rotation_rewrap processed_count=0 remaining_count={} old_key_version={} new_key_version={}",
+            status.remaining_count,
             old_key_version.get(),
             new_key_version.get()
         );
@@ -294,6 +300,112 @@ pub(super) async fn rewrap(
         outcome.remaining_count,
         old_key_version.get(),
         new_key_version.get()
+    );
+    Ok(())
+}
+
+/// Rotate only the DEK envelope of v0.2 rows; all payload bytes remain unchanged.
+pub(super) async fn rewrap_v02(
+    supabase_client: Arc<SupabaseClient>,
+    ledger_appender: Arc<LedgerAppender>,
+    config: &AppConfig,
+    args: &[String],
+) -> Result<(), KeyRotationCliError> {
+    let old_version = parse_key_version_flag(args, "--old-key-version")?;
+    let new_version = parse_key_version_flag(args, "--new-key-version")?;
+    let batch_limit = parse_positive_u32_flag(args, "--batch-limit")?;
+    if old_version == new_version
+        || new_version != config.master_key_ring.active_key_version()
+        || i32::try_from(old_version.get()).is_err()
+        || i32::try_from(new_version.get()).is_err()
+        || batch_limit > 1000
+    {
+        return Err(KeyRotationCliError::Config(
+            "v0.2 rotation requires a distinct configured active target and a valid batch limit"
+                .to_owned(),
+        ));
+    }
+    ensure_keyring_contains(config, old_version)?;
+    let rows = supabase_client
+        .call_list_v02_key_rotation_batch(old_version, batch_limit)
+        .await?;
+    if rows.is_empty() {
+        let status = supabase_client
+            .call_key_rotation_status(old_version)
+            .await?;
+        println!(
+            "key_rotation_rewrap_v02 processed_count=0 remaining_count={} old_key_version={} new_key_version={}",
+            status.remaining_count,
+            old_version.get(),
+            new_version.get()
+        );
+        return Ok(());
+    }
+
+    let provider = config.master_key_ring.as_envvar_kek();
+    let mut apply_rows = Vec::with_capacity(rows.len());
+    for row in rows {
+        // The RPC adapter has already checked row identity, algorithm, the two
+        // version fields, shape, and batch uniqueness. Preserve the original
+        // wrapped bytes as the expected value for the atomic DB update.
+        let id = SecretVersionId::parse(&row.id).map_err(|_| {
+            KeyRotationCliError::Config("v0.2 rotation row id is invalid".to_owned())
+        })?;
+        let old_wrapped = WrappedDek::new(old_version.into(), decode_bytea(&row.wrapped_dek)?)
+            .map_err(|error| KeyRotationCliError::Crypto(error.to_string()))?;
+        let rewrapped = provider
+            .rewrap_dek(&old_wrapped, old_version.into(), new_version.into())
+            .map_err(|error| KeyRotationCliError::Crypto(error.to_string()))?;
+        apply_rows.push(V02KeyRotationApplyRow {
+            id: id.as_canonical_string(),
+            old_wrapped_dek: encode_bytea(old_wrapped.as_bytes()),
+            new_wrapped_dek: encode_bytea(rewrapped.as_bytes()),
+        });
+    }
+    let status = supabase_client
+        .call_key_rotation_status(old_version)
+        .await?;
+    let batch_size = u64::try_from(apply_rows.len())
+        .map_err(|_| KeyRotationCliError::Config("rotation batch size is invalid".to_owned()))?;
+    let remaining_count = compute_remaining_count(&status, batch_size)?;
+    let request_id =
+        RequestId::generate().map_err(|error| KeyRotationCliError::Audit(error.to_string()))?;
+    let event = build_key_rotation_reencrypt_event(
+        &request_id,
+        old_version,
+        new_version,
+        batch_size,
+        batch_size,
+        remaining_count,
+    )?;
+    let ledger_draft = build_key_rotation_ledger_draft(
+        &event,
+        LedgerEntryType::KeyRotationReencrypted,
+        json!({
+            "old_key_version": old_version.get(),
+            "new_key_version": new_version.get(),
+            "batch_size": batch_size,
+            "processed_count": batch_size,
+            "remaining_count": remaining_count,
+        }),
+    )?;
+    let signed_entry = sign_single_ledger_entry(&ledger_appender, &ledger_draft).await?;
+    let outcome = supabase_client
+        .call_apply_v02_key_rotation_batch(
+            &event,
+            &signed_entry,
+            old_version,
+            new_version,
+            apply_rows,
+        )
+        .await?;
+    println!(
+        "key_rotation_rewrap_v02 request_id={} processed_count={} remaining_count={} old_key_version={} new_key_version={}",
+        request_id.as_canonical_string(),
+        outcome.processed_count,
+        outcome.remaining_count,
+        old_version.get(),
+        new_version.get()
     );
     Ok(())
 }
