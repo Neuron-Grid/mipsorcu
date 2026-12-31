@@ -19,6 +19,12 @@ pub enum Error {
     Input,
     WriteUnconfirmed,
     ReceiptOutput,
+    #[cfg(unix)]
+    InvalidEnvironmentValue,
+    #[cfg(unix)]
+    ChildStart,
+    #[cfg(unix)]
+    ChildWait,
 }
 
 impl fmt::Display for Error {
@@ -34,6 +40,15 @@ impl fmt::Display for Error {
             Self::WriteUnconfirmed => {
                 write!(f, "write outcome not confirmed; do not retry blindly")
             }
+            #[cfg(unix)]
+            Self::InvalidEnvironmentValue => write!(
+                f,
+                "secret cannot be represented in the requested environment"
+            ),
+            #[cfg(unix)]
+            Self::ChildStart => write!(f, "application could not be started"),
+            #[cfg(unix)]
+            Self::ChildWait => write!(f, "application exit could not be confirmed"),
             Self::ReceiptOutput => write!(
                 f,
                 "write confirmed, but receipt output failed; do not retry"

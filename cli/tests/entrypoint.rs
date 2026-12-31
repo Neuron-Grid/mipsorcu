@@ -225,3 +225,205 @@ async fn oversized_input_and_invalid_metadata_never_send_a_request() {
     assert!(r.stdout.is_empty());
     assert!(server.received_requests().await.unwrap().is_empty());
 }
+
+#[cfg(unix)]
+async fn run_command(uri: String, args: Vec<String>) -> std::process::Output {
+    tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_mipsorcu-cli"))
+            .env_clear()
+            .env("MIPSORCU_SERVER_URL", uri)
+            .env("MIPSORCU_USER_JWT", TOKEN)
+            .env("UNRELATED_PARENT", "not-inherited")
+            .args(args)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+#[cfg(unix)]
+async fn mock_get(server: &MockServer, id: &str, hex: &str, code: u16) {
+    Mock::given(method("POST"))
+        .and(path(format!("/v1/secrets/{id}/decrypt").as_str()))
+        .and(header("authorization", format!("Bearer {TOKEN}").as_str()))
+        .respond_with(
+            ResponseTemplate::new(code)
+                .insert_header("Cache-Control", "no-store")
+                .set_body_json(serde_json::json!({
+                    "secret_id":id,"version":1,"plaintext_hex":hex,"encoding":"hex"
+                })),
+        )
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn run_supplies_only_selected_environment_to_trusted_child() {
+    let server = MockServer::start().await;
+    mock_get(&server, ID, "6f6e65", 200).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/aliases/resolve"))
+        .and(header("authorization", format!("Bearer {TOKEN}").as_str()))
+        .and(wiremock::matchers::body_json(
+            serde_json::json!({"alias":"second"}),
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Cache-Control", "no-store")
+                .set_body_json(serde_json::json!({"secret_alias_id":VERSION_ID,"secret_id":OTHER})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    mock_get(&server, OTHER, "74776f", 200).await;
+    let r = run_command(
+        server.uri(),
+        vec![
+            "run".into(),
+            "--env".into(),
+            format!("FIRST={ID}"),
+            "--env".into(),
+            "SECOND=alias:second".into(),
+            "--".into(),
+            "/usr/bin/env".into(),
+        ],
+    )
+    .await;
+    assert!(r.status.success());
+    let output = String::from_utf8(r.stdout).unwrap();
+    let vars: std::collections::BTreeSet<&str> = output.lines().collect();
+    assert_eq!(vars, ["FIRST=one", "SECOND=two"].into_iter().collect());
+    assert!(r.stderr.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn run_never_starts_child_when_any_fetch_or_value_is_invalid() {
+    for (hex, code) in [("74657374", 403), ("610062", 200), ("ff", 200)] {
+        let server = MockServer::start().await;
+        mock_get(&server, ID, "6f6e65", 200).await;
+        mock_get(&server, OTHER, hex, code).await;
+        let r = run_command(
+            server.uri(),
+            vec![
+                "run".into(),
+                "--env".into(),
+                format!("FIRST={ID}"),
+                "--env".into(),
+                format!("SECOND={OTHER}"),
+                "--".into(),
+                "/usr/bin/printf".into(),
+                "CHILD_STARTED".into(),
+            ],
+        )
+        .await;
+        assert!(!r.status.success());
+        assert!(r.stdout.is_empty());
+        assert!(!String::from_utf8(r.stderr).unwrap().contains("one"));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn run_rejects_bad_mappings_before_contacting_server() {
+    let server = MockServer::start().await;
+    for args in [
+        vec![
+            "run".into(),
+            "--env".into(),
+            format!("MIPSORCU_USER_JWT={ID}"),
+            "--".into(),
+            "/usr/bin/env".into(),
+        ],
+        vec![
+            "run".into(),
+            "--env".into(),
+            format!("A={ID}"),
+            "--env".into(),
+            format!("A={OTHER}"),
+            "--".into(),
+            "/usr/bin/env".into(),
+        ],
+        vec![
+            "run".into(),
+            "--env".into(),
+            format!("bad={ID}"),
+            "--".into(),
+            "/usr/bin/env".into(),
+        ],
+        vec![
+            "run".into(),
+            "--env".into(),
+            format!("A={ID}"),
+            "--".into(),
+            "env".into(),
+        ],
+        vec!["run".into(), "--".into(), "/usr/bin/env".into()],
+        vec![
+            "run".into(),
+            "--env".into(),
+            "A=alias:../bad".into(),
+            "--".into(),
+            "/usr/bin/env".into(),
+        ],
+    ] {
+        let r = run_command(server.uri(), args).await;
+        assert!(!r.status.success());
+        assert!(r.stdout.is_empty());
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn run_preserves_child_nonzero_status() {
+    let server = MockServer::start().await;
+    mock_get(&server, ID, "6f6e65", 200).await;
+    let r = run_command(
+        server.uri(),
+        vec![
+            "run".into(),
+            "--env".into(),
+            format!("FIRST={ID}"),
+            "--".into(),
+            "/usr/bin/false".into(),
+        ],
+    )
+    .await;
+    assert_eq!(r.status.code(), Some(1));
+    assert!(r.stdout.is_empty());
+    assert!(r.stderr.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn run_rejects_total_environment_limit_before_start() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(format!("/v1/secrets/{ID}/decrypt").as_str()))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Cache-Control", "no-store")
+                .set_body_json(serde_json::json!({
+                    "secret_id":ID,"version":1,"plaintext_hex":"61".repeat(32*1024),"encoding":"hex"
+                })),
+        )
+        .expect(4)
+        .mount(&server)
+        .await;
+    let mut args = vec!["run".to_owned()];
+    for i in 0..4 {
+        args.extend(["--env".to_owned(), format!("VAR_{i}={ID}")]);
+    }
+    args.extend([
+        "--".to_owned(),
+        "/usr/bin/printf".to_owned(),
+        "CHILD_STARTED".to_owned(),
+    ]);
+    let r = run_command(server.uri(), args).await;
+    assert!(!r.status.success());
+    assert!(r.stdout.is_empty());
+}

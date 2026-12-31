@@ -5,6 +5,8 @@
 )]
 
 mod client;
+#[cfg(unix)]
+mod run;
 
 use std::io::{self, IsTerminal, Read, Write};
 use std::process::ExitCode;
@@ -14,6 +16,7 @@ use zeroize::Zeroizing;
 const USAGE: &str = "Usage: mipsorcu-cli get <secret-uuid> | get --alias <alias>\n\
        mipsorcu-cli create --classification <classification> --device-id <device-id>\n\
        mipsorcu-cli rotate <secret-uuid> --device-id <device-id>\n\
+       mipsorcu-cli run --env NAME=<secret-uuid|alias:alias> [...] -- /absolute/app [args] (Unix)\n\
 Set MIPSORCU_SERVER_URL (HTTPS, or explicit numeric loopback HTTP for development) and MIPSORCU_USER_JWT.\n\
 get writes the authorized current secret's raw bytes to stdout; do not log stdout.\n\
 create/rotate read raw secret bytes from non-terminal stdin and write only receipt metadata.\n";
@@ -23,6 +26,8 @@ enum Command {
     Version,
     Get(Uuid),
     GetAlias(String),
+    #[cfg(unix)]
+    Run(run::Run),
     Create {
         classification: String,
         device_id: String,
@@ -59,6 +64,8 @@ fn parse(args: &[String]) -> Result<Command, client::Error> {
                 device_id: device_id.clone(),
             })
         }
+        #[cfg(unix)]
+        [command, rest @ ..] if command == "run" => Ok(Command::Run(run::parse(rest)?)),
         _ => Err(client::Error::Usage),
     }
 }
@@ -89,35 +96,43 @@ fn output_receipt(receipt: client::WriteReceipt) -> Result<(), client::Error> {
         .map_err(|_| client::Error::ReceiptOutput)
 }
 
-async fn execute(command: Command) -> Result<(), client::Error> {
+fn configured_client() -> Result<client::Client, client::Error> {
+    let endpoint =
+        std::env::var("MIPSORCU_SERVER_URL").map_err(|_| client::Error::Configuration)?;
+    let token = Zeroizing::new(
+        std::env::var("MIPSORCU_USER_JWT").map_err(|_| client::Error::Configuration)?,
+    );
+    client::Client::new(&endpoint, &token)
+}
+
+async fn execute(command: Command) -> Result<u8, client::Error> {
     match command {
         Command::Help => io::stdout()
             .write_all(USAGE.as_bytes())
+            .map(|()| 0)
             .map_err(|_| client::Error::Output),
         Command::Version => writeln!(io::stdout(), "mipsorcu-cli {}", env!("CARGO_PKG_VERSION"))
+            .map(|()| 0)
             .map_err(|_| client::Error::Output),
+        #[cfg(unix)]
+        Command::Run(plan) => run::execute(plan, configured_client()?).await,
         Command::Get(_)
         | Command::GetAlias(_)
         | Command::Create { .. }
         | Command::Rotate { .. } => {
-            let endpoint =
-                std::env::var("MIPSORCU_SERVER_URL").map_err(|_| client::Error::Configuration)?;
-            let token = Zeroizing::new(
-                std::env::var("MIPSORCU_USER_JWT").map_err(|_| client::Error::Configuration)?,
-            );
-            let api = client::Client::new(&endpoint, &token)?;
-            drop(token);
+            let api = configured_client()?;
             let id = match command {
                 Command::Create {
                     classification,
                     device_id,
                 } => {
                     let secret = read_secret()?;
-                    return output_receipt(api.create(&classification, &device_id, &secret).await?);
+                    return output_receipt(api.create(&classification, &device_id, &secret).await?)
+                        .map(|()| 0);
                 }
                 Command::Rotate { id, device_id } => {
                     let secret = read_secret()?;
-                    return output_receipt(api.rotate(id, &device_id, &secret).await?);
+                    return output_receipt(api.rotate(id, &device_id, &secret).await?).map(|()| 0);
                 }
                 Command::Get(id) => id,
                 Command::GetAlias(alias) => api.resolve(&alias).await?,
@@ -128,6 +143,7 @@ async fn execute(command: Command) -> Result<(), client::Error> {
             output
                 .write_all(&secret)
                 .and_then(|()| output.flush())
+                .map(|()| 0)
                 .map_err(|_| client::Error::Output)
         }
     }
@@ -145,7 +161,7 @@ async fn main() -> ExitCode {
         None => Err(client::Error::Usage),
     };
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => ExitCode::from(code),
         Err(error) => {
             eprintln!("mipsorcu-cli: {error}");
             if matches!(error, client::Error::Usage) {
