@@ -42,6 +42,23 @@ class ImagePreflightTest(unittest.TestCase):
                 DISPOSABLE.prepare_test_images(DOCKER, True)
             self.assertEqual(checked.call_count, 1)
 
+    def test_preparation_errors_identify_the_exact_pinned_image(self):
+        images = (DISPOSABLE.POSTGRES, DISPOSABLE.AUTH, DISPOSABLE.POSTGREST, DISPOSABLE.BASE)
+        success = subprocess.CompletedProcess([], 0, stdout=IMAGE_ID)
+        for index, image in enumerate(images):
+            for phase, suffix, successful_calls in (
+                ("pull", "failed", 2 * index),
+                ("inspect", "failed", 2 * index + 1),
+                ("identity", "is invalid", 2 * index + 1),
+            ):
+                with self.subTest(image=image, phase=phase):
+                    failure = (subprocess.CompletedProcess([], 0, stdout=b"invalid")
+                               if phase == "identity" else subprocess.CalledProcessError(1, []))
+                    with patch.object(DISPOSABLE.subprocess, "run", side_effect=[success] * successful_calls + [failure]) as run:
+                        with self.assertRaisesRegex(RuntimeError, re.escape(image) + ".*" + suffix):
+                            DISPOSABLE.prepare_test_images(DOCKER, True)
+                        self.assertEqual(run.call_count, successful_calls + 1)
+
     def test_prepare_only_never_reaches_auth_or_container_setup(self):
         with tempfile.TemporaryDirectory() as directory:
             binary = pathlib.Path(directory) / "dummy-elf"

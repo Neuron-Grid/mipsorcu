@@ -45,7 +45,16 @@ jobs:
         with:
           # Keep CLI v2 until supabase/config.toml migrates from [inbucket] to [local_smtp].
           version: 2.122.1
-      - run: supabase start > /dev/null
+      - name: Start local Supabase
+        id: supabase_start
+        run: supabase start > /dev/null
+      - name: Report Supabase DB port diagnostics
+        if: ${{ failure() && steps.supabase_start.outcome == 'failure' }}
+        run: |
+          echo 'Local container names, statuses, and port mappings:'
+          docker ps -a --format '{{.Names}} {{.Status}} {{.Ports}}' || echo 'Container metadata unavailable'
+          echo 'Local TCP listeners on port 54322:'
+          ss -H -ltnp 'sport = :54322' || echo 'Listener metadata unavailable'
       - run: bash scripts/check-core.sh db
 
   orchestrator:

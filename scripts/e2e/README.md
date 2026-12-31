@@ -101,9 +101,21 @@ runner は owner、別ユーザー、auditor の JWT を生成し、拒否応答
 
 `--failure-injection-auditor-boundary` は本体の監査 API 9 経路で認証と権限、書き込みメソッドの拒否、機密情報の非公開、バックエンドの RPC と監査記録を検証します。audit-ui の開発中止に伴い、外部 UI の guard を確認するシナリオ 10 のみを 2026-12-31 に必須検査から除外しました（廃止・未実施）。本体の監査 API 境界検査と他の障害注入検査は引き続き必須です。
 
-## cargo-vet の判定
+## CI の結果を確認する
 
-`safe-to-run` の監査不足のみ警告として扱います。ジョブ成功は監査合格を意味しません。違反の衝突、ツール異常、例外登録は失敗です。
+CI のジョブ名・実行順序は [CI workflow](../../.github/workflows/ci.yml) を参照してください。比較には対象コミット SHA と同じ run の結果を使い、別の run の合格を流用しないでください。
+
+| 確認する箇所 | 判定 |
+|---|---|
+| `Supabase validation` の `Start local Supabase` | 起動失敗時は `Report Supabase DB port diagnostics` のコンテナ状態・54322 番の待ち受けを確認します。DB 検証が skip なら未実施です。待ち受けプロセス名を取得できない場合もあるため、診断だけで競合元を断定しません。 |
+| `Supabase validation` の `bash scripts/check-core.sh db` | 起動後に実行された pgTAP の結果を確認します。起動成功だけでは DB 検証合格ではありません。 |
+| `Disposable failure injection` の `Prepare fixed failure-injection images` | イメージ取得制限などで失敗した場合、後続のシナリオは skip となり未実施です。製品の検証失敗とも合格とも判定しません。 |
+| `Disposable failure injection` の `Report retired audit-ui scenario 10 (not run)` | 廃止・未実施の通知のみです。UI guard の合格を意味しません。過去の run の判定は変更しません。 |
+| `Disposable E2E` の実行ステップ | 使い捨ての製品 E2E の結果を確認します。障害注入とは別の検証です。 |
+| `cargo-vet` | `safe-to-run` の監査不足のみ警告として扱います。ジョブ成功は監査合格を意味しないため JSON の結論と警告を確認します。違反の衝突、ツール異常、例外登録は失敗です。 |
+| `Required validation result` | 必須ジョブすべてが成功したときだけ合格します。未実施・失敗を合格に置き換えません。 |
+
+起動失敗や取得制限が解消した場合も、対象の run で実際に試験が完了したことを確認してください。診断のために別のジョブのコンテナを停止したり、固定イメージや必須検査を省略したりする必要はありません。
 
 ## audit-ui の guard（廃止・未実施）
 
