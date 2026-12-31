@@ -31,7 +31,8 @@ Auditor ──▶ mipsorcu /audit/v1（read-only）
 
 ```text
 mipsorcu/
-├── src/                  # Rust server と CLI
+├── src/                  # Rust server と管理 CLI
+├── cli/                  # 利用者向け独立クライアント（初期実装）
 ├── supabase/
 │   ├── migrations/       # スキーマ・RLS・RPC（0100〜1460）
 │   └── tests/            # pgTAP
@@ -67,6 +68,10 @@ curl -fsS "http://127.0.0.1:3000/ready"
 - `.env` と `./mipsorcu-data`（永続化ディレクトリ）には秘密値が含まれます。version 管理に含めないでください。
 
 詳細は [デプロイ](docs/operations/deployment.md) と [環境変数](docs/reference/configuration.md) を参照してください。
+
+## 利用者向け CLI（初期実装）
+
+独立した `mipsorcu-cli` は利用者 JWT と既存 HTTP API だけを使います。現時点では current secret の取得（UUID または alias）を提供し、登録・更新・環境変数への注入は今後の実装対象です。使用方法と制約は [CLI の README](cli/README.md) を参照してください。
 
 ## テスト
 

@@ -1,0 +1,371 @@
+use reqwest::{Client as HttpClient, StatusCode, Url, header};
+use serde::Deserialize;
+use std::{fmt, time::Duration};
+use uuid::{Uuid, Version};
+use zeroize::Zeroizing;
+
+const MAX_REPLY: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    Usage,
+    Configuration,
+    Transport,
+    Http(u16),
+    InvalidResponse,
+    Output,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Usage => write!(f, "invalid command or arguments"),
+            Self::Configuration => write!(f, "invalid server URL or user JWT configuration"),
+            Self::Transport => write!(f, "request failed; no response accepted"),
+            Self::Http(status) => write!(f, "server returned HTTP {status}"),
+            Self::InvalidResponse => write!(f, "server response rejected"),
+            Self::Output => write!(f, "output failed"),
+        }
+    }
+}
+
+pub fn secret_id(value: &str) -> Result<Uuid, Error> {
+    let id = Uuid::parse_str(value).map_err(|_| Error::Usage)?;
+    if id.get_version() != Some(Version::Random) || id.hyphenated().to_string() != value {
+        return Err(Error::Usage);
+    }
+    Ok(id)
+}
+
+pub fn validate_alias(value: &str) -> Result<(), Error> {
+    if value.is_empty()
+        || value.len() > 128
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        || Uuid::parse_str(value).is_ok()
+    {
+        return Err(Error::Usage);
+    }
+    Ok(())
+}
+
+fn endpoint(value: &str) -> Result<Url, Error> {
+    let url = Url::parse(value).map_err(|_| Error::Configuration)?;
+    let loopback = matches!(url.host_str(), Some("127.0.0.1" | "[::1]"));
+    // Only the explicit numeric loopback addresses are permitted without TLS.
+    let transport = url.scheme() == "https" || (url.scheme() == "http" && loopback);
+    if !transport
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/"
+    {
+        return Err(Error::Configuration);
+    }
+    Ok(url)
+}
+
+pub struct Client {
+    base: Url,
+    http: HttpClient,
+    authorization: header::HeaderValue,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AliasReply<'a> {
+    secret_alias_id: &'a str,
+    secret_id: &'a str,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SecretReply<'a> {
+    secret_id: &'a str,
+    version: u32,
+    encoding: &'a str,
+    plaintext_hex: &'a str,
+}
+
+impl Client {
+    pub fn new(endpoint_text: &str, token: &str) -> Result<Self, Error> {
+        let base = endpoint(endpoint_text)?;
+        // JWT syntax is validated by the SBC. Refuse malformed header material here.
+        if token.is_empty()
+            || token.len() > 16384
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err(Error::Configuration);
+        }
+        let value = Zeroizing::new(format!("Bearer {token}"));
+        let mut authorization =
+            header::HeaderValue::from_str(&value).map_err(|_| Error::Configuration)?;
+        authorization.set_sensitive(true);
+        let http = HttpClient::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .retry(reqwest::retry::never())
+            .timeout(Duration::from_secs(80))
+            .build()
+            .map_err(|_| Error::Configuration)?;
+        Ok(Self {
+            base,
+            http,
+            authorization,
+        })
+    }
+
+    async fn post(&self, path: &str, alias: Option<&str>) -> Result<Zeroizing<Vec<u8>>, Error> {
+        let url = self.base.join(path).map_err(|_| Error::Configuration)?;
+        let mut request = self
+            .http
+            .post(url)
+            .header(header::AUTHORIZATION, self.authorization.clone())
+            .header(header::ACCEPT, "application/json");
+        if let Some(alias) = alias {
+            request = request.json(&serde_json::json!({ "alias": alias }));
+        }
+        let mut response = request.send().await.map_err(|_| Error::Transport)?;
+        if response.status() != StatusCode::OK {
+            return Err(Error::Http(response.status().as_u16()));
+        }
+        let headers = response.headers();
+        let json = headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| {
+                s.split(';')
+                    .next()
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("application/json"))
+            });
+        let no_store = headers
+            .get_all(header::CACHE_CONTROL)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|s| {
+                s.split(',')
+                    .any(|part| part.trim().eq_ignore_ascii_case("no-store"))
+            });
+        if !json
+            || !no_store
+            || response
+                .content_length()
+                .is_some_and(|length| length > MAX_REPLY as u64)
+        {
+            return Err(Error::InvalidResponse);
+        }
+        // Reserve the bound once, so the accumulated plaintext reply is not
+        // copied into abandoned allocations when the buffer grows.
+        let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_REPLY));
+        while let Some(chunk) = response.chunk().await.map_err(|_| Error::Transport)? {
+            if chunk.len() > MAX_REPLY - bytes.len() {
+                return Err(Error::InvalidResponse);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
+
+    pub async fn resolve(&self, alias: &str) -> Result<Uuid, Error> {
+        validate_alias(alias)?;
+        let body = self.post("/v1/aliases/resolve", Some(alias)).await?;
+        let reply: AliasReply<'_> =
+            serde_json::from_slice(&body).map_err(|_| Error::InvalidResponse)?;
+        secret_id(reply.secret_alias_id).map_err(|_| Error::InvalidResponse)?;
+        secret_id(reply.secret_id).map_err(|_| Error::InvalidResponse)
+    }
+
+    pub async fn get(&self, id: Uuid) -> Result<Zeroizing<Vec<u8>>, Error> {
+        let path = format!("/v1/secrets/{id}/decrypt");
+        let body = self.post(&path, None).await?;
+        decode_secret(&body, id)
+    }
+}
+
+fn decode_secret(body: &[u8], expected: Uuid) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let reply: SecretReply<'_> =
+        serde_json::from_slice(body).map_err(|_| Error::InvalidResponse)?;
+    if secret_id(reply.secret_id).map_err(|_| Error::InvalidResponse)? != expected
+        || reply.version == 0
+        || reply.encoding != "hex"
+        || !reply.plaintext_hex.len().is_multiple_of(2)
+        || !reply
+            .plaintext_hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    {
+        return Err(Error::InvalidResponse);
+    }
+    let mut plaintext = Zeroizing::new(vec![0; reply.plaintext_hex.len() / 2]);
+    hex::decode_to_slice(reply.plaintext_hex, plaintext.as_mut_slice())
+        .map_err(|_| Error::InvalidResponse)?;
+    Ok(plaintext)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{header as header_matches, method, path},
+    };
+
+    const ID: &str = "11111111-1111-4111-8111-111111111111";
+    const OTHER: &str = "22222222-2222-4222-8222-222222222222";
+    const TOKEN: &str = "synthetic.jwt.value";
+
+    fn valid_reply(id: &str) -> serde_json::Value {
+        serde_json::json!({ "secret_id": id, "version": 1, "plaintext_hex": "7465737400", "encoding": "hex" })
+    }
+    fn response(body: serde_json::Value) -> ResponseTemplate {
+        ResponseTemplate::new(200)
+            .set_body_json(body)
+            .insert_header("Cache-Control", "no-store")
+    }
+
+    #[test]
+    fn endpoint_and_token_validation() {
+        for valid in [
+            "https://example.test",
+            "https://example.test:8443/",
+            "http://127.0.0.1:3000",
+            "http://[::1]:3000",
+        ] {
+            assert!(Client::new(valid, TOKEN).is_ok(), "{valid}");
+        }
+        for invalid in [
+            "http://example.test",
+            "https://user:pass@example.test",
+            "https://example.test/api",
+            "https://example.test/?query",
+            "https://example.test/#fragment",
+            "file:///tmp/test",
+        ] {
+            assert!(
+                matches!(Client::new(invalid, TOKEN), Err(Error::Configuration)),
+                "{invalid}"
+            );
+        }
+        assert!(matches!(
+            Client::new("https://example.test", "not\nvalid"),
+            Err(Error::Configuration)
+        ));
+        assert!(validate_alias("API_KEY").is_ok());
+        for bad in ["", "a/b", "..", "alias%2f", ID, "a b"] {
+            assert!(validate_alias(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn response_must_bind_to_id_and_strict_hex() {
+        let id = secret_id(ID).unwrap();
+        assert_eq!(
+            decode_secret(&serde_json::to_vec(&valid_reply(ID)).unwrap(), id)
+                .unwrap()
+                .as_slice(),
+            b"test\0"
+        );
+        for v in [
+            valid_reply(OTHER),
+            serde_json::json!({"secret_id": ID, "version":0, "plaintext_hex":"aa", "encoding":"hex"}),
+            serde_json::json!({"secret_id": ID, "version":1, "plaintext_hex":"AA", "encoding":"hex"}),
+            serde_json::json!({"secret_id": ID, "version":1, "plaintext_hex":"a", "encoding":"hex"}),
+            serde_json::json!({"secret_id": ID, "version":1, "plaintext_hex":"aa", "encoding":"text"}),
+            serde_json::json!({"secret_id": ID, "version":1, "plaintext_hex":"aa", "encoding":"hex", "unexpected":true}),
+        ] {
+            assert_eq!(
+                decode_secret(&serde_json::to_vec(&v).unwrap(), id),
+                Err(Error::InvalidResponse)
+            );
+        }
+        let duplicate = format!(
+            r#"{{"secret_id":"{ID}","secret_id":"{OTHER}","version":1,"plaintext_hex":"aa","encoding":"hex"}}"#
+        );
+        assert_eq!(
+            decode_secret(duplicate.as_bytes(), id),
+            Err(Error::InvalidResponse)
+        );
+    }
+
+    #[tokio::test]
+    async fn alias_resolve_and_get_use_only_user_api() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/aliases/resolve"))
+            .and(header_matches(
+                "authorization",
+                format!("Bearer {TOKEN}").as_str(),
+            ))
+            .and(wiremock::matchers::body_json(
+                serde_json::json!({"alias":"API_KEY"}),
+            ))
+            .respond_with(response(
+                serde_json::json!({"secret_id":ID,"secret_alias_id":OTHER}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/secrets/{ID}/decrypt").as_str()))
+            .and(header_matches(
+                "authorization",
+                format!("Bearer {TOKEN}").as_str(),
+            ))
+            .respond_with(response(valid_reply(ID)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = Client::new(&server.uri(), TOKEN).unwrap();
+        let id = api.resolve("API_KEY").await.unwrap();
+        assert_eq!(api.get(id).await.unwrap().as_slice(), b"test\0");
+    }
+
+    #[tokio::test]
+    async fn no_redirect_or_non_success_adoption() {
+        let server = MockServer::start().await;
+        let other = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/secrets/{ID}/decrypt").as_str()))
+            .respond_with(
+                ResponseTemplate::new(307).insert_header("Location", other.uri().as_str()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = Client::new(&server.uri(), TOKEN).unwrap();
+        assert_eq!(api.get(secret_id(ID).unwrap()).await, Err(Error::Http(307)));
+        assert!(other.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reject_cacheable_and_mismatched_replies() {
+        for template in [
+            ResponseTemplate::new(200).set_body_json(valid_reply(ID)),
+            response(valid_reply(OTHER)),
+            ResponseTemplate::new(200)
+                .insert_header("Cache-Control", "no-store")
+                .set_body_string("not json"),
+            response(
+                serde_json::json!({"secret_id": ID, "version":1,"plaintext_hex":"a".repeat(MAX_REPLY),"encoding":"hex"}),
+            ),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path(format!("/v1/secrets/{ID}/decrypt").as_str()))
+                .respond_with(template)
+                .expect(1)
+                .mount(&server)
+                .await;
+            let api = Client::new(&server.uri(), TOKEN).unwrap();
+            assert_eq!(
+                api.get(secret_id(ID).unwrap()).await,
+                Err(Error::InvalidResponse)
+            );
+        }
+    }
+}

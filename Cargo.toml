@@ -1,5 +1,6 @@
 [package]
 name = "mipsorcu"
+default-run = "mipsorcu"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
@@ -47,3 +48,9 @@ spki = "0.7"
 tokio = { version = "1", features = ["test-util"] }
 wiremock = "0.6"
 x509-tsp = { version = "0.1", default-features = false }
+
+[workspace]
+members = ["cli"]
+exclude = ["orchestrator"]
+default-members = [".", "cli"]
+resolver = "3"
