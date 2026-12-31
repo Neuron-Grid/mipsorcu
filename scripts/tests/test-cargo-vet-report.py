@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -9,6 +10,20 @@ SPEC.loader.exec_module(REPORT)
 
 
 class ReportTests(unittest.TestCase):
+    def test_workspace_root_policies(self):
+        root = Path(__file__).resolve().parents[2]
+        manifest = tomllib.loads((root / "Cargo.toml").read_text())
+        config = tomllib.loads((root / "supply-chain/config.toml").read_text())
+        manifests = [root / "Cargo.toml", root / "orchestrator/Cargo.toml"]
+        for member in manifest["workspace"]["members"]:
+            manifests.extend(root.glob(f"{member}/Cargo.toml"))
+        for path in manifests:
+            name = tomllib.loads(path.read_text())["package"]["name"]
+            with self.subTest(package=name):
+                policy = config["policy"].get(name, {})
+                self.assertEqual(policy.get("criteria"), "safe-to-run")
+                self.assertEqual(policy.get("dev-criteria"), "safe-to-run")
+
     def test_success(self):
         value = {"conclusion": "success", "vetted_fully": [{"name": "a", "version": "1.0.0"}], "vetted_partially": [], "vetted_with_exemptions": []}
         self.assertEqual(REPORT.classify(0, json.dumps(value)), "pass")
