@@ -92,7 +92,7 @@ pub fn validate_metadata(value: &str) -> Result<(), Error> {
     Ok(())
 }
 
-fn endpoint(value: &str) -> Result<Url, Error> {
+pub(crate) fn endpoint(value: &str) -> Result<Url, Error> {
     let url = Url::parse(value).map_err(|_| Error::Configuration)?;
     let loopback = matches!(url.host_str(), Some("127.0.0.1" | "[::1]"));
     // Only the explicit numeric loopback addresses are permitted without TLS.
@@ -108,6 +108,16 @@ fn endpoint(value: &str) -> Result<Url, Error> {
         return Err(Error::Configuration);
     }
     Ok(url)
+}
+
+pub(crate) fn build_http() -> Result<HttpClient, Error> {
+    HttpClient::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .retry(reqwest::retry::never())
+        .timeout(Duration::from_secs(80))
+        .build()
+        .map_err(|_| Error::Configuration)
 }
 
 pub struct Client {
@@ -280,13 +290,7 @@ impl Client {
         let mut authorization =
             header::HeaderValue::from_str(&value).map_err(|_| Error::Configuration)?;
         authorization.set_sensitive(true);
-        let http = HttpClient::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .retry(reqwest::retry::never())
-            .timeout(Duration::from_secs(80))
-            .build()
-            .map_err(|_| Error::Configuration)?;
+        let http = build_http()?;
         Ok(Self {
             base,
             http,

@@ -7,6 +7,7 @@
 mod client;
 #[cfg(unix)]
 mod run;
+mod status;
 
 use std::io::{self, IsTerminal, Read, Write};
 use std::process::ExitCode;
@@ -21,13 +22,15 @@ const USAGE: &str = "Usage: mipsorcu-cli get <secret-uuid> | get --alias <alias>
        mipsorcu-cli alias create <secret-uuid> <alias>\n\
        mipsorcu-cli alias rename <alias-uuid> <alias>\n\
        mipsorcu-cli alias delete <alias-uuid> --confirm\n\
-Set MIPSORCU_SERVER_URL (HTTPS, or explicit numeric loopback HTTP for development) and MIPSORCU_USER_JWT.\n\
+       mipsorcu-cli status\n\
+Set MIPSORCU_SERVER_URL (HTTPS, or explicit numeric loopback HTTP for development) and MIPSORCU_USER_JWT (not needed for status).\n\
 get writes the authorized current secret's raw bytes to stdout; do not log stdout.\n\
 create/rotate read raw secret bytes from non-terminal stdin and write only receipt metadata.\n";
 
 enum Command {
     Help,
     Version,
+    Status,
     Get(Uuid),
     GetAlias(String),
     CreateAlias {
@@ -67,6 +70,7 @@ fn parse(args: &[String]) -> Result<Command, client::Error> {
     match args {
         [one] if one == "--help" || one == "-h" => Ok(Command::Help),
         [one] if one == "--version" => Ok(Command::Version),
+        [one] if one == "status" => Ok(Command::Status),
         [get, id] if get == "get" => Ok(Command::Get(client::secret_id(id)?)),
         [get, flag, alias] if get == "get" && flag == "--alias" => {
             client::validate_alias(alias)?;
@@ -170,6 +174,18 @@ async fn execute(command: Command) -> Result<u8, client::Error> {
         Command::Version => writeln!(io::stdout(), "mipsorcu-cli {}", env!("CARGO_PKG_VERSION"))
             .map(|()| 0)
             .map_err(|_| client::Error::Output),
+        Command::Status => {
+            let endpoint =
+                std::env::var("MIPSORCU_SERVER_URL").map_err(|_| client::Error::Configuration)?;
+            let (report, ready) = status::query(&endpoint).await?;
+            let mut output = io::stdout().lock();
+            serde_json::to_writer(&mut output, &report).map_err(|_| client::Error::Output)?;
+            output
+                .write_all(b"\n")
+                .and_then(|()| output.flush())
+                .map_err(|_| client::Error::Output)?;
+            Ok(if ready { 0 } else { 1 })
+        }
         #[cfg(unix)]
         Command::Run(plan) => run::execute(plan, configured_client()?).await,
         Command::CreateAlias { id, alias } => {

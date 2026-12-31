@@ -768,3 +768,112 @@ async fn invalid_alias_write_arguments_never_contact_server() {
     }
     assert!(server.received_requests().await.unwrap().is_empty());
 }
+
+async fn status_command(uri: String, token_present: bool) -> std::process::Output {
+    tokio::task::spawn_blocking(move || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_mipsorcu-cli"));
+        command.env_clear().env("MIPSORCU_SERVER_URL", uri);
+        if token_present {
+            command.env("MIPSORCU_USER_JWT", TOKEN);
+        }
+        command.arg("status").output().unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+fn ready_body() -> serde_json::Value {
+    serde_json::json!({
+        "status":"ready","supabase":"ok","master_key":"loaded","disk_free_mb":123
+    })
+}
+
+#[tokio::test]
+async fn status_reads_readiness_without_jwt_and_distinguishes_unready() {
+    let not_ready = serde_json::json!({
+        "status":"not_ready","supabase":"ng","master_key":"loaded","disk_free_mb":null
+    });
+    for (http, body, exit, token_present) in
+        [(200, ready_body(), 0, false), (503, not_ready, 1, true)]
+    {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/ready"))
+            .respond_with(ResponseTemplate::new(http).set_body_json(body.clone()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let r = status_command(server.uri(), token_present).await;
+        assert_eq!(r.status.code(), Some(exit));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&r.stdout).unwrap(),
+            body
+        );
+        assert!(r.stderr.is_empty());
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(!requests[0].headers.contains_key("authorization"));
+        assert!(requests[0].body.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn status_rejects_inconsistent_and_malformed_reports() {
+    let mut cases = vec![(503, ready_body()), (201, ready_body())];
+    for (key, value) in [
+        ("status", serde_json::json!("up")),
+        ("supabase", serde_json::json!("ng")),
+        ("master_key", serde_json::json!("not_loaded")),
+        ("disk_free_mb", serde_json::json!(-1)),
+        ("disk_free_mb", serde_json::json!(0.5)),
+        ("disk_free_mb", serde_json::json!("unknown")),
+        (
+            "unexpected",
+            serde_json::json!("synthetic internal details"),
+        ),
+    ] {
+        let mut body = ready_body();
+        body[key] = value;
+        cases.push((200, body));
+    }
+    let mut missing = ready_body();
+    missing.as_object_mut().unwrap().remove("disk_free_mb");
+    cases.push((200, missing));
+    for (http, body) in cases {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/ready"))
+            .respond_with(ResponseTemplate::new(http).set_body_json(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let r = status_command(server.uri(), true).await;
+        assert_eq!(r.status.code(), Some(2));
+        assert!(r.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&r.stderr).contains("synthetic internal details"));
+        assert!(
+            !server.received_requests().await.unwrap()[0]
+                .headers
+                .contains_key("authorization")
+        );
+    }
+}
+
+#[tokio::test]
+async fn status_rejects_wrong_content_type_and_oversize() {
+    for template in [
+        ResponseTemplate::new(200).set_body_string(ready_body().to_string()),
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({"status":"x".repeat(4097)})),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/ready"))
+            .respond_with(template)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let r = status_command(server.uri(), false).await;
+        assert_eq!(r.status.code(), Some(2));
+        assert!(r.stdout.is_empty());
+    }
+}

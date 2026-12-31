@@ -9,6 +9,7 @@
 ```sh
 cargo build --locked -p mipsorcu-cli
 mipsorcu-cli --help
+mipsorcu-cli status
 mipsorcu-cli get <secret-uuid>
 mipsorcu-cli get --alias <alias>
 mipsorcu-cli create --classification confidential --device-id dev-machine < secret-file
@@ -79,6 +80,13 @@ mipsorcu-cli alias delete <alias-uuid> --confirm
   を照合して受領情報だけを JSON 出力する。名前自体はサーバーから返らない。
   削除は HTTP 204 で成功、stdout は空（サーバーから ID や受領票は返らない）。
   応答を失った場合、失敗と断定して再試行せず、一覧で状態を再確認する。
+
+- `status` は設定されたサーバーの既存 `GET /ready` を一度だけ確認する。
+  JWT は読み込まず送信もしない。HTTP 200 と ready、または HTTP 503 と
+  not_ready の整合性・必要な4項目の型を検査し、妥当な応答だけ JSON 出力する。
+  終了コードは準備完了0、準備未完了1、通信・応答等のエラー2。
+  これはサーバーの readiness の申告であり、利用者の認可、秘密の取得可否、
+  監査・すべてのシステム機能の正常性を証明するものではない。
 
 HTTP のリダイレクト、プロキシ自動設定、リトライを無効にする。
 サーバーの TLS 証明書の検証を無効にするオプションは用意しない。
