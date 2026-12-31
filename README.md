@@ -71,7 +71,7 @@ curl -fsS "http://127.0.0.1:3000/ready"
 
 ## 利用者向け CLI（初期実装）
 
-独立した `mipsorcu-cli` は利用者 JWT と既存 HTTP API だけを使います。現時点では current secret の取得（UUID または alias）を提供し、登録・更新・環境変数への注入は今後の実装対象です。使用方法と制約は [CLI の README](cli/README.md) を参照してください。
+独立した `mipsorcu-cli` は利用者 JWT と既存 HTTP API だけを使います。現時点では current secret の取得（UUID または alias）、標準入力からの登録・更新を提供し、環境変数への注入は今後の実装対象です。使用方法と制約は [CLI の README](cli/README.md) を参照してください。
 
 ## テスト
 

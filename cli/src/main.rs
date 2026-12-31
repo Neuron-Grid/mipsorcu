@@ -6,20 +6,31 @@
 
 mod client;
 
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::process::ExitCode;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const USAGE: &str = "Usage: mipsorcu-cli get <secret-uuid> | get --alias <alias>\n\
+       mipsorcu-cli create --classification <classification> --device-id <device-id>\n\
+       mipsorcu-cli rotate <secret-uuid> --device-id <device-id>\n\
 Set MIPSORCU_SERVER_URL (HTTPS, or explicit numeric loopback HTTP for development) and MIPSORCU_USER_JWT.\n\
-get writes the authorized current secret's raw bytes to stdout; do not log stdout.\n";
+get writes the authorized current secret's raw bytes to stdout; do not log stdout.\n\
+create/rotate read raw secret bytes from non-terminal stdin and write only receipt metadata.\n";
 
 enum Command {
     Help,
     Version,
     Get(Uuid),
     GetAlias(String),
+    Create {
+        classification: String,
+        device_id: String,
+    },
+    Rotate {
+        id: Uuid,
+        device_id: String,
+    },
 }
 
 fn parse(args: &[String]) -> Result<Command, client::Error> {
@@ -31,8 +42,51 @@ fn parse(args: &[String]) -> Result<Command, client::Error> {
             client::validate_alias(alias)?;
             Ok(Command::GetAlias(alias.clone()))
         }
+        [create, cf, classification, df, device_id]
+            if create == "create" && cf == "--classification" && df == "--device-id" =>
+        {
+            client::validate_metadata(classification)?;
+            client::validate_metadata(device_id)?;
+            Ok(Command::Create {
+                classification: classification.clone(),
+                device_id: device_id.clone(),
+            })
+        }
+        [rotate, id, df, device_id] if rotate == "rotate" && df == "--device-id" => {
+            client::validate_metadata(device_id)?;
+            Ok(Command::Rotate {
+                id: client::secret_id(id)?,
+                device_id: device_id.clone(),
+            })
+        }
         _ => Err(client::Error::Usage),
     }
+}
+
+fn read_secret() -> Result<Zeroizing<Vec<u8>>, client::Error> {
+    let input = io::stdin();
+    if input.is_terminal() {
+        return Err(client::Error::Input);
+    }
+    let mut bytes = Zeroizing::new(Vec::with_capacity(client::MAX_INPUT + 1));
+    input
+        .lock()
+        .take((client::MAX_INPUT + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| client::Error::Input)?;
+    if bytes.len() > client::MAX_INPUT {
+        return Err(client::Error::Input);
+    }
+    Ok(bytes)
+}
+
+fn output_receipt(receipt: client::WriteReceipt) -> Result<(), client::Error> {
+    let mut output = io::stdout().lock();
+    serde_json::to_writer(&mut output, &receipt).map_err(|_| client::Error::ReceiptOutput)?;
+    output
+        .write_all(b"\n")
+        .and_then(|()| output.flush())
+        .map_err(|_| client::Error::ReceiptOutput)
 }
 
 async fn execute(command: Command) -> Result<(), client::Error> {
@@ -42,7 +96,10 @@ async fn execute(command: Command) -> Result<(), client::Error> {
             .map_err(|_| client::Error::Output),
         Command::Version => writeln!(io::stdout(), "mipsorcu-cli {}", env!("CARGO_PKG_VERSION"))
             .map_err(|_| client::Error::Output),
-        Command::Get(_) | Command::GetAlias(_) => {
+        Command::Get(_)
+        | Command::GetAlias(_)
+        | Command::Create { .. }
+        | Command::Rotate { .. } => {
             let endpoint =
                 std::env::var("MIPSORCU_SERVER_URL").map_err(|_| client::Error::Configuration)?;
             let token = Zeroizing::new(
@@ -51,6 +108,17 @@ async fn execute(command: Command) -> Result<(), client::Error> {
             let api = client::Client::new(&endpoint, &token)?;
             drop(token);
             let id = match command {
+                Command::Create {
+                    classification,
+                    device_id,
+                } => {
+                    let secret = read_secret()?;
+                    return output_receipt(api.create(&classification, &device_id, &secret).await?);
+                }
+                Command::Rotate { id, device_id } => {
+                    let secret = read_secret()?;
+                    return output_receipt(api.rotate(id, &device_id, &secret).await?);
+                }
                 Command::Get(id) => id,
                 Command::GetAlias(alias) => api.resolve(&alias).await?,
                 _ => return Err(client::Error::Usage),

@@ -1,10 +1,12 @@
 use reqwest::{Client as HttpClient, StatusCode, Url, header};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{fmt, time::Duration};
 use uuid::{Uuid, Version};
 use zeroize::Zeroizing;
 
 const MAX_REPLY: usize = 4 * 1024 * 1024;
+pub const MAX_INPUT: usize = 512 * 1024;
+const MAX_RECEIPT: usize = 4096;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -14,6 +16,9 @@ pub enum Error {
     Http(u16),
     InvalidResponse,
     Output,
+    Input,
+    WriteUnconfirmed,
+    ReceiptOutput,
 }
 
 impl fmt::Display for Error {
@@ -25,6 +30,14 @@ impl fmt::Display for Error {
             Self::Http(status) => write!(f, "server returned HTTP {status}"),
             Self::InvalidResponse => write!(f, "server response rejected"),
             Self::Output => write!(f, "output failed"),
+            Self::Input => write!(f, "read secret from non-terminal stdin, at most 512 KiB"),
+            Self::WriteUnconfirmed => {
+                write!(f, "write outcome not confirmed; do not retry blindly")
+            }
+            Self::ReceiptOutput => write!(
+                f,
+                "write confirmed, but receipt output failed; do not retry"
+            ),
         }
     }
 }
@@ -45,6 +58,13 @@ pub fn validate_alias(value: &str) -> Result<(), Error> {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
         || Uuid::parse_str(value).is_ok()
     {
+        return Err(Error::Usage);
+    }
+    Ok(())
+}
+
+pub fn validate_metadata(value: &str) -> Result<(), Error> {
+    if value.trim().is_empty() || value.len() > 256 || value.chars().any(char::is_control) {
         return Err(Error::Usage);
     }
     Ok(())
@@ -88,6 +108,43 @@ struct SecretReply<'a> {
     version: u32,
     encoding: &'a str,
     plaintext_hex: &'a str,
+}
+
+#[derive(Serialize)]
+struct CreateRequest<'a> {
+    classification: &'a str,
+    device_id: &'a str,
+    plaintext_hex: &'a str,
+}
+
+#[derive(Serialize)]
+struct RotateRequest<'a> {
+    device_id: &'a str,
+    plaintext_hex: &'a str,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WriteReceipt {
+    secret_id: String,
+    version: u32,
+    secret_version_id: String,
+}
+
+fn decode_receipt(body: &[u8], expected: Option<Uuid>) -> Result<WriteReceipt, Error> {
+    let receipt: WriteReceipt =
+        serde_json::from_slice(body).map_err(|_| Error::WriteUnconfirmed)?;
+    let id = secret_id(&receipt.secret_id).map_err(|_| Error::WriteUnconfirmed)?;
+    let version_id = secret_id(&receipt.secret_version_id).map_err(|_| Error::WriteUnconfirmed)?;
+    if id == version_id
+        || match expected {
+            None => receipt.version != 1,
+            Some(expected_id) => expected_id != id || receipt.version < 2,
+        }
+    {
+        return Err(Error::WriteUnconfirmed);
+    }
+    Ok(receipt)
 }
 
 impl Client {
@@ -169,6 +226,100 @@ impl Client {
             bytes.extend_from_slice(&chunk);
         }
         Ok(bytes)
+    }
+
+    async fn write<T: Serialize>(
+        &self,
+        path: &str,
+        request: &T,
+        expected: Option<Uuid>,
+    ) -> Result<WriteReceipt, Error> {
+        let url = self.base.join(path).map_err(|_| Error::Configuration)?;
+        // The request has a bounded plaintext payload. No redirect or automatic
+        // retry is allowed, even if the response is lost after the server commits.
+        let mut response = self
+            .http
+            .post(url)
+            .header(header::AUTHORIZATION, self.authorization.clone())
+            .header(header::ACCEPT, "application/json")
+            .json(request)
+            .send()
+            .await
+            .map_err(|_| Error::WriteUnconfirmed)?;
+        if response.status() != StatusCode::CREATED
+            || !response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|s| {
+                    s.split(';')
+                        .next()
+                        .is_some_and(|s| s.trim().eq_ignore_ascii_case("application/json"))
+                })
+            || response
+                .content_length()
+                .is_some_and(|n| n > MAX_RECEIPT as u64)
+        {
+            return Err(Error::WriteUnconfirmed);
+        }
+        let mut body = Zeroizing::new(Vec::with_capacity(MAX_RECEIPT));
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| Error::WriteUnconfirmed)?
+        {
+            if chunk.len() > MAX_RECEIPT - body.len() {
+                return Err(Error::WriteUnconfirmed);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        decode_receipt(&body, expected)
+    }
+
+    pub async fn create(
+        &self,
+        classification: &str,
+        device_id: &str,
+        plaintext: &[u8],
+    ) -> Result<WriteReceipt, Error> {
+        validate_metadata(classification)?;
+        validate_metadata(device_id)?;
+        if plaintext.len() > MAX_INPUT {
+            return Err(Error::Input);
+        }
+        let encoded = Zeroizing::new(hex::encode(plaintext));
+        self.write(
+            "/v1/secrets",
+            &CreateRequest {
+                classification,
+                device_id,
+                plaintext_hex: &encoded,
+            },
+            None,
+        )
+        .await
+    }
+
+    pub async fn rotate(
+        &self,
+        id: Uuid,
+        device_id: &str,
+        plaintext: &[u8],
+    ) -> Result<WriteReceipt, Error> {
+        validate_metadata(device_id)?;
+        if plaintext.len() > MAX_INPUT {
+            return Err(Error::Input);
+        }
+        let encoded = Zeroizing::new(hex::encode(plaintext));
+        self.write(
+            &format!("/v1/secrets/{id}/versions"),
+            &RotateRequest {
+                device_id,
+                plaintext_hex: &encoded,
+            },
+            Some(id),
+        )
+        .await
     }
 
     pub async fn resolve(&self, alias: &str) -> Result<Uuid, Error> {

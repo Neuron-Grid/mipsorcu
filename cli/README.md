@@ -11,6 +11,8 @@ cargo build --locked -p mipsorcu-cli
 mipsorcu-cli --help
 mipsorcu-cli get <secret-uuid>
 mipsorcu-cli get --alias <alias>
+mipsorcu-cli create --classification confidential --device-id dev-machine < secret-file
+mipsorcu-cli rotate <secret-uuid> --device-id dev-machine < secret-file
 ```
 
 - `MIPSORCU_SERVER_URL`: 信頼するサーバーのルート URL。
@@ -24,12 +26,23 @@ mipsorcu-cli get --alias <alias>
   取得を行う。alias の解決と取得は別リクエストであり、同時変更に対する
   原子的な alias 取得ではない。
 
+- `create` / `rotate` は端末ではない標準入力から最大 512 KiB の平文を
+  バイト単位で読み込み、改行を削除しない。コマンドライン引数や
+  環境変数に平文を渡さない。入力ファイルを作る必要はなく、パイプも利用できる。
+  stdout には成功時のみ `secret_id`・`version`・`secret_version_id` の JSON
+  を出力する。登録は version 1、更新は指定 UUID と version 2 以上を照合する。
+- サーバー側で書込み済みでも応答が失われる可能性があるため、書込み結果を
+  確認できない場合は再試行せず、既存の管理手順で状態を確認する。
+  受領情報の出力に失敗した場合も同様。
+  入力バッファの消去を試みる一方、HTTP/TLS 内部バッファ等の完全な
+  メモリ消去までは保証しない。
+
 HTTP のリダイレクト、プロキシ自動設定、リトライを無効にする。
 サーバーの TLS 証明書の検証を無効にするオプションは用意しない。
 異常な状態コード、過大な応答、期待した UUID と異なる応答、形式が
 不正な応答は採用しない。秘密の入る標準出力は明示的な取得コマンドだけに用いる。
 
-この初期段階ではログイン・トークンの発行／保存、登録・更新、alias 管理、
+この初期段階ではログイン・トークンの発行／保存、alias 管理、
 子プロセスへの環境変数注入は未実装。実サービス相手の通信試験は未実施。
 管理用バイナリの運用手順は従来どおり。
 
