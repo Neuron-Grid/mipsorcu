@@ -117,9 +117,11 @@ class SecurityWorkflowTest < Minitest::Test
     [auth, outage, audit, fallback, inactive_key, ledger, boundary].each do |entry|
       assert_equal "${{ !cancelled() && steps.product_binary.outcome == 'success' && steps.pinned_images.outcome == 'success' }}", entry.fetch('if')
     end
-    assert_match(/scenario 10 requires access .*exit 1/, remaining.fetch('run'))
+    assert_equal 'Report retired audit-ui scenario 10 (not run)', remaining.fetch('name')
+    assert_equal '${{ always() }}', remaining.fetch('if')
+    assert_equal "echo '::notice::Scenario 10 (audit-ui guard): RETIRED / NOT RUN (audit-ui development discontinued)'", remaining.fetch('run')
     [job, *steps].each { |entry| refute entry.key?('continue-on-error') }
-    [job, *steps[0...-8], remaining].each { |entry| refute entry.key?('if') }
+    [job, *steps[0...-8]].each { |entry| refute entry.key?('if') }
   end
 
   def test_aggregate_requires_every_job_and_runs_after_failures
