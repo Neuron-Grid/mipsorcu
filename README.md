@@ -12,21 +12,21 @@
 - **書き込み経路の限定**: DB への書き込みは SBC が呼ぶ用途別の RPC だけです。RLS と権限設定でクライアントの直接書き込みを拒否します。
 - **監査と台帳**: `audit_events` を監査の正本とし、署名付きの hash chain で改ざんを検出します。月次 digest を外部 archive（S3 Object Lock）と RFC 3161 timestamping で保全できます。
 - **fail-close**: 認可・暗号・監査・必須の台帳記録の失敗を成功として扱いません。SIEM などの副次連携の失敗は主要な操作へ伝播させません。
-- **read-only の監査コンソール**: 外部 repo `mipsorcu-audit-ui` で提供します。書き込み・復号・修復の導線は持ちません。
+- **read-only の監査 API**: `/audit/v1` を提供します。外部監査コンソール `mipsorcu-audit-ui` の開発は中止しました。本体の監査 API の境界検査は継続します。
 
 ## 構成
 
 ```text
 Client ──(Bearer JWT)──▶ mipsorcu（SBC） ─┬─ RLS 付き SELECT / 用途別 RPC ──▶ Supabase（PostgreSQL + Auth）
                                             └─ SIEM / webhook / S3 / TSA（任意）
-Auditor ──▶ mipsorcu-audit-ui ──▶ mipsorcu /audit/v1（read-only）
+Auditor ──▶ mipsorcu /audit/v1（read-only）
 ```
 
 | 技術 | 内容 |
 |---|---|
 | server | Rust（axum、RustCrypto） |
 | DB・認証 | Supabase（PostgreSQL 17、Auth、RLS、RPC） |
-| 監査 UI | Vite + Preact + TypeScript（外部 repo） |
+| 監査 API | `/audit/v1`（外部監査 UI は開発中止） |
 | 実行環境 | Docker Compose、Raspberry Pi 4 相当の SBC、Tailscale などの private network |
 
 ```text
