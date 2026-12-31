@@ -23,6 +23,7 @@ const USAGE: &str = "Usage: mipsorcu-cli get <secret-uuid> | get --alias <alias>
        mipsorcu-cli alias rename <alias-uuid> <alias>\n\
        mipsorcu-cli alias delete <alias-uuid> --confirm\n\
        mipsorcu-cli status\n\
+       mipsorcu-cli auth check\n\
 Set MIPSORCU_SERVER_URL (HTTPS, or explicit numeric loopback HTTP for development) and MIPSORCU_USER_JWT (not needed for status).\n\
 get writes the authorized current secret's raw bytes to stdout; do not log stdout.\n\
 create/rotate read raw secret bytes from non-terminal stdin and write only receipt metadata.\n";
@@ -31,6 +32,7 @@ enum Command {
     Help,
     Version,
     Status,
+    AuthCheck,
     Get(Uuid),
     GetAlias(String),
     CreateAlias {
@@ -71,6 +73,7 @@ fn parse(args: &[String]) -> Result<Command, client::Error> {
         [one] if one == "--help" || one == "-h" => Ok(Command::Help),
         [one] if one == "--version" => Ok(Command::Version),
         [one] if one == "status" => Ok(Command::Status),
+        [auth, check] if auth == "auth" && check == "check" => Ok(Command::AuthCheck),
         [get, id] if get == "get" => Ok(Command::Get(client::secret_id(id)?)),
         [get, flag, alias] if get == "get" && flag == "--alias" => {
             client::validate_alias(alias)?;
@@ -185,6 +188,19 @@ async fn execute(command: Command) -> Result<u8, client::Error> {
                 .and_then(|()| output.flush())
                 .map_err(|_| client::Error::Output)?;
             Ok(if ready { 0 } else { 1 })
+        }
+        Command::AuthCheck => {
+            // Use the existing owner-authorized read endpoint. A successful
+            // fully validated page proves this request was accepted, not that
+            // the token is indefinitely valid or that any particular secret
+            // can be accessed. Do not emit the returned alias metadata.
+            configured_client()?.list_aliases(1, 0).await?;
+            let mut output = io::stdout().lock();
+            output
+                .write_all(b"authenticated\n")
+                .and_then(|()| output.flush())
+                .map(|()| 0)
+                .map_err(|_| client::Error::Output)
         }
         #[cfg(unix)]
         Command::Run(plan) => run::execute(plan, configured_client()?).await,

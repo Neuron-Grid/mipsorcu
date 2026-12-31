@@ -877,3 +877,87 @@ async fn status_rejects_wrong_content_type_and_oversize() {
         assert!(r.stdout.is_empty());
     }
 }
+
+#[tokio::test]
+async fn auth_check_accepts_checked_owner_page_without_metadata_output() {
+    for empty in [false, true] {
+        let server = MockServer::start().await;
+        let mut page = alias_page();
+        page["limit"] = serde_json::json!(1);
+        page["offset"] = serde_json::json!(0);
+        if empty {
+            page["total_returned"] = serde_json::json!(0);
+            page["aliases"] = serde_json::json!([]);
+        }
+        Mock::given(method("GET"))
+            .and(path("/v1/aliases"))
+            .and(header("authorization", format!("Bearer {TOKEN}").as_str()))
+            .and(wiremock::matchers::query_param("limit", "1"))
+            .and(wiremock::matchers::query_param("offset", "0"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(page)
+                    .insert_header("Cache-Control", "no-store"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let result = alias_command(server.uri(), vec!["auth", "check"]).await;
+        assert!(result.status.success());
+        assert_eq!(result.stdout, b"authenticated\n");
+        assert!(result.stderr.is_empty());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn auth_check_rejects_denial_invalid_page_and_missing_no_store() {
+    for response in [
+        ResponseTemplate::new(401).set_body_string("sensitive response"),
+        ResponseTemplate::new(403).set_body_string("sensitive response"),
+        ResponseTemplate::new(200)
+            .set_body_json(alias_page())
+            .insert_header("Cache-Control", "no-store"),
+        ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({"limit":1,"offset":0,"total_returned":0,"aliases":[]}),
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/aliases"))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let result = alias_command(server.uri(), vec!["auth", "check"]).await;
+        assert_eq!(result.status.code(), Some(2));
+        assert!(result.stdout.is_empty());
+        let err = String::from_utf8_lossy(&result.stderr);
+        for private in [TOKEN, "sensitive response", "Synthetic_alias"] {
+            assert!(!err.contains(private));
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn auth_check_missing_token_or_wrong_arguments_does_not_contact_server() {
+    let server = MockServer::start().await;
+    let uri = server.uri();
+    let result = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_mipsorcu-cli"))
+            .env_clear()
+            .env("MIPSORCU_SERVER_URL", uri)
+            .args(["auth", "check"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.status.code(), Some(2));
+    assert!(result.stdout.is_empty());
+    let result = alias_command(server.uri(), vec!["auth", "check", "extra"]).await;
+    assert_eq!(result.status.code(), Some(2));
+    assert!(result.stdout.is_empty());
+    assert!(server.received_requests().await.unwrap().is_empty());
+}

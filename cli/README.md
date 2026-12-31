@@ -10,6 +10,7 @@
 cargo build --locked -p mipsorcu-cli
 mipsorcu-cli --help
 mipsorcu-cli status
+mipsorcu-cli auth check
 mipsorcu-cli get <secret-uuid>
 mipsorcu-cli get --alias <alias>
 mipsorcu-cli create --classification confidential --device-id dev-machine < secret-file
@@ -93,7 +94,13 @@ HTTP のリダイレクト、プロキシ自動設定、リトライを無効に
 異常な状態コード、過大な応答、期待した UUID と異なる応答、形式が
 不正な応答は採用しない。CLI 自身は明示的な取得コマンドだけでシークレットの平文を標準出力へ書く。
 
-この初期段階ではログイン・トークンの発行／保存は未実装。実サービス相手の通信試験は未実施。
+`auth check` は指定された利用者 JWT で所有者スコープの一覧 API を
+一ページ（limit=1、offset=0）要求し、厳密に検証した応答を受け取れた場合に
+`authenticated` だけを出力する。alias やシークレットの内容、JWT は出力しない。
+認証・通信エラーや不正な応答は非ゼロ終了とする。この検査はその一回の結果であり、
+JWT の将来の有効性、全操作の認可、特定のシークレットへのアクセスを保証しない。
+
+利用者 JWT は既存の認証基盤から取得して渡す。この初期段階ではログイン・トークンの発行／保存は未実装。実サービス相手の通信試験は未実施。
 管理用バイナリの運用手順は従来どおり。
 
 ## 検証
