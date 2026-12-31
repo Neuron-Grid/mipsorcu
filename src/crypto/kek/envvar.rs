@@ -97,6 +97,37 @@ impl EnvVarKek {
         self.keys.keys().copied().collect()
     }
 
+    /// Rewrap an existing v0.2 DEK to the configured active KEK. This only
+    /// produces replacement wrapped bytes; it does not persist or authorize a
+    /// key rotation. The caller must validate the row and algorithm, bind the
+    /// old envelope and versions to the write, and commit the audited update.
+    pub fn rewrap_dek(
+        &self,
+        wrapped: &WrappedDek,
+        old_version: KekVersion,
+        new_version: KekVersion,
+    ) -> Result<WrappedDek, KekError> {
+        if wrapped.kek_version() != old_version {
+            return Err(KekError::VersionMismatch {
+                expected: old_version.get(),
+                actual: wrapped.kek_version().get(),
+            });
+        }
+        if self.active_version != new_version {
+            return Err(KekError::VersionMismatch {
+                expected: new_version.get(),
+                actual: self.active_version.get(),
+            });
+        }
+        if old_version == new_version {
+            return Err(KekError::WrapFailed);
+        }
+
+        // DekPlaintext zeroizes on drop. No secret payload is opened or emitted.
+        let dek = self.unwrap_dek(wrapped)?;
+        self.wrap_dek(&dek)
+    }
+
     pub fn active_key_fingerprint_hex(&self) -> Result<String, KeyringError> {
         self.key_fingerprint_hex(self.active_version)
     }
