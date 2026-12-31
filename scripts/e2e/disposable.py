@@ -377,17 +377,17 @@ def prepare_test_images(docker, pull):
     for image in (POSTGRES, AUTH, POSTGREST, BASE):
         if pull:
             checked(
-                "pull pinned test image",
+                f"pull pinned test image {image}",
                 [*docker, "pull", image],
                 timeout=300,
                 visible=True,
             )
         identity = checked(
-            "inspect pinned test image",
+            f"inspect pinned test image {image}",
             [*docker, "image", "inspect", "--format", "{{.Id}}", image],
         )
         if not re.fullmatch(rb"sha256:[0-9a-f]{64}", identity.strip()):
-            raise RuntimeError("pinned test image identity is invalid")
+            raise RuntimeError(f"pinned test image {image} identity is invalid")
 
 
 def run(binary, pull, stage_command):
