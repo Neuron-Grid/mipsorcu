@@ -2218,3 +2218,100 @@ async fn key_rotation_v02_cli_empty_batch_reports_global_remaining_count()
 -> Result<(), Box<dyn std::error::Error>> {
     assert_v02_rotation(V02RotationCase::EmptyBatch).await
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signature_key_bootstrap_plan_is_public_only_and_offline()
+-> Result<(), Box<dyn std::error::Error>> {
+    let server = wiremock::MockServer::start().await;
+    let url = server.uri();
+    let run = tokio::task::spawn_blocking(move || {
+        run_key_rotation_with_args(
+            &url,
+            "bootstrap-plan",
+            &["signature-key", "bootstrap-plan", "--format", "sql"],
+        )
+        .expect("test CLI")
+    })
+    .await?;
+    assert!(run.output.status.success());
+    assert!(run.output.stderr.is_empty());
+    let output = String::from_utf8(run.output.stdout)?;
+    let expected = LedgerSigningKey::from_secret_key_bytes(
+        LedgerSignatureKeyVersion::new(1)?,
+        &LEDGER_SIGNING_KEY_BYTES,
+    )?
+    .verification_key();
+    assert!(output.contains(&format!(
+        "expected_version integer := {}",
+        expected.key_version().get()
+    )));
+    assert!(output.contains(&hex::encode(expected.as_bytes())));
+    assert!(output.contains(&expected.fingerprint_hex()));
+    assert!(output.contains("ledger_bootstrap_not_empty"));
+    assert!(output.contains("ledger_bootstrap_inconsistent_receipt"));
+    assert!(output.contains("IN SHARE ROW EXCLUSIVE MODE NOWAIT"));
+    assert!(output.contains("public.rpc_register_ledger_signing_public_key"));
+    for secret in [
+        hex::encode(LEDGER_SIGNING_KEY_BYTES),
+        hex::encode(OLD_MASTER_KEY_BYTES),
+        hex::encode(NEW_MASTER_KEY_BYTES),
+        SERVICE_ROLE_KEY.to_owned(),
+        PUBLISHABLE_KEY.to_owned(),
+    ] {
+        assert!(!output.contains(&secret));
+    }
+    assert!(!output.contains("GRANT "));
+    assert!(
+        server
+            .received_requests()
+            .await
+            .expect("captured requests")
+            .is_empty()
+    );
+    assert!(!run.fallback_path.exists());
+    fs::remove_dir_all(run.temp_dir)?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signature_key_bootstrap_plan_rejects_wrong_options_offline()
+-> Result<(), Box<dyn std::error::Error>> {
+    let server = wiremock::MockServer::start().await;
+    for args in [
+        vec!["signature-key", "bootstrap-plan"],
+        vec!["signature-key", "bootstrap-plan", "--format", "json"],
+        vec![
+            "signature-key",
+            "bootstrap-plan",
+            "--format",
+            "sql",
+            "--key-version",
+            "2",
+        ],
+        vec![
+            "signature-key",
+            "bootstrap-plan",
+            "--format",
+            "sql",
+            "--format",
+            "sql",
+        ],
+    ] {
+        let url = server.uri();
+        let run = tokio::task::spawn_blocking(move || {
+            run_key_rotation_with_args(&url, "bootstrap-invalid", &args).expect("test CLI")
+        })
+        .await?;
+        assert_eq!(run.output.status.code(), Some(2));
+        assert!(run.output.stdout.is_empty());
+        fs::remove_dir_all(run.temp_dir)?;
+    }
+    assert!(
+        server
+            .received_requests()
+            .await
+            .expect("captured requests")
+            .is_empty()
+    );
+    Ok(())
+}

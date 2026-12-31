@@ -55,6 +55,7 @@ pub fn usage() -> String {
     [
         "usage:",
         "  mipsorcu signature-key public-key --format json",
+        "  mipsorcu signature-key bootstrap-plan --format sql",
         "  mipsorcu signature-key status --key-version <n> --format json",
         "  mipsorcu signature-key create --key-version <n> [--public-key-hex <64-hex>]",
         "  mipsorcu signature-key activate --key-version <n>",
@@ -93,6 +94,7 @@ pub async fn run_cli(config: AppConfig, args: &[String]) -> Result<(), Signature
 
     match command.as_str() {
         "public-key" => public_key(&config, command_args),
+        "bootstrap-plan" => bootstrap_plan(&config, command_args),
         "status" => status(&config, command_args).await,
         "create" => create(&config, command_args).await,
         "activate" => activate(&config, command_args).await,
@@ -111,6 +113,68 @@ fn public_key(config: &AppConfig, args: &[String]) -> Result<(), SignatureKeyCli
         public_key_fingerprint: verification_key.fingerprint_hex(),
     };
     print_json(&output)
+}
+
+/// Emit a public-key-only, operator-reviewed initialization statement. It does
+/// not connect to Supabase or change database privileges. The existing owner-only
+/// registration RPC remains inaccessible to the application's service role.
+fn bootstrap_plan(config: &AppConfig, args: &[String]) -> Result<(), SignatureKeyCliError> {
+    if args != ["--format", "sql"] {
+        return Err(SignatureKeyCliError::Usage(usage()));
+    }
+    let verification_key = config.ledger_signing_key.verification_key();
+    let version = i32::try_from(verification_key.key_version().get()).map_err(|_| {
+        SignatureKeyCliError::Config(
+            "signing key version exceeds database integer range".to_owned(),
+        )
+    })?;
+    let public_key_hex = hex::encode(verification_key.as_bytes());
+    let fingerprint = verification_key.fingerprint_hex();
+    let statement = format!(
+        r#"-- INITIAL LEDGER KEY ONLY. Review and execute as the authorized DB operator.
+-- No private key is included. Do not run on an initialized ledger or rerun blindly.
+-- Public key fingerprint: {fingerprint}
+DO $mipsorcu_bootstrap$
+DECLARE
+    expected_version integer := {version};
+    expected_public_key bytea := pg_catalog.decode('{public_key_hex}', 'hex');
+    registered record;
+BEGIN
+    IF NOT pg_catalog.has_function_privilege(current_user,
+        'public.rpc_register_ledger_signing_public_key(integer,bytea)', 'EXECUTE') THEN
+        RAISE EXCEPTION 'ledger_bootstrap_operator_required';
+    END IF;
+    -- Do not race any initializer or live writer. Keep the check and registration atomic.
+    LOCK TABLE public.ledger_signing_public_keys, public.ledger_chain_state,
+        public.ledger_entries IN SHARE ROW EXCLUSIVE MODE NOWAIT;
+    IF EXISTS (SELECT FROM public.ledger_signing_public_keys)
+        OR EXISTS (SELECT FROM public.ledger_entries)
+        OR (SELECT count(*) FROM public.ledger_chain_state) <> 1
+        OR NOT EXISTS (SELECT FROM public.ledger_chain_state WHERE chain_id = 'global'
+            AND last_sequence_no = 0 AND last_entry_hash = pg_catalog.decode(pg_catalog.repeat('00', 32), 'hex')) THEN
+        RAISE EXCEPTION 'ledger_bootstrap_not_empty';
+    END IF;
+    SELECT * INTO STRICT registered FROM public.rpc_register_ledger_signing_public_key(
+        expected_version, expected_public_key);
+    IF registered.out_key_version IS DISTINCT FROM expected_version
+        OR registered.public_key IS DISTINCT FROM expected_public_key
+        OR registered.algorithm IS DISTINCT FROM 'ed25519'
+        OR registered.status IS DISTINCT FROM 'active'
+        OR registered.created_at IS NULL OR registered.retired_at IS NOT NULL
+        OR registered.replayed IS DISTINCT FROM false
+        OR (SELECT count(*) FROM public.ledger_signing_public_keys) <> 1
+        OR NOT EXISTS (SELECT FROM public.ledger_signing_public_keys
+            WHERE key_version = expected_version AND public_key = expected_public_key
+                AND algorithm = 'ed25519' AND status = 'active'
+                AND activated_at IS NOT NULL AND retired_at IS NULL) THEN
+        RAISE EXCEPTION 'ledger_bootstrap_inconsistent_receipt';
+    END IF;
+END
+$mipsorcu_bootstrap$;"#
+    );
+    use std::io::Write;
+    writeln!(std::io::stdout().lock(), "{statement}")
+        .map_err(|_| SignatureKeyCliError::Serialization("cannot write bootstrap plan".to_owned()))
 }
 
 async fn status(config: &AppConfig, args: &[String]) -> Result<(), SignatureKeyCliError> {
