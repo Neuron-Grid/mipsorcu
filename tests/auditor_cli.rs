@@ -841,3 +841,481 @@ fn write_http_response(
     );
     stream.write_all(response.as_bytes())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auxiliary_auditor_cli_verifies_all_pages_and_nonselected_chains()
+-> Result<(), Box<dyn std::error::Error>> {
+    use mipsorcu::ledger::{AuxiliaryActivation, LedgerChainHead, ObservedAuxiliarySnapshot};
+    use mipsorcu::server::ledger_appender::{
+        AuxiliaryWriteExpectation, LedgerAppendDraft, LedgerAppendDraftParts, LedgerAppender,
+        auxiliary_head_request,
+    };
+    use mipsorcu::server::supabase::SupabaseClient;
+    use std::sync::Arc;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+    use zeroize::{Zeroize, Zeroizing};
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed)?;
+    let version = LedgerSignatureKeyVersion::new(1)?;
+    let signer = LedgerSigningKey::from_secret_key_bytes(version, &seed)?;
+    let signing_hex = Zeroizing::new(hex::encode(seed));
+    seed.zeroize();
+    let key = signer.verification_key();
+    let mut wrong_seed = [0u8; 32];
+    getrandom::fill(&mut wrong_seed)?;
+    let wrong_key =
+        LedgerSigningKey::from_secret_key_bytes(version, &wrong_seed)?.verification_key();
+    wrong_seed.zeroize();
+    let wrong_public_key = wrong_key.as_bytes();
+    let global_first = LedgerEntryDraft::new(LedgerEntryDraftParts {
+        ledger_entry_id: LedgerEntryId::generate()?,
+        sequence_no: LedgerSequenceNo::new(1)?,
+        entry_type: LedgerEntryType::IntegrityCheckCompleted,
+        source_event_at: SourceEventAt::parse("2026-04-08T12:00:00Z")?,
+        request_id: RequestId::generate()?,
+        source_event_id: None,
+        target_secret_id: None,
+        target_secret_version_id: None,
+        actor_user_id: None,
+        actor_device_id: None,
+        result: LedgerResult::Success,
+        error_code: None,
+        payload: LedgerPayload::empty(LedgerEntryType::IntegrityCheckCompleted)?,
+        previous_entry_hash: LedgerHash::genesis(),
+        signature_key_version: version,
+    })?
+    .sign(&signer)?;
+    let prior = LedgerChainHead::new(1, global_first.entry_hash())?;
+    let activation = AuxiliaryActivation::sign(prior, &signer).unwrap();
+    let digest = activation.digest().unwrap();
+    let drafts = (0..65)
+        .map(|i| {
+            let entry_type = if i == 1 {
+                LedgerEntryType::AuditFallbackResent
+            } else {
+                LedgerEntryType::IntegrityCheckCompleted
+            };
+            LedgerAppendDraft::new(LedgerAppendDraftParts {
+                ledger_entry_id: LedgerEntryId::generate().unwrap(),
+                entry_type,
+                source_event_at: SourceEventAt::parse("2026-04-08T12:00:00Z").unwrap(),
+                request_id: RequestId::generate().unwrap(),
+                source_event_id: if i == 0 {
+                    Some(mipsorcu::AuditEventId::generate().unwrap())
+                } else {
+                    None
+                },
+                target_secret_id: None,
+                target_secret_version_id: None,
+                actor_user_id: None,
+                actor_device_id: None,
+                result: LedgerResult::Success,
+                error_code: None,
+                payload: LedgerPayload::empty(entry_type).unwrap(),
+            })
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let heads = auxiliary_head_request(&drafts)
+        .unwrap()
+        .chains()
+        .iter()
+        .cloned()
+        .map(|chain| (chain, LedgerChainHead::genesis()))
+        .collect();
+    let appender = LedgerAppender::new(
+        Arc::new(SupabaseClient::new(
+            reqwest::Client::new(),
+            "http://127.0.0.1:1".to_owned(),
+            SERVICE_ROLE_KEY,
+            PUBLISHABLE_KEY,
+        )),
+        signer,
+    );
+    let prepared = appender
+        .prepare_entries_with_auxiliary(
+            &drafts,
+            ObservedAuxiliarySnapshot::Active {
+                global_head: prior,
+                activation: activation.clone(),
+                observed_activation_digest: digest,
+                heads,
+            },
+            AuxiliaryWriteExpectation::Active {
+                activation_digest: digest,
+                activation_prior_head: prior,
+                activation_key: &key,
+            },
+            Some(prior),
+        )
+        .unwrap();
+    let global_head = prepared.last().unwrap().entry().entry_hash();
+    let to_global = |entry: &mipsorcu::SignedLedgerEntry| json!({"ledger_entry_id":entry.ledger_entry_id().as_canonical_string(),"sequence_no":entry.sequence_no().get(),"entry_hash":entry.entry_hash().to_bytea_hex(),"previous_entry_hash":entry.previous_entry_hash().to_bytea_hex(),"signature":entry.signature().to_bytea_hex(),"signature_key_version":1,"entry_type":entry.entry_type().as_str(),"source_event_at":entry.source_event_at().as_str(),"request_id":entry.request_id().as_canonical_string(),"source_event_id":entry.source_event_id().map(|id|id.as_canonical_string()),"target_secret_id":null,"target_secret_version_id":null,"actor_user_id":null,"actor_device_id":null,"result":"success","error_code":null,"payload":entry.payload().as_value(),"canonicalization_version":1,"hash_algorithm":"sha3-256","signature_algorithm":"ed25519","pk_key_version":1,"pk_public_key":format!("\\x{}",hex::encode(key.as_bytes())),"pk_algorithm":"ed25519","pk_status":"active","pk_created_at":null,"pk_activated_at":null,"pk_retired_at":null});
+    let global = std::iter::once(&global_first)
+        .chain(prepared.iter().map(|p| p.entry()))
+        .map(to_global)
+        .collect::<Vec<_>>();
+    let sets=prepared.iter().map(|p|{let e=p.auxiliary_envelope().unwrap();let b=&e["bundle"];json!({"global_ledger_entry_id":b["global_ledger_entry_id"],"global_sequence_no":b["global_sequence_no"],"global_entry_hash":b["global_entry_hash"],"activation_digest":b["activation_digest"],"schema_version":1,"signature_key_version":1,"signature":b["signature"],"link_count":b["chain_links"].as_array().unwrap().len(),"bundle_digest":e["bundle_digest"],"chain_links":b["chain_links"]})}).collect::<Vec<_>>();
+    let head_rows = vec![
+        json!({"activation_digest":digest.to_hex(),"chain_type":"audit","chain_id":"audit","last_sequence_no":1,"last_global_entry_hash":prepared[0].entry().entry_hash().to_hex()}),
+        json!({"activation_digest":digest.to_hex(),"chain_type":"restore_integrity","chain_id":"restore_integrity","last_sequence_no":64,"last_global_entry_hash":global_head.to_hex()}),
+    ];
+    let summary = json!({"global_head":{"last_sequence_no":66,"last_entry_hash":global_head.to_hex()},"activation":{"schema":"mipsorcu.ledger.auxiliary.activation.v1","prior_global_sequence_no":1,"prior_global_entry_hash":prior.last_entry_hash().to_hex(),"signature_key_version":1,"activation_digest":digest.to_hex(),"signature":activation.signature().to_lower_hex()},"set_count":65,"link_count":65,"head_count":2});
+    for case in 0..11 {
+        let mock = MockServer::start().await;
+        let mut summary_value = summary.clone();
+        if case == 8 {
+            summary_value["global_head"]["last_sequence_no"] = json!(1000001);
+        }
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        Mock::given(method("POST"))
+            .and(path("/rest/v1/rpc/rpc_auxiliary_verification_summary"))
+            .respond_with(move |_: &Request| {
+                let mut s = summary_value.clone();
+                if case == 7 && calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+                    s["global_head"]["last_sequence_no"] = json!(67);
+                }
+                ResponseTemplate::new(200).set_body_json(s)
+            })
+            .mount(&mock)
+            .await;
+        let rows = global.clone();
+        Mock::given(method("POST"))
+            .and(path(
+                "/rest/v1/rpc/rpc_export_ledger_verification_materials",
+            ))
+            .respond_with(move |request: &Request| {
+                let p: Value = request.body_json().unwrap();
+                let s = p["p_start_sequence_no"].as_u64().unwrap();
+                let e = p["p_end_sequence_no"].as_u64().unwrap();
+                assert!(e - s < 64);
+                let mut page = rows[(s - 1) as usize..e as usize].to_vec();
+                if case == 4 && s == 65 {
+                    page[0]["entry_hash"] = json!(format!("\\x{}", "0".repeat(64)));
+                }
+                if case == 5 && s == 65 {
+                    // A second valid public key at the same version across pages
+                    // is rejected by the independently pinned registry, not merely
+                    // by key decoding or within-page duplicate detection.
+                    for row in &mut page {
+                        row["pk_public_key"] =
+                            json!(format!("\\x{}", hex::encode(wrong_public_key)));
+                    }
+                }
+                ResponseTemplate::new(200).set_body_json(page)
+            })
+            .mount(&mock)
+            .await;
+        let rows = sets.clone();
+        Mock::given(method("POST"))
+            .and(path("/rest/v1/rpc/rpc_auxiliary_verification_sets"))
+            .respond_with(move |request: &Request| {
+                let p: Value = request.body_json().unwrap();
+                let s = p["p_start_sequence_no"].as_u64().unwrap();
+                let e = p["p_end_sequence_no"].as_u64().unwrap();
+                assert!(e - s < 64 && s >= 2);
+                let mut page = rows[(s - 2) as usize..(e - 1) as usize].to_vec();
+                if case == 1 && s == 2 {
+                    page.remove(1);
+                }
+                if case == 2 && s == 2 {
+                    page[0]["chain_links"].as_array_mut().unwrap().remove(0);
+                    page[0]["link_count"] = json!(1);
+                }
+                if case == 3 && s == 65 {
+                    page[0]["bundle_digest"] = json!("0".repeat(64));
+                }
+                if case == 9 && s == 65 {
+                    page.swap(0, 1);
+                }
+                ResponseTemplate::new(200).set_body_json(page)
+            })
+            .mount(&mock)
+            .await;
+        let rows = head_rows.clone();
+        Mock::given(method("POST"))
+            .and(path("/rest/v1/rpc/rpc_auxiliary_verification_heads"))
+            .respond_with(move |request: &Request| {
+                let body: Value = request.body_json().unwrap();
+                assert_eq!(body["p_limit"], 64);
+                let mut page = if body["p_after_chain_id"].is_null() {
+                    rows.clone()
+                } else {
+                    Vec::new()
+                };
+                if case == 6 && !page.is_empty() {
+                    page[0]["last_sequence_no"] = json!(2);
+                }
+                ResponseTemplate::new(200).set_body_json(page)
+            })
+            .mount(&mock)
+            .await;
+        let dir = temp_dir(&format!("aux-verifier-{case}"));
+        fs::create_dir_all(&dir)?;
+        let url = mock.uri();
+        let pin=json!({"schema":"mipsorcu.ledger.auxiliary.operator-pin.v1","deployment_url":url,"activation_digest":digest.to_hex(),"prior_global_sequence_no":1,"prior_global_entry_hash":prior.last_entry_hash().to_hex(),"signature_key_version":1,"public_key":hex::encode(key.as_bytes())}).to_string();
+        let registry=json!({"schema":"mipsorcu.ledger.auxiliary.operator-keys.v1","deployment_url":url,"keys":[{"signature_key_version":1,"public_key":hex::encode(key.as_bytes())}]}).to_string();
+        let seed = signing_hex.clone();
+        let cwd = dir.clone();
+        let output = tokio::task::spawn_blocking(move || {
+            Command::new(env!("CARGO_BIN_EXE_mipsorcu"))
+                .current_dir(&cwd)
+                .env_clear()
+                .env("MIPSORCU_MASTER_KEY", hex::encode(MASTER_KEY_BYTES))
+                .env("MIPSORCU_KEY_VERSION", "1")
+                .env(
+                    "MIPSORCU_ALIAS_ENCRYPTION_KEY",
+                    hex::encode([3u8; MASTER_KEY_LENGTH]),
+                )
+                .env("MIPSORCU_ALIAS_ENCRYPTION_KEY_VERSION", "1")
+                .env(
+                    "MIPSORCU_ALIAS_FINGERPRINT_KEY",
+                    hex::encode([4u8; MASTER_KEY_LENGTH]),
+                )
+                .env("MIPSORCU_ALIAS_FINGERPRINT_KEY_VERSION", "1")
+                .env("MIPSORCU_SUPABASE_URL", url)
+                .env("MIPSORCU_SUPABASE_SERVICE_ROLE_KEY", SERVICE_ROLE_KEY)
+                .env("MIPSORCU_SUPABASE_PUBLISHABLE_KEY", PUBLISHABLE_KEY)
+                .env("MIPSORCU_LEDGER_SIGNING_KEY", seed.as_str())
+                .env("MIPSORCU_LEDGER_SIGNATURE_KEY_VERSION", "1")
+                .env("MIPSORCU_JWT_ISSUER", "issuer")
+                .env("MIPSORCU_JWT_AUDIENCE", "authenticated")
+                .env("MIPSORCU_JWKS_URL", "http://127.0.0.1:1/jwks")
+                .env("MIPSORCU_AUXILIARY_ACTIVATION_PIN", pin)
+                .env("MIPSORCU_AUXILIARY_VERIFICATION_KEYS", registry)
+                .args([
+                    "auditor",
+                    "verify-auxiliary",
+                    "--chain-type",
+                    if case == 10 {
+                        "secret"
+                    } else {
+                        "restore_integrity"
+                    },
+                    "--chain-id",
+                    if case == 10 {
+                        "secret:550e8400-e29b-41d4-a716-446655440000"
+                    } else {
+                        "restore_integrity"
+                    },
+                    "--format",
+                    "json",
+                ])
+                .output()
+        })
+        .await??;
+        fs::remove_dir_all(dir)?;
+        assert_eq!(
+            output.status.success(),
+            case == 0 || case == 10,
+            "auxiliary CLI case {case}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if case == 0 || case == 10 {
+            let result: Value = serde_json::from_slice(&output.stdout)?;
+            assert_eq!(result["valid"], true);
+            assert_eq!(result["global_checked_count"], 66);
+            assert_eq!(result["auxiliary_checked_count"], 65);
+            assert_eq!(result["checked_chain_count"], 2);
+            assert_eq!(result["chain_present"], case != 10);
+            assert_eq!(result["chain_entry_count"], if case == 10 { 0 } else { 64 });
+        } else {
+            assert!(output.stdout.is_empty());
+        }
+        let requests = mock.received_requests().await.unwrap();
+        assert!(requests.iter().all(|r| matches!(
+            r.url.path(),
+            "/rest/v1/rpc/rpc_auxiliary_verification_summary"
+                | "/rest/v1/rpc/rpc_export_ledger_verification_materials"
+                | "/rest/v1/rpc/rpc_auxiliary_verification_sets"
+                | "/rest/v1/rpc/rpc_auxiliary_verification_heads"
+        )));
+        if case == 0 {
+            assert_eq!(requests.len(), 8);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auxiliary_operator_plan_emits_only_exact_signed_owner_sql_after_full_prefix_verification()
+-> Result<(), Box<dyn std::error::Error>> {
+    use mipsorcu::ledger::{AuxiliaryActivation, LedgerChainHead, LedgerSignature};
+    use std::sync::Arc;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+    let signer = LedgerSigningKey::from_secret_key_bytes(
+        LedgerSignatureKeyVersion::new(1)?,
+        &LEDGER_SIGNING_KEY_BYTES,
+    )?;
+    let key = signer.verification_key();
+    let key_hex = hex::encode(key.as_bytes());
+    let global: Value = serde_json::from_str(two_entry_chain_body(
+        Some(key.as_bytes()),
+        Some("active"),
+        false,
+    )?)?;
+    let nonempty_hash = LedgerHash::from_bytea_hex(global[1]["entry_hash"].as_str().unwrap())?;
+    for case in 0..9 {
+        let mock = MockServer::start().await;
+        let n = if case == 8 { 0 } else { 2 };
+        let expected_hash = if case == 8 {
+            LedgerHash::genesis()
+        } else {
+            nonempty_hash
+        };
+        let mut summary = json!({"global_head":{"last_sequence_no":n,"last_entry_hash":expected_hash.to_hex()},"activation":null,"set_count":0,"link_count":0,"head_count":0});
+        if case == 1 {
+            summary["global_head"]["last_sequence_no"] = json!(3);
+        }
+        if case == 2 {
+            summary["activation"] = json!({"unexpected":"already-active"});
+        }
+        if case == 3 {
+            summary["set_count"] = json!(1);
+        }
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        Mock::given(method("POST"))
+            .and(path("/rest/v1/rpc/rpc_auxiliary_verification_summary"))
+            .respond_with(move |_: &Request| {
+                let mut s = summary.clone();
+                if case == 7 && calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+                    s["global_head"]["last_sequence_no"] = json!(3);
+                }
+                ResponseTemplate::new(200).set_body_json(s)
+            })
+            .mount(&mock)
+            .await;
+        let mut status = json!([{"key_version":1,"public_key":format!("\\x{key_hex}"),"public_key_fingerprint":key.fingerprint_hex(),"algorithm":"ed25519","status":"active","created_at":"2026-04-08T12:00:00Z","activated_at":"2026-04-08T12:00:00Z","retired_at":null}]);
+        if case == 4 {
+            status[0]["status"] = json!("retired");
+            status[0]["retired_at"] = json!("2026-04-08T12:01:00Z");
+        }
+        Mock::given(method("POST"))
+            .and(path(
+                "/rest/v1/rpc/rpc_get_ledger_signing_public_key_status",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(status))
+            .mount(&mock)
+            .await;
+        let mut rows = global.clone();
+        if case == 5 {
+            rows.as_array_mut().unwrap().pop();
+        }
+        if case == 6 {
+            rows[0]["entry_hash"] = json!(format!("\\x{}", "0".repeat(64)));
+        }
+        Mock::given(method("POST"))
+            .and(path(
+                "/rest/v1/rpc/rpc_export_ledger_verification_materials",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(rows))
+            .mount(&mock)
+            .await;
+        let dir = temp_dir(&format!("aux-plan-{case}"));
+        fs::create_dir_all(&dir)?;
+        let url = mock.uri();
+        let registry=json!({"schema":"mipsorcu.ledger.auxiliary.operator-keys.v1","deployment_url":url,"keys":[{"signature_key_version":1,"public_key":key_hex}]}).to_string();
+        let cwd = dir.clone();
+        let expected = expected_hash.to_hex();
+        let output = tokio::task::spawn_blocking(move || {
+            Command::new(env!("CARGO_BIN_EXE_mipsorcu"))
+                .current_dir(&cwd)
+                .env_clear()
+                .env("MIPSORCU_MASTER_KEY", hex::encode(MASTER_KEY_BYTES))
+                .env("MIPSORCU_KEY_VERSION", "1")
+                .env(
+                    "MIPSORCU_ALIAS_ENCRYPTION_KEY",
+                    hex::encode([3u8; MASTER_KEY_LENGTH]),
+                )
+                .env("MIPSORCU_ALIAS_ENCRYPTION_KEY_VERSION", "1")
+                .env(
+                    "MIPSORCU_ALIAS_FINGERPRINT_KEY",
+                    hex::encode([4u8; MASTER_KEY_LENGTH]),
+                )
+                .env("MIPSORCU_ALIAS_FINGERPRINT_KEY_VERSION", "1")
+                .env("MIPSORCU_SUPABASE_URL", url)
+                .env("MIPSORCU_SUPABASE_SERVICE_ROLE_KEY", SERVICE_ROLE_KEY)
+                .env("MIPSORCU_SUPABASE_PUBLISHABLE_KEY", PUBLISHABLE_KEY)
+                .env(
+                    "MIPSORCU_LEDGER_SIGNING_KEY",
+                    hex::encode(LEDGER_SIGNING_KEY_BYTES),
+                )
+                .env("MIPSORCU_LEDGER_SIGNATURE_KEY_VERSION", "1")
+                .env("MIPSORCU_JWT_ISSUER", "issuer")
+                .env("MIPSORCU_JWT_AUDIENCE", "authenticated")
+                .env("MIPSORCU_JWKS_URL", "http://127.0.0.1:1/jwks")
+                .env("MIPSORCU_AUXILIARY_VERIFICATION_KEYS", registry)
+                .args([
+                    "auxiliary",
+                    "activation-plan",
+                    "--expected-global-sequence",
+                    &n.to_string(),
+                    "--expected-global-hash",
+                    &expected,
+                    "--format",
+                    "json",
+                ])
+                .output()
+        })
+        .await??;
+        fs::remove_dir_all(dir)?;
+        assert_eq!(
+            output.status.success(),
+            case == 0 || case == 8,
+            "plan case {case}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if case == 0 || case == 8 {
+            let result: Value = serde_json::from_slice(&output.stdout)?;
+            assert_eq!(result["database_mutated"], false);
+            assert_eq!(result["requires_owner_execution"], true);
+            assert_eq!(result["global_checked_count"], n);
+            let activation = &result["activation"];
+            let pin = &result["operator_pin"];
+            let prior = LedgerChainHead::new(n, expected_hash)?;
+            let digest = LedgerHash::from_hex(activation["activation_digest"].as_str().unwrap())?;
+            let signature =
+                LedgerSignature::from_lower_hex(activation["signature"].as_str().unwrap())?;
+            let signed = AuxiliaryActivation::from_stored_parts(
+                prior,
+                LedgerSignatureKeyVersion::new(1)?,
+                signature,
+            );
+            assert!(signed.verify(digest, prior, &key).is_ok());
+            assert_eq!(pin["activation_digest"], activation["activation_digest"]);
+            assert_eq!(pin["public_key"], key_hex);
+            assert_eq!(
+                result["owner_sql"],
+                format!(
+                    "select public.ledger_activate_auxiliary(1,{n},decode('{}','hex'),decode('{}','hex'),1,decode('{key_hex}','hex'),decode('{}','hex'));",
+                    expected_hash.to_hex(),
+                    digest.to_hex(),
+                    signature.to_lower_hex()
+                )
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(!stdout.contains(SERVICE_ROLE_KEY));
+            assert!(!stdout.contains(PUBLISHABLE_KEY));
+            assert!(!stdout.contains(&hex::encode(LEDGER_SIGNING_KEY_BYTES)));
+            assert!(!stdout.contains(&hex::encode(MASTER_KEY_BYTES)));
+        } else {
+            assert!(output.stdout.is_empty());
+        }
+        let requests = mock.received_requests().await.unwrap();
+        assert!(requests.iter().all(|r| matches!(
+            r.url.path(),
+            "/rest/v1/rpc/rpc_auxiliary_verification_summary"
+                | "/rest/v1/rpc/rpc_get_ledger_signing_public_key_status"
+                | "/rest/v1/rpc/rpc_export_ledger_verification_materials"
+        )));
+        if case == 0 {
+            assert_eq!(requests.len(), 4);
+        }
+        if case == 8 {
+            assert_eq!(requests.len(), 3);
+        }
+    }
+    Ok(())
+}

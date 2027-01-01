@@ -729,6 +729,7 @@ async fn optional_digest_proof_timeout_or_absence_does_not_change_successful_com
             target_year_month: Some(crate::ledger::MonthlyDigestPeriod::parse("2026-05").unwrap()),
             duration_ms: 1000,
             archive_context: None,
+            timestamp_context: None,
         };
         super::super::audit::record_scheduler_completed(
             &job.state,
@@ -772,6 +773,7 @@ async fn archive_without_recovery_proof_remains_normal_success_but_has_no_ack() 
         target_year_month: Some(crate::ledger::MonthlyDigestPeriod::parse("2026-05").unwrap()),
         duration_ms: 1000,
         archive_context: None,
+        timestamp_context: None,
     };
     super::super::audit::record_scheduler_completed(
         &job.state,
@@ -797,5 +799,48 @@ async fn archive_without_recovery_proof_remains_normal_success_but_has_no_ack() 
         !requests
             .iter()
             .any(|r| r.url.path().ends_with("rpc_scheduler_archive_reference"))
+    );
+}
+
+#[tokio::test]
+async fn timestamp_without_recovery_proof_remains_normal_success_but_has_no_ack() {
+    let job = Job::new().await;
+    let source = SourceEventAt::parse("2026-06-01T04:00:01Z").unwrap();
+    let lease = crate::server::supabase::SchedulerLease {
+        owner_id: uuid::Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap(),
+        fencing_token: 1,
+        scheduled_at: datetime!(2026-06-01 04:00 UTC),
+    };
+    let summary = super::super::jobs::JobExecutionSummary {
+        result_summary: json!({"target_year_month":"2026-05","timestamp_token_hash":"ab".repeat(32)}),
+        target_year_month: Some(crate::ledger::MonthlyDigestPeriod::parse("2026-05").unwrap()),
+        duration_ms: 1000,
+        archive_context: None,
+        timestamp_context: None,
+    };
+    super::super::audit::record_scheduler_completed(
+        &job.state,
+        spec(MonthlyTimestampingObtain),
+        Some(lease),
+        &source,
+        &source,
+        &summary,
+    )
+    .await
+    .unwrap();
+    let requests = job.server.received_requests().await.unwrap();
+    let mut append = requests
+        .iter()
+        .filter(|r| r.url.path().ends_with("rpc_append_audit_event_with_ledger"));
+    let body: Value = append.next().unwrap().body_json().unwrap();
+    assert!(append.next().is_none());
+    assert_eq!(body["p_result"], "success");
+    assert_eq!(body["p_payload"]["target_year_month"], "2026-05");
+    assert!(body["p_payload"].get("completion_ack_binding").is_none());
+    assert!(body["p_payload"].get("timestamp_version_binding").is_none());
+    assert!(
+        !requests
+            .iter()
+            .any(|r| r.url.path().ends_with("rpc_scheduler_timestamp_reference"))
     );
 }

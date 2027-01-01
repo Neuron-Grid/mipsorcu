@@ -57,11 +57,20 @@ pub(crate) struct ArchiveRecoveryContext {
     pub(crate) key: ArchiveObjectKey,
 }
 
+pub(crate) struct TimestampRecoveryContext {
+    pub(crate) backend: crate::archive::s3::S3ImmutableArchiveBackend,
+    pub(crate) digest: SignedMonthlyDigest,
+    pub(crate) request_id: RequestId,
+    pub(crate) token: TimestampingToken,
+    pub(crate) verifier: crate::timestamping::rfc3161::TsaRecoveryVerifier,
+}
+
 pub(crate) struct JobExecutionSummary {
     pub(crate) result_summary: Value,
     pub(crate) target_year_month: Option<MonthlyDigestPeriod>,
     pub(crate) duration_ms: u64,
     pub(crate) archive_context: Option<ArchiveRecoveryContext>,
+    pub(crate) timestamp_context: Option<TimestampRecoveryContext>,
 }
 
 impl JobExecutionSummary {
@@ -75,6 +84,7 @@ impl JobExecutionSummary {
             target_year_month,
             duration_ms: elapsed_ms(started),
             archive_context: None,
+            timestamp_context: None,
         }
     }
 }
@@ -195,8 +205,25 @@ async fn run_monthly_timestamping_scheduler_job(
         ScheduledJobName::MonthlyTimestampingObtain.as_str(),
     )
     .await?;
-    let token = run_monthly_timestamping_obtain_job(state, config, digest).await?;
-    Ok(monthly_timestamping_summary(period, &token, started))
+    let (token, request_id) =
+        run_monthly_timestamping_obtain_job_with_reference(state, config, &digest).await?;
+    let mut summary = monthly_timestamping_summary(period, &token, started);
+    if let (Some(crate::archive::AnyArchiveBackend::S3(backend)), Some(verifier)) = (
+        config.archive_backend.as_deref(),
+        config
+            .timestamping_provider
+            .as_deref()
+            .and_then(AnyTimestampingProvider::recovery_verifier),
+    ) {
+        summary.timestamp_context = Some(TimestampRecoveryContext {
+            backend: backend.as_ref().clone(),
+            digest,
+            request_id,
+            token,
+            verifier,
+        });
+    }
+    Ok(summary)
 }
 
 async fn run_daily_envelope_scheduler_job(
@@ -514,11 +541,22 @@ async fn run_archive_export_job_with_reference(
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn run_monthly_timestamping_obtain_job(
     state: &AppState,
     config: &SchedulerConfig,
     signed_digest: SignedMonthlyDigest,
 ) -> Result<TimestampingToken, &'static str> {
+    run_monthly_timestamping_obtain_job_with_reference(state, config, &signed_digest)
+        .await
+        .map(|(token, _)| token)
+}
+
+async fn run_monthly_timestamping_obtain_job_with_reference(
+    state: &AppState,
+    config: &SchedulerConfig,
+    signed_digest: &SignedMonthlyDigest,
+) -> Result<(TimestampingToken, RequestId), &'static str> {
     let period = signed_digest.period.clone();
     let request_id = RequestId::generate().map_err(|_| "scheduler_request_id_failed")?;
     let requested_at = SourceEventAt::now_utc().map_err(|_| "scheduler_source_event_at_failed")?;
@@ -539,7 +577,7 @@ pub(crate) async fn run_monthly_timestamping_obtain_job(
             None => match acquire_token(
                 service,
                 &state.audit_recorder,
-                &signed_digest,
+                signed_digest,
                 request_id.clone(),
                 requested_at.clone(),
             )
@@ -549,7 +587,7 @@ pub(crate) async fn run_monthly_timestamping_obtain_job(
                 Err(error) => {
                     record_timestamping_incident(
                         &state.incident_recorder,
-                        &signed_digest,
+                        signed_digest,
                         error.as_error_code(),
                     )
                     .await;
@@ -598,7 +636,7 @@ pub(crate) async fn run_monthly_timestamping_obtain_job(
     record_digest_timestamping_success(
         &state.audit_recorder,
         &state.ledger_appender,
-        &signed_digest,
+        signed_digest,
         &token,
         &request_id,
         &requested_at,
@@ -606,7 +644,7 @@ pub(crate) async fn run_monthly_timestamping_obtain_job(
     .await
     .map_err(|_| "monthly_timestamping_success_audit_failed")?;
     state.incident_detector.clear_timestamping_failure();
-    Ok(token)
+    Ok((token, request_id))
 }
 
 async fn stored_timestamping_token(

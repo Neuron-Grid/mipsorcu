@@ -208,7 +208,7 @@ async fn recovery_get_requires_signed_owner_and_exact_qualified_object_response(
         host: "s3.ap-northeast-1.amazonaws.com".into(),
         canonical_uri: "/archive-test/digests/2026-12/digest.json".into(),
         target: AwsRecoveryTarget::from_config(&config, &key).unwrap(),
-        expected,
+        expected: Some(expected),
         now: datetime!(2027-01-01 00:00 UTC),
     };
     let request_url = format!("{}/archive-test/digests/2026-12/digest.json", server.uri());
@@ -255,4 +255,33 @@ async fn recovery_get_requires_signed_owner_and_exact_qualified_object_response(
             .await
             .is_none()
     );
+    // The saved-token path accepts unknown raw bytes only as an untrusted
+    // bounded observation. Actual token verification occurs in recovery.
+    for (name, body, want) in [
+        ("saved-token", vec![0x42; 31], true),
+        (
+            "over-limit",
+            vec![0x42; MAX_RECOVERY_PACKAGE_BYTES + 1],
+            false,
+        ),
+        ("empty", Vec::new(), false),
+    ] {
+        let path_name = format!("/{name}");
+        Mock::given(method("GET"))
+            .and(path(path_name.as_str()))
+            .respond_with(headers(
+                ResponseTemplate::new(200).set_body_bytes(body.clone()),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut request = plan(format!("{}{path_name}", server.uri()));
+        request.expected = None;
+        let result = client.send_recovery_get(&http, request).await;
+        assert_eq!(result.is_some(), want, "{name}");
+        if let Some((actual, observation)) = result {
+            assert_eq!(actual, body);
+            assert!(observation.is_valid());
+        }
+    }
 }

@@ -1,0 +1,175 @@
+# DRAFT: do not publish or dispatch without owner authorization.
+# Replace EXPECTED_PRODUCT_TREE with the independently frozen final
+# source tree; placeholder fails closed before building.
+name: Isolated product activation and mixed rotation qualification
+
+on:
+  push:
+    branches: [qualification/product-active-mixed-20270101]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: product-active-mixed-20270101
+  cancel-in-progress: false
+
+jobs:
+  isolated-product-qualification:
+    if: ${{ github.repository == 'Neuron-Grid/mipsorcu' && github.run_attempt == 1 }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      EXPECTED_PRODUCT_TREE: b128ccf1188a251f2f7a1ffa85d032db32b9d914
+      WORKFLOW_PATH: .github/workflows/product-qualification.yml
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Independently bind exact source tree and scan tracked blobs
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_PRODUCT_TREE" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ]]
+          [[ -z "$(git status --porcelain)" ]]
+          index="$(mktemp -d "$RUNNER_TEMP/product-index.XXXXXX")"
+          trap 'rm -f "$index/index"; rmdir "$index"' EXIT
+          export GIT_INDEX_FILE="$index/index"
+          git read-tree HEAD
+          git ls-files --error-unmatch "$WORKFLOW_PATH" > /dev/null
+          git update-index --force-remove -- "$WORKFLOW_PATH"
+          actual="$(git write-tree)"
+          [[ "$actual" = "$EXPECTED_PRODUCT_TREE" ]]
+          echo "exact product tree verified: $actual"
+          python3 - "$(git rev-parse HEAD^{tree})" <<'PY'
+          import re, subprocess, sys
+          # Shape checks are defense in depth, not proof of no secrets.
+          # Only the unchanged, known public AWS documentation-example
+          # fixture blobs may have their exact existing example-ID counts.
+          expected_examples = {
+              "tests/archive_s3.rs": ("647c10149e92e7a7027069e1874fa487fe07aa28", 2),
+              "tests/unit/archive/s3/sigv4/tests.rs": ("c336b35c2f53c15e2b02a01c949a63eca0b8a676", 4),
+          }
+          private_pem = re.compile(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\r\n]+[A-Za-z0-9+/=\r\n]+-----END [A-Z0-9 ]*PRIVATE KEY-----")
+          token_shapes = [
+              re.compile(rb"\bgh[pousr]_[A-Za-z0-9]{30,}\b"),
+              re.compile(rb"\bgithub_pat_[A-Za-z0-9_]{30,}\b"),
+              re.compile(rb"\bASIA[A-Z0-9]{16}\b"),
+              re.compile(rb"\bAIza[A-Za-z0-9_-]{35}\b"),
+          ]
+          aws_example = re.compile(rb"\bAKIA[A-Z0-9]{16}\b")
+          suffix = re.compile(r"(^|/)(\.env|.*\.(pem|key|p12|pfx|kdbx|pkcs8|jks|p8|ppk|ovpn))$", re.I)
+          bad = files = known_examples = 0
+          for item in subprocess.check_output(["git", "ls-tree", "-rz", sys.argv[1]]).split(b"\x00"):
+              if not item:
+                  continue
+              header, path_bytes = item.split(b"\t", 1)
+              mode, kind, oid = header.decode("ascii").split(" ")
+              path = path_bytes.decode("utf-8", errors="strict")
+              files += 1
+              if kind != "blob" or mode not in ("100644", "100755") or suffix.search(path):
+                  bad += 1
+                  continue
+              data = subprocess.check_output(["git", "cat-file", "blob", oid])
+              if private_pem.search(data) or any(pattern.search(data) for pattern in token_shapes):
+                  bad += 1
+              hits = aws_example.findall(data)
+              if hits:
+                  if expected_examples.get(path) != (oid, len(hits)) or not all(hit.endswith(b"EXAMPLE") for hit in hits):
+                      bad += 1
+                  else:
+                      known_examples += len(hits)
+          # Do not print matching strings or any source bytes.
+          print(f"tracked={files} suspect_paths={bad} unchanged documentation-example IDs={known_examples}")
+          if bad:
+              sys.exit("source shape scan failed; no build or test executed")
+          PY
+      - name: Standard runner and disk preflight
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" != 0
+          test "$(uname -m)" = x86_64
+          test -z "${DOCKER_HOST-}${DOCKER_CONTEXT-}${DOCKER_TLS_VERIFY-}${DOCKER_CERT_PATH-}"
+          endpoint="$(docker context inspect --format '{{.Endpoints.docker.Host}}')"
+          case "$endpoint" in unix:///*) ;; *) exit 1 ;; esac
+          test -S "${endpoint#unix://}"
+          docker --host "$endpoint" version --format '{{.Client.Version}} {{.Server.Version}}'
+          df -Pk "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+          free="$(df -Pk "$GITHUB_WORKSPACE")"
+          awk 'NR == 2 { ok = ($4 >= 5242880) } END { exit !ok }' <<< "$free"
+          existing="$(docker --host "$endpoint" ps -aq --filter label=mipsorcu.disposable-e2e)"
+          test -z "$existing"
+      - name: Build current product and test-only fixture with fixed Rust
+        id: product
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.95.0 --profile minimal
+          rustc +1.95.0 --version
+          cargo +1.95.0 --version
+          cargo +1.95.0 build --locked --bin mipsorcu --example disposable_legacy_fixture
+          sha256sum target/debug/mipsorcu target/debug/examples/disposable_legacy_fixture
+          git diff --exit-code
+      - name: Prepare fixed existing test images once
+        id: images
+        if: ${{ !cancelled() && steps.product.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --pull-images --prepare-images-only
+          df -Pk "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+          free="$(df -Pk "$GITHUB_WORKSPACE")"
+          awk 'NR == 2 { ok = ($4 >= 3145728) } END { exit !ok }' <<< "$free"
+      - name: Actual isolated auxiliary owner activation and auditor verification
+        id: activation
+        if: ${{ !cancelled() && steps.images.outcome == 'success' }}
+        timeout-minutes: 8
+        run: python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --auxiliary-activation
+      - name: Check owned scope cleanup before next independent run
+        id: clean_activation
+        if: ${{ !cancelled() && steps.images.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          owned_containers="$(docker ps -aq --filter label=mipsorcu.disposable-e2e)"
+          owned_images="$(docker image ls -q --filter label=mipsorcu.disposable-e2e)"
+          test -z "$owned_containers"
+          test -z "$owned_images"
+          df -Pk "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+          free="$(df -Pk "$GITHUB_WORKSPACE")"
+          awk 'NR == 2 { ok = ($4 >= 3145728) } END { exit !ok }' <<< "$free"
+      - name: Actual isolated mixed legacy and v0.2 rotation qualification
+        id: mixed
+        if: ${{ !cancelled() && steps.images.outcome == 'success' && steps.clean_activation.outcome == 'success' }}
+        timeout-minutes: 10
+        run: >-
+          python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu
+          --mixed-rotation --mixed-fixture-binary target/debug/examples/disposable_legacy_fixture
+      - name: Record explicit qualification outcomes and cleanup status
+        if: ${{ always() }}
+        env:
+          BUILD: ${{ steps.product.outcome }}
+          IMAGES: ${{ steps.images.outcome }}
+          ACTIVATION: ${{ steps.activation.outcome }}
+          BETWEEN: ${{ steps.clean_activation.outcome }}
+          MIXED: ${{ steps.mixed.outcome }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf 'build=%s images=%s activation=%s between=%s mixed=%s\n' "$BUILD" "$IMAGES" "$ACTIVATION" "$BETWEEN" "$MIXED"
+          owned_containers="$(docker ps -aq --filter label=mipsorcu.disposable-e2e)"
+          owned_images="$(docker image ls -q --filter label=mipsorcu.disposable-e2e)"
+          test -z "$owned_containers"
+          test -z "$owned_images"
+          git diff --exit-code
+          test "$BUILD" = success
+          test "$IMAGES" = success
+          test "$ACTIVATION" = success
+          test "$BETWEEN" = success
+          test "$MIXED" = success

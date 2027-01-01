@@ -147,3 +147,50 @@ source repo のルートで実行します。audit-ui が隣の `../mipsorcu-aud
 docker pull "docker.io/oven/bun@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb4720b407548f1d"
 MIPSORCU_FAILURE_INJECTION_ALLOWED=1 bash "scripts/failure-injection/10-audit-ui-write-guard.sh"
 ```
+
+### Explicit auxiliary ledger activation scenario
+
+The opt-in `--auxiliary-activation` mode is separate from the default E2E suite.
+Run it only with a previously built matching Linux server binary and locally
+available pinned disposable images:
+
+```sh
+python3 scripts/e2e/disposable.py --binary target/release/mipsorcu --auxiliary-activation
+```
+
+The test uses the existing owned, non-public network/container boundary and
+fresh synthetic keys/users. It creates an inactive global prefix and stops the
+writer, independently observes the expected owner DB head, obtains the real
+signed operator plan through the CLI, checks its exact public SQL and pin,
+executes it only against the owned disposable DB as its owner, rejects an
+unpinned writer of the same binary version, then exercises active user writes,
+retention purges, decrypt and an independent full auxiliary auditor CLI. The
+final owner SQL checks old history unchanged, exact post-activation coverage
+and the auditor's chain/head counts. Test resources are cleaned by the existing
+harness. This is not an authorization to execute any production activation.
+
+
+### 混在形式の旧鍵退役資格（明示 opt-in、1700 以降）
+
+既存の標準 E2E と CI では実行しません。隔離 Docker テスト環境の容量、
+固定イメージ、同一ソースの Linux バイナリを確認したうえで運用者が実行します。
+
+```sh
+cargo build --locked --release --bin mipsorcu --example disposable_legacy_fixture
+python3 scripts/e2e/disposable.py --binary target/release/mipsorcu \
+  --mixed-rotation --mixed-fixture-binary target/release/examples/disposable_legacy_fixture
+```
+
+このモードは既存の loopback-only / 非root / 固定イメージ / 専用 DB の
+境界を使用します。実資格情報・実鍵・本番データ・外部サービスは使用しません。
+Rust example は合成旧鍵で3世代の旧形式を生成し、実 API で v0.2 行を追加します。
+合成の非current行だけを一時的に破損させ、実 CLI の完了拒否、移行失敗 marker と
+残数、v0.2 rewrap、元の合成 ciphertext 復元後の明示 retry-failed、
+全世代の変換と保持、署名付き完了を照合します。
+旧鍵を渡さない新規 server process で current の復号、非current/別所有者の
+ユーザー読取り拒否、実 restore sample と integrity check、独立 ledger 署名検証を
+確認します。テスト専用 example 内でのみ生成済み4世代の既知合成値を
+新鍵でオフライン照合し、出力は照合件数だけです。ユーザーや本番の
+非current復号機能は追加しません。旧 list/apply と残る移行/v0.2 RPC の
+実効 ACL は読取り観測のみで、変更しません。これは現行の
+旧 RPC 退役前の資格確認であり、旧 RPC の実際の撤回・本番鍵の削除は行いません。

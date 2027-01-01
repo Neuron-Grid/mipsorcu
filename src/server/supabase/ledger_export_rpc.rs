@@ -35,13 +35,34 @@ impl SupabaseClient {
             .await
             .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?;
 
-        let rows: Vec<_> = rows
-            .into_iter()
-            .map(LedgerVerificationMaterialRow::try_from)
-            .collect::<Result<_, _>>()?;
-        validate_repeated_key_material(&rows)?;
-        Ok(rows)
+        restore_export_rows(rows)
     }
+
+    pub(crate) async fn export_bounded_ledger_verification_materials(
+        &self,
+        start: LedgerSequenceNo,
+        end: LedgerSequenceNo,
+    ) -> Result<Vec<LedgerVerificationMaterialRow>, SupabaseRpcError> {
+        let params = ExportLedgerVerificationMaterialsParams::from_range(start, end)?;
+        let response = self
+            .post_rpc("rpc_export_ledger_verification_materials", &params)
+            .await?;
+        let rows: Vec<LedgerVerificationMaterialResponse> =
+            super::auxiliary_verification_rpc::bounded_verification_json(response, 4 * 1024 * 1024)
+                .await?;
+        restore_export_rows(rows)
+    }
+}
+
+fn restore_export_rows(
+    rows: Vec<LedgerVerificationMaterialResponse>,
+) -> Result<Vec<LedgerVerificationMaterialRow>, SupabaseRpcError> {
+    let rows: Vec<_> = rows
+        .into_iter()
+        .map(LedgerVerificationMaterialRow::try_from)
+        .collect::<Result<_, _>>()?;
+    validate_repeated_key_material(&rows)?;
+    Ok(rows)
 }
 
 /// The export RPC joins one immutable key registry row by signature key version.

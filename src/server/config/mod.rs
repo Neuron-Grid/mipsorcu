@@ -1,4 +1,5 @@
 mod audit_fallback;
+mod auxiliary;
 mod constants;
 mod env;
 mod error;

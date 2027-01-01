@@ -208,6 +208,17 @@ fn validate_metadata_values(
     ) {
         return Err(AuditEventError::InvalidMetadataValue { key: "archive_key" });
     }
+    if matches!(
+        action,
+        AuditAction::SchedulerJobCompleted | AuditAction::SchedulerJobReconciled
+    ) && !crate::types::scheduler_timestamp_reference_is_valid(
+        object,
+        action == AuditAction::SchedulerJobReconciled,
+    ) {
+        return Err(AuditEventError::InvalidMetadataValue {
+            key: "timestamp_key",
+        });
+    }
     validate_object_metadata_values(object)?;
     validate_bool_metadata_values(object)?;
     validate_integrity_violation_summary_values(action, object)?;

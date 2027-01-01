@@ -1,9 +1,12 @@
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
-use crate::ledger::LedgerSigningKey;
+use crate::ledger::{LedgerSigningKey, LedgerVerifyingKey};
+use crate::server::ledger_appender::{AuxiliaryRuntimePin, LedgerAppender};
+use crate::server::supabase::SupabaseClient;
 use crate::{AliasEncryptionKey, AliasFingerprintKey, KeyVersion, MasterKeyRing};
 
 use super::constants::SECONDS_PER_DAY;
@@ -21,6 +24,8 @@ pub struct AppConfig {
     pub supabase_service_role_key: String,
     pub supabase_publishable_key: String,
     pub ledger_signing_key: LedgerSigningKey,
+    pub auxiliary_runtime_pin: Option<AuxiliaryRuntimePin>,
+    pub auxiliary_verification_keys: Option<Vec<LedgerVerifyingKey>>,
     pub jwt_issuer: String,
     pub jwt_audience: String,
     pub jwks_url: String,
@@ -62,6 +67,18 @@ pub struct AppConfig {
     pub scheduler_local_archive_dir: PathBuf,
 }
 
+impl AppConfig {
+    /// Central runtime factory: every production writer receives the same
+    /// independent mode. Active snapshot failure never falls back to v1-only.
+    pub fn ledger_appender(&self, client: Arc<SupabaseClient>) -> Arc<LedgerAppender> {
+        let appender = LedgerAppender::new(client, self.ledger_signing_key.clone());
+        Arc::new(match &self.auxiliary_runtime_pin {
+            Some(pin) => appender.with_auxiliary_pin(pin.clone()),
+            None => appender,
+        })
+    }
+}
+
 impl fmt::Debug for AppConfig {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -82,6 +99,10 @@ impl fmt::Debug for AppConfig {
             .field("supabase_service_role_key", &"<redacted>")
             .field("supabase_publishable_key", &"<redacted>")
             .field("ledger_signing_key", &self.ledger_signing_key)
+            .field(
+                "auxiliary_pin_declared",
+                &self.auxiliary_runtime_pin.is_some(),
+            )
             .field("jwt_issuer", &self.jwt_issuer)
             .field("jwt_audience", &self.jwt_audience)
             .field("jwks_url", &self.jwks_url)

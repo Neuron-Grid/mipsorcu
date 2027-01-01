@@ -4,12 +4,9 @@ select no_plan();
 
 -- Disposable transaction-only structural control. This does not authorize
 -- runtime activation or exercise Ed25519: hashes/signatures are synthetic
--- shapes. The product migration barrier is verified before this fixture
--- removes it, and the very same transaction is rolled back at the end.
-select is((select count(*)::integer from pg_constraint
-  where conrelid='public.ledger_auxiliary_activation'::regclass
-    and conname='ledger_auxiliary_activation_not_enabled' and convalidated
-    and pg_get_constraintdef(oid)='CHECK (false)'),1,'test starts from blocked activation');
+-- shapes. The product owner-only activation is called with structural
+-- synthetic values, and the same transaction is rolled back at the end.
+select is((select count(*)::integer from public.ledger_auxiliary_activation),0,'migration does not automatically activate the auxiliary ledger');
 
 create function test_helpers.active_entry(p_n integer,p_prev text,p_hash text,p_aux jsonb default null)
 returns table(ledger_entry_id uuid,sequence_no bigint,entry_hash bytea,
@@ -40,10 +37,10 @@ $$;
 create temp table old_global as select * from test_helpers.active_entry(1,repeat('0',64),repeat('1',64));
 select ok((select auxiliary_receipt is null from old_global),'preactivation global-only receipt');
 
-alter table public.ledger_auxiliary_activation drop constraint ledger_auxiliary_activation_not_enabled;
-insert into public.ledger_auxiliary_activation(schema_version,prior_global_sequence_no,prior_global_entry_hash,
- activation_digest,signature_key_version,signature)
-values(1,1,decode(repeat('1',64),'hex'),decode(repeat('c',64),'hex'),1,decode(repeat('ee',64),'hex'));
+do $$ begin
+    insert into public.ledger_signing_public_keys(key_version,public_key,algorithm,status,activated_at) values(1,decode(repeat('ab',32),'hex'),'ed25519','active','2026-04-08T12:00:00Z');
+    perform public.ledger_activate_auxiliary(1,1,decode(repeat('1',64),'hex'),decode(repeat('c',64),'hex'),1,decode(repeat('ab',32),'hex'),decode(repeat('ee',64),'hex'));
+end $$;
 
 select throws_ok($$select * from test_helpers.active_entry(2,repeat('1',64),repeat('2',64))$$,
  '22023','invalid_auxiliary_bundle','missing active bundle fails before append');

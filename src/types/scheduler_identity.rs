@@ -17,6 +17,7 @@ pub(crate) fn scheduler_success_recovery_job_allowed(job: &str) -> bool {
             | "quarterly_auditor_privilege_review_reminder"
             | "monthly_digest_generate"
             | "monthly_archive_upload"
+            | "monthly_timestamping_obtain"
     )
 }
 
@@ -84,7 +85,7 @@ pub(crate) fn scheduler_digest_reference_is_valid(
 ) -> bool {
     let is_digest = matches!(
         object.get("job_name").and_then(Value::as_str),
-        Some("monthly_digest_generate" | "monthly_archive_upload")
+        Some("monthly_digest_generate" | "monthly_archive_upload" | "monthly_timestamping_obtain")
     );
     let has_reference = DIGEST_REFERENCE_KEYS
         .iter()
@@ -207,7 +208,7 @@ mod tests {
             ("target_year_month", json!("2026-06")),
             ("digest_hash", json!("AB".repeat(32))),
             ("digest_ledger_sequence_no", json!(0)),
-            ("job_name", json!("monthly_timestamping_obtain")),
+            ("job_name", json!("daily_envelope_lazy_migration")),
         ] {
             let mut wrong = object.clone();
             wrong.insert(k.into(), v);

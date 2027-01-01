@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use crate::server::config::AppConfig;
-use crate::server::ledger_appender::LedgerAppender;
 use crate::server::supabase::SupabaseClient;
 
 mod audit_event;
@@ -56,10 +55,7 @@ pub async fn run_cli(config: &AppConfig, args: &[String]) -> Result<(), KeyRotat
         .ensure_active_ledger_signing_public_key(&config.ledger_signing_key.verification_key())
         .await
         .map_err(KeyRotationCliError::Supabase)?;
-    let ledger_appender = Arc::new(LedgerAppender::new(
-        supabase_client.clone(),
-        config.ledger_signing_key.clone(),
-    ));
+    let ledger_appender = config.ledger_appender(supabase_client.clone());
 
     match command.as_str() {
         "--migrate-envelope" => {

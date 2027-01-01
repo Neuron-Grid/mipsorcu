@@ -88,6 +88,18 @@ where
     let supabase_publishable_key =
         required_var(ENV_SUPABASE_PUBLISHABLE_KEY, dotenv, get_process_var)?;
     let ledger_signing_key = load_ledger_signing_key(dotenv, get_process_var)?;
+    let auxiliary_runtime_pin = super::auxiliary::load_auxiliary_runtime_pin(
+        dotenv,
+        get_process_var,
+        &supabase_url,
+        &ledger_signing_key,
+    )?;
+    let auxiliary_verification_keys = super::auxiliary::load_auxiliary_verification_keys(
+        dotenv,
+        get_process_var,
+        &supabase_url,
+        auxiliary_runtime_pin.as_ref(),
+    )?;
     let jwt_issuer = required_var(ENV_JWT_ISSUER, dotenv, get_process_var)?;
     let jwt_audience = required_var(ENV_JWT_AUDIENCE, dotenv, get_process_var)?;
     let jwks_url = required_var(ENV_JWKS_URL, dotenv, get_process_var)?;
@@ -111,6 +123,8 @@ where
         supabase_service_role_key,
         supabase_publishable_key,
         ledger_signing_key,
+        auxiliary_runtime_pin,
+        auxiliary_verification_keys,
         jwt_issuer,
         jwt_audience,
         jwks_url,

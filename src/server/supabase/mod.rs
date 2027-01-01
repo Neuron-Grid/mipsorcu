@@ -2,6 +2,7 @@ mod alias_rpc;
 mod audit_report_rpc;
 mod audit_rpc;
 mod audit_ui_rpc;
+mod auxiliary_verification_rpc;
 mod client;
 mod digest_rpc;
 mod error;

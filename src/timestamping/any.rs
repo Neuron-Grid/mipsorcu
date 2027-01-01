@@ -34,6 +34,13 @@ impl AnyTimestampingProvider {
     pub fn kind_label(&self) -> &'static str {
         self.provider_kind().as_str()
     }
+
+    pub(crate) fn recovery_verifier(&self) -> Option<super::rfc3161::TsaRecoveryVerifier> {
+        match self {
+            Self::LocalDummy(_) => None,
+            Self::Rfc3161(backend) => backend.recovery_verifier(),
+        }
+    }
 }
 
 impl TimestampingService for AnyTimestampingProvider {

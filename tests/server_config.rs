@@ -1143,6 +1143,8 @@ fn app_config_debug_redacts_secrets_and_shows_audit_threshold() {
             &[9u8; LEDGER_ED25519_SECRET_KEY_LENGTH],
         )
         .expect("ledger signing key should be valid"),
+        auxiliary_runtime_pin: None,
+        auxiliary_verification_keys: None,
         jwt_issuer: "issuer".to_owned(),
         jwt_audience: "audience".to_owned(),
         jwks_url: "https://example.supabase.co/auth/v1/.well-known/jwks.json".to_owned(),
@@ -1239,4 +1241,143 @@ fn app_config_debug_redacts_secrets_and_shows_audit_threshold() {
     assert!(!output.contains("publishable-secret"));
     assert!(!output.contains("3, 3"));
     assert!(!output.contains("4, 4"));
+}
+
+#[tokio::test]
+async fn auxiliary_operator_pin_is_explicit_deployment_bound_and_never_falls_back() {
+    use mipsorcu::ledger::{AuxiliaryActivation, LedgerChainHead, LedgerHash};
+    use mipsorcu::server::supabase::SupabaseClient;
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    use zeroize::Zeroize;
+    const NAME: &str = "MIPSORCU_AUXILIARY_ACTIVATION_PIN";
+    let mock = MockServer::start().await;
+    let mut dotenv = base_dotenv();
+    dotenv.insert("MIPSORCU_SUPABASE_URL".to_owned(), mock.uri());
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).unwrap();
+    let key =
+        LedgerSigningKey::from_secret_key_bytes(LedgerSignatureKeyVersion::new(2).unwrap(), &bytes)
+            .unwrap();
+    bytes.zeroize();
+    let activation = AuxiliaryActivation::sign(LedgerChainHead::genesis(), &key).unwrap();
+    let valid = json!({"schema":"mipsorcu.ledger.auxiliary.operator-pin.v1","deployment_url":mock.uri(),"activation_digest":activation.digest().unwrap().to_hex(),"prior_global_sequence_no":0,"prior_global_entry_hash":"0".repeat(64),"signature_key_version":2,"public_key":hex::encode(key.verification_key().as_bytes())});
+    let disabled = load_config_from_sources(&|_| None, &dotenv).unwrap();
+    assert!(disabled.auxiliary_runtime_pin.is_none());
+    dotenv.insert(NAME.to_owned(), valid.to_string());
+    let config = load_config_from_sources(&|_| None, &dotenv).unwrap();
+    assert_eq!(
+        config
+            .auxiliary_runtime_pin
+            .as_ref()
+            .unwrap()
+            .activation_digest,
+        activation.digest().unwrap()
+    );
+    let mut bad = vec![
+        "".to_owned(),
+        "null".to_owned(),
+        "{}".to_owned(),
+        "x".repeat(4097),
+        valid.to_string().replace(
+            "\"signature_key_version\":2",
+            "\"signature_key_version\":2,\"signature_key_version\":2",
+        ),
+    ];
+    for (name, value) in [
+        ("deployment_url", json!("https://another.example")),
+        ("schema", json!("unknown")),
+        ("signature_key_version", json!(0)),
+        ("signature_key_version", json!(2147483648u32)),
+        ("signature_key_version", json!(1)),
+        ("prior_global_sequence_no", json!(9223372036854775808u64)),
+        ("prior_global_entry_hash", json!("1".repeat(64))),
+        ("activation_digest", json!("A".repeat(64))),
+        ("public_key", json!("0".repeat(64))),
+        ("unexpected", Value::Bool(true)),
+    ] {
+        let mut v = valid.clone();
+        v[name] = value;
+        bad.push(v.to_string());
+    }
+    for value in bad {
+        let err = load_config_from_sources(
+            &|n| if n == NAME { Some(value.clone()) } else { None },
+            &dotenv,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConfigError::InvalidValue { name: NAME, .. }));
+    }
+    const REGISTRY: &str = "MIPSORCU_AUXILIARY_VERIFICATION_KEYS";
+    let valid_registry = json!({"schema":"mipsorcu.ledger.auxiliary.operator-keys.v1","deployment_url":mock.uri(),"keys":[{"signature_key_version":2,"public_key":hex::encode(key.verification_key().as_bytes())}]});
+    let mut registry_dotenv = dotenv.clone();
+    registry_dotenv.insert(REGISTRY.to_owned(), valid_registry.to_string());
+    assert_eq!(
+        load_config_from_sources(&|_| None, &registry_dotenv)
+            .unwrap()
+            .auxiliary_verification_keys
+            .unwrap()
+            .len(),
+        1
+    );
+    let mut invalid_registry = vec![Value::Null, json!({})];
+    let mut duplicate = valid_registry.clone();
+    duplicate["keys"]
+        .as_array_mut()
+        .unwrap()
+        .push(valid_registry["keys"][0].clone());
+    invalid_registry.push(duplicate);
+    let mut wrong = valid_registry.clone();
+    wrong["keys"][0]["signature_key_version"] = json!(3);
+    invalid_registry.push(wrong);
+    let mut wrong = valid_registry.clone();
+    wrong["deployment_url"] = json!("https://other.example");
+    invalid_registry.push(wrong);
+    for value in invalid_registry {
+        assert!(
+            load_config_from_sources(
+                &|name| if name == REGISTRY {
+                    Some(value.to_string())
+                } else {
+                    None
+                },
+                &registry_dotenv
+            )
+            .is_err()
+        );
+    }
+    registry_dotenv.remove(NAME);
+    let plan_config = load_config_from_sources(&|_| None, &registry_dotenv).unwrap();
+    assert!(plan_config.auxiliary_runtime_pin.is_none());
+    assert_eq!(plan_config.auxiliary_verification_keys.unwrap().len(), 1);
+    // A valid independent pin selects the active-only snapshot path even
+    // before DB qualification. A blocked snapshot must never trigger a
+    // legacy chain read or a write. No actual database is involved.
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_auxiliary_ledger_head_snapshot"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&mock)
+        .await;
+    let client = Arc::new(SupabaseClient::new(
+        reqwest::Client::new(),
+        mock.uri(),
+        "service-role-secret",
+        "publishable-secret",
+    ));
+    let appender = config.ledger_appender(client);
+    use mipsorcu::server::ledger_appender::{LedgerAppendDraft, LedgerAppendDraftParts};
+    use mipsorcu::{
+        LedgerEntryId, LedgerEntryType, LedgerPayload, LedgerResult, RequestId, SourceEventAt,
+    };
+    let draft=LedgerAppendDraft::new(LedgerAppendDraftParts{ledger_entry_id:LedgerEntryId::generate().unwrap(),entry_type:LedgerEntryType::IntegrityCheckCompleted,source_event_at:SourceEventAt::now_utc().unwrap(),request_id:RequestId::generate().unwrap(),source_event_id:None,target_secret_id:None,target_secret_version_id:None,actor_user_id:None,actor_device_id:None,result:LedgerResult::Success,error_code:None,payload:LedgerPayload::new(LedgerEntryType::IntegrityCheckCompleted,json!({"checked_audit_event_count":0,"checked_secret_count":0,"checked_secret_version_count":0,"duration_ms":0,"violation_count":0})).unwrap()}).unwrap();
+    assert!(appender.append(&draft).await.is_err());
+    let requests = mock.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].url.path(),
+        "/rest/v1/rpc/rpc_auxiliary_ledger_head_snapshot"
+    );
+    assert_ne!(activation.digest().unwrap(), LedgerHash::genesis());
 }

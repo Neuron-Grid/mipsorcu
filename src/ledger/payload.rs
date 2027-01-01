@@ -188,6 +188,18 @@ fn validate_payload_object(
             expected: "exact archive business and external reference",
         });
     }
+    if matches!(
+        entry_type,
+        LedgerEntryType::SchedulerJobCompleted | LedgerEntryType::SchedulerJobReconciled
+    ) && !crate::types::scheduler_timestamp_reference_is_valid(
+        object,
+        entry_type == LedgerEntryType::SchedulerJobReconciled,
+    ) {
+        return Err(LedgerError::InvalidPayloadField {
+            key: "timestamp_key".into(),
+            expected: "exact timestamp business and external reference",
+        });
+    }
     validate_old_new_key_versions(object)
 }
 
@@ -233,8 +245,10 @@ fn validate_payload_field(
         "algorithm" => require_string_value(key, value, "xchacha20-poly1305"),
         "classification" => validate_classification_value(key, value),
         "trigger" => validate_trigger_value(key, value),
-        "error_code" | "reason_code" | "archive_key" | "job_name" | "detection_source"
-        | "dedupe_key" | "notification_sink" => validate_non_blank_short_string(key, value),
+        "error_code" | "reason_code" | "archive_key" | "timestamp_key" | "job_name"
+        | "detection_source" | "dedupe_key" | "notification_sink" => {
+            validate_non_blank_short_string(key, value)
+        }
         "incident_type" => validate_string_enum_value(key, value, INCIDENT_TYPE_ALLOWLIST),
         "severity" => validate_string_enum_value(key, value, INCIDENT_SEVERITY_ALLOWLIST),
         "notification_result" => {
@@ -251,14 +265,23 @@ fn validate_payload_field(
         | "archive_destination_binding"
         | "archive_version_binding"
         | "archive_package_binding"
+        | "timestamp_ledger_entry_hash"
+        | "timestamp_destination_binding"
+        | "timestamp_version_binding"
+        | "timestamp_package_binding"
+        | "timestamp_trust_binding"
         | "completion_ack_binding" => validate_digest_hash_value(key, value),
         "sbc_signature" => validate_signature_hex_value(key, value),
-        "created_at" | "activated_at" | "retired_at" | "scheduled_at" | "archive_retain_until" => {
-            validate_source_event_at_value(key, value)
-        }
-        "scheduler_generation" | "digest_ledger_sequence_no" | "archive_ledger_sequence_no" => {
-            require_positive_json_u64(key, value).map(|_| ())
-        }
+        "created_at"
+        | "activated_at"
+        | "retired_at"
+        | "scheduled_at"
+        | "archive_retain_until"
+        | "timestamp_retain_until" => validate_source_event_at_value(key, value),
+        "scheduler_generation"
+        | "digest_ledger_sequence_no"
+        | "archive_ledger_sequence_no"
+        | "timestamp_ledger_sequence_no" => require_positive_json_u64(key, value).map(|_| ()),
         "scheduler_owner_id"
         | "start_audit_event_id"
         | "digest_ledger_entry_id"
@@ -267,6 +290,9 @@ fn validate_payload_field(
         | "archive_ledger_entry_id"
         | "archive_audit_event_id"
         | "archive_request_id"
+        | "timestamp_ledger_entry_id"
+        | "timestamp_audit_event_id"
+        | "timestamp_request_id"
             if crate::types::scheduler_owner_is_canonical(value) =>
         {
             Ok(())
@@ -278,7 +304,10 @@ fn validate_payload_field(
         | "digest_request_id"
         | "archive_ledger_entry_id"
         | "archive_audit_event_id"
-        | "archive_request_id" => Err(LedgerError::InvalidPayloadField {
+        | "archive_request_id"
+        | "timestamp_ledger_entry_id"
+        | "timestamp_audit_event_id"
+        | "timestamp_request_id" => Err(LedgerError::InvalidPayloadField {
             key: key.to_owned(),
             expected: "a canonical lower-case UUID",
         }),
