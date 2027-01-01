@@ -1,6 +1,7 @@
 use crate::PreparedSecretVersion;
 use crate::audit::RequestId;
 use crate::server::errors::ApiError;
+use crate::server::ledger_appender::PreparedLedgerAppend;
 use crate::server::state::AppState;
 use crate::types::supabase::{
     LedgerEntryRpcParams, SecretVersionRetentionSnapshot, WriteSecretVersionParams,
@@ -13,7 +14,7 @@ pub(super) async fn build_rpc_params(
     request_id: &RequestId,
     prepared: &PreparedSecretVersion,
     retention_snapshot: Option<Vec<SecretVersionRetentionSnapshot>>,
-) -> Result<WriteSecretVersionParams, ApiError> {
+) -> Result<(WriteSecretVersionParams, Vec<PreparedLedgerAppend>), ApiError> {
     let created_at = prepared
         .created_at()
         .as_rfc3339_utc()
@@ -29,7 +30,7 @@ pub(super) async fn build_rpc_params(
     );
     let ledger_entries = state
         .ledger_appender
-        .sign_entries(&ledger_drafts)
+        .prepare_entries_for_write(&ledger_drafts)
         .await
         .map_err(|error| {
             tracing::error!(
@@ -41,38 +42,41 @@ pub(super) async fn build_rpc_params(
             );
             ApiError::LedgerAppendFailed
         })?;
-    let ledger_entries = ledger_entries
+    let ledger_params = ledger_entries
         .iter()
-        .map(LedgerEntryRpcParams::from_signed_entry)
+        .map(|entry| LedgerEntryRpcParams::from_write_entry(entry.into()))
         .collect();
 
-    Ok(WriteSecretVersionParams {
-        p_request_id: request_id.as_canonical_string(),
-        p_action: prepared.write_action().as_str().to_owned(),
-        p_secret_id: prepared.secret_id().as_canonical_string(),
-        p_secret_version_id: prepared.secret_version_id().as_canonical_string(),
-        p_owner_user_id: prepared.owner_user_id().as_canonical_string(),
-        p_classification: prepared.classification().as_str().to_owned(),
-        p_created_by_device_id: prepared.created_by_device_id().as_str().to_owned(),
-        p_created_at: created_at,
-        p_version: prepared.version().get(),
-        p_ciphertext: encode_bytea(prepared.ciphertext().as_bytes()),
-        p_encrypted_data_key: prepared
-            .encrypted_data_key()
-            .map(|encrypted_data_key| encode_bytea(encrypted_data_key.as_bytes())),
-        p_key_version: prepared.key_version().get(),
-        p_algorithm: prepared.algorithm().to_owned(),
-        p_nonce_or_iv: encode_bytea(prepared.nonce_or_iv().as_bytes()),
-        p_aad_context: prepared.aad_context().clone(),
-        p_ledger_entries: ledger_entries,
-        p_wrapped_dek: prepared
-            .wrapped_dek()
-            .map(|wrapped_dek| encode_bytea(wrapped_dek.as_bytes())),
-        p_dek_wrap_algorithm: prepared
-            .dek_wrap_algorithm()
-            .map(|algorithm| algorithm.as_str().to_owned()),
-        p_kek_version: prepared.kek_version().map(crate::KekVersion::get),
-    })
+    Ok((
+        WriteSecretVersionParams {
+            p_request_id: request_id.as_canonical_string(),
+            p_action: prepared.write_action().as_str().to_owned(),
+            p_secret_id: prepared.secret_id().as_canonical_string(),
+            p_secret_version_id: prepared.secret_version_id().as_canonical_string(),
+            p_owner_user_id: prepared.owner_user_id().as_canonical_string(),
+            p_classification: prepared.classification().as_str().to_owned(),
+            p_created_by_device_id: prepared.created_by_device_id().as_str().to_owned(),
+            p_created_at: created_at,
+            p_version: prepared.version().get(),
+            p_ciphertext: encode_bytea(prepared.ciphertext().as_bytes()),
+            p_encrypted_data_key: prepared
+                .encrypted_data_key()
+                .map(|encrypted_data_key| encode_bytea(encrypted_data_key.as_bytes())),
+            p_key_version: prepared.key_version().get(),
+            p_algorithm: prepared.algorithm().to_owned(),
+            p_nonce_or_iv: encode_bytea(prepared.nonce_or_iv().as_bytes()),
+            p_aad_context: prepared.aad_context().clone(),
+            p_ledger_entries: ledger_params,
+            p_wrapped_dek: prepared
+                .wrapped_dek()
+                .map(|wrapped_dek| encode_bytea(wrapped_dek.as_bytes())),
+            p_dek_wrap_algorithm: prepared
+                .dek_wrap_algorithm()
+                .map(|algorithm| algorithm.as_str().to_owned()),
+            p_kek_version: prepared.kek_version().map(crate::KekVersion::get),
+        },
+        ledger_entries,
+    ))
 }
 
 fn encode_bytea(bytes: &[u8]) -> String {

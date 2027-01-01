@@ -2,8 +2,9 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
+use super::ledger_rpc::{AppendLedgerEntryResponse, validate_optional_write_entry_receipt};
 use crate::audit::AuditEvent;
-use crate::ledger::SignedLedgerEntry;
+use crate::server::ledger_appender::LedgerWriteEntry;
 use crate::types::supabase::{
     EnvelopeMigrationApplyOutcome, EnvelopeMigrationApplyRow, EnvelopeMigrationBatchRow,
     EnvelopeMigrationFailureRow, EnvelopeMigrationStatus, KeyRotationApplyOutcome,
@@ -146,10 +147,10 @@ impl SupabaseClient {
         Ok(rows)
     }
 
-    pub async fn call_apply_key_rotation_batch(
+    pub async fn call_apply_key_rotation_batch<'a>(
         &self,
         event: &AuditEvent,
-        ledger_entry: &SignedLedgerEntry,
+        ledger_entry: impl Into<LedgerWriteEntry<'a>>,
         old_key_version: KeyVersion,
         new_key_version: KeyVersion,
         rows: Vec<KeyRotationApplyRow>,
@@ -157,7 +158,7 @@ impl SupabaseClient {
         self.call_apply_rotation_batch(
             "rpc_apply_key_rotation_batch",
             event,
-            ledger_entry,
+            ledger_entry.into(),
             old_key_version,
             new_key_version,
             rows,
@@ -165,10 +166,10 @@ impl SupabaseClient {
         .await
     }
 
-    pub async fn call_apply_v02_key_rotation_batch(
+    pub async fn call_apply_v02_key_rotation_batch<'a>(
         &self,
         event: &AuditEvent,
-        ledger_entry: &SignedLedgerEntry,
+        ledger_entry: impl Into<LedgerWriteEntry<'a>>,
         old_key_version: KeyVersion,
         new_key_version: KeyVersion,
         rows: Vec<V02KeyRotationApplyRow>,
@@ -202,7 +203,7 @@ impl SupabaseClient {
         self.call_apply_rotation_batch(
             "rpc_apply_v02_key_rotation_batch",
             event,
-            ledger_entry,
+            ledger_entry.into(),
             old_key_version,
             new_key_version,
             rows,
@@ -214,7 +215,7 @@ impl SupabaseClient {
         &self,
         rpc: &str,
         event: &AuditEvent,
-        ledger_entry: &SignedLedgerEntry,
+        ledger_entry: LedgerWriteEntry<'_>,
         old_key_version: KeyVersion,
         new_key_version: KeyVersion,
         rows: Vec<Row>,
@@ -231,7 +232,7 @@ impl SupabaseClient {
             p_rows: rows,
             p_audit_event_id: event.audit_event_id().as_canonical_string(),
             p_source_event_at: source_event_at.as_str().to_owned(),
-            p_ledger_entry: LedgerEntryRpcParams::from_signed_entry(ledger_entry),
+            p_ledger_entry: LedgerEntryRpcParams::from_write_entry(ledger_entry),
         };
         let response = self.post_rpc(rpc, &params).await?;
         let rows: Vec<KeyRotationApplyResponse> = ensure_success(response)
@@ -241,7 +242,7 @@ impl SupabaseClient {
             .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?;
 
         let mut rows = rows.into_iter();
-        let row = rows.next().ok_or(SupabaseRpcError::EmptyResult)?;
+        let mut row = rows.next().ok_or(SupabaseRpcError::EmptyResult)?;
         // SQL updates the entire submitted batch and binds its counts to the signed payload.
         if rows.next().is_some()
             || usize::try_from(row.processed_count).ok() != Some(params.p_rows.len())
@@ -255,16 +256,18 @@ impl SupabaseClient {
                 "key rotation apply RPC returned inconsistent receipt".to_owned(),
             ));
         }
+        validate_optional_write_entry_receipt(ledger_entry, row.ledger_receipt.take())?;
         Ok(KeyRotationApplyOutcome::from(row))
     }
 
-    pub async fn call_complete_key_rotation(
+    pub async fn call_complete_key_rotation<'a>(
         &self,
         event: &AuditEvent,
-        ledger_entry: &SignedLedgerEntry,
+        ledger_entry: impl Into<LedgerWriteEntry<'a>>,
         old_key_version: KeyVersion,
         new_key_version: KeyVersion,
     ) -> Result<KeyRotationCompleteOutcome, SupabaseRpcError> {
+        let ledger_entry = ledger_entry.into();
         let source_event_at = event.source_event_at().map_err(|error| {
             SupabaseRpcError::InvalidResponse(format!(
                 "key rotation audit event source_event_at is invalid: {error}"
@@ -276,7 +279,7 @@ impl SupabaseClient {
             p_new_key_version: new_key_version.get(),
             p_audit_event_id: event.audit_event_id().as_canonical_string(),
             p_source_event_at: source_event_at.as_str().to_owned(),
-            p_ledger_entry: LedgerEntryRpcParams::from_signed_entry(ledger_entry),
+            p_ledger_entry: LedgerEntryRpcParams::from_write_entry(ledger_entry),
         };
         let response = self.post_rpc("rpc_complete_key_rotation", &params).await?;
         let rows: Vec<KeyRotationCompleteResponse> =
@@ -287,13 +290,14 @@ impl SupabaseClient {
                 .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?;
 
         let mut rows = rows.into_iter();
-        let row = rows.next().ok_or(SupabaseRpcError::EmptyResult)?;
+        let mut row = rows.next().ok_or(SupabaseRpcError::EmptyResult)?;
         // SQL completes only when no versions remain under the old key.
         if rows.next().is_some() || row.remaining_count != 0 {
             return Err(SupabaseRpcError::InvalidResponse(
                 "key rotation completion RPC returned inconsistent receipt".to_owned(),
             ));
         }
+        validate_optional_write_entry_receipt(ledger_entry, row.ledger_receipt.take())?;
         Ok(KeyRotationCompleteOutcome::from(row))
     }
 
@@ -390,13 +394,14 @@ impl SupabaseClient {
         Ok(rows)
     }
 
-    pub async fn call_apply_envelope_migration_batch(
+    pub async fn call_apply_envelope_migration_batch<'a>(
         &self,
         event: &AuditEvent,
-        ledger_entry: &SignedLedgerEntry,
+        ledger_entry: impl Into<LedgerWriteEntry<'a>>,
         migrated_rows: Vec<EnvelopeMigrationApplyRow>,
         failure_rows: Vec<EnvelopeMigrationFailureRow>,
     ) -> Result<EnvelopeMigrationApplyOutcome, SupabaseRpcError> {
+        let ledger_entry = ledger_entry.into();
         let source_event_at = event.source_event_at().map_err(|error| {
             SupabaseRpcError::InvalidResponse(format!(
                 "envelope migration audit event source_event_at is invalid: {error}"
@@ -408,7 +413,7 @@ impl SupabaseClient {
             p_failure_rows: failure_rows,
             p_audit_event_id: event.audit_event_id().as_canonical_string(),
             p_source_event_at: source_event_at.as_str().to_owned(),
-            p_ledger_entry: LedgerEntryRpcParams::from_signed_entry(ledger_entry),
+            p_ledger_entry: LedgerEntryRpcParams::from_write_entry(ledger_entry),
         };
         let response = self
             .post_rpc("rpc_apply_envelope_migration_batch", &params)
@@ -420,7 +425,7 @@ impl SupabaseClient {
             .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?;
 
         let mut rows = rows.into_iter();
-        let row = rows.next().ok_or(SupabaseRpcError::EmptyResult)?;
+        let mut row = rows.next().ok_or(SupabaseRpcError::EmptyResult)?;
         // SQL 1340 binds both outcome counts to every submitted row and the signed payload.
         // Remaining legacy rows is a global count, not part of the signed batch summary.
         if rows.next().is_some()
@@ -434,6 +439,7 @@ impl SupabaseClient {
                 "envelope migration apply RPC returned inconsistent receipt".to_owned(),
             ));
         }
+        validate_optional_write_entry_receipt(ledger_entry, row.ledger_receipt.take())?;
         Ok(EnvelopeMigrationApplyOutcome::from(row))
     }
 
@@ -526,6 +532,8 @@ impl From<KeyRotationStatusResponse> for KeyRotationStatus {
 struct KeyRotationApplyResponse {
     processed_count: i64,
     remaining_count: i64,
+    #[serde(default)]
+    ledger_receipt: Option<AppendLedgerEntryResponse>,
 }
 
 impl From<KeyRotationApplyResponse> for KeyRotationApplyOutcome {
@@ -537,6 +545,8 @@ impl From<KeyRotationApplyResponse> for KeyRotationApplyOutcome {
 #[derive(Debug, Deserialize)]
 struct KeyRotationCompleteResponse {
     remaining_count: i64,
+    #[serde(default)]
+    ledger_receipt: Option<AppendLedgerEntryResponse>,
 }
 
 impl From<KeyRotationCompleteResponse> for KeyRotationCompleteOutcome {
@@ -583,6 +593,8 @@ struct EnvelopeMigrationApplyResponse {
     success_count: i64,
     failure_count: i64,
     remaining_legacy_rows: i64,
+    #[serde(default)]
+    ledger_receipt: Option<AppendLedgerEntryResponse>,
 }
 
 impl From<EnvelopeMigrationApplyResponse> for EnvelopeMigrationApplyOutcome {

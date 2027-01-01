@@ -81,13 +81,14 @@ select is((select count(*)::bigint from public.audit_events where request_id='00
     0::bigint, 'failed requests add no audit rows');
 
 grant select on v02_request to service_role;
-create temp table v02_result (processed_count bigint, remaining_count bigint);
+create temp table v02_result (processed_count bigint, remaining_count bigint, ledger_receipt jsonb);
 grant insert on v02_result to service_role;
 set local role service_role;
 insert into v02_result select * from public.rpc_apply_v02_key_rotation_batch(
     '00000000-0000-4000-8000-000000001504', 1, 2, (select rows from v02_request),
     '00000000-0000-4000-8000-000000001505', '2026-04-08T12:01:00Z', (select ledger_entry from v02_request));
 reset role;
+select ok((select ledger_receipt is null from v02_result), 'inactive v0.2 rotation returns no auxiliary ledger receipt');
 select is((select processed_count from v02_result), 1::bigint, 'one v0.2 row processed');
 select is((select remaining_count from v02_result), 1::bigint, 'legacy row remains under old key');
 select ok((select (sv.key_version, sv.kek_version) = (2,2) and sv.encrypted_data_key is null

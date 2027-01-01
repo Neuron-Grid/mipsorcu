@@ -1,6 +1,6 @@
 use crate::audit::AuditEvent;
 use crate::server::ledger_appender::{LedgerAppendDraft, LedgerAppendDraftParts, LedgerAppender};
-use crate::{LedgerEntryId, LedgerEntryType, LedgerPayload, LedgerResult, SignedLedgerEntry};
+use crate::{LedgerEntryId, LedgerEntryType, LedgerPayload, LedgerResult};
 
 use super::KeyRotationCliError;
 
@@ -36,9 +36,9 @@ pub(super) fn build_key_rotation_ledger_draft(
 pub(super) async fn sign_single_ledger_entry(
     ledger_appender: &LedgerAppender,
     ledger_draft: &LedgerAppendDraft,
-) -> Result<SignedLedgerEntry, KeyRotationCliError> {
+) -> Result<crate::server::ledger_appender::PreparedLedgerAppend, KeyRotationCliError> {
     let signed_entries = ledger_appender
-        .sign_entries(std::slice::from_ref(ledger_draft))
+        .prepare_entries_for_write(std::slice::from_ref(ledger_draft))
         .await
         .map_err(|error| KeyRotationCliError::Audit(error.to_string()))?;
 

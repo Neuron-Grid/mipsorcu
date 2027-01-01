@@ -1,8 +1,9 @@
 mod auxiliary;
 
 pub use auxiliary::{
-    AuxiliaryAppendReceipt, AuxiliaryPreparationError, AuxiliaryWriteExpectation,
-    PreparedLedgerAppend, auxiliary_head_request, validate_auxiliary_batch_receipts,
+    AuxiliaryAppendReceipt, AuxiliaryPreparationError, AuxiliaryRuntimePin,
+    AuxiliaryWriteExpectation, LedgerWriteEntry, PreparedLedgerAppend, auxiliary_head_request,
+    validate_auxiliary_batch_receipts,
 };
 
 use std::fmt;
@@ -50,6 +51,7 @@ pub struct LedgerAppender {
     client: Arc<SupabaseClient>,
     signing_key: LedgerSigningKey,
     config: LedgerAppenderConfig,
+    auxiliary_pin: Option<AuxiliaryRuntimePin>,
 }
 
 impl LedgerAppender {
@@ -66,7 +68,75 @@ impl LedgerAppender {
             client,
             signing_key,
             config,
+            auxiliary_pin: None,
         }
+    }
+
+    /// Independently configured expectation; not an activation operation.
+    pub fn with_auxiliary_pin(mut self, pin: AuxiliaryRuntimePin) -> Self {
+        self.auxiliary_pin = Some(pin);
+        self
+    }
+
+    pub async fn prepare_entries_for_write(
+        &self,
+        drafts: &[LedgerAppendDraft],
+    ) -> Result<Vec<PreparedLedgerAppend>, LedgerAppendError> {
+        self.prepare_entries_for_write_attempt(drafts, None, 1)
+            .await
+    }
+
+    pub async fn prepare_entries_for_write_from_head(
+        &self,
+        drafts: &[LedgerAppendDraft],
+        previously_observed_head: LedgerChainHead,
+    ) -> Result<Vec<PreparedLedgerAppend>, LedgerAppendError> {
+        self.prepare_entries_for_write_attempt(drafts, Some(previously_observed_head), 1)
+            .await
+    }
+
+    async fn prepare_entries_for_write_attempt(
+        &self,
+        drafts: &[LedgerAppendDraft],
+        previously_observed_head: Option<LedgerChainHead>,
+        attempts: u32,
+    ) -> Result<Vec<PreparedLedgerAppend>, LedgerAppendError> {
+        let (snapshot, expectation) = if let Some(pin) = &self.auxiliary_pin {
+            let request =
+                auxiliary_head_request(drafts).map_err(|_| LedgerAppendError::InvalidEntry {
+                    code: "auxiliary_membership_invalid",
+                })?;
+            let snapshot = self
+                .client
+                .fetch_auxiliary_ledger_head_snapshot(&request, pin.activation_digest)
+                .await
+                .map_err(|error| LedgerAppendError::ExternalDependencyFailed {
+                    code: "auxiliary_head_fetch_failed",
+                    upstream_status: error.upstream_status(),
+                    attempts,
+                })?;
+            (
+                snapshot,
+                AuxiliaryWriteExpectation::Active {
+                    activation_digest: pin.activation_digest,
+                    activation_prior_head: pin.activation_prior_head,
+                    activation_key: &pin.activation_key,
+                },
+            )
+        } else {
+            let global_head = match previously_observed_head {
+                Some(head) => head,
+                None => self.fetch_chain_head(attempts).await?,
+            };
+            (
+                crate::ledger::ObservedAuxiliarySnapshot::Inactive { global_head },
+                AuxiliaryWriteExpectation::Inactive,
+            )
+        };
+        self.prepare_entries_with_auxiliary(drafts, snapshot, expectation, previously_observed_head)
+            .map_err(|_| LedgerAppendError::InvalidEntry {
+                code: "ledger_entry_build_failed",
+            })
     }
 
     /// 現在の署名鍵バージョンを返す。
@@ -91,12 +161,12 @@ impl LedgerAppender {
 
         for retry_index in 0..=max_conflict_retries {
             let attempts = u32::from(retry_index) + 1;
-            let chain_head = self.fetch_chain_head(attempts).await?;
-            let signed_entry = draft
-                .sign_with_chain_head(chain_head, &self.signing_key)
-                .map_err(|_| LedgerAppendError::InvalidEntry {
-                    code: "ledger_entry_build_failed",
-                })?;
+            let mut prepared = self
+                .prepare_entries_for_write_attempt(std::slice::from_ref(draft), None, attempts)
+                .await?;
+            let signed_entry = prepared.pop().ok_or(LedgerAppendError::InvalidEntry {
+                code: "ledger_entry_build_failed",
+            })?;
 
             match self.client.call_append_ledger_entry(&signed_entry).await {
                 Ok(outcome) => return Ok(outcome),
@@ -147,19 +217,19 @@ impl LedgerAppender {
         let max_conflict_retries = self.config.max_conflict_retries();
         for retry_index in 0..=max_conflict_retries {
             let attempts = u32::from(retry_index) + 1;
-            let chain_head = self.fetch_chain_head(attempts).await?;
-            let signed_entry = draft
-                .sign_with_chain_head(chain_head, &self.signing_key)
-                .map_err(|_| LedgerAppendError::InvalidEntry {
-                    code: "ledger_entry_build_failed",
-                })?;
+            let mut prepared = self
+                .prepare_entries_for_write_attempt(std::slice::from_ref(draft), None, attempts)
+                .await?;
+            let signed_entry = prepared.pop().ok_or(LedgerAppendError::InvalidEntry {
+                code: "ledger_entry_build_failed",
+            })?;
 
             match self
                 .client
                 .call_append_audit_event_with_ledger(event, &signed_entry)
                 .await
             {
-                Ok(outcome) => return Ok((outcome, signed_entry)),
+                Ok(outcome) => return Ok((outcome, signed_entry.entry().clone())),
                 Err(error) => {
                     let failure = classify_append_ledger_error(&error);
                     if is_retryable_conflict(failure) && retry_index < max_conflict_retries {
@@ -181,6 +251,11 @@ impl LedgerAppender {
         &self,
         drafts: &[LedgerAppendDraft],
     ) -> Result<Vec<SignedLedgerEntry>, LedgerAppendError> {
+        if self.auxiliary_pin.is_some() {
+            return Err(LedgerAppendError::InvalidEntry {
+                code: "auxiliary_prepared_entry_required",
+            });
+        }
         let chain_head = self.fetch_chain_head(1).await?;
         self.sign_entries_from_head(drafts, chain_head)
     }
@@ -190,6 +265,11 @@ impl LedgerAppender {
         drafts: &[LedgerAppendDraft],
         chain_head: LedgerChainHead,
     ) -> Result<Vec<SignedLedgerEntry>, LedgerAppendError> {
+        if self.auxiliary_pin.is_some() {
+            return Err(LedgerAppendError::InvalidEntry {
+                code: "auxiliary_prepared_entry_required",
+            });
+        }
         let mut previous_sequence_no = chain_head.last_sequence_no();
         let mut previous_hash = chain_head.last_entry_hash();
         let mut signed_entries = Vec::with_capacity(drafts.len());

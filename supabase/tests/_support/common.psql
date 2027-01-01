@@ -82,7 +82,7 @@ returns table (
 )
 language sql
 as $$
-    select *
+    select r.secret_id, r.secret_version_id, r.version, r.purged_version_ids
     from public.rpc_write_secret_version(
         p_request_id,
         p_action,
@@ -107,7 +107,7 @@ as $$
                 'YYYY-MM-DD"T"HH24:MI:SS"Z"'
             )
         )
-    );
+    ) as r;
 $$;
 
 create function test_helpers.write_secret_version_v02_fixture(
@@ -132,7 +132,7 @@ returns table (
 )
 language sql
 as $$
-    select *
+    select r.secret_id, r.secret_version_id, r.version, r.purged_version_ids
     from public.rpc_write_secret_version(
         p_request_id => p_request_id,
         p_action => p_action,
@@ -160,7 +160,7 @@ as $$
         p_wrapped_dek => decode(repeat(p_wrapped_dek_byte, 72), 'hex'),
         p_dek_wrap_algorithm => 'envvar-xchacha-v2',
         p_kek_version => p_kek_version
-    );
+    ) as r;
 $$;
 
 create function test_helpers.try_write_secret_version(

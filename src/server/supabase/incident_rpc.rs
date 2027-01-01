@@ -1,9 +1,11 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::ledger_rpc::{AppendLedgerEntryResponse, validate_optional_write_entry_receipt};
 use crate::audit::{AuditEvent, AuditEventId};
 use crate::incident::{IncidentRecordInput, NotificationResult};
-use crate::ledger::{LedgerEntryId, SignedLedgerEntry};
+use crate::ledger::LedgerEntryId;
+use crate::server::ledger_appender::LedgerWriteEntry;
 use crate::types::SourceEventAt;
 use crate::types::supabase::LedgerEntryRpcParams;
 
@@ -28,13 +30,14 @@ impl SupabaseClient {
             .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))
     }
 
-    pub async fn record_incident(
+    pub async fn record_incident<'a>(
         &self,
         input: &IncidentRecordInput,
         event: &AuditEvent,
-        ledger_entry: &SignedLedgerEntry,
+        ledger_entry: impl Into<LedgerWriteEntry<'a>>,
         notification_result: NotificationResult,
     ) -> Result<IncidentRecordOutcome, SupabaseRpcError> {
+        let ledger_entry = ledger_entry.into();
         let params =
             RecordIncidentParams::from_input(input, event, ledger_entry, notification_result)?;
         let response = self.post_rpc("rpc_record_incident", &params).await?;
@@ -45,13 +48,25 @@ impl SupabaseClient {
             .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?;
 
         let mut rows = rows.into_iter();
-        let row = rows.next().ok_or(SupabaseRpcError::EmptyResult)?;
+        let mut row = rows.next().ok_or(SupabaseRpcError::EmptyResult)?;
         if rows.next().is_some() {
             return Err(SupabaseRpcError::InvalidResponse(
                 "incident RPC returned multiple rows".to_owned(),
             ));
         }
-        row.into_bound_outcome(event.audit_event_id(), ledger_entry.ledger_entry_id())
+        if row.suppressed {
+            if row.ledger_receipt.is_some() {
+                return Err(SupabaseRpcError::InvalidResponse(
+                    "suppressed incident returned a ledger receipt".into(),
+                ));
+            }
+        } else {
+            validate_optional_write_entry_receipt(ledger_entry, row.ledger_receipt.take())?;
+        }
+        row.into_bound_outcome(
+            event.audit_event_id(),
+            ledger_entry.entry().ledger_entry_id(),
+        )
     }
 
     pub fn is_retryable_incident_record_error(&self, error: &SupabaseRpcError) -> bool {
@@ -106,10 +121,10 @@ impl RecordIncidentParams {
     fn from_input(
         input: &IncidentRecordInput,
         event: &AuditEvent,
-        ledger_entry: &SignedLedgerEntry,
+        ledger_entry: LedgerWriteEntry<'_>,
         notification_result: NotificationResult,
     ) -> Result<Self, SupabaseRpcError> {
-        let ledger_params = LedgerEntryRpcParams::from_signed_entry(ledger_entry);
+        let ledger_params = LedgerEntryRpcParams::from_write_entry(ledger_entry);
         let ledger_entry = serde_json::to_value(ledger_params)
             .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?;
 
@@ -159,6 +174,8 @@ struct RecordIncidentResponse {
     audit_event_id: String,
     ledger_entry_id: Option<String>,
     suppressed: bool,
+    #[serde(default)]
+    ledger_receipt: Option<AppendLedgerEntryResponse>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

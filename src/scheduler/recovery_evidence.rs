@@ -618,7 +618,8 @@ async fn settle_with_scope(
     )
     .map_err(|_| "scheduler recovery chain head invalid")?;
     let entries = appender
-        .sign_entries_from_head(&[draft], head)
+        .prepare_entries_for_write_from_head(&[draft], head)
+        .await
         .map_err(|_| "scheduler recovery signing failed")?;
     let [entry] = entries.as_slice() else {
         return Err("scheduler recovery signing incomplete");

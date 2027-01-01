@@ -58,6 +58,58 @@ pub fn auxiliary_head_request(
     .map_err(|_| AuxiliaryPreparationError::ScopeMismatch)
 }
 
+/// Trusted configuration selected independently of the database. This does
+/// not activate the database; a missing or mismatching activation fails closed.
+#[derive(Clone)]
+pub struct AuxiliaryRuntimePin {
+    pub activation_digest: LedgerHash,
+    pub activation_prior_head: LedgerChainHead,
+    pub activation_key: LedgerVerifyingKey,
+}
+
+/// The transport accepts either an existing legacy entry or a prepared write.
+/// Legacy requests cannot silently accept an active auxiliary receipt.
+#[derive(Clone, Copy)]
+pub enum LedgerWriteEntry<'a> {
+    Legacy(&'a SignedLedgerEntry),
+    Prepared(&'a PreparedLedgerAppend),
+}
+
+impl<'a> From<&'a SignedLedgerEntry> for LedgerWriteEntry<'a> {
+    fn from(entry: &'a SignedLedgerEntry) -> Self {
+        Self::Legacy(entry)
+    }
+}
+impl<'a> From<&'a PreparedLedgerAppend> for LedgerWriteEntry<'a> {
+    fn from(entry: &'a PreparedLedgerAppend) -> Self {
+        Self::Prepared(entry)
+    }
+}
+impl<'a> LedgerWriteEntry<'a> {
+    pub fn entry(self) -> &'a SignedLedgerEntry {
+        match self {
+            Self::Legacy(entry) => entry,
+            Self::Prepared(prepared) => prepared.entry(),
+        }
+    }
+    pub fn auxiliary_envelope(self) -> Option<&'a Value> {
+        match self {
+            Self::Legacy(_) => None,
+            Self::Prepared(prepared) => prepared.auxiliary_envelope(),
+        }
+    }
+    pub(crate) fn validate_auxiliary_receipt(
+        self,
+        receipt: Option<&AuxiliaryAppendReceipt>,
+    ) -> Result<(), AuxiliaryPreparationError> {
+        match self {
+            Self::Legacy(_) if receipt.is_none() => Ok(()),
+            Self::Legacy(_) => Err(AuxiliaryPreparationError::InvalidReceipt),
+            Self::Prepared(prepared) => prepared.validate_auxiliary_receipt(receipt),
+        }
+    }
+}
+
 struct PreparedAuxiliaryBundle {
     envelope: Value,
     expected_receipt: AuxiliaryAppendReceipt,

@@ -801,3 +801,643 @@ async fn ledger_receipt_cardinality_atomic_conflict() -> TestResult {
 async fn ledger_receipt_cardinality_atomic_empty() -> TestResult {
     assert_ledger_receipt(ReceiptCase::Empty, true).await
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn active_direct_append_requires_snapshot_and_exact_auxiliary_receipt() -> TestResult {
+    assert_active_append_receipt(false).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn active_atomic_append_requires_snapshot_and_exact_auxiliary_receipt() -> TestResult {
+    assert_active_append_receipt(true).await
+}
+
+async fn assert_active_append_receipt(atomic: bool) -> TestResult {
+    use mipsorcu::ledger::{AuxiliaryActivation, LedgerChainHead};
+    use mipsorcu::server::ledger_appender::{AuxiliaryRuntimePin, auxiliary_head_request};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+    use zeroize::Zeroize;
+
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes)?;
+    let activation_key =
+        LedgerSigningKey::from_secret_key_bytes(LedgerSignatureKeyVersion::new(1)?, &bytes)?;
+    bytes.zeroize();
+    let prior = LedgerChainHead::genesis();
+    let activation = AuxiliaryActivation::sign(prior, &activation_key).unwrap();
+    let digest = activation.digest().unwrap();
+    let pin = AuxiliaryRuntimePin {
+        activation_digest: digest,
+        activation_prior_head: prior,
+        activation_key: activation_key.verification_key(),
+    };
+    use mipsorcu::types::supabase::IntegrityCheckSummary;
+    use mipsorcu::{AuditAction, AuditEvent, AuditResult, AuditTrigger};
+    let event = AuditEvent::build_with_current_source_event_at(
+        RequestId::parse(REQUEST_ID)?,
+        None,
+        None,
+        AuditAction::IntegrityCheck,
+        None,
+        AuditResult::Success,
+        None,
+        mipsorcu::server::integrity_check::build_integrity_check_metadata(
+            &IntegrityCheckSummary::zero(),
+            AuditTrigger::Cli,
+            None,
+        )?,
+    )?;
+    let draft = if atomic {
+        LedgerAppendDraft::new(LedgerAppendDraftParts {
+            ledger_entry_id: LedgerEntryId::generate()?,
+            entry_type: LedgerEntryType::IntegrityCheckCompleted,
+            source_event_at: event.source_event_at()?,
+            request_id: event.request_id().clone(),
+            source_event_id: Some(event.audit_event_id().clone()),
+            target_secret_id: None,
+            target_secret_version_id: None,
+            actor_user_id: None,
+            actor_device_id: None,
+            result: LedgerResult::Success,
+            error_code: None,
+            payload: LedgerPayload::new(
+                LedgerEntryType::IntegrityCheckCompleted,
+                json!({"checked_audit_event_count":0,"checked_secret_count":0,
+                       "checked_secret_version_count":0,"duration_ms":0,"violation_count":0}),
+            )?,
+        })?
+    } else {
+        sample_draft("confidential")?
+    };
+    let scope = auxiliary_head_request(std::slice::from_ref(&draft))
+        .unwrap()
+        .rpc_params();
+    let heads: Vec<Value> = scope["p_chain_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|chain| {
+            json!({"chain_type":chain["chain_type"],"chain_id":chain["chain_id"],
+             "last_sequence_no":0,"last_global_entry_hash":"0".repeat(64)})
+        })
+        .collect();
+    let snapshot = json!({
+        "global_head":{"last_sequence_no":0,"last_entry_hash":"0".repeat(64)},
+        "requested_chains": scope["p_chain_ids"],
+        "activation": {
+            "schema":"mipsorcu.ledger.auxiliary.activation.v1",
+            "prior_global_sequence_no":0,"prior_global_entry_hash":"0".repeat(64),
+            "signature_key_version":1,"activation_digest":digest.to_hex(),
+            "signature":activation.signature().to_lower_hex()
+        },
+        "heads":heads
+    });
+    for case in 0..6 {
+        let upstream = MockServer::start().await;
+        let mut observed = snapshot.clone();
+        if case == 5 {
+            observed["activation"] = Value::Null;
+            observed["heads"] = json!([]);
+        }
+        Mock::given(method("POST"))
+            .and(path("/rest/v1/rpc/rpc_auxiliary_ledger_head_snapshot"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(observed))
+            .mount(&upstream)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(if atomic {
+                "/rest/v1/rpc/rpc_append_audit_event_with_ledger"
+            } else {
+                "/rest/v1/rpc/rpc_append_ledger_entry"
+            }))
+            .respond_with(move |request: &Request| {
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                let envelope = &body["p_auxiliary_bundle"];
+                let bundle = &envelope["bundle"];
+                assert_eq!(bundle["global_ledger_entry_id"], body["p_ledger_entry_id"]);
+                assert_eq!(bundle["global_sequence_no"], body["p_sequence_no"]);
+                let count = if atomic { 2 } else { 1 };
+                assert_eq!(bundle["chain_links"].as_array().unwrap().len(), count);
+                let mut aux = json!({
+                    "activation_digest":bundle["activation_digest"],
+                    "global_ledger_entry_id":bundle["global_ledger_entry_id"],
+                    "global_sequence_no":bundle["global_sequence_no"],
+                    "global_entry_hash":bundle["global_entry_hash"],
+                    "bundle_digest": envelope["bundle_digest"],
+                    "signature":bundle["signature"],
+                    "link_count":count,"chain_links":bundle["chain_links"]
+                });
+                match case {
+                    1 => aux = Value::Null,
+                    2 => aux["bundle_digest"] = json!("11".repeat(32)),
+                    3 => aux["chain_links"] = json!([]),
+                    _ => {}
+                }
+                let mut row = json!({"ledger_entry_id":body["p_ledger_entry_id"],
+                    "sequence_no":body["p_sequence_no"],"entry_hash":body["p_entry_hash"],
+                    "chain_last_sequence_no":body["p_sequence_no"],
+                    "chain_last_entry_hash":body["p_entry_hash"],"replayed":false,
+                    "auxiliary_receipt":aux});
+                if case == 4 {
+                    row["sequence_no"] = json!(2);
+                }
+                ResponseTemplate::new(200).set_body_json(json!([row]))
+            })
+            .mount(&upstream)
+            .await;
+        let appender = sample_appender(upstream.uri(), LedgerAppenderConfig::default())?
+            .with_auxiliary_pin(pin.clone());
+        let result = if atomic {
+            appender
+                .append_with_audit_event(&event, &draft)
+                .await
+                .map(|(receipt, _)| receipt)
+        } else {
+            appender.append(&draft).await
+        };
+        let requests = upstream.received_requests().await.unwrap();
+        assert_eq!(result.is_ok(), case == 0, "case {case}");
+        assert_eq!(
+            requests.len(),
+            if case == 5 { 1 } else { 2 },
+            "no ambiguous/default-mode retry"
+        );
+        let captured: Value = serde_json::from_slice(&requests[0].body)?;
+        assert_eq!(captured, scope);
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn active_write_batch_requires_each_ordered_receipt_before_success() -> TestResult {
+    use mipsorcu::AuditEventId;
+    use mipsorcu::ledger::{AuxiliaryActivation, LedgerChainHead, ObservedAuxiliarySnapshot};
+    use mipsorcu::server::ledger_appender::{AuxiliaryWriteExpectation, auxiliary_head_request};
+    use mipsorcu::types::supabase::{LedgerEntryRpcParams, WriteSecretVersionParams};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+    use zeroize::Zeroize;
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes)?;
+    let key = LedgerSigningKey::from_secret_key_bytes(LedgerSignatureKeyVersion::new(1)?, &bytes)?;
+    bytes.zeroize();
+    let prior = LedgerChainHead::genesis();
+    let activation = AuxiliaryActivation::sign(prior, &key).unwrap();
+    let digest = activation.digest().unwrap();
+    let verification_key = key.verification_key();
+    const PURGED: &str = "11111111-2222-4333-8444-666666666666";
+    let drafts=[(LedgerEntryType::SecretVersionCreated,TARGET_SECRET_VERSION_ID,json!({"algorithm":"xchacha20-poly1305","classification":"confidential","key_version":1,"version":5})),
+                (LedgerEntryType::SecretVersionPurged,PURGED,json!({"key_version":1,"retention_limit":4,"version":1}))]
+        .into_iter().map(|(entry_type,target,payload)| {
+        LedgerAppendDraft::new(LedgerAppendDraftParts{
+            ledger_entry_id:LedgerEntryId::generate().unwrap(),entry_type,
+            source_event_at:SourceEventAt::parse(SOURCE_EVENT_AT).unwrap(),
+            request_id:RequestId::parse(REQUEST_ID).unwrap(),source_event_id:Some(AuditEventId::generate().unwrap()),
+            target_secret_id:Some(SecretId::parse(TARGET_SECRET_ID).unwrap()),
+            target_secret_version_id:Some(LedgerTargetSecretVersionId::parse(target).unwrap()),
+            actor_user_id:Some(OwnerUserId::parse(OWNER_USER_ID).unwrap()), actor_device_id:Some(DeviceId::new(DEVICE_ID).unwrap()),
+            result:LedgerResult::Success,error_code:None,payload:LedgerPayload::new(entry_type,payload).unwrap(),
+        }).unwrap()
+    }).collect::<Vec<_>>();
+    let heads = auxiliary_head_request(&drafts)
+        .unwrap()
+        .chains()
+        .iter()
+        .cloned()
+        .map(|chain| (chain, prior))
+        .collect();
+    let appender = sample_appender(
+        "http://127.0.0.1:1".to_owned(),
+        LedgerAppenderConfig::default(),
+    )?;
+    let prepared = appender
+        .prepare_entries_with_auxiliary(
+            &drafts,
+            ObservedAuxiliarySnapshot::Active {
+                global_head: prior,
+                activation,
+                observed_activation_digest: digest,
+                heads,
+            },
+            AuxiliaryWriteExpectation::Active {
+                activation_digest: digest,
+                activation_prior_head: prior,
+                activation_key: &verification_key,
+            },
+            Some(prior),
+        )
+        .unwrap();
+    let params = WriteSecretVersionParams {
+        p_request_id: REQUEST_ID.to_owned(),
+        p_action: "encrypt_rotate".to_owned(),
+        p_secret_id: TARGET_SECRET_ID.to_owned(),
+        p_secret_version_id: TARGET_SECRET_VERSION_ID.to_owned(),
+        p_owner_user_id: OWNER_USER_ID.to_owned(),
+        p_classification: "confidential".to_owned(),
+        p_created_by_device_id: DEVICE_ID.to_owned(),
+        p_created_at: SOURCE_EVENT_AT.to_owned(),
+        p_version: 5,
+        p_ciphertext: "synthetic-shape".to_owned(),
+        p_encrypted_data_key: None,
+        p_key_version: 1,
+        p_algorithm: "xchacha20-poly1305".to_owned(),
+        p_nonce_or_iv: "synthetic-shape".to_owned(),
+        p_aad_context: json!({}),
+        p_ledger_entries: prepared
+            .iter()
+            .map(|entry| LedgerEntryRpcParams::from_write_entry(entry.into()))
+            .collect(),
+        p_wrapped_dek: None,
+        p_dek_wrap_algorithm: None,
+        p_kek_version: None,
+    };
+    for case in 0..7 {
+        let upstream = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/rest/v1/rpc/rpc_write_secret_version"))
+            .respond_with(move |request:&Request| {
+                let body:Value=serde_json::from_slice(&request.body).unwrap();
+                let entries=body["p_ledger_entries"].as_array().unwrap();
+                assert_eq!(entries.len(),2);
+                let mut receipts=entries.iter().map(|entry|{
+                    let envelope=&entry["p_auxiliary_bundle"];let bundle=&envelope["bundle"];
+                    json!({"ledger_entry_id":entry["p_ledger_entry_id"],"sequence_no":entry["p_sequence_no"],"entry_hash":entry["p_entry_hash"],
+                       "chain_last_sequence_no":entry["p_sequence_no"],"chain_last_entry_hash":entry["p_entry_hash"],"replayed":false,
+                       "auxiliary_receipt":{"activation_digest":bundle["activation_digest"],"global_ledger_entry_id":bundle["global_ledger_entry_id"],
+                       "global_sequence_no":bundle["global_sequence_no"],"global_entry_hash":bundle["global_entry_hash"],"bundle_digest":envelope["bundle_digest"],
+                       "signature":bundle["signature"],"link_count":bundle["chain_links"].as_array().unwrap().len(),"chain_links":bundle["chain_links"]}})
+                }).collect::<Vec<_>>();
+                match case {1=>{receipts.pop();},2=>receipts.swap(0,1),3=>receipts[1]["auxiliary_receipt"]=Value::Null,
+                    4=>{receipts[0]["chain_last_sequence_no"]=receipts[1]["sequence_no"].clone();receipts[0]["chain_last_entry_hash"]=receipts[1]["entry_hash"].clone();},
+                    5=>receipts[1]=receipts[0].clone(),_=>{}}
+                ResponseTemplate::new(200).set_body_json(json!([{"secret_id":TARGET_SECRET_ID,"secret_version_id":TARGET_SECRET_VERSION_ID,
+                    "version":5,"purged_version_ids":[PURGED],"ledger_receipts":if case==6 {Value::Null}else{json!(receipts)}}]))
+            }).mount(&upstream).await;
+        let client = SupabaseClient::new(
+            reqwest::Client::new(),
+            upstream.uri(),
+            "service-role-secret",
+            "publishable-key-secret",
+        );
+        let result = client
+            .call_prepared_write_secret_version(&params, &prepared)
+            .await;
+        assert_eq!(result.is_ok(), case == 0, "batch case {case}");
+        assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
+        assert!(
+            client.call_write_secret_version(&params).await.is_err(),
+            "legacy route rejects pre-supplied auxiliary bundles"
+        );
+        assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn active_lifecycle_and_migration_transport_require_bound_receipts() -> TestResult {
+    use mipsorcu::ledger::{AuxiliaryActivation, LedgerChainHead, ObservedAuxiliarySnapshot};
+    use mipsorcu::server::ledger_appender::{AuxiliaryWriteExpectation, auxiliary_head_request};
+    use mipsorcu::types::supabase::{
+        EnvelopeMigrationApplyRow, KeyRotationApplyRow, V02KeyRotationApplyRow,
+    };
+    use mipsorcu::{
+        AuditAction, AuditEvent, AuditResult, KeyRotationCompleteMetadata,
+        KeyRotationEnvelopeMigratedMetadata, KeyRotationReencryptMetadata, KeyVersion,
+        SignatureKeyActivatedMetadata, SignatureKeyCreatedMetadata, SignatureKeyRetiredMetadata,
+    };
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+    use zeroize::Zeroize;
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes)?;
+    let key = LedgerSigningKey::from_secret_key_bytes(LedgerSignatureKeyVersion::new(1)?, &bytes)?;
+    bytes.zeroize();
+    let prior = LedgerChainHead::genesis();
+    let activation = AuxiliaryActivation::sign(prior, &key).unwrap();
+    let digest = activation.digest().unwrap();
+    let verifying = key.verification_key();
+    let version = LedgerSignatureKeyVersion::new(1)?;
+    let fingerprint = verifying.fingerprint_hex();
+    let old = KeyVersion::new(1)?;
+    let new = KeyVersion::new(2)?;
+    for writer in 0..7 {
+        let at = SourceEventAt::now_utc()?;
+        let (action, entry_type, metadata, payload, rpc) = match writer {
+            0 => (
+                AuditAction::SignatureKeyCreated,
+                LedgerEntryType::SignatureKeyCreated,
+                SignatureKeyCreatedMetadata::new(version, fingerprint.clone(), at.clone())
+                    .build()?,
+                json!({"signature_key_version":1,"public_key_fingerprint":fingerprint,"created_at":at.as_str()}),
+                "rpc_create_ledger_signing_public_key_with_ledger",
+            ),
+            1 => (
+                AuditAction::SignatureKeyActivated,
+                LedgerEntryType::SignatureKeyActivated,
+                SignatureKeyActivatedMetadata::new(version, fingerprint.clone(), at.clone())
+                    .build()?,
+                json!({"signature_key_version":1,"public_key_fingerprint":fingerprint,"activated_at":at.as_str()}),
+                "rpc_activate_ledger_signing_public_key_with_ledger",
+            ),
+            2 => (
+                AuditAction::SignatureKeyRetired,
+                LedgerEntryType::SignatureKeyRetired,
+                SignatureKeyRetiredMetadata::new(version, fingerprint.clone(), at.clone())
+                    .build()?,
+                json!({"signature_key_version":1,"public_key_fingerprint":fingerprint,"retired_at":at.as_str()}),
+                "rpc_retire_ledger_signing_public_key_with_ledger",
+            ),
+            3 | 4 => (
+                AuditAction::KeyRotationReencrypt,
+                LedgerEntryType::KeyRotationReencrypted,
+                KeyRotationReencryptMetadata::new(old, new, 1, 1, 0).build()?,
+                json!({"old_key_version":1,"new_key_version":2,"batch_size":1,"processed_count":1,"remaining_count":0}),
+                if writer == 3 {
+                    "rpc_apply_key_rotation_batch"
+                } else {
+                    "rpc_apply_v02_key_rotation_batch"
+                },
+            ),
+            5 => (
+                AuditAction::KeyRotationComplete,
+                LedgerEntryType::KeyRotationCompleted,
+                KeyRotationCompleteMetadata::new(old, new, 0).build()?,
+                json!({"old_key_version":1,"new_key_version":2,"remaining_count":0}),
+                "rpc_complete_key_rotation",
+            ),
+            _ => (
+                AuditAction::KeyRotationEnvelopeMigrated,
+                LedgerEntryType::EnvelopeMigrationBatchCompleted,
+                KeyRotationEnvelopeMigratedMetadata::new(1, 1, 0).build()?,
+                json!({"batch_size":1,"success_count":1,"failure_count":0}),
+                "rpc_apply_envelope_migration_batch",
+            ),
+        };
+        let event = AuditEvent::build_with_current_source_event_at(
+            RequestId::parse(REQUEST_ID)?,
+            None,
+            None,
+            action,
+            None,
+            AuditResult::Success,
+            if (3..=5).contains(&writer) {
+                Some(new)
+            } else {
+                None
+            },
+            metadata,
+        )?;
+        let draft = LedgerAppendDraft::new(LedgerAppendDraftParts {
+            ledger_entry_id: LedgerEntryId::generate()?,
+            entry_type,
+            source_event_at: event.source_event_at()?,
+            request_id: event.request_id().clone(),
+            source_event_id: Some(event.audit_event_id().clone()),
+            target_secret_id: None,
+            target_secret_version_id: None,
+            actor_user_id: None,
+            actor_device_id: None,
+            result: LedgerResult::Success,
+            error_code: None,
+            payload: LedgerPayload::new(entry_type, payload)?,
+        })?;
+        let heads = auxiliary_head_request(std::slice::from_ref(&draft))
+            .unwrap()
+            .chains()
+            .iter()
+            .cloned()
+            .map(|chain| (chain, prior))
+            .collect();
+        let appender = sample_appender(
+            "http://127.0.0.1:1".to_owned(),
+            LedgerAppenderConfig::default(),
+        )?;
+        let prepared = appender
+            .prepare_entries_with_auxiliary(
+                &[draft],
+                ObservedAuxiliarySnapshot::Active {
+                    global_head: prior,
+                    activation: activation.clone(),
+                    observed_activation_digest: digest,
+                    heads,
+                },
+                AuxiliaryWriteExpectation::Active {
+                    activation_digest: digest,
+                    activation_prior_head: prior,
+                    activation_key: &verifying,
+                },
+                Some(prior),
+            )
+            .unwrap();
+        for case in 0..4 {
+            let upstream = MockServer::start().await;
+            Mock::given(method("POST")).and(path(format!("/rest/v1/rpc/{rpc}"))).respond_with(move |request:&Request|{
+                let body:Value=serde_json::from_slice(&request.body).unwrap();
+                let entry=if writer<=2 {&body}else{&body["p_ledger_entry"]};
+                let envelope=&entry["p_auxiliary_bundle"];let bundle=&envelope["bundle"];
+                assert_eq!(bundle["chain_links"].as_array().unwrap().len(),if writer==6 {1}else{2});
+                let mut auxiliary=json!({"activation_digest":bundle["activation_digest"],"global_ledger_entry_id":bundle["global_ledger_entry_id"],"global_sequence_no":bundle["global_sequence_no"],"global_entry_hash":bundle["global_entry_hash"],"bundle_digest":envelope["bundle_digest"],"signature":bundle["signature"],"link_count":bundle["chain_links"].as_array().unwrap().len(),"chain_links":bundle["chain_links"]});
+                if case==1 {auxiliary=Value::Null;} else if case==2 {auxiliary["bundle_digest"]=json!("a".repeat(64));}
+                let mut receipt=json!({"ledger_entry_id":entry["p_ledger_entry_id"],"sequence_no":entry["p_sequence_no"],"entry_hash":entry["p_entry_hash"],"chain_last_sequence_no":entry["p_sequence_no"],"chain_last_entry_hash":entry["p_entry_hash"],"replayed":false,"auxiliary_receipt":auxiliary});
+                if case==3 {receipt["sequence_no"]=json!(2);}
+                let row=match writer {0..=2=>receipt,3|4=>json!({"processed_count":1,"remaining_count":0,"ledger_receipt":receipt}),5=>json!({"remaining_count":0,"ledger_receipt":receipt}),_=>json!({"success_count":1,"failure_count":0,"remaining_legacy_rows":0,"ledger_receipt":receipt})};
+                ResponseTemplate::new(200).set_body_json(json!([row]))
+            }).mount(&upstream).await;
+            let client = SupabaseClient::new(
+                reqwest::Client::new(),
+                upstream.uri(),
+                "service-role-secret",
+                "publishable-key-secret",
+            );
+            let entry = &prepared[0];
+            let result = match writer {
+                0 => client
+                    .create_ledger_signing_public_key_with_ledger(&verifying, &event, entry)
+                    .await
+                    .map(|_| ()),
+                1 => client
+                    .activate_ledger_signing_public_key_with_ledger(&event, entry)
+                    .await
+                    .map(|_| ()),
+                2 => client
+                    .retire_ledger_signing_public_key_with_ledger(&event, entry)
+                    .await
+                    .map(|_| ()),
+                3 => client
+                    .call_apply_key_rotation_batch(
+                        &event,
+                        entry,
+                        old,
+                        new,
+                        vec![KeyRotationApplyRow {
+                            id: TARGET_SECRET_VERSION_ID.to_owned(),
+                            encrypted_data_key: format!("\\x{}", "bb".repeat(73)),
+                        }],
+                    )
+                    .await
+                    .map(|_| ()),
+                4 => client
+                    .call_apply_v02_key_rotation_batch(
+                        &event,
+                        entry,
+                        old,
+                        new,
+                        vec![V02KeyRotationApplyRow {
+                            id: TARGET_SECRET_VERSION_ID.to_owned(),
+                            old_wrapped_dek: format!("\\x{}", "bb".repeat(72)),
+                            new_wrapped_dek: format!("\\x{}", "cc".repeat(72)),
+                        }],
+                    )
+                    .await
+                    .map(|_| ()),
+                5 => client
+                    .call_complete_key_rotation(&event, entry, old, new)
+                    .await
+                    .map(|_| ()),
+                _ => client
+                    .call_apply_envelope_migration_batch(
+                        &event,
+                        entry,
+                        vec![EnvelopeMigrationApplyRow {
+                            id: TARGET_SECRET_VERSION_ID.to_owned(),
+                            secret_id: TARGET_SECRET_ID.to_owned(),
+                            version: 1,
+                            key_version: 1,
+                            ciphertext: "synthetic".to_owned(),
+                            nonce_or_iv: "synthetic".to_owned(),
+                            wrapped_dek: "synthetic".to_owned(),
+                            dek_wrap_algorithm: "synthetic".to_owned(),
+                            kek_version: 1,
+                        }],
+                        vec![],
+                    )
+                    .await
+                    .map(|_| ()),
+            };
+            assert_eq!(result.is_ok(), case == 0, "writer {rpc} case {case}");
+            assert_eq!(
+                upstream.received_requests().await.unwrap().len(),
+                1,
+                "no retry after ambiguous receipt"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn active_incident_receipt_requires_append_unless_suppressed() -> TestResult {
+    use mipsorcu::incident::{
+        IncidentRecordInput, IncidentSeverity, IncidentType, NotificationResult,
+    };
+    use mipsorcu::ledger::{AuxiliaryActivation, LedgerChainHead, ObservedAuxiliarySnapshot};
+    use mipsorcu::server::ledger_appender::{AuxiliaryWriteExpectation, auxiliary_head_request};
+    use mipsorcu::{AuditAction, AuditEvent, AuditMetadata, AuditResult};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+    use zeroize::Zeroize;
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes)?;
+    let key = LedgerSigningKey::from_secret_key_bytes(LedgerSignatureKeyVersion::new(1)?, &bytes)?;
+    bytes.zeroize();
+    let prior = LedgerChainHead::genesis();
+    let activation = AuxiliaryActivation::sign(prior, &key).unwrap();
+    let digest = activation.digest().unwrap();
+    let verifying = key.verification_key();
+    let input = IncidentRecordInput::new(
+        IncidentType::HashChainMismatch,
+        IncidentSeverity::Critical,
+        "ledger_hash_chain_full_verify",
+        "hash_chain_mismatch:ledger_hash_chain_full_verify",
+        "ledger_entry_hash_mismatch",
+    );
+    let payload = json!({"incident_type":"hash_chain_mismatch","severity":"critical","detection_source":"ledger_hash_chain_full_verify","dedupe_key":"hash_chain_mismatch:ledger_hash_chain_full_verify","notification_sink":"dummy","notification_result":"sent"});
+    let mut metadata = payload.clone();
+    metadata["error_code"] = json!("ledger_entry_hash_mismatch");
+    let event = AuditEvent::build_with_current_source_event_at(
+        RequestId::parse(REQUEST_ID)?,
+        None,
+        None,
+        AuditAction::IncidentDetected,
+        None,
+        AuditResult::Failure,
+        None,
+        AuditMetadata::new(metadata)?,
+    )?;
+    let draft = LedgerAppendDraft::new(LedgerAppendDraftParts {
+        ledger_entry_id: LedgerEntryId::generate()?,
+        entry_type: LedgerEntryType::IncidentDetected,
+        source_event_at: event.source_event_at()?,
+        request_id: event.request_id().clone(),
+        source_event_id: Some(event.audit_event_id().clone()),
+        target_secret_id: None,
+        target_secret_version_id: None,
+        actor_user_id: None,
+        actor_device_id: None,
+        result: LedgerResult::Failure,
+        error_code: Some("ledger_entry_hash_mismatch".to_owned()),
+        payload: LedgerPayload::new(LedgerEntryType::IncidentDetected, payload)?,
+    })?;
+    let heads = auxiliary_head_request(std::slice::from_ref(&draft))
+        .unwrap()
+        .chains()
+        .iter()
+        .cloned()
+        .map(|chain| (chain, prior))
+        .collect();
+    let appender = sample_appender(
+        "http://127.0.0.1:1".to_owned(),
+        LedgerAppenderConfig::default(),
+    )?;
+    let prepared = appender
+        .prepare_entries_with_auxiliary(
+            &[draft],
+            ObservedAuxiliarySnapshot::Active {
+                global_head: prior,
+                activation,
+                observed_activation_digest: digest,
+                heads,
+            },
+            AuxiliaryWriteExpectation::Active {
+                activation_digest: digest,
+                activation_prior_head: prior,
+                activation_key: &verifying,
+            },
+            Some(prior),
+        )
+        .unwrap();
+    for case in 0..6 {
+        let upstream = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/rest/v1/rpc/rpc_record_incident")).respond_with(move |request:&Request|{
+            let body:Value=serde_json::from_slice(&request.body).unwrap();let entry=&body["p_ledger_entry"];let envelope=&entry["p_auxiliary_bundle"];let bundle=&envelope["bundle"];
+            assert_eq!(bundle["chain_links"].as_array().unwrap().len(),1);
+            let mut auxiliary=json!({"activation_digest":bundle["activation_digest"],"global_ledger_entry_id":bundle["global_ledger_entry_id"],"global_sequence_no":bundle["global_sequence_no"],"global_entry_hash":bundle["global_entry_hash"],"bundle_digest":envelope["bundle_digest"],"signature":bundle["signature"],"link_count":1,"chain_links":bundle["chain_links"]});
+            if case==2 {auxiliary["bundle_digest"]=json!("a".repeat(64));}
+            let mut receipt=json!({"ledger_entry_id":entry["p_ledger_entry_id"],"sequence_no":entry["p_sequence_no"],"entry_hash":entry["p_entry_hash"],"chain_last_sequence_no":entry["p_sequence_no"],"chain_last_entry_hash":entry["p_entry_hash"],"replayed":false,"auxiliary_receipt":auxiliary});
+            if case==1||case==3 {receipt=Value::Null;}
+            let suppressed=case>=3;
+            if case==5 {receipt=Value::Null;}
+            let id=if suppressed&&case!=5 {Value::Null}else{entry["p_ledger_entry_id"].clone()};
+            ResponseTemplate::new(200).set_body_json(json!([{"audit_event_id":body["p_audit_event_id"],"ledger_entry_id":id,"suppressed":suppressed,"ledger_receipt":receipt}]))
+        }).mount(&upstream).await;
+        let client = SupabaseClient::new(
+            reqwest::Client::new(),
+            upstream.uri(),
+            "service-role-secret",
+            "publishable-key-secret",
+        );
+        let result = client
+            .record_incident(&input, &event, &prepared[0], NotificationResult::Sent)
+            .await;
+        assert_eq!(
+            result.is_ok(),
+            case == 0 || case == 3,
+            "incident case {case}"
+        );
+        if let Ok(outcome) = result {
+            assert_eq!(outcome.suppressed, case == 3);
+        }
+        assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
+    }
+    Ok(())
+}

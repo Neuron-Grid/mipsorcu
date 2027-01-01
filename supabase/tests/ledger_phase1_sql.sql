@@ -244,7 +244,7 @@ select is(
 select ok(
     not has_function_privilege(
         'anon',
-        'public.rpc_append_ledger_entry(uuid,bigint,text,text,uuid,uuid,uuid,uuid,uuid,text,text,text,jsonb,integer,bytea,bytea,text,bytea,text,integer)',
+        'public.rpc_append_ledger_entry(uuid,bigint,text,text,uuid,uuid,uuid,uuid,uuid,text,text,text,jsonb,integer,bytea,bytea,text,bytea,text,integer,jsonb)',
         'execute'
     ),
     'anon cannot execute append ledger RPC'
@@ -253,7 +253,7 @@ select ok(
 select ok(
     not has_function_privilege(
         'authenticated',
-        'public.rpc_append_ledger_entry(uuid,bigint,text,text,uuid,uuid,uuid,uuid,uuid,text,text,text,jsonb,integer,bytea,bytea,text,bytea,text,integer)',
+        'public.rpc_append_ledger_entry(uuid,bigint,text,text,uuid,uuid,uuid,uuid,uuid,text,text,text,jsonb,integer,bytea,bytea,text,bytea,text,integer,jsonb)',
         'execute'
     ),
     'authenticated cannot execute append ledger RPC'
@@ -262,7 +262,7 @@ select ok(
 select ok(
     has_function_privilege(
         'service_role',
-        'public.rpc_append_ledger_entry(uuid,bigint,text,text,uuid,uuid,uuid,uuid,uuid,text,text,text,jsonb,integer,bytea,bytea,text,bytea,text,integer)',
+        'public.rpc_append_ledger_entry(uuid,bigint,text,text,uuid,uuid,uuid,uuid,uuid,text,text,text,jsonb,integer,bytea,bytea,text,bytea,text,integer,jsonb)',
         'execute'
     ),
     'service_role can execute append ledger RPC'

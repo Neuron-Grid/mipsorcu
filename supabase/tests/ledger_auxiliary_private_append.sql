@@ -31,7 +31,7 @@ create function test_helpers.private_aux_append(
 )
 returns table (
     ledger_entry_id uuid,sequence_no bigint,entry_hash bytea,
-    chain_last_sequence_no bigint,chain_last_entry_hash bytea,replayed boolean
+    chain_last_sequence_no bigint,chain_last_entry_hash bytea,replayed boolean,auxiliary_receipt jsonb
 )
 language sql as $$
     select * from public.ledger_append_auxiliary_v2(
@@ -68,6 +68,7 @@ create temp table private_aux_first as select * from test_helpers.private_aux_ap
 
 select is((select count(*)::integer from private_aux_first),1,'inactive SQL NULL appends exactly one global receipt');
 select is((select replayed from private_aux_first),false,'new inactive receipt is not replay');
+select ok((select auxiliary_receipt is null from private_aux_first),'new inactive private receipt has no supplementary record');
 select is((select chain_last_sequence_no from private_aux_first),1::bigint,'inactive receipt retains global chain head sequence');
 select is((select encode(chain_last_entry_hash,'hex') from private_aux_first),repeat('11',32),'inactive receipt retains global chain head hash');
 

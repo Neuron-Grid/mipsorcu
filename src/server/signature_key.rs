@@ -11,7 +11,7 @@ use crate::audit::{
 };
 use crate::ledger::{
     LEDGER_ED25519_PUBLIC_KEY_LENGTH, LedgerEntryId, LedgerEntryType, LedgerPayload, LedgerResult,
-    LedgerSignatureKeyVersion, LedgerSigningKey, LedgerVerifyingKey, SignedLedgerEntry,
+    LedgerSignatureKeyVersion, LedgerSigningKey, LedgerVerifyingKey,
 };
 use crate::server::audit_reporter::{OperationalAuditEvent, build_operational_audit_event};
 use crate::server::config::AppConfig;
@@ -414,7 +414,7 @@ async fn sign_signature_key_ledger_entry(
     entry_type: LedgerEntryType,
     source_event_at: &str,
     payload_value: serde_json::Value,
-) -> Result<SignedLedgerEntry, SignatureKeyCliError> {
+) -> Result<crate::server::ledger_appender::PreparedLedgerAppend, SignatureKeyCliError> {
     let payload = LedgerPayload::new(entry_type, payload_value)
         .map_err(|error| SignatureKeyCliError::Ledger(error.to_string()))?;
     let source_event_at = SourceEventAt::parse(source_event_at)
@@ -436,7 +436,7 @@ async fn sign_signature_key_ledger_entry(
     })
     .map_err(|error| SignatureKeyCliError::Ledger(error.to_string()))?;
     let mut signed_entries = ledger_appender
-        .sign_entries(&[draft])
+        .prepare_entries_for_write(&[draft])
         .await
         .map_err(|error| SignatureKeyCliError::Ledger(error.to_string()))?;
 
@@ -513,7 +513,7 @@ async fn record_verify_all_result(
     })
     .map_err(|error| SignatureKeyCliError::Ledger(error.to_string()))?;
     let mut signed_entries = ledger_appender
-        .sign_entries(&[draft])
+        .prepare_entries_for_write(&[draft])
         .await
         .map_err(|error| SignatureKeyCliError::Ledger(error.to_string()))?;
     let signed_entry = signed_entries.pop().ok_or_else(|| {

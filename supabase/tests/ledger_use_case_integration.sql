@@ -22,7 +22,7 @@ returns table (
 )
 language sql
 as $$
-    select *
+    select r.secret_id,r.secret_version_id,r.version,r.purged_version_ids
     from public.rpc_write_secret_version(
         p_request_id,
         p_action,
@@ -49,7 +49,7 @@ as $$
         ),
         p_secret_version_id,
         p_ledger_entries
-    );
+    ) as r;
 $$;
 
 create temp table create_result as
@@ -628,7 +628,7 @@ select is(public.rpc_acquire_scheduler_lock(
 select is(public.rpc_acquire_scheduler_lock(
     'monthly_hash_chain_verify','22222222-2222-4222-8222-222222222222','2026-05-01T02:00:00Z',3600
     )->>'acquired','true','later slot can be claimed after audit settlement');
-select ok(not has_function_privilege('authenticated','public.rpc_scheduler_reconcile_verified(uuid,uuid,uuid,text,text,uuid,text,integer,jsonb,uuid,bigint,text,text,uuid,uuid,text,jsonb,integer,bytea,bytea,text,bytea,text,integer)','execute'),
+select ok(not has_function_privilege('authenticated','public.rpc_scheduler_reconcile_verified(uuid,uuid,uuid,text,text,uuid,text,integer,jsonb,uuid,bigint,text,text,uuid,uuid,text,jsonb,integer,bytea,bytea,text,bytea,text,integer,jsonb)','execute'),
     'user role cannot settle');
 select ok(not has_table_privilege('service_role','public.scheduler_job_runs','update'),
     'service role cannot directly update scheduler run');

@@ -2,7 +2,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::audit::AuditEvent;
-use crate::ledger::{LedgerSignatureKeyVersion, LedgerVerifyingKey, SignedLedgerEntry};
+use crate::ledger::{LedgerSignatureKeyVersion, LedgerVerifyingKey};
+use crate::server::ledger_appender::LedgerWriteEntry;
 use crate::types::supabase::{AppendLedgerEntryOutcome, LedgerEntryRpcParams};
 
 use super::response::{ensure_success, response_contains_marker};
@@ -88,12 +89,13 @@ impl SupabaseClient {
         Ok(())
     }
 
-    pub async fn create_ledger_signing_public_key_with_ledger(
+    pub async fn create_ledger_signing_public_key_with_ledger<'a>(
         &self,
         verification_key: &LedgerVerifyingKey,
         event: &AuditEvent,
-        entry: &SignedLedgerEntry,
+        entry: impl Into<LedgerWriteEntry<'a>>,
     ) -> Result<AppendLedgerEntryOutcome, SupabaseRpcError> {
+        let entry = entry.into();
         let params =
             SignatureKeyLifecycleParams::from_event_and_entry(Some(verification_key), event, entry);
         let response = self
@@ -102,11 +104,12 @@ impl SupabaseClient {
         parse_lifecycle_outcome(response, entry).await
     }
 
-    pub async fn activate_ledger_signing_public_key_with_ledger(
+    pub async fn activate_ledger_signing_public_key_with_ledger<'a>(
         &self,
         event: &AuditEvent,
-        entry: &SignedLedgerEntry,
+        entry: impl Into<LedgerWriteEntry<'a>>,
     ) -> Result<AppendLedgerEntryOutcome, SupabaseRpcError> {
+        let entry = entry.into();
         let params = SignatureKeyLifecycleParams::from_event_and_entry(None, event, entry);
         let response = self
             .post_rpc(
@@ -117,11 +120,12 @@ impl SupabaseClient {
         parse_lifecycle_outcome(response, entry).await
     }
 
-    pub async fn retire_ledger_signing_public_key_with_ledger(
+    pub async fn retire_ledger_signing_public_key_with_ledger<'a>(
         &self,
         event: &AuditEvent,
-        entry: &SignedLedgerEntry,
+        entry: impl Into<LedgerWriteEntry<'a>>,
     ) -> Result<AppendLedgerEntryOutcome, SupabaseRpcError> {
+        let entry = entry.into();
         let params = SignatureKeyLifecycleParams::from_event_and_entry(None, event, entry);
         let response = self
             .post_rpc("rpc_retire_ledger_signing_public_key_with_ledger", &params)
@@ -262,15 +266,17 @@ struct SignatureKeyLifecycleParams {
     p_signature: String,
     p_signature_algorithm: String,
     p_signature_key_version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    p_auxiliary_bundle: Option<Value>,
 }
 
 impl SignatureKeyLifecycleParams {
     fn from_event_and_entry(
         verification_key: Option<&LedgerVerifyingKey>,
         event: &AuditEvent,
-        entry: &SignedLedgerEntry,
+        entry: LedgerWriteEntry<'_>,
     ) -> Self {
-        let ledger_entry = LedgerEntryRpcParams::from_signed_entry(entry);
+        let ledger_entry = LedgerEntryRpcParams::from_write_entry(entry);
 
         Self {
             p_key_version: verification_key.map(|key| key.key_version().get()),
@@ -299,13 +305,14 @@ impl SignatureKeyLifecycleParams {
             p_signature: ledger_entry.p_signature,
             p_signature_algorithm: ledger_entry.p_signature_algorithm,
             p_signature_key_version: ledger_entry.p_signature_key_version,
+            p_auxiliary_bundle: ledger_entry.p_auxiliary_bundle,
         }
     }
 }
 
 async fn parse_lifecycle_outcome(
     response: reqwest::Response,
-    entry: &SignedLedgerEntry,
+    entry: LedgerWriteEntry<'_>,
 ) -> Result<AppendLedgerEntryOutcome, SupabaseRpcError> {
     let rows: Vec<super::ledger_rpc::AppendLedgerEntryResponse> = ensure_success(response)
         .await?
@@ -321,7 +328,7 @@ async fn parse_lifecycle_outcome(
         ));
     }
     // SQL 1000 delegates each lifecycle receipt to rpc_append_ledger_entry.
-    super::ledger_rpc::validate_append_receipt(entry, AppendLedgerEntryOutcome::try_from(row)?)
+    super::ledger_rpc::validate_write_entry_receipt(entry, row)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

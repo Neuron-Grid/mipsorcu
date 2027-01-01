@@ -18,27 +18,29 @@ pub(super) async fn submit_prepared_secret_version(
     retention_snapshot: Option<Vec<SecretVersionRetentionSnapshot>>,
 ) -> Result<WriteSecretVersionOutput, ApiError> {
     let action = prepared.write_action();
-    let rpc_params = match build_rpc_params(state, request_id, &prepared, retention_snapshot).await
-    {
-        Ok(rpc_params) => rpc_params,
-        Err(error) => {
-            failure.log(&error, "build_write_secret_version_params");
-            if let Err(audit_err) = failure
-                .record_with_metadata(write_failure_audit_metadata_for_prepared_secret(&prepared))
-                .await
-            {
-                tracing::error!(
-                    request_id = %request_id.as_canonical_string(),
-                    error = %audit_err,
-                    "failure audit recording also failed"
-                );
+    let (rpc_params, ledger_entries) =
+        match build_rpc_params(state, request_id, &prepared, retention_snapshot).await {
+            Ok(rpc_params) => rpc_params,
+            Err(error) => {
+                failure.log(&error, "build_write_secret_version_params");
+                if let Err(audit_err) = failure
+                    .record_with_metadata(write_failure_audit_metadata_for_prepared_secret(
+                        &prepared,
+                    ))
+                    .await
+                {
+                    tracing::error!(
+                        request_id = %request_id.as_canonical_string(),
+                        error = %audit_err,
+                        "failure audit recording also failed"
+                    );
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
-    };
+        };
     let rpc_result = state
         .supabase_client
-        .call_write_secret_version(&rpc_params)
+        .call_prepared_write_secret_version(&rpc_params, &ledger_entries)
         .await;
 
     match rpc_result {
