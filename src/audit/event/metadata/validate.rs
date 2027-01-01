@@ -142,6 +142,7 @@ fn validate_metadata_values(
         action,
         AuditAction::SchedulerJobStarted
             | AuditAction::SchedulerJobCompleted
+            | AuditAction::SchedulerJobReconciled
             | AuditAction::SchedulerJobFailed
     ) && !crate::types::scheduler_identity_is_valid(
         object,
@@ -150,6 +151,17 @@ fn validate_metadata_values(
         return Err(AuditEventError::InvalidMetadataValue {
             key: "scheduler_generation",
         });
+    }
+    if action == AuditAction::SchedulerJobReconciled {
+        if !matches!(
+            object.get("job_name").and_then(Value::as_str),
+            Some("monthly_hash_chain_verify" | "monthly_signature_verify")
+        ) {
+            return Err(AuditEventError::InvalidMetadataValue { key: "job_name" });
+        }
+        if let Some(value) = object.get("reconciled_entry_hash") {
+            validate_hex_string("reconciled_entry_hash", value, 64)?;
+        }
     }
     validate_object_metadata_values(object)?;
     validate_bool_metadata_values(object)?;

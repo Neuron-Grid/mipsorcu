@@ -27,6 +27,7 @@ pub enum LedgerEntryType {
     DigestTimestamped,
     /// 定期実行スケジューラ job の実行結果。
     SchedulerJobCompleted,
+    SchedulerJobReconciled,
     /// インシデント検知結果。
     IncidentDetected,
 }
@@ -55,6 +56,7 @@ impl LedgerEntryType {
             "archive_exported" => Ok(Self::ArchiveExported),
             "digest_timestamped" => Ok(Self::DigestTimestamped),
             "scheduler_job_completed" => Ok(Self::SchedulerJobCompleted),
+            "scheduler_job_reconciled" => Ok(Self::SchedulerJobReconciled),
             "incident_detected" => Ok(Self::IncidentDetected),
             _ => Err(LedgerError::UnknownEntryType {
                 value: value.to_owned(),
@@ -85,6 +87,7 @@ impl LedgerEntryType {
             Self::ArchiveExported => "archive_exported",
             Self::DigestTimestamped => "digest_timestamped",
             Self::SchedulerJobCompleted => "scheduler_job_completed",
+            Self::SchedulerJobReconciled => "scheduler_job_reconciled",
             Self::IncidentDetected => "incident_detected",
         }
     }
@@ -176,6 +179,14 @@ impl LedgerEntryType {
                 "scheduler_owner_id",
                 "target_year_month",
                 "trigger",
+            ],
+            Self::SchedulerJobReconciled => &[
+                "job_name",
+                "reconciled_entry_hash",
+                "scheduled_at",
+                "scheduler_generation",
+                "scheduler_owner_id",
+                "target_sequence_no",
             ],
             Self::IncidentDetected => &[
                 "dedupe_key",

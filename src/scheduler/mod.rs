@@ -5,6 +5,7 @@ mod jobs;
 #[cfg(test)]
 mod legacy_test;
 pub(crate) mod recovery;
+pub(crate) mod recovery_scope;
 mod status;
 
 use std::path::PathBuf;

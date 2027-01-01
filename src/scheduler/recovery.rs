@@ -7,6 +7,10 @@ use super::catalog::SCHEDULED_JOB_SPECS;
 use crate::server::archive::build_supabase_client;
 use crate::server::config::AppConfig;
 
+#[path = "recovery_evidence.rs"]
+mod evidence;
+pub(crate) use evidence::RecoveryCompletionCandidate;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct SnapshotTime(OffsetDateTime);
 
@@ -53,7 +57,7 @@ where
     Option::deserialize(deserializer)
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RecoverySnapshot {
     job_name: String,
@@ -64,7 +68,7 @@ pub(crate) struct RecoverySnapshot {
     lease: Option<LeaseSnapshot>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RunSnapshot {
     scheduled_at: SnapshotTime,
@@ -74,7 +78,7 @@ struct RunSnapshot {
     updated_at: SnapshotTime,
 }
 
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum RunStatus {
     Started,
@@ -82,7 +86,7 @@ enum RunStatus {
     Failed,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct LeaseSnapshot {
     #[serde(deserialize_with = "required_option")]
@@ -184,14 +188,34 @@ impl RecoverySnapshot {
 }
 
 pub(crate) fn usage() -> String {
-    "  mipsorcu scheduler recovery-status --job <job_name> --format json".to_owned()
+    [
+        "  mipsorcu scheduler recovery-status --job <job_name> --format json",
+        "  mipsorcu scheduler recovery-evidence --job <job_name> --format json",
+        "  mipsorcu scheduler recovery-settle --job <job_name> --format json --confirm",
+    ]
+    .join("\n")
 }
 
 pub(crate) async fn run_cli(config: AppConfig, args: &[String]) -> Result<(), String> {
+    if let [command, job_flag, job_name, format_flag, format, confirm] = args
+        && command == "recovery-settle"
+        && job_flag == "--job"
+        && format_flag == "--format"
+        && format == "json"
+        && confirm == "--confirm"
+        && known_job(job_name)
+    {
+        #[cfg(unix)]
+        return evidence::settle(&config, job_name)
+            .await
+            .map_err(str::to_owned);
+        #[cfg(not(unix))]
+        return Err("scheduler settlement unsupported on this platform".into());
+    }
     let [command, job_flag, job_name, format_flag, format] = args else {
         return Err(usage());
     };
-    if command != "recovery-status"
+    if !matches!(command.as_str(), "recovery-status" | "recovery-evidence")
         || job_flag != "--job"
         || format_flag != "--format"
         || format != "json"
@@ -206,8 +230,13 @@ pub(crate) async fn run_cli(config: AppConfig, args: &[String]) -> Result<(), St
         .await
         .map_err(|_| "scheduler recovery observation failed")?;
     let report = snapshot.report(job_name)?;
-    let output =
-        serde_json::to_string(&report).map_err(|_| "scheduler recovery serialization failed")?;
+    let output = if command == "recovery-evidence" {
+        let evidence = evidence::observe_completion(&supabase, report).await?;
+        serde_json::to_string(&evidence)
+    } else {
+        serde_json::to_string(&report)
+    }
+    .map_err(|_| "scheduler recovery serialization failed")?;
     println!("{output}");
     Ok(())
 }

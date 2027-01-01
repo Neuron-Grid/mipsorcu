@@ -135,6 +135,18 @@ fn validate_payload_object(
             expected: "complete scheduler identity with background completion metadata",
         });
     }
+    if entry_type == LedgerEntryType::SchedulerJobReconciled
+        && (!crate::types::scheduler_identity_is_valid(object, false)
+            || !matches!(
+                object.get("job_name").and_then(Value::as_str),
+                Some("monthly_hash_chain_verify" | "monthly_signature_verify")
+            ))
+    {
+        return Err(LedgerError::InvalidPayloadField {
+            key: "scheduler_generation".to_owned(),
+            expected: "exact identity of a recoverable verification job",
+        });
+    }
     validate_old_new_key_versions(object)
 }
 
@@ -189,9 +201,10 @@ fn validate_payload_field(
         }
         // monthly_digest 専用フィールド
         "target_year_month" => validate_year_month_value(key, value),
-        "digest_hash" | "timestamp_token_hash" | "public_key_fingerprint" => {
-            validate_digest_hash_value(key, value)
-        }
+        "digest_hash"
+        | "timestamp_token_hash"
+        | "public_key_fingerprint"
+        | "reconciled_entry_hash" => validate_digest_hash_value(key, value),
         "sbc_signature" => validate_signature_hex_value(key, value),
         "created_at" | "activated_at" | "retired_at" | "scheduled_at" => {
             validate_source_event_at_value(key, value)
@@ -221,6 +234,14 @@ fn validate_required_payload_keys(
             "dedupe_key",
             "notification_sink",
             "notification_result",
+        ],
+        LedgerEntryType::SchedulerJobReconciled => &[
+            "job_name",
+            "reconciled_entry_hash",
+            "scheduled_at",
+            "scheduler_generation",
+            "scheduler_owner_id",
+            "target_sequence_no",
         ],
         LedgerEntryType::MonthlyDigest => &[
             "digest_hash",

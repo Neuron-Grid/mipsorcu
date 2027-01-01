@@ -270,6 +270,15 @@ pub(super) fn allowed_metadata_keys(
             "started_at",
             SOURCE_EVENT_AT_KEY,
         ],
+        AuditAction::SchedulerJobReconciled => &[
+            "job_name",
+            "scheduled_at",
+            "scheduler_generation",
+            "scheduler_owner_id",
+            "target_sequence_no",
+            "reconciled_entry_hash",
+            SOURCE_EVENT_AT_KEY,
+        ],
         AuditAction::SchedulerJobFailed => &[
             "error_code",
             "failed_at",
@@ -444,6 +453,14 @@ pub fn required_metadata_keys(action: AuditAction, result: AuditResult) -> &'sta
             "completed_at",
             "duration_ms",
             "result_summary",
+        ],
+        AuditAction::SchedulerJobReconciled => &[
+            "job_name",
+            "scheduled_at",
+            "scheduler_generation",
+            "scheduler_owner_id",
+            "target_sequence_no",
+            "reconciled_entry_hash",
         ],
         AuditAction::SchedulerJobFailed => &[
             "job_name",

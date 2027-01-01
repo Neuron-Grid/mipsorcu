@@ -58,6 +58,31 @@ impl SupabaseClient {
         validate_single_append_receipt(entry, rows)
     }
 
+    // A reconciliation uses only the already observed chain head. No
+    // retry/re-signing is permitted after an ambiguous mutation response.
+    pub(crate) async fn call_scheduler_reconcile(
+        &self,
+        event: &AuditEvent,
+        entry: &SignedLedgerEntry,
+    ) -> Result<AppendLedgerEntryOutcome, SupabaseRpcError> {
+        let params = AppendAuditEventWithLedgerParams::from_event_and_entry(event, entry);
+        let response = self
+            .post_rpc("rpc_scheduler_reconcile_verified", &params)
+            .await?;
+        let rows: Vec<AppendLedgerEntryResponse> = ensure_success(response)
+            .await?
+            .json()
+            .await
+            .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?;
+        let outcome = validate_single_append_receipt(entry, rows)?;
+        if outcome.replayed() {
+            return Err(SupabaseRpcError::InvalidResponse(
+                "scheduler settlement receipt replay refused".into(),
+            ));
+        }
+        Ok(outcome)
+    }
+
     pub async fn fetch_ledger_chain_head(&self) -> Result<LedgerChainHead, SupabaseRpcError> {
         let url = format!(
             "{}/rest/v1/ledger_chain_state?select={LEDGER_CHAIN_STATE_READ_COLUMNS}&chain_id=eq.global&limit=1",

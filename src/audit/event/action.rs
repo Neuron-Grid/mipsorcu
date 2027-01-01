@@ -48,6 +48,8 @@ pub enum AuditAction {
     SchedulerJobStarted,
     /// 定期実行スケジューラ job が正常完了した。
     SchedulerJobCompleted,
+    /// 独立証跡を照合した保留runの監査付き解除。
+    SchedulerJobReconciled,
     /// 定期実行スケジューラ job が失敗した。
     SchedulerJobFailed,
     /// 定期実行スケジューラ job が lock 取得不可などで skip された。
@@ -101,6 +103,7 @@ impl AuditAction {
             "scheduler_job" => Ok(Self::SchedulerJob),
             "scheduler_job_started" => Ok(Self::SchedulerJobStarted),
             "scheduler_job_completed" => Ok(Self::SchedulerJobCompleted),
+            "scheduler_job_reconciled" => Ok(Self::SchedulerJobReconciled),
             "scheduler_job_failed" => Ok(Self::SchedulerJobFailed),
             "scheduler_job_skipped" => Ok(Self::SchedulerJobSkipped),
             "incident_detected" => Ok(Self::IncidentDetected),
@@ -147,6 +150,7 @@ impl AuditAction {
             Self::SchedulerJob => "scheduler_job",
             Self::SchedulerJobStarted => "scheduler_job_started",
             Self::SchedulerJobCompleted => "scheduler_job_completed",
+            Self::SchedulerJobReconciled => "scheduler_job_reconciled",
             Self::SchedulerJobFailed => "scheduler_job_failed",
             Self::SchedulerJobSkipped => "scheduler_job_skipped",
             Self::IncidentDetected => "incident_detected",
@@ -187,6 +191,7 @@ impl AuditAction {
                 | Self::SiemBufferFlushed
                 | Self::SchedulerJobStarted
                 | Self::SchedulerJobCompleted
+                | Self::SchedulerJobReconciled
                 | Self::SchedulerJobSkipped
                 | Self::IncidentNotificationSent
                 | Self::IncidentNotificationSuppressed

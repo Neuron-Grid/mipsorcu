@@ -117,6 +117,16 @@ nonce、AAD、version ID は変更しません。更新対象の元の wrapped D
 
 SBC 管理用の `mipsorcu scheduler recovery-status --job <job_name> --format json` は migration 1540 の読み取り専用 RPC から、DB 時刻に対応する run と lease の状態を表示します。期限切れ・解放済みの lease は旧プロセス停止や外部副作用の証明ではありません。`reconciliation_required` の場合は旧プロセス、実行世代、監査・署名付き台帳、必要な外部保存先を照合してください。このコマンドは保留解除、再実行、DB 更新を行いません。
 
+`mipsorcu scheduler recovery-evidence --job <job_name> --format json` は migration 1560 から現在保留中の実行枠の完了候補を取得し、監査識別子、実行枠・所有者・世代、署名済み payload と観測した台帳 head までのハッシュ連鎖・署名を照合します。複数候補、旧形式、時刻や実行枠の不一致、履歴の取得不足を根拠に解除しません。旧プロセス停止や外部副作用の確認はこの読取機能の対象外であり、`release_authorized` と `retry_authorized` は常に false です。
+
+### 監査付き保留解除 (単一 SBC / Unix)
+
+`monthly_hash_chain_verify` と `monthly_signature_verify` の成功記録だけが対象です。その他の job は外部副作用を独立確認できないため保留を維持します。従来のランダム owner の run も解除できません。
+
+管理者は、SBC 上の排他ロックが有効な永続ローカルファイルシステム（NFS 等の共有 FS は対象外）の専用 0700 ディレクトリ下の絶対パスを `MIPSORCU_SCHEDULER_RECOVERY_SCOPE` に固定し、server と管理 CLI に同じ環境変数を渡します。server の初回起動時には 0600 の32バイト乱数ファイルを作成して同期し、以後は同一ファイルに排他ロックを保持して実行します。ファイルの内容・実体・権限を検査し、job・UTC slot と結び付けて owner を導出します。内容を出力しません。このファイルをコピー・削除・交換してはならず、ディレクトリの所有者・祖先・ファイルシステムを信頼できるホスト管理者が維持することが前提です。異なるホスト、異なる scope、旧 owner、破損したファイルからの保留解除はできません。scope 未設定なら従来の通常実行のみです。
+
+server を停止した状態で `mipsorcu scheduler recovery-settle --job <job_name> --format json --confirm` を実行します。排他 scope が取れない、owner が一致しない、署名済み完了証跡が欠落・不一致・複数、現在の台帳 head または run が変化した場合は解除しません。認証された SBC 管理 CLI が署名とホスト停止を検証し、service_role 専用の migration 1570 RPC が現在の保留中 run と唯一の完了記録を再照合してから、署名付き `scheduler_job_reconciled` 監査・台帳と status=completed を同一 DB transaction で更新します。DB はホストのロックや署名秘密鍵を持たず、この検証済み管理 CLI と service_role の保護を既存の信頼境界とします。応答が不明の場合に自動再試行せず recovery-status で状態を確認します。旧 slot は再実行されず、後続の slot の実行条件だけが回復します。
+
 ## テスト
 
 CI と同じ Rust 1.95.0 を使用し、リポジトリのルートで実行します。Rust の検証は `Cargo.lock` を維持したまま実行します。

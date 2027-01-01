@@ -1282,6 +1282,7 @@ fn all_actions() -> Vec<AuditAction> {
         AuditAction::SchedulerJob,
         AuditAction::SchedulerJobStarted,
         AuditAction::SchedulerJobCompleted,
+        AuditAction::SchedulerJobReconciled,
         AuditAction::SchedulerJobFailed,
         AuditAction::SchedulerJobSkipped,
         AuditAction::IncidentDetected,
@@ -1502,6 +1503,15 @@ fn rust_allowlist_for_action_result(action: AuditAction, result: AuditResult) ->
                 "started_at",
             ]
         }
+        AuditAction::SchedulerJobReconciled => vec![
+            "job_name",
+            "scheduled_at",
+            "scheduler_generation",
+            "scheduler_owner_id",
+            "target_sequence_no",
+            "reconciled_entry_hash",
+            "source_event_at",
+        ],
         AuditAction::SchedulerJobFailed => {
             vec![
                 "error_code",

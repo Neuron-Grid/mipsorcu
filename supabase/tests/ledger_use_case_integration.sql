@@ -497,6 +497,105 @@ select ok(exists(
       and l.payload -> 'scheduler_owner_id' = a.metadata_json -> 'scheduler_owner_id'
     ), 'successful signed payload and audit carry exact matching identity');
 
+-- Read-only recovery candidates bind lookup to the actual held run.
+select is(public.rpc_scheduler_recovery_completion_candidates(
+    'monthly_digest_generate','2026-04-08T12:00:00Z','11111111-1111-4111-8111-111111111111',1),
+    '[]'::jsonb,'no current held run means no candidate');
+select is(public.rpc_acquire_scheduler_lock(
+    'monthly_digest_generate','11111111-1111-4111-8111-111111111111','2026-04-08T12:00:00Z',3600
+    )->>'acquired','true','claim a fixture slot');
+select is(public.rpc_scheduler_recovery_completion_candidates(
+    'monthly_digest_generate','2026-04-08T12:00:00Z','11111111-1111-4111-8111-111111111111',1),
+    '[]'::jsonb,'active lease not a recovery candidate');
+select ok(public.rpc_release_scheduler_lock(
+    'monthly_digest_generate','11111111-1111-4111-8111-111111111111',1),'release fixture lease');
+select is(jsonb_array_length(public.rpc_scheduler_recovery_completion_candidates(
+    'monthly_digest_generate','2026-04-08T12:00:00Z','11111111-1111-4111-8111-111111111111',1)),
+    1,'enumerate by slot even when the candidate generation disagrees');
+select is(public.rpc_scheduler_recovery_completion_candidates(
+    'monthly_digest_generate','2026-04-08T12:00:00Z','11111111-1111-4111-8111-111111111111',71)
+    ,'[]'::jsonb,'caller cannot select a different run generation');
+select is(public.rpc_scheduler_recovery_completion_candidates(
+    'monthly_digest_generate','2026-04-08T12:00:00Z','22222222-2222-4222-8222-222222222222',1)
+    ,'[]'::jsonb,'caller cannot select a different owner');
+select test_helpers.append_operational(14, 'scheduler_job_completed','scheduler_job_completed',
+    '{"job_name":"monthly_digest_generate","started_at":"2026-04-08T12:00:59Z","completed_at":"2026-04-08T12:01:00Z","duration_ms":1000,"result_summary":{},"scheduled_at":"2026-04-08T12:00:00Z","scheduler_owner_id":"11111111-1111-4111-8111-111111111111","scheduler_generation":1}',
+    '{"job_name":"monthly_digest_generate","duration_ms":1000,"trigger":"background","scheduled_at":"2026-04-08T12:00:00Z","scheduler_owner_id":"11111111-1111-4111-8111-111111111111","scheduler_generation":1}');
+select is(jsonb_array_length(public.rpc_scheduler_recovery_completion_candidates(
+    'monthly_digest_generate','2026-04-08T12:00:00Z','11111111-1111-4111-8111-111111111111',1)),
+    2,'conflicting completion rows remain visible for independent refusal');
+select is(public.rpc_scheduler_recovery_snapshot('monthly_digest_generate')->'run'->>'status',
+    'started','lookup cannot settle the held run');
+select ok(not has_function_privilege('authenticated','public.rpc_scheduler_recovery_completion_candidates(text,text,uuid,bigint)','execute'),
+    'no authenticated recovery evidence RPC grant');
+select ok(not has_function_privilege('anon','public.rpc_scheduler_recovery_completion_candidates(text,text,uuid,bigint)','execute'),
+    'no anonymous recovery evidence RPC grant');
+select ok(has_function_privilege('service_role','public.rpc_scheduler_recovery_completion_candidates(text,text,uuid,bigint)','execute'),
+    'service role may read candidates');
+
+-- Structural DB transaction tests: real cryptographic and host-scope
+-- validation is independently covered by the Rust recovery fixture.
+select is(public.rpc_acquire_scheduler_lock(
+    'monthly_hash_chain_verify','11111111-1111-4111-8111-111111111111','2026-04-01T02:00:00Z',3600
+    )->>'acquired','true','claim verification fixture slot');
+select test_helpers.append_operational(15,'scheduler_job_completed','scheduler_job_completed',
+    '{"job_name":"monthly_hash_chain_verify","started_at":"2026-04-08T12:00:59Z","completed_at":"2026-04-08T12:01:00Z","duration_ms":1000,"result_summary":{},"scheduled_at":"2026-04-01T02:00:00Z","scheduler_owner_id":"11111111-1111-4111-8111-111111111111","scheduler_generation":1}',
+    '{"job_name":"monthly_hash_chain_verify","duration_ms":1000,"trigger":"background","scheduled_at":"2026-04-01T02:00:00Z","scheduler_owner_id":"11111111-1111-4111-8111-111111111111","scheduler_generation":1}');
+
+create function test_helpers.settle_scheduler(p_override jsonb, p_previous bytea) returns void language plpgsql as $$
+declare
+    e uuid := gen_random_uuid();
+    payload jsonb := jsonb_build_object(
+        'job_name','monthly_hash_chain_verify','scheduled_at','2026-04-01T02:00:00Z',
+        'scheduler_owner_id','11111111-1111-4111-8111-111111111111','scheduler_generation',1,
+        'target_sequence_no',15,'reconciled_entry_hash',repeat('ff',32)
+    ) || p_override;
+begin
+    perform public.rpc_scheduler_reconcile_verified(
+        e,gen_random_uuid(),null,null,'scheduler_job_reconciled',null,'success',null,
+        payload || jsonb_build_object('source_event_at','2026-04-08T12:02:00Z'),
+        gen_random_uuid(),16,'scheduler_job_reconciled','2026-04-08T12:02:00Z',e,null,null,payload,
+        1,p_previous,decode(repeat('ab',32),'hex'),'sha3-256',decode(repeat('aa',64),'hex'),'ed25519',1
+    );
+end;
+$$;
+select throws_ok($$select test_helpers.settle_scheduler('{}',decode(repeat('ff',32),'hex'))$$,
+    '22023','scheduler_recovery_changed','cannot settle an active lease');
+select ok(public.rpc_release_scheduler_lock('monthly_hash_chain_verify','11111111-1111-4111-8111-111111111111',1),
+    'release verification fixture lease');
+select throws_ok($$select test_helpers.settle_scheduler('{"scheduler_generation":2}',decode(repeat('ff',32),'hex'))$$,
+    '22023','scheduler_recovery_changed','cannot substitute held generation');
+select throws_ok($$select test_helpers.settle_scheduler('{"job_name":"monthly_archive_upload"}',decode(repeat('ff',32),'hex'))$$,
+    '22023','invalid_rpc_input','unsupported job stays held');
+select throws_ok($$select test_helpers.settle_scheduler(jsonb_build_object('reconciled_entry_hash',repeat('00',32)),decode(repeat('ff',32),'hex'))$$,
+    '22023','invalid_rpc_input','cannot substitute verified prior hash');
+select throws_like($$select test_helpers.settle_scheduler('{}',decode(repeat('00',32),'hex'))$$,
+    '%hash%','stale observed head aborts settlement');
+select is((select count(*) from public.audit_events where action = 'scheduler_job_reconciled'),0::bigint,
+    'failed settlement rolls back audit append');
+select is(public.rpc_scheduler_recovery_snapshot('monthly_hash_chain_verify')->'run'->>'status','started',
+    'failed settlement does not clear held state');
+select lives_ok($$select test_helpers.settle_scheduler('{}',decode(repeat('ff',32),'hex'))$$,
+    'exact unique completion settles with one audit and ledger append');
+select is(public.rpc_scheduler_recovery_snapshot('monthly_hash_chain_verify')->'run'->>'status','completed',
+    'atomic settlement closes the exact held run');
+select is((select count(*) from public.audit_events where action='scheduler_job_reconciled'),1::bigint,
+    'exactly one reconciliation audit');
+select is((select count(*) from public.ledger_entries where entry_type='scheduler_job_reconciled' and sequence_no=16),1::bigint,
+    'exactly one reconciliation signed ledger row');
+select throws_ok($$select test_helpers.settle_scheduler('{}',decode(repeat('ff',32),'hex'))$$,
+    '22023','scheduler_recovery_changed','settlement is never replayed');
+select is(public.rpc_acquire_scheduler_lock(
+    'monthly_hash_chain_verify','11111111-1111-4111-8111-111111111111','2026-04-01T02:00:00Z',3600
+    )->>'acquired','false','old slot never reexecutes');
+select is(public.rpc_acquire_scheduler_lock(
+    'monthly_hash_chain_verify','22222222-2222-4222-8222-222222222222','2026-05-01T02:00:00Z',3600
+    )->>'acquired','true','later slot can be claimed after audit settlement');
+select ok(not has_function_privilege('authenticated','public.rpc_scheduler_reconcile_verified(uuid,uuid,uuid,text,text,uuid,text,integer,jsonb,uuid,bigint,text,text,uuid,uuid,text,jsonb,integer,bytea,bytea,text,bytea,text,integer)','execute'),
+    'user role cannot settle');
+select ok(not has_table_privilege('service_role','public.scheduler_job_runs','update'),
+    'service role cannot directly update scheduler run');
+
 select * from finish();
 
 rollback;

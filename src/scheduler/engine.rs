@@ -180,7 +180,10 @@ async fn run_scheduled_job(
     let Some(scheduled_at_source) = source_event_at(scheduled_at) else {
         return;
     };
-    let owner_id = match new_scheduler_owner_id() {
+    let owner_id = match super::recovery_scope::server_owner(spec.name.as_str(), scheduled_at)
+        .map_err(|_| ())
+        .and_then(|bound| bound.map_or_else(new_scheduler_owner_id, Ok))
+    {
         Ok(owner_id) => owner_id,
         Err(()) => {
             tracing::error!(

@@ -225,6 +225,16 @@ fn server_env_filter(rust_log: Option<&str>) -> EnvFilter {
 }
 
 async fn run_server_with_config(config: config::AppConfig) {
+    if config.scheduler_enabled
+        && let Err(code) = scheduler::recovery_scope::init_server_scope()
+    {
+        tracing::error!(
+            error_code = code,
+            "scheduler recovery scope initialization failed"
+        );
+        std::process::exit(1);
+    }
+
     let listen_addr = config.listen_addr;
     tracing::info!(listen_addr = %listen_addr, "starting mipsorcu");
 
