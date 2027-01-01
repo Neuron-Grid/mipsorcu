@@ -23,14 +23,20 @@ use serde::Serialize;
 use crate::archive::{ArchiveBackend, ArchiveObjectKey, ArchiveOpaqueObject};
 use crate::audit::RequestId;
 use crate::incident::{IncidentRecorder, digest_timestamping_incident_input};
-use crate::ledger::MonthlyDigestPeriod;
+use crate::ledger::{
+    LedgerEntryId, LedgerEntryType, LedgerHash, LedgerResult, LedgerSequenceNo,
+    MonthlyDigestPeriod, SignedMonthlyDigest,
+};
 use crate::server::archive::{
     ArchiveCliError, build_audit_recorder, build_backend, build_ledger_appender,
-    build_supabase_client, fetch_materials, reconstruct_signed_digest,
+    build_supabase_client,
 };
 use crate::server::config::AppConfig;
 use crate::server::ledger_appender::LedgerAppender;
-use crate::server::supabase::SupabaseClient;
+use crate::server::supabase::{
+    AuditUiLedgerEntriesParams, AuditUiLedgerEntryRow, LedgerVerificationMaterialRow,
+    SupabaseClient,
+};
 use crate::server::use_cases::request_timestamping_for_digest::{
     RequestTimestampingError, acquire_token, record_digest_timestamping_failure_audit,
     record_digest_timestamping_success,
@@ -437,8 +443,14 @@ async fn run_verify_command(
     period: MonthlyDigestPeriod,
 ) -> Result<TimestampingVerifyOutput, TimestampingCliError> {
     let supabase_client = build_supabase_client(config)?;
-    let materials = fetch_materials(&supabase_client, &period).await?;
-    let signed_digest = reconstruct_signed_digest(&materials)?;
+    let input = VerifyMonthlyDigestInput {
+        period: period.clone(),
+        request_id: RequestId::generate()
+            .map_err(|error| TimestampingCliError::Config(error.to_string()))?,
+    };
+    let signed_digest = verify_monthly_digest(&supabase_client, &input)
+        .await
+        .map_err(|error| TimestampingCliError::VerifyDigestFailed(error.to_string()))?;
 
     let provider = build_provider(config)?;
     let provider_kind = provider.kind_label().to_owned();
@@ -476,7 +488,28 @@ async fn run_verify_command(
                 .await
             {
                 Ok(TimestampVerification::Valid(meta)) => {
-                    ("valid", None, Some(meta.tsa_serial_hex), meta.gen_time)
+                    let token_hash = TimestampingTokenHash::from_token(&token);
+                    match verify_timestamp_ledger_binding(
+                        &supabase_client,
+                        &signed_digest,
+                        token_hash,
+                    )
+                    .await
+                    {
+                        Ok(true) => ("valid", None, Some(meta.tsa_serial_hex), meta.gen_time),
+                        Ok(false) => (
+                            "invalid",
+                            Some("digest_timestamping_verify_invalid"),
+                            None,
+                            None,
+                        ),
+                        Err(_) => (
+                            "error",
+                            Some("digest_timestamping_verify_failed"),
+                            None,
+                            None,
+                        ),
+                    }
                 }
                 Ok(TimestampVerification::Invalid { failure_kind }) => {
                     tracing::warn!(
@@ -516,6 +549,125 @@ async fn run_verify_command(
         tsa_serial,
         gen_time,
     })
+}
+
+/// 既存の読み取り専用 RPC で、保存 token を同じ月の署名済み ledger 記録に結び付ける。
+/// DB の検索結果の完全性と公開鍵レジストリは既存の監査モデルに従う。
+/// これは TSA 証明書チェーンや CMS 署名の検証ではない。
+async fn verify_timestamp_ledger_binding(
+    client: &SupabaseClient,
+    digest: &SignedMonthlyDigest,
+    token_hash: TimestampingTokenHash,
+) -> Result<bool, TimestampingCliError> {
+    let failure =
+        || TimestampingCliError::VerifyDigestFailed("timestamping ledger lookup failed".to_owned());
+    let first = digest
+        .end_sequence_no
+        .as_i64()
+        .map_err(|_| failure())?
+        .checked_add(1)
+        .ok_or_else(failure)?;
+    let mut end = i64::try_from(
+        client
+            .fetch_ledger_chain_head()
+            .await
+            .map_err(|_| failure())?
+            .last_sequence_no(),
+    )
+    .map_err(|_| failure())?;
+    let mut found = false;
+    // 固定した上限から降順 keyset pagination。新規 append で検索範囲を動かさない。
+    while end >= first {
+        let rows = client
+            .fetch_audit_ui_ledger_entries(AuditUiLedgerEntriesParams {
+                p_limit: 100,
+                p_offset: 0,
+                p_start_sequence_no: Some(first),
+                p_end_sequence_no: Some(end),
+                p_entry_type: Some(LedgerEntryType::DigestTimestamped),
+                p_result: Some("success".to_owned()),
+            })
+            .await
+            .map_err(|_| failure())?;
+        if rows.is_empty() {
+            break;
+        }
+        if rows.len() > 100 {
+            return Ok(false);
+        }
+        for candidate in rows {
+            if candidate.sequence_no < first
+                || candidate.sequence_no > end
+                || candidate.entry_type != "digest_timestamped"
+                || candidate.result != "success"
+            {
+                return Ok(false);
+            }
+            end = candidate.sequence_no - 1;
+            let Some(month) = candidate
+                .payload
+                .get("target_year_month")
+                .and_then(|value| value.as_str())
+            else {
+                return Ok(false);
+            };
+            if MonthlyDigestPeriod::parse(month).is_err() {
+                return Ok(false);
+            }
+            if month != digest.period.as_str() {
+                continue;
+            }
+            let sequence =
+                LedgerSequenceNo::from_i64(candidate.sequence_no).map_err(|_| failure())?;
+            let materials = client
+                .export_ledger_verification_materials(sequence, sequence)
+                .await
+                .map_err(|_| failure())?;
+            let [material] = materials.as_slice() else {
+                return Ok(false);
+            };
+            if !matches_timestamp_ledger_record(&candidate, material, digest, token_hash) {
+                return Ok(false);
+            }
+            found = true;
+        }
+    }
+    Ok(found)
+}
+
+fn matches_timestamp_ledger_record(
+    candidate: &AuditUiLedgerEntryRow,
+    material: &LedgerVerificationMaterialRow,
+    digest: &SignedMonthlyDigest,
+    token_hash: TimestampingTokenHash,
+) -> bool {
+    let Ok(entry) = material.try_restore_signed_ledger_entry() else {
+        return false;
+    };
+    let Ok(Some(key)) = material.try_restore_verifying_key() else {
+        return false;
+    };
+    if LedgerEntryId::parse(&candidate.ledger_entry_id)
+        .ok()
+        .as_ref()
+        != Some(entry.ledger_entry_id())
+        || LedgerSequenceNo::from_i64(candidate.sequence_no).ok() != Some(entry.sequence_no())
+        || LedgerHash::from_bytea_hex(&candidate.entry_hash).ok() != Some(entry.entry_hash())
+        || entry.sequence_no() <= digest.end_sequence_no
+        || entry.entry_type() != LedgerEntryType::DigestTimestamped
+        || entry.result() != LedgerResult::Success
+        || entry.source_event_id().is_none()
+        || entry.recompute_entry_hash() != entry.entry_hash()
+        || entry.verify_signature(&key).is_err()
+    {
+        return false;
+    }
+    let expected_payload = serde_json::json!({
+        "target_year_month": digest.period.as_str(),
+        "digest_hash": digest.digest_hash.to_hex(),
+        "timestamp_token_hash": token_hash.to_hex(),
+    });
+    entry.payload().as_value() == expected_payload && candidate.payload == expected_payload
 }
 
 /// `RequestTimestampingError` を CLI エラーへ変換する（error code のみ、秘密を含まない）。

@@ -103,6 +103,8 @@ nonce、AAD、version ID は変更しません。更新対象の元の wrapped D
 
 新規 alias の登録・名前変更では、UUID と解釈できる名前をサーバー側でも拒否します。既存の alias は API の一覧・明示的な alias 解決と ID 指定による名前変更・削除で扱えます。
 
+`mipsorcu timestamping verify` は月次 digest の署名・台帳範囲、保存 token の message imprint、同月の署名済み `digest_timestamped` 記録にある token の SHA3-256 ハッシュを照合します。記録の欠損・不一致は合格にしません。既存の公開鍵レジストリと読み取り RPC を前提とし、RFC 3161 の TSA 証明書チェーンおよび CMS 署名の検証は未実装です。
+
 ## テスト
 
 CI と同じ Rust 1.95.0 を使用し、リポジトリのルートで実行します。Rust の検証は `Cargo.lock` を維持したまま実行します。
