@@ -158,6 +158,43 @@ fn metadata_object(contract: &AuditMetadataContract) -> Map<String, Value> {
         .unwrap_or_else(|| panic!("{} metadata fixture must be a JSON object", contract.name))
 }
 
+#[test]
+fn reconciliation_review_audit_accepts_new_start_binding_and_legacy_contract() {
+    for job in [
+        "quarterly_signing_key_review_reminder",
+        "quarterly_auditor_privilege_review_reminder",
+    ] {
+        let mut metadata = json!({
+            "job_name":job,"scheduled_at":"2026-07-01T05:10:00Z",
+            "scheduler_owner_id":"11111111-1111-4111-8111-111111111111","scheduler_generation":1,
+            "target_sequence_no":10,"reconciled_entry_hash":"ab".repeat(32),
+            "start_audit_event_id":"22222222-2222-4222-8222-222222222222",
+            "source_event_at":"2026-07-01T05:10:02Z"
+        });
+        let validate = |value: Value| {
+            AuditMetadata::new(value)
+                .unwrap()
+                .validate_allowlist_for_action(
+                    AuditAction::SchedulerJobReconciled,
+                    AuditResult::Success,
+                )
+        };
+        assert!(validate(metadata.clone()).is_ok());
+        metadata["start_audit_event_id"] = json!("not-a-uuid");
+        assert!(validate(metadata.clone()).is_err());
+        metadata
+            .as_object_mut()
+            .unwrap()
+            .remove("start_audit_event_id");
+        assert!(
+            validate(metadata.clone()).is_ok(),
+            "historic records lack start audit ID"
+        );
+        metadata["job_name"] = json!("quarterly_restore_drill_reminder");
+        assert!(validate(metadata).is_err());
+    }
+}
+
 fn all_actions() -> Vec<AuditAction> {
     vec![
         AuditAction::EncryptCreate,

@@ -121,11 +121,13 @@ SBC 管理用の `mipsorcu scheduler recovery-status --job <job_name> --format j
 
 ### 監査付き保留解除 (単一 SBC / Unix)
 
-`monthly_hash_chain_verify` と `monthly_signature_verify` の成功記録だけが対象です。その他の job は外部副作用を独立確認できないため保留を維持します。従来のランダム owner の run も解除できません。
+`monthly_hash_chain_verify`、`monthly_signature_verify`、`quarterly_signing_key_review_reminder`、`quarterly_auditor_privilege_review_reminder` の成功記録だけが対象です。四半期の2 reminder は監査のみを行い、鍵や権限を変更せず、自動補完も行いません。その他の job は外部副作用を独立確認できないため保留を維持します。従来のランダム owner の run も解除できません。
 
 管理者は、SBC 上の排他ロックが有効な永続ローカルファイルシステム（NFS 等の共有 FS は対象外）の専用 0700 ディレクトリ下の絶対パスを `MIPSORCU_SCHEDULER_RECOVERY_SCOPE` に固定し、server と管理 CLI に同じ環境変数を渡します。server の初回起動時には 0600 の32バイト乱数ファイルを作成して同期し、以後は同一ファイルに排他ロックを保持して実行します。ファイルの内容・実体・権限を検査し、job・UTC slot と結び付けて owner を導出します。内容を出力しません。このファイルをコピー・削除・交換してはならず、ディレクトリの所有者・祖先・ファイルシステムを信頼できるホスト管理者が維持することが前提です。異なるホスト、異なる scope、旧 owner、破損したファイルからの保留解除はできません。scope 未設定なら従来の通常実行のみです。
 
-server を停止した状態で `mipsorcu scheduler recovery-settle --job <job_name> --format json --confirm` を実行します。排他 scope が取れない、owner が一致しない、署名済み完了証跡が欠落・不一致・複数、現在の台帳 head または run が変化した場合は解除しません。認証された SBC 管理 CLI が署名とホスト停止を検証し、service_role 専用の migration 1570 RPC が現在の保留中 run と唯一の完了記録を再照合してから、署名付き `scheduler_job_reconciled` 監査・台帳と status=completed を同一 DB transaction で更新します。DB はホストのロックや署名秘密鍵を持たず、この検証済み管理 CLI と service_role の保護を既存の信頼境界とします。応答が不明の場合に自動再試行せず recovery-status で状態を確認します。旧 slot は再実行されず、後続の slot の実行条件だけが回復します。
+server を停止した状態で `mipsorcu scheduler recovery-settle --job <job_name> --format json --confirm` を実行します。排他 scope が取れない、owner が一致しない、署名済み完了証跡が欠落・不一致・複数、同一実行枠の開始監査が1件でない、矛盾する失敗・追加完了監査、開始時刻と完了監査の不一致、現在の台帳 head または run が変化した場合は解除しません。migration 1580 では取得した開始監査IDを新しい署名付き解除記録に含め、同じ開始監査をDB内で再照合します。旧署名記録の検証は維持しますが、開始監査IDのない旧writerからの新規解除は拒否します。認証された SBC 管理 CLI が署名とホスト停止を検証し、service_role 専用の migration 1570/1580 RPC が現在の保留中 run と唯一の完了記録を再照合してから、署名付き `scheduler_job_reconciled` 監査・台帳と status=completed を同一 DB transaction で更新します。DB はホストのロックや署名秘密鍵を持たず、この検証済み管理 CLI と service_role の保護を既存の信頼境界とします。応答が不明の場合に自動再試行せず recovery-status で状態を確認します。旧 slot は再実行されず、後続の slot の実行条件だけが回復します。
+
+矛盾する失敗監査は DB 上の監査正本を確認します。さらに migration 1590 では、同じ scope の専用ディレクトリ内で実行ごとの 0600 の2ファイルを新規確保し、その実体と実行識別子を結合する ACK binding を完了台帳と監査に署名付きで記録します。正常な新規 append の受領証明が検証できた場合に限り、受領内容を同期して commit marker を同期します。この地点以後は run 状態の更新が失敗しても同じ run の失敗監査を生成しません。応答喪失や誤った受領証明では marker を確定せず、DB に成功記録が存在しても保留が続きます。marker の準備・同期に失敗しても通常実行の成功を妨げませんが、後の保留解除はできません。旧署名記録の読み取りは維持し、ACK binding のない旧 run/旧 writer は新規解除対象外です。scope ファイルと同様、marker をコピー・削除・交換しないでください。ホスト管理者と専用ローカルファイルシステムを信頼する前提です。本番運用資格は別途確認が必要です。
 
 ## テスト
 

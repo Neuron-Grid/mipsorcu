@@ -563,6 +563,82 @@ fn scheduler_completion_identity_participates_in_canonical_hash() -> TestResult 
     Ok(())
 }
 
+/// The pre-lifecycle canonical payload remains unchanged and old signed
+/// reconciliations remain verifiable. Every new start ID changes the hash.
+#[test]
+fn scheduler_reconciliation_legacy_canonical_and_new_start_binding() -> TestResult {
+    let legacy = json!({
+        "job_name":"monthly_hash_chain_verify","reconciled_entry_hash":"ab".repeat(32),
+        "scheduled_at":"2026-06-01T02:00:00Z","scheduler_generation":1,
+        "scheduler_owner_id":"11111111-1111-4111-8111-111111111111","target_sequence_no":10,
+    });
+    let draft = |payload| -> Result<LedgerEntryDraft, Box<dyn std::error::Error>> {
+        Ok(LedgerEntryDraft::new(LedgerEntryDraftParts {
+            ledger_entry_id: LedgerEntryId::parse("33333333-3333-4333-8333-333333333333")?,
+            sequence_no: LedgerSequenceNo::new(11)?,
+            entry_type: LedgerEntryType::SchedulerJobReconciled,
+            source_event_at: SourceEventAt::parse("2026-06-01T02:01:00Z")?,
+            request_id: RequestId::parse("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")?,
+            source_event_id: Some(mipsorcu::AuditEventId::parse(
+                "22222222-2222-4222-8222-222222222222",
+            )?),
+            target_secret_id: None,
+            target_secret_version_id: None,
+            actor_user_id: None,
+            actor_device_id: None,
+            result: LedgerResult::Success,
+            error_code: None,
+            payload: LedgerPayload::new(LedgerEntryType::SchedulerJobReconciled, payload)?,
+            previous_entry_hash: LedgerHash::from_hex(&"ab".repeat(32))?,
+            signature_key_version: LedgerSignatureKeyVersion::new(1)?,
+        })?)
+    };
+    // Independent Python SHA3 calculation over the frozen v1 canonical
+    // serialization and pre-1580 payload key sequence.
+    let expected = "7f77915f325ffeec9f4cba1622b41fd499b2e3daab0274007877ce5ade5cab64";
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed)?;
+    let key = LedgerSigningKey::from_secret_key_bytes(LedgerSignatureKeyVersion::new(1)?, &seed)?;
+    let old = draft(legacy.clone())?.sign(&key)?;
+    assert_eq!(old.entry_hash().to_hex(), expected);
+    let restored = SignedLedgerEntry::from_stored_parts(SignedLedgerEntryParts {
+        ledger_entry_id: old.ledger_entry_id().clone(),
+        sequence_no: old.sequence_no(),
+        entry_type: old.entry_type(),
+        source_event_at: old.source_event_at().clone(),
+        request_id: old.request_id().clone(),
+        source_event_id: old.source_event_id().cloned(),
+        target_secret_id: None,
+        target_secret_version_id: None,
+        actor_user_id: None,
+        actor_device_id: None,
+        result: old.result(),
+        error_code: None,
+        payload: LedgerPayload::new(old.entry_type(), legacy.clone())?,
+        previous_entry_hash: old.previous_entry_hash(),
+        entry_hash: old.entry_hash(),
+        signature: old.signature(),
+        signature_key_version: old.signature_key_version(),
+    })?;
+    assert_eq!(restored.recompute_entry_hash(), old.entry_hash());
+    restored.verify_signature(&key.verification_key())?;
+    let mut new = legacy.clone();
+    new["start_audit_event_id"] = json!("44444444-4444-4444-8444-444444444444");
+    let new_hash = LedgerHash::from_canonical_payload(&draft(new.clone())?.canonical_payload()?);
+    assert_ne!(old.entry_hash(), new_hash);
+    new["start_audit_event_id"] = json!("55555555-5555-4555-8555-555555555555");
+    assert_ne!(
+        LedgerHash::from_canonical_payload(&draft(new.clone())?.canonical_payload()?),
+        new_hash
+    );
+    new["start_audit_event_id"] = json!("not-a-uuid");
+    assert!(draft(new).is_err());
+    let mut invalid = legacy;
+    invalid["job_name"] = json!("quarterly_restore_drill_reminder");
+    assert!(draft(invalid).is_err());
+    Ok(())
+}
+
 #[test]
 fn scheduler_job_completed_payload_accepts_supported_triggers() -> TestResult {
     for trigger in ["startup", "background", "cli"] {

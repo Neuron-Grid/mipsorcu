@@ -2538,6 +2538,28 @@ values
         ]
     ),
     (
+        'scheduler_job_reconciled quarterly canonical start binding',
+        'scheduler_job_reconciled',
+        'success',
+        jsonb_build_object(
+            'job_name', 'quarterly_signing_key_review_reminder',
+            'scheduled_at', '2026-07-01T05:10:00Z',
+            'scheduler_owner_id', '33333333-3333-4333-8333-333333333333',
+            'scheduler_generation', 1,
+            'start_audit_event_id', '44444444-4444-4444-8444-444444444444',
+            'completion_ack_binding', repeat('96',32),
+            'target_sequence_no', 12,
+            'reconciled_entry_hash', repeat('ef', 32),
+            'source_event_at', '2026-07-01T05:10:02Z'
+        ),
+        -- New RPC requires start_audit_event_id; historical records remain valid
+        -- according to the shared metadata schema without this optional key.
+        array[
+            'job_name', 'scheduled_at', 'scheduler_owner_id', 'scheduler_generation',
+            'target_sequence_no', 'reconciled_entry_hash', 'source_event_at'
+        ]
+    ),
+    (
         'scheduler_job_failed failure',
         'scheduler_job_failed',
         'failure',

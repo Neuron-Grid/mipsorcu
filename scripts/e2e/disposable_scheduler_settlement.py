@@ -239,6 +239,21 @@ def run_suite(config, app_env, scratch, fault, rest_port):
     require(call(operator_env, NEGATIVE, "recovery-status")["snapshot"]["run"] == held[NEGATIVE],
             "missing-proof hold changed")
 
+    # The isolated server is stopped and this test owns its private scope.
+    # A signed completion is not evidence of receiving its append receipt.
+    marker = scope_dir / (f".mipsorcu-ack-{held[POSITIVE]['owner_id']}-"
+                          f"{held[POSITIVE]['fencing_token']}.commit")
+    require(marker.is_file() and marker.stat().st_size == 32,
+            "validated completion did not persist its commit marker")
+    held_marker = marker.with_suffix(".test-held")
+    marker.rename(held_marker)
+    try:
+        call(operator_env, POSITIVE, "recovery-settle", expect=2,
+             error="scheduler_ack_missing")
+        require(head() == initial and not fault.settlements,
+                "missing ACK reached a mutation")
+    finally:
+        held_marker.rename(marker)
     settled = call(operator_env, POSITIVE, "recovery-settle")
     require(settled["outcome"] == "reconciled_completed"
             and settled["job_name"] == POSITIVE

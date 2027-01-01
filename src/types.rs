@@ -20,3 +20,4 @@ pub use time::{CreatedAt, SourceEventAt};
 
 pub(crate) use scheduler_identity::scheduler_identity_is_valid;
 pub(crate) use scheduler_identity::scheduler_owner_is_canonical;
+pub(crate) use scheduler_identity::scheduler_success_recovery_job_allowed;

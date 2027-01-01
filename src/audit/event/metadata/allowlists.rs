@@ -260,6 +260,7 @@ pub(super) fn allowed_metadata_keys(
             SOURCE_EVENT_AT_KEY,
         ],
         AuditAction::SchedulerJobCompleted => &[
+            "completion_ack_binding",
             "completed_at",
             "duration_ms",
             "job_name",
@@ -271,10 +272,12 @@ pub(super) fn allowed_metadata_keys(
             SOURCE_EVENT_AT_KEY,
         ],
         AuditAction::SchedulerJobReconciled => &[
+            "completion_ack_binding",
             "job_name",
             "scheduled_at",
             "scheduler_generation",
             "scheduler_owner_id",
+            "start_audit_event_id",
             "target_sequence_no",
             "reconciled_entry_hash",
             SOURCE_EVENT_AT_KEY,

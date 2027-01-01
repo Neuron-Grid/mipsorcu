@@ -172,6 +172,7 @@ impl LedgerEntryType {
                 &["digest_hash", "target_year_month", "timestamp_token_hash"]
             }
             Self::SchedulerJobCompleted => &[
+                "completion_ack_binding",
                 "duration_ms",
                 "job_name",
                 "scheduled_at",
@@ -181,11 +182,13 @@ impl LedgerEntryType {
                 "trigger",
             ],
             Self::SchedulerJobReconciled => &[
+                "completion_ack_binding",
                 "job_name",
                 "reconciled_entry_hash",
                 "scheduled_at",
                 "scheduler_generation",
                 "scheduler_owner_id",
+                "start_audit_event_id",
                 "target_sequence_no",
             ],
             Self::IncidentDetected => &[

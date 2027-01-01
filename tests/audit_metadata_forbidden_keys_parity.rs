@@ -1494,6 +1494,7 @@ fn rust_allowlist_for_action_result(action: AuditAction, result: AuditResult) ->
             vec![
                 "completed_at",
                 "duration_ms",
+                "completion_ack_binding",
                 "job_name",
                 "result_summary",
                 "scheduled_at",
@@ -1504,10 +1505,12 @@ fn rust_allowlist_for_action_result(action: AuditAction, result: AuditResult) ->
             ]
         }
         AuditAction::SchedulerJobReconciled => vec![
+            "completion_ack_binding",
             "job_name",
             "scheduled_at",
             "scheduler_generation",
             "scheduler_owner_id",
+            "start_audit_event_id",
             "target_sequence_no",
             "reconciled_entry_hash",
             "source_event_at",

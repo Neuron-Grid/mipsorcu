@@ -5,6 +5,18 @@ use uuid::Uuid;
 
 use super::SourceEventAt;
 
+/// Only jobs whose successful body has no external or data-mutation side
+/// effects may use the scope-backed manual success reconciliation.
+pub(crate) fn scheduler_success_recovery_job_allowed(job: &str) -> bool {
+    matches!(
+        job,
+        "monthly_hash_chain_verify"
+            | "monthly_signature_verify"
+            | "quarterly_signing_key_review_reminder"
+            | "quarterly_auditor_privilege_review_reminder"
+    )
+}
+
 pub(crate) fn scheduler_owner_is_canonical(value: &Value) -> bool {
     value.as_str().is_some_and(|text| {
         Uuid::parse_str(text).is_ok_and(|uuid| uuid.hyphenated().to_string() == text)

@@ -85,6 +85,8 @@ python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --scheduler-
 
 専用のループバック Gateway においてのみ、対象の2ジョブのうち hash-chain 検証は実署名付き完了記録の後の状態確定 RPC を拒否し、signature 検証は完了監査・台帳の同時追記 RPC を拒否します。他ジョブの取得はその専用試験でのみ遮断します。実 server が生成した scope・実行所有者・世代で本物の保留を作り、server 生存中の解除拒否、停止後の署名・証明一致、証跡不足・scope 不在・確認引数不在での拒否、正しい一度だけの解除、通常 JWT の直接 RPC 拒否、旧 slot の取得拒否、実 auditor CLI による新しい台帳署名検証を確認します。最後に独立 SQL で run / audit / ledger の状態および対象外の保留維持を突合します。故障注入コードは通常の server / 本番にはありません。実機・外部通信・本番認証情報は使いません。
 
+1580 以後は実際の開始監査IDが署名済み解除 payload に結合していることも独立 SQL で突合します。四半期2 reminder のみの拡張は、現在時刻を変更せずに任意の日付で本番 server の予定枠を起動できないため、固定予定枠での Rust scheduler/署名付きRPC合成試験と実隔離DBの pgTAP を別に実行します。日付依存の実server起動資格はこれらの対照だけでは証明しません。
+
 `secret_versions` と `secrets` は二つの外部キーで結ばれています。読み取り時に `secret_versions_secret_id_fkey` を指定し、PostgREST の結合先を固定します。所有者による復号まで確認してください。結合が正しくても、暗号化に使った作成時刻と DB から取得した時刻が異なると、復号時の AAD 認証に失敗します。
 
 ## 使い捨て環境での障害注入

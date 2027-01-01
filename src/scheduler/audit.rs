@@ -49,18 +49,43 @@ pub(crate) async fn record_scheduler_completed(
     completed_at: &SourceEventAt,
     summary: &JobExecutionSummary,
 ) -> Result<(), &'static str> {
-    let metadata = AuditMetadata::new(with_run_identity(
+    // Intents are prepared before the signed completion, but only a fresh
+    // validated append receipt may publish an ACK. Unavailable ACK evidence
+    // does not turn normal job execution into a failure.
+    #[cfg(unix)]
+    let ack = if let Some(lease) = lease {
+        let job = spec.name.as_str();
+        match tokio::task::spawn_blocking(move || {
+            super::recovery_scope::prepare_completion_ack(job, lease)
+        })
+        .await
+        {
+            Ok(Ok(intent)) => intent,
+            _ => {
+                tracing::warn!(job_name = job, "scheduler recovery ACK intent unavailable");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(unix)]
+    let ack_binding = ack.as_ref().map(|intent| intent.binding());
+    #[cfg(not(unix))]
+    let ack_binding: Option<&str> = None;
+    let mut metadata_value = with_run_identity(
         json!({
-            "job_name": spec.name.as_str(),
-            "started_at": started_at.as_str(),
-            "completed_at": completed_at.as_str(),
-            "duration_ms": summary.duration_ms,
-            "result_summary": summary.result_summary,
-            "source_event_at": completed_at.as_str(),
+            "job_name":spec.name.as_str(),"started_at":started_at.as_str(),
+            "completed_at":completed_at.as_str(),"duration_ms":summary.duration_ms,
+            "result_summary":summary.result_summary,"source_event_at":completed_at.as_str()
         }),
         lease,
-    )?)
-    .map_err(|_| "scheduler_metadata_build_failed")?;
+    )?;
+    if let Some(binding) = ack_binding {
+        metadata_value["completion_ack_binding"] = json!(binding);
+    }
+    let metadata =
+        AuditMetadata::new(metadata_value).map_err(|_| "scheduler_metadata_build_failed")?;
     let request_id = RequestId::generate().map_err(|_| "scheduler_request_id_failed")?;
     let audit_event_id = AuditEventId::generate().map_err(|_| "scheduler_audit_event_id_failed")?;
     let event = build_operational_audit_event(OperationalAuditEvent {
@@ -73,13 +98,32 @@ pub(crate) async fn record_scheduler_completed(
         metadata,
     })
     .map_err(|_| "scheduler_audit_event_build_failed")?;
-    let draft = build_scheduler_ledger_draft(spec.name, lease, &event, summary)?;
-    state
+    let draft = build_scheduler_ledger_draft(spec.name, lease, &event, summary, ack_binding)?;
+    let (receipt, signed_entry) = state
         .ledger_appender
         .append_with_audit_event(&event, &draft)
         .await
-        .map(|_| ())
-        .map_err(|_| "scheduler_audit_ledger_record_failed")
+        .map_err(|_| "scheduler_audit_ledger_record_failed")?;
+    // From this point a successful completion audit is already confirmed.
+    // Never propagate an ACK write failure into the job-failure audit path.
+    #[cfg(unix)]
+    if let Some(intent) = ack
+        && !matches!(
+            tokio::task::spawn_blocking(
+                move || intent.publish_after_validated_receipt(&signed_entry, &receipt)
+            )
+            .await,
+            Ok(Ok(()))
+        )
+    {
+        tracing::warn!(
+            job_name = spec.name.as_str(),
+            "scheduler recovery ACK unavailable; a held run will remain blocked"
+        );
+    }
+    #[cfg(not(unix))]
+    let _ = (receipt, signed_entry);
+    Ok(())
 }
 
 pub(crate) async fn record_scheduler_failed(
@@ -215,6 +259,7 @@ fn build_scheduler_ledger_draft(
     lease: Option<SchedulerLease>,
     event: &AuditEvent,
     summary: &JobExecutionSummary,
+    ack_binding: Option<&str>,
 ) -> Result<LedgerAppendDraft, &'static str> {
     let entry_type = LedgerEntryType::SchedulerJobCompleted;
     let mut payload_value = serde_json::json!({
@@ -230,6 +275,9 @@ fn build_scheduler_ledger_draft(
             "target_year_month".to_owned(),
             serde_json::Value::String(period.as_str().to_owned()),
         );
+    }
+    if let Some(binding) = ack_binding {
+        payload_value["completion_ack_binding"] = json!(binding);
     }
     let payload = LedgerPayload::new(entry_type, with_run_identity(payload_value, lease)?)
         .map_err(|_| "scheduler_ledger_payload_failed")?;

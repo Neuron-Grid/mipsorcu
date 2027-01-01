@@ -153,15 +153,42 @@ fn validate_metadata_values(
         });
     }
     if action == AuditAction::SchedulerJobReconciled {
-        if !matches!(
-            object.get("job_name").and_then(Value::as_str),
-            Some("monthly_hash_chain_verify" | "monthly_signature_verify")
-        ) {
+        if !object
+            .get("job_name")
+            .and_then(Value::as_str)
+            .is_some_and(crate::types::scheduler_success_recovery_job_allowed)
+        {
             return Err(AuditEventError::InvalidMetadataValue { key: "job_name" });
+        }
+        if object
+            .get("start_audit_event_id")
+            .is_some_and(|value| !crate::types::scheduler_owner_is_canonical(value))
+        {
+            return Err(AuditEventError::InvalidMetadataValue {
+                key: "start_audit_event_id",
+            });
         }
         if let Some(value) = object.get("reconciled_entry_hash") {
             validate_hex_string("reconciled_entry_hash", value, 64)?;
         }
+    }
+    if let Some(binding) = object.get("completion_ack_binding") {
+        if !matches!(
+            action,
+            AuditAction::SchedulerJobCompleted | AuditAction::SchedulerJobReconciled
+        ) || !object
+            .get("job_name")
+            .and_then(Value::as_str)
+            .is_some_and(crate::types::scheduler_success_recovery_job_allowed)
+            || !object.contains_key("scheduler_generation")
+            || !object.contains_key("scheduler_owner_id")
+            || !object.contains_key("scheduled_at")
+        {
+            return Err(AuditEventError::InvalidMetadataValue {
+                key: "completion_ack_binding",
+            });
+        }
+        validate_hex_string("completion_ack_binding", binding, 64)?;
     }
     validate_object_metadata_values(object)?;
     validate_bool_metadata_values(object)?;

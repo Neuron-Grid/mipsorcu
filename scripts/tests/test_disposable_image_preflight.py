@@ -501,22 +501,24 @@ class SchedulerSettlementHarnessTest(unittest.TestCase):
         held = {"owner_id":"synthetic-owner","fencing_token":1,"scheduled_at":"2026-04-01T02:00:00Z"}
         tuple_data = {"job_name":positive,"scheduler_owner_id":"synthetic-owner","scheduler_generation":1,
                       "scheduled_at":held["scheduled_at"]}
-        original_payload = tuple_data | {"trigger":"background","duration_ms":1}
-        reconciled_payload = tuple_data | {"target_sequence_no":1,"reconciled_entry_hash":"ab"*32}
+        original_payload = tuple_data | {"trigger":"background","duration_ms":1,"completion_ack_binding":"96"*32}
+        reconciled_payload = tuple_data | {"target_sequence_no":1,"reconciled_entry_hash":"ab"*32,"start_audit_event_id":"start","completion_ack_binding":"96"*32}
         original = {"id":"original","entry_hash":"\\x"+"ab"*32,"sequence_no":1,
                     "entry_type":"scheduler_job_completed","payload":original_payload,
                     "audit_id":"audit","source_event_id":"audit","request_id":"req","audit_request_id":"req",
-                    "audit_action":"scheduler_job_completed","audit_result":"success","audit_metadata":original_payload}
+                    "audit_action":"scheduler_job_completed","audit_result":"success","audit_metadata":original_payload | {"started_at":"2026-04-01T02:00:01Z"}}
         reconciled = {"id":"settled","entry_hash":"\\x"+"cd"*32,"sequence_no":2,
                       "entry_type":"scheduler_job_reconciled","payload":reconciled_payload,
                       "audit_id":"audit2","source_event_id":"audit2","request_id":"req2","audit_request_id":"req2",
                       "audit_action":"scheduler_job_reconciled","audit_result":"success","audit_metadata":reconciled_payload}
         result = {"positive":held,"negative":held,"completion":{"ledger_entry_id":"original",
-                  "entry_hash":original["entry_hash"],"sequence_no":1,"audit_event_id":"audit","request_id":"req"},
+                  "entry_hash":original["entry_hash"],"sequence_no":1,"audit_event_id":"audit","request_id":"req","start_audit_event_id":"start","completion_ack_binding":"96"*32},
                   "settled":{"ledger_entry_id":"settled","entry_hash":"cd"*32,"sequence_no":2}}
         runs = {positive: held | {"last_scheduled_at":held["scheduled_at"],"status":"completed"},
                 negative: held | {"last_scheduled_at":held["scheduled_at"],"status":"started"}}
-        observed = {"runs":runs,"entries":[original,reconciled],"reconciliation_audits":1}
+        observed = {"runs":runs,"entries":[original,reconciled],"reconciliation_audits":1,
+                    "starts":[{"id":"start","request_id":"start-req","metadata":tuple_data | {
+                        "started_at":"2026-04-01T02:00:01Z","source_event_at":"2026-04-01T02:00:01Z"}}]}
         def execute(data):
             with patch.object(DISPOSABLE,"checked",side_effect=[b"0",json.dumps(result).encode(),json.dumps(data).encode()]), contextlib.redirect_stdout(io.StringIO()):
                 DISPOSABLE.run_disposable_scheduler_settlement(DOCKER, "runner", ["psql"], {})
@@ -524,6 +526,8 @@ class SchedulerSettlementHarnessTest(unittest.TestCase):
         for malformed in (
             observed | {"entries":[original,reconciled,reconciled]},
             observed | {"reconciliation_audits":2},
+            observed | {"starts":[]},
+            observed | {"starts":[observed["starts"][0] | {"id":"wrong"}]},
             observed | {"runs":runs | {negative: runs[negative] | {"status":"completed"}}},
             observed | {"entries":[original,reconciled | {"payload":reconciled_payload | {"scheduler_generation":2}}]},
             observed | {"entries":[original,reconciled | {"audit_request_id":"wrong"}]},

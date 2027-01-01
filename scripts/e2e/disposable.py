@@ -551,6 +551,9 @@ SELECT jsonb_build_object(
     FROM public.ledger_entries l LEFT JOIN public.audit_events a ON a.id=l.source_event_id
     WHERE l.entry_type IN ('scheduler_job_completed','scheduler_job_reconciled')
       AND l.payload ->> 'job_name' IN ('monthly_hash_chain_verify','monthly_signature_verify')),
+  'starts', (SELECT jsonb_agg(jsonb_build_object('id',a.id,'request_id',a.request_id,'metadata',a.metadata_json))
+    FROM public.audit_events a WHERE a.action='scheduler_job_started' AND a.result='success'
+      AND a.metadata_json->>'job_name'='monthly_hash_chain_verify'),
   'reconciliation_audits', (SELECT count(*) FROM public.audit_events
     WHERE action='scheduler_job_reconciled')
 )
@@ -578,6 +581,10 @@ SELECT jsonb_build_object(
     if not isinstance(entries, list) or len(entries) != 2 or observed["reconciliation_audits"] != 1:
         raise RuntimeError("expected one original completion and one reconciliation audit/ledger")
     original, reconciled = entries
+    starts = observed["starts"]
+    if not isinstance(starts, list) or len(starts) != 1:
+        raise RuntimeError("missing or ambiguous independent start audit")
+    start = starts[0]
     completion = result["completion"]
     settled = result["settled"]
     if (
@@ -591,6 +598,20 @@ SELECT jsonb_build_object(
         or reconciled["id"] != settled["ledger_entry_id"]
         or reconciled["sequence_no"] != settled["sequence_no"]
         or reconciled["entry_hash"] != "\\x" + settled["entry_hash"]
+        or reconciled["payload"]["start_audit_event_id"] != start["id"]
+        or completion["start_audit_event_id"] != start["id"]
+        or not isinstance(completion.get("completion_ack_binding"), str)
+        or len(completion["completion_ack_binding"]) != 64
+        or any(c not in "0123456789abcdef" for c in completion["completion_ack_binding"])
+        or any(record["completion_ack_binding"] != completion["completion_ack_binding"] for record in (
+            original["payload"], original["audit_metadata"], reconciled["payload"], reconciled["audit_metadata"]
+        ))
+        or start["request_id"] == original["request_id"]
+        or start["metadata"]["source_event_at"] != start["metadata"]["started_at"]
+        or start["metadata"]["started_at"] != original["audit_metadata"]["started_at"]
+        or any(start["metadata"][key] != original["payload"][key] for key in (
+            "job_name", "scheduled_at", "scheduler_owner_id", "scheduler_generation"
+        ))
         or reconciled["payload"]["target_sequence_no"] != original["sequence_no"]
         or reconciled["payload"]["reconciled_entry_hash"] != original["entry_hash"][2:]
     ):

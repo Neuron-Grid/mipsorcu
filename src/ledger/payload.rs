@@ -137,14 +137,31 @@ fn validate_payload_object(
     }
     if entry_type == LedgerEntryType::SchedulerJobReconciled
         && (!crate::types::scheduler_identity_is_valid(object, false)
-            || !matches!(
-                object.get("job_name").and_then(Value::as_str),
-                Some("monthly_hash_chain_verify" | "monthly_signature_verify")
-            ))
+            || !object
+                .get("job_name")
+                .and_then(Value::as_str)
+                .is_some_and(crate::types::scheduler_success_recovery_job_allowed))
     {
         return Err(LedgerError::InvalidPayloadField {
             key: "scheduler_generation".to_owned(),
             expected: "exact identity of a recoverable verification job",
+        });
+    }
+    if object.contains_key("completion_ack_binding")
+        && (!matches!(
+            entry_type,
+            LedgerEntryType::SchedulerJobCompleted | LedgerEntryType::SchedulerJobReconciled
+        ) || !object
+            .get("job_name")
+            .and_then(Value::as_str)
+            .is_some_and(crate::types::scheduler_success_recovery_job_allowed)
+            || !object.contains_key("scheduler_generation")
+            || !object.contains_key("scheduler_owner_id")
+            || !object.contains_key("scheduled_at"))
+    {
+        return Err(LedgerError::InvalidPayloadField {
+            key: "completion_ack_binding".into(),
+            expected: "bound recoverable scheduler completion",
         });
     }
     validate_old_new_key_versions(object)
@@ -204,14 +221,19 @@ fn validate_payload_field(
         "digest_hash"
         | "timestamp_token_hash"
         | "public_key_fingerprint"
-        | "reconciled_entry_hash" => validate_digest_hash_value(key, value),
+        | "reconciled_entry_hash"
+        | "completion_ack_binding" => validate_digest_hash_value(key, value),
         "sbc_signature" => validate_signature_hex_value(key, value),
         "created_at" | "activated_at" | "retired_at" | "scheduled_at" => {
             validate_source_event_at_value(key, value)
         }
         "scheduler_generation" => require_positive_json_u64(key, value).map(|_| ()),
-        "scheduler_owner_id" if crate::types::scheduler_owner_is_canonical(value) => Ok(()),
-        "scheduler_owner_id" => Err(LedgerError::InvalidPayloadField {
+        "scheduler_owner_id" | "start_audit_event_id"
+            if crate::types::scheduler_owner_is_canonical(value) =>
+        {
+            Ok(())
+        }
+        "scheduler_owner_id" | "start_audit_event_id" => Err(LedgerError::InvalidPayloadField {
             key: key.to_owned(),
             expected: "a canonical lower-case UUID",
         }),

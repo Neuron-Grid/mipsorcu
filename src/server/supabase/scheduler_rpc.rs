@@ -59,6 +59,27 @@ impl SupabaseClient {
             .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))
     }
 
+    pub(crate) async fn scheduler_recovery_lifecycle(
+        &self,
+        job_name: &str,
+        scheduled_at: &str,
+        owner_id: Uuid,
+        generation: i64,
+    ) -> Result<Vec<crate::scheduler::recovery::RecoveryLifecycleAudit>, SupabaseRpcError> {
+        let params = serde_json::json!({
+            "p_job_name": job_name, "p_scheduled_at": scheduled_at,
+            "p_owner_id": owner_id.hyphenated().to_string(), "p_generation": generation
+        });
+        let response = self
+            .post_rpc("rpc_scheduler_recovery_lifecycle", &params)
+            .await?;
+        ensure_success(response)
+            .await?
+            .json()
+            .await
+            .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))
+    }
+
     pub(crate) async fn acquire_scheduler_lock(
         &self,
         job_name: &str,

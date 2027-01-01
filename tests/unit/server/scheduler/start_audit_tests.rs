@@ -259,6 +259,14 @@ impl Job {
                     assert_eq!(meta["scheduler_owner_id"].as_str(), owner.as_deref());
                     assert_eq!(meta["scheduler_generation"], FENCE);
                     if call == Completion {
+                        if matches!(
+                            name,
+                            QuarterlySigningKeyReviewReminder
+                                | QuarterlyAuditorPrivilegeReviewReminder
+                        ) {
+                            assert_eq!(meta["result_summary"], json!({"reminder":name.as_str()}));
+                            assert!(body["p_payload"].get("target_year_month").is_none());
+                        }
                         for key in [
                             "job_name",
                             "scheduled_at",
@@ -410,6 +418,30 @@ async fn failed_cleanup_does_not_retry_or_resume_the_job() {
             .mount(&job.server)
             .await;
         job.assert_start_blocked(name).await;
+    }
+}
+
+#[tokio::test]
+async fn quarterly_review_reminders_only_use_scheduler_audit_and_lease_rpcs() {
+    for name in [
+        QuarterlySigningKeyReviewReminder,
+        QuarterlyAuditorPrivilegeReviewReminder,
+    ] {
+        let job = Job::new().await;
+        assert!(!spec(name).catch_up);
+        assert_eq!(
+            job.run(name).await,
+            [
+                Acquire,
+                Start,
+                Renew,
+                Renew,
+                Head,
+                Completion,
+                SettleCompleted,
+                Release
+            ]
+        );
     }
 }
 

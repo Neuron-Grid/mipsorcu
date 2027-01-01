@@ -39,6 +39,26 @@ pub(crate) struct RecoveryCompletionCandidate {
     audit_key_version: Option<i32>,
 }
 
+/// Independent observation of all lifecycle events for the held slot.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RecoveryLifecycleAudit {
+    audit_event_id: String,
+    audit_request_id: String,
+    audit_action: String,
+    audit_result: String,
+    audit_metadata: Value,
+    #[serde(deserialize_with = "required_option")]
+    audit_actor_user_id: Option<String>,
+    #[serde(deserialize_with = "required_option")]
+    audit_actor_device_id: Option<String>,
+    #[serde(deserialize_with = "required_option")]
+    audit_target_secret_id: Option<String>,
+    #[serde(deserialize_with = "required_option")]
+    audit_key_version: Option<i32>,
+}
+
 #[derive(Debug, Serialize)]
 struct VerifiedRecord {
     ledger_entry_id: String,
@@ -46,6 +66,8 @@ struct VerifiedRecord {
     entry_hash: String,
     audit_event_id: String,
     request_id: String,
+    start_audit_event_id: String,
+    completion_ack_binding: Option<String>,
     observed_chain_head_sequence: u64,
     observed_chain_head_hash: String,
 }
@@ -188,8 +210,61 @@ fn matches_record(
         && audit["source_event_at"].as_str() == Some(entry.source_event_at().as_str())
         && audit["completed_at"] == audit["source_event_at"]
         && payload["duration_ms"] == audit["duration_ms"]
+        && payload.get("completion_ack_binding") == audit.get("completion_ack_binding")
+        && (!matches!(
+            snapshot.job_name.as_str(),
+            "quarterly_signing_key_review_reminder" | "quarterly_auditor_privilege_review_reminder"
+        ) || audit["result_summary"] == serde_json::json!({"reminder":snapshot.job_name}))
         && matches_period(&payload, audit, snapshot, run)
         && valid_chronology(audit, snapshot, run)
+}
+
+/// Exactly one bound start and the same independently observed completion
+/// are required. Any extra start/failure/completion for the same slot blocks.
+fn matches_lifecycle<'a>(
+    lifecycle: &'a [RecoveryLifecycleAudit],
+    candidate: &RecoveryCompletionCandidate,
+    snapshot: &RecoverySnapshot,
+    run: &RunSnapshot,
+    slot: &str,
+) -> Option<&'a str> {
+    let [first, second] = lifecycle else {
+        return None;
+    };
+    let (start, complete) = match (first.audit_action.as_str(), second.audit_action.as_str()) {
+        ("scheduler_job_started", "scheduler_job_completed") => (first, second),
+        ("scheduler_job_completed", "scheduler_job_started") => (second, first),
+        _ => return None,
+    };
+    let start_id = AuditEventId::parse(&start.audit_event_id).ok()?;
+    let start_req = RequestId::parse(&start.audit_request_id).ok()?;
+    if start_id.as_canonical_string() != start.audit_event_id
+        || start_req.as_canonical_string() != start.audit_request_id
+        || start.audit_event_id == complete.audit_event_id
+        || start.audit_request_id == complete.audit_request_id
+        || [start, complete].iter().any(|event| {
+            event.audit_result != "success"
+                || event.audit_actor_user_id.is_some()
+                || event.audit_actor_device_id.is_some()
+                || event.audit_target_secret_id.is_some()
+                || event.audit_key_version.is_some()
+        })
+        || candidate.audit_event_id.as_deref() != Some(complete.audit_event_id.as_str())
+        || candidate.audit_request_id.as_deref() != Some(complete.audit_request_id.as_str())
+        || candidate.audit_metadata.as_ref() != Some(&complete.audit_metadata)
+        || !exact_tuple(&start.audit_metadata, &snapshot.job_name, slot, run)
+        || !exact_tuple(&complete.audit_metadata, &snapshot.job_name, slot, run)
+        || start.audit_metadata["source_event_at"] != start.audit_metadata["started_at"]
+        || start.audit_metadata["started_at"] != complete.audit_metadata["started_at"]
+        || !valid_chronology(&complete.audit_metadata, snapshot, run)
+    {
+        return None;
+    }
+    let start_metadata = AuditMetadata::new(start.audit_metadata.clone()).ok()?;
+    start_metadata
+        .validate_allowlist_for_action(AuditAction::SchedulerJobStarted, AuditResult::Success)
+        .ok()?;
+    Some(start.audit_event_id.as_str())
 }
 
 pub(super) async fn observe_completion(
@@ -228,6 +303,16 @@ pub(super) async fn observe_completion(
         .await
         .map_err(|_| "scheduler recovery completion lookup failed")?;
     let verified_record = if let [candidate] = candidates.as_slice() {
+        let lifecycle = client
+            .scheduler_recovery_lifecycle(
+                &snapshot.job_name,
+                &slot,
+                run.owner_id.0,
+                run.fencing_token,
+            )
+            .await
+            .map_err(|_| "scheduler recovery lifecycle lookup failed")?;
+        let start_id = matches_lifecycle(&lifecycle, candidate, snapshot, run, &slot);
         let head = client
             .fetch_ledger_chain_head()
             .await
@@ -243,8 +328,8 @@ pub(super) async fn observe_completion(
         let material = rows
             .iter()
             .find(|row| row.sequence_no.as_i64().ok() == Some(candidate.sequence_no));
-        let verified = material
-            .is_some_and(|row| matches_record(candidate, row, snapshot, run, &slot))
+        let verified = start_id.is_some()
+            && material.is_some_and(|row| matches_record(candidate, row, snapshot, run, &slot))
             && super::super::jobs::verify_signature_rows(rows.clone())?.valid
             && super::super::jobs::verify_hash_chain_rows(head, rows)?.valid;
         if verified {
@@ -261,6 +346,15 @@ pub(super) async fn observe_completion(
                     .audit_request_id
                     .clone()
                     .ok_or("scheduler recovery absent request")?,
+                start_audit_event_id: start_id
+                    .ok_or("scheduler recovery start audit absent")?
+                    .to_owned(),
+                completion_ack_binding: candidate
+                    .audit_metadata
+                    .as_ref()
+                    .and_then(|a| a.get("completion_ack_binding"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
                 observed_chain_head_sequence: head.last_sequence_no(),
                 observed_chain_head_hash: head.last_entry_hash().to_hex(),
             })
@@ -347,12 +441,44 @@ async fn settle_with_scope(
     let record = evidence
         .verified_record
         .ok_or("scheduler recovery signed completion not verified")?;
+    let binding = record
+        .completion_ack_binding
+        .clone()
+        .ok_or("scheduler recovery completion ACK binding absent")?;
+    let lease = crate::server::supabase::SchedulerLease {
+        owner_id: run.owner_id.0,
+        fencing_token: run.fencing_token,
+        scheduled_at: run.scheduled_at.0,
+    };
+    let slot = run
+        .scheduled_at
+        .0
+        .to_offset(UtcOffset::UTC)
+        .format(&Rfc3339)
+        .map_err(|_| "scheduler recovery slot invalid")?;
+    let receipt_proof = super::super::recovery_scope::CompletionAckReceipt {
+        binding: binding.clone(),
+        job_name: job.to_owned(),
+        scheduled_at: slot,
+        scheduler_owner_id: run.owner_id.0.hyphenated().to_string(),
+        scheduler_generation: run.fencing_token,
+        sequence_no: record.sequence_no,
+        ledger_entry_id: record.ledger_entry_id.clone(),
+        entry_hash: LedgerHash::from_bytea_hex(&record.entry_hash)
+            .map_err(|_| "scheduler recovery entry hash invalid")?
+            .to_hex(),
+        audit_event_id: record.audit_event_id.clone(),
+        request_id: record.request_id.clone(),
+    };
+    scope.verify_completion_ack(job, lease, &receipt_proof)?;
     let payload_value = serde_json::json!({
         "job_name":job,
         "scheduled_at":run.scheduled_at.0.to_offset(UtcOffset::UTC).format(&Rfc3339).map_err(|_| "scheduler recovery slot invalid")?,
         "scheduler_owner_id":run.owner_id.0.hyphenated().to_string(),
         "scheduler_generation":run.fencing_token,
         "target_sequence_no":record.sequence_no,
+        "start_audit_event_id":record.start_audit_event_id,
+        "completion_ack_binding":binding,
         "reconciled_entry_hash":LedgerHash::from_bytea_hex(&record.entry_hash).map_err(|_| "scheduler recovery entry hash invalid")?.to_hex()
     });
     let timestamp = SourceEventAt::now_utc().map_err(|_| "scheduler recovery time invalid")?;
@@ -399,12 +525,12 @@ async fn settle_with_scope(
     let [entry] = entries.as_slice() else {
         return Err("scheduler recovery signing incomplete");
     };
-    scope.recheck()?;
+    scope.verify_completion_ack(job, lease, &receipt_proof)?;
     let receipt = client
         .call_scheduler_reconcile(&event, entry)
         .await
         .map_err(|_| "scheduler recovery settlement outcome uncertain; observe without retry")?;
-    scope.recheck()?;
+    scope.verify_completion_ack(job, lease, &receipt_proof)?;
     Ok(serde_json::json!({
         "outcome":"reconciled_completed", "job_name":job, "previous_process_stopped":true,
         "external_side_effects_applicable":false, "old_slot_retry_authorized":false,
@@ -427,7 +553,6 @@ mod tests {
     const JOB: &str = "monthly_archive_upload";
     const SLOT: &str = "2027-01-01T03:30:00Z";
     const OWNER: &str = "11111111-1111-4111-8111-111111111111";
-    const END: &str = "2027-01-01T03:31:00Z";
 
     fn fixture() -> (
         RecoverySnapshot,
@@ -446,12 +571,33 @@ mod tests {
         RecoveryCompletionCandidate,
         LedgerVerificationMaterialRow,
     ) {
+        fixture_for_ack(job, slot, owner, None)
+    }
+
+    fn fixture_for_ack(
+        job: &str,
+        slot: &str,
+        owner: &str,
+        binding: Option<&str>,
+    ) -> (
+        RecoverySnapshot,
+        RecoveryCompletionCandidate,
+        LedgerVerificationMaterialRow,
+    ) {
+        let slot_time = OffsetDateTime::parse(slot, &Rfc3339).unwrap();
+        let at = |seconds| {
+            (slot_time + time::Duration::seconds(seconds))
+                .format(&Rfc3339)
+                .unwrap()
+        };
+        let started = at(2);
+        let end = at(60);
         let snapshot: RecoverySnapshot = serde_json::from_value(json!({
-            "job_name": job, "observed_at":"2027-01-01T05:00:00Z",
+            "job_name": job, "observed_at":at(5400),
             "run":{"scheduled_at": slot, "status":"started", "owner_id":owner,
-                "fencing_token":1, "updated_at":"2027-01-01T03:30:02Z"},
+                "fencing_token":1, "updated_at":started},
             "lease":{"scheduled_at":slot, "owner_id":null, "fencing_token":1,
-                "acquired_at":"2027-01-01T03:30:02Z", "expires_at":"2027-01-01T04:30:02Z"}
+                "acquired_at":started, "expires_at":at(3602)}
         }))
         .unwrap();
         let audit_id = AuditEventId::generate().unwrap();
@@ -464,11 +610,16 @@ mod tests {
             "job_name":job,"scheduled_at":slot,"scheduler_owner_id":owner,
             "scheduler_generation":1,"trigger":"background","duration_ms":58000
         });
+        if let Some(binding) = binding {
+            payload_json["completion_ack_binding"] = json!(binding);
+        }
         if job == JOB {
             payload_json["target_year_month"] = json!("2026-12");
         }
         let result_summary = if job == JOB {
             json!({"target_year_month":"2026-12"})
+        } else if job.starts_with("quarterly_") {
+            json!({"reminder":job})
         } else {
             json!({"valid":true,"checked_count":0})
         };
@@ -476,7 +627,7 @@ mod tests {
             ledger_entry_id: LedgerEntryId::generate().unwrap(),
             sequence_no: LedgerSequenceNo::new(1).unwrap(),
             entry_type: LedgerEntryType::SchedulerJobCompleted,
-            source_event_at: SourceEventAt::parse(END).unwrap(),
+            source_event_at: SourceEventAt::parse(&end).unwrap(),
             request_id: request_id.clone(),
             source_event_id: Some(audit_id.clone()),
             target_secret_id: None,
@@ -493,7 +644,7 @@ mod tests {
         .unwrap()
         .sign(&key)
         .unwrap();
-        let candidate = RecoveryCompletionCandidate {
+        let mut candidate = RecoveryCompletionCandidate {
             sequence_no: 1,
             ledger_entry_id: entry.ledger_entry_id().as_canonical_string(),
             entry_hash: format!("\\x{}", entry.entry_hash().to_hex()),
@@ -503,8 +654,8 @@ mod tests {
             audit_result: Some("success".into()),
             audit_metadata: Some(json!({
                 "job_name":job,"scheduled_at":slot,"scheduler_owner_id":owner,
-                "scheduler_generation":1,"duration_ms":58000,"started_at":"2027-01-01T03:30:02Z",
-                "completed_at":END,"source_event_at":END,
+                "scheduler_generation":1,"duration_ms":58000,"started_at":started,
+                "completed_at":end,"source_event_at":end,
                 "result_summary":result_summary
             })),
             audit_actor_user_id: None,
@@ -512,6 +663,9 @@ mod tests {
             audit_target_secret_id: None,
             audit_key_version: None,
         };
+        if let Some(binding) = binding {
+            candidate.audit_metadata.as_mut().unwrap()["completion_ack_binding"] = json!(binding);
+        }
         let material = LedgerVerificationMaterialRow {
             ledger_entry_id: entry.ledger_entry_id().clone(),
             sequence_no: entry.sequence_no(),
@@ -520,7 +674,7 @@ mod tests {
             signature: entry.signature(),
             signature_key_version: version,
             entry_type: entry.entry_type().as_str().to_owned(),
-            source_event_at: END.to_owned(),
+            source_event_at: end,
             request_id: request_id.as_canonical_string(),
             source_event_id: Some(audit_id.as_canonical_string()),
             target_secret_id: None,
@@ -542,6 +696,82 @@ mod tests {
             pk_status: Some("active".into()),
         };
         (snapshot, candidate, material)
+    }
+
+    fn lifecycle_fixture(candidate: &RecoveryCompletionCandidate) -> Vec<RecoveryLifecycleAudit> {
+        let audit = candidate.audit_metadata.as_ref().unwrap();
+        vec![
+            RecoveryLifecycleAudit {
+                audit_event_id: AuditEventId::generate().unwrap().as_canonical_string(),
+                audit_request_id: RequestId::generate().unwrap().as_canonical_string(),
+                audit_action: "scheduler_job_started".into(),
+                audit_result: "success".into(),
+                audit_metadata: json!({
+                    "job_name":audit["job_name"],"scheduled_at":audit["scheduled_at"],
+                    "scheduler_owner_id":audit["scheduler_owner_id"],"scheduler_generation":audit["scheduler_generation"],
+                    "started_at":audit["started_at"],"source_event_at":audit["started_at"],
+                }),
+                audit_actor_user_id: None,
+                audit_actor_device_id: None,
+                audit_target_secret_id: None,
+                audit_key_version: None,
+            },
+            RecoveryLifecycleAudit {
+                audit_event_id: candidate.audit_event_id.clone().unwrap(),
+                audit_request_id: candidate.audit_request_id.clone().unwrap(),
+                audit_action: "scheduler_job_completed".into(),
+                audit_result: "success".into(),
+                audit_metadata: audit.clone(),
+                audit_actor_user_id: None,
+                audit_actor_device_id: None,
+                audit_target_secret_id: None,
+                audit_key_version: None,
+            },
+        ]
+    }
+
+    #[test]
+    fn exact_lifecycle_refuses_missing_duplicate_failure_mismatched_or_legacy_audit() {
+        let (s, c, _) = fixture();
+        let run = s.run.as_ref().unwrap();
+        let valid = lifecycle_fixture(&c);
+        assert_eq!(
+            matches_lifecycle(&valid, &c, &s, run, SLOT),
+            Some(valid[0].audit_event_id.as_str())
+        );
+        for (field, value) in [
+            ("scheduler_generation", json!(2)),
+            (
+                "scheduler_owner_id",
+                json!("22222222-2222-4222-8222-222222222222"),
+            ),
+            ("started_at", json!("2027-01-01T03:31:01Z")),
+            ("source_event_at", json!("2027-01-01T03:31:01Z")),
+        ] {
+            let mut rows = lifecycle_fixture(&c);
+            rows[0].audit_metadata[field] = value;
+            assert!(
+                matches_lifecycle(&rows, &c, &s, run, SLOT).is_none(),
+                "{field}"
+            );
+        }
+        let mut rows = lifecycle_fixture(&c);
+        rows[0]
+            .audit_metadata
+            .as_object_mut()
+            .unwrap()
+            .remove("scheduler_generation");
+        assert!(matches_lifecycle(&rows, &c, &s, run, SLOT).is_none());
+        let mut rows = lifecycle_fixture(&c);
+        rows[1].audit_action = "scheduler_job_failed".into();
+        assert!(matches_lifecycle(&rows, &c, &s, run, SLOT).is_none());
+        let mut rows = lifecycle_fixture(&c);
+        rows.push(lifecycle_fixture(&c).remove(0));
+        assert!(matches_lifecycle(&rows, &c, &s, run, SLOT).is_none());
+        let mut rows = lifecycle_fixture(&c);
+        rows[1].audit_metadata["duration_ms"] = json!(1);
+        assert!(matches_lifecycle(&rows, &c, &s, run, SLOT).is_none());
+        assert!(matches_lifecycle(&valid[1..], &c, &s, run, SLOT).is_none());
     }
 
     fn check(
@@ -611,8 +841,94 @@ mod tests {
         assert!(!same_observation(&first, &second));
     }
     #[cfg(unix)]
+    #[test]
+    fn ack_requires_a_fresh_exact_receipt_and_rejects_prepublication_replacement() {
+        use super::super::super::recovery_scope::RecoveryScope;
+        use std::os::unix::fs::PermissionsExt;
+        for mode in ["replayed", "wrong_hash", "replaced"] {
+            let mut random = [0; 16];
+            getrandom::fill(&mut random).unwrap();
+            let root = std::env::temp_dir()
+                .canonicalize()
+                .unwrap()
+                .join(format!("mipsorcu-ack-test-{}", hex::encode(random)));
+            std::fs::create_dir(&root).unwrap();
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let scope = RecoveryScope::open(&root.join("scope"), true).unwrap();
+            let job = "monthly_hash_chain_verify";
+            let slot = "2027-01-01T02:00:00Z";
+            let scheduled_at = OffsetDateTime::parse(slot, &Rfc3339).unwrap();
+            let owner_id = scope.owner(job, scheduled_at).unwrap();
+            let owner = owner_id.hyphenated().to_string();
+            let lease = crate::server::supabase::SchedulerLease {
+                owner_id,
+                fencing_token: 1,
+                scheduled_at,
+            };
+            let intent = scope.prepare_ack(job, lease).unwrap();
+            let (_, _, material) = fixture_for_ack(job, slot, &owner, Some(intent.binding()));
+            let signed = material.try_restore_signed_ledger_entry().unwrap();
+            let hash = if mode == "wrong_hash" {
+                LedgerHash::genesis()
+            } else {
+                signed.entry_hash()
+            };
+            let outcome = crate::types::supabase::AppendLedgerEntryOutcome::new(
+                signed.ledger_entry_id().clone(),
+                signed.sequence_no(),
+                hash,
+                crate::LedgerChainHead::new(signed.sequence_no().get(), signed.entry_hash())
+                    .unwrap(),
+                mode == "replayed",
+            );
+            let data = root.join(format!(".mipsorcu-ack-{owner}-1.receipt"));
+            let marker = root.join(format!(".mipsorcu-ack-{owner}-1.commit"));
+            if mode == "replaced" {
+                std::fs::rename(&data, root.join("held-data")).unwrap();
+                std::fs::write(&data, []).unwrap();
+                std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            assert!(
+                intent
+                    .publish_after_validated_receipt(&signed, &outcome)
+                    .is_err(),
+                "{mode}"
+            );
+            assert_eq!(std::fs::read(&marker).unwrap().len(), 0, "{mode}");
+            assert_eq!(std::fs::read(&data).unwrap().len(), 0, "{mode}");
+            drop(scope);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn held_scope_and_signed_completion_reach_only_one_atomic_settlement() {
+        settlement_for("monthly_hash_chain_verify", "2027-01-01T02:00:00Z").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn quarterly_signing_key_reminder_only_settles_exact_success() {
+        settlement_for(
+            "quarterly_signing_key_review_reminder",
+            "2027-01-01T05:10:00Z",
+        )
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn quarterly_auditor_reminder_only_settles_exact_success() {
+        settlement_for(
+            "quarterly_auditor_privilege_review_reminder",
+            "2027-01-01T05:20:00Z",
+        )
+        .await;
+    }
+
+    #[cfg(unix)]
+    async fn settlement_for(job: &'static str, slot: &'static str) {
         use super::super::super::recovery_scope::RecoveryScope;
         use crate::ledger::{LedgerSignature, SignedLedgerEntry, SignedLedgerEntryParts};
         use crate::server::ledger_appender::LedgerAppender;
@@ -622,8 +938,6 @@ mod tests {
             matchers::{method, path},
         };
 
-        let job = "monthly_hash_chain_verify";
-        let slot = "2027-01-01T02:00:00Z";
         let mut random = [0; 16];
         getrandom::fill(&mut random).unwrap();
         let root = std::env::temp_dir()
@@ -638,7 +952,55 @@ mod tests {
             .unwrap()
             .hyphenated()
             .to_string();
-        let (snapshot, candidate, material) = fixture_for(job, slot, &owner);
+        let lease = crate::server::supabase::SchedulerLease {
+            owner_id: uuid::Uuid::parse_str(&owner).unwrap(),
+            fencing_token: 1,
+            scheduled_at: OffsetDateTime::parse(slot, &Rfc3339).unwrap(),
+        };
+        let intent = scope.prepare_ack(job, lease).unwrap();
+        let binding = intent.binding().to_owned();
+        let (snapshot, candidate, material) = fixture_for_ack(job, slot, &owner, Some(&binding));
+        let signed = material.try_restore_signed_ledger_entry().unwrap();
+        let outcome = crate::types::supabase::AppendLedgerEntryOutcome::new(
+            signed.ledger_entry_id().clone(),
+            signed.sequence_no(),
+            signed.entry_hash(),
+            crate::LedgerChainHead::new(signed.sequence_no().get(), signed.entry_hash()).unwrap(),
+            false,
+        );
+        let expected = super::super::super::recovery_scope::CompletionAckReceipt {
+            binding: binding.clone(),
+            job_name: job.into(),
+            scheduled_at: slot.into(),
+            scheduler_owner_id: owner.clone(),
+            scheduler_generation: 1,
+            sequence_no: 1,
+            ledger_entry_id: signed.ledger_entry_id().as_canonical_string(),
+            entry_hash: signed.entry_hash().to_hex(),
+            audit_event_id: signed.source_event_id().unwrap().as_canonical_string(),
+            request_id: signed.request_id().as_canonical_string(),
+        };
+        assert!(scope.verify_completion_ack(job, lease, &expected).is_err());
+        assert!(scope.prepare_ack(job, lease).is_err());
+        intent
+            .publish_after_validated_receipt(&signed, &outcome)
+            .unwrap();
+        assert!(scope.verify_completion_ack(job, lease, &expected).is_ok());
+        let commit = root.join(format!(".mipsorcu-ack-{owner}-1.commit"));
+        let digest = std::fs::read(&commit).unwrap();
+        std::fs::write(&commit, &digest[..31]).unwrap();
+        assert!(scope.verify_completion_ack(job, lease, &expected).is_err());
+        std::fs::write(&commit, &digest).unwrap();
+        let renamed = root.join("commit-held");
+        std::fs::rename(&commit, &renamed).unwrap();
+        std::fs::write(&commit, &digest).unwrap();
+        std::fs::set_permissions(&commit, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(scope.verify_completion_ack(job, lease, &expected).is_err());
+        std::fs::remove_file(&commit).unwrap();
+        std::fs::rename(&renamed, &commit).unwrap();
+        assert!(scope.verify_completion_ack(job, lease, &expected).is_ok());
+        let lifecycle = lifecycle_fixture(&candidate);
+        let start_id = lifecycle[0].audit_event_id.clone();
         let material_json = json!({
             "ledger_entry_id":material.ledger_entry_id.as_canonical_string(),
             "sequence_no":material.sequence_no.get(),
@@ -683,6 +1045,12 @@ mod tests {
             .expect(1)
             .mount(&mock)
             .await;
+        Mock::given(method("POST"))
+            .and(path("/rest/v1/rpc/rpc_scheduler_recovery_lifecycle"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&lifecycle))
+            .expect(1)
+            .mount(&mock)
+            .await;
         Mock::given(method("GET"))
             .and(path("/rest/v1/ledger_chain_state"))
             .respond_with(ResponseTemplate::new(200).set_body_json([
@@ -710,6 +1078,8 @@ mod tests {
                 assert_eq!(body["p_payload"]["scheduler_owner_id"],owner);
                 assert_eq!(body["p_payload"]["scheduled_at"],slot);
                 assert_eq!(body["p_payload"]["target_sequence_no"],1);
+                assert_eq!(body["p_payload"]["start_audit_event_id"],start_id);
+                assert_eq!(body["p_payload"]["completion_ack_binding"],binding);
                 assert_eq!(body["p_payload"]["reconciled_entry_hash"],previous.to_hex());
                 assert_eq!(body["p_previous_entry_hash"],previous.to_bytea_hex());
                 let mut audit=body["p_metadata_json"].clone();
@@ -742,7 +1112,7 @@ mod tests {
             .unwrap();
         assert_eq!(outcome["outcome"], "reconciled_completed");
         assert_eq!(outcome["old_slot_retry_authorized"], false);
-        assert_eq!(mock.received_requests().await.unwrap().len(), 6);
+        assert_eq!(mock.received_requests().await.unwrap().len(), 7);
         drop(scope);
         std::fs::remove_dir_all(root).unwrap();
     }

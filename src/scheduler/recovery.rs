@@ -9,7 +9,7 @@ use crate::server::config::AppConfig;
 
 #[path = "recovery_evidence.rs"]
 mod evidence;
-pub(crate) use evidence::RecoveryCompletionCandidate;
+pub(crate) use evidence::{RecoveryCompletionCandidate, RecoveryLifecycleAudit};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct SnapshotTime(OffsetDateTime);
