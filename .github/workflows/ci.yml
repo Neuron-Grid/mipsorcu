@@ -188,7 +188,7 @@ jobs:
       - run: ruby scripts/tests/security-workflow-test.rb
       - run: ruby scripts/tests/offline_container_policy_test.rb
       - run: python3 -B scripts/tests/test_receive_orchestrator_artifacts.py
-      - run: python3 -B scripts/tests/test_disposable_image_preflight.py
+      - run: python3 -B -m unittest discover -s scripts/tests -p 'test_disposable_*.py'
 
   required:
     name: Required validation result
