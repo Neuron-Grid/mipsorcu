@@ -76,6 +76,15 @@ CI と同じ `--cli-binary` 指定では、既存の API E2E の後に実クラ�
 
 管理用 scheduler recovery-status も同じ使い捨て PostgreSQL / PostgREST に対して実行します。実行記録なし、有効な lease、lease 解放後も started のままの3状態を観測し、元の実行世代と予定時刻の一致、一般利用者の読み取り拒否、監査・台帳・run/lease の不変、保留解除・再実行が許可されないことを確認します。
 
+管理用保留解除の実際の entry point も、必須 Disposable E2E のクライアント付き実行で同じ使い捨て DB に接続して検証します。単独で再検証する場合は以下を実行します（固定イメージを事前に用意済みなら `--pull-images` は不要です）。
+
+```bash
+cargo build --locked --bin mipsorcu
+python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --scheduler-settlement
+```
+
+専用のループバック Gateway においてのみ、対象の2ジョブのうち hash-chain 検証は実署名付き完了記録の後の状態確定 RPC を拒否し、signature 検証は完了監査・台帳の同時追記 RPC を拒否します。他ジョブの取得はその専用試験でのみ遮断します。実 server が生成した scope・実行所有者・世代で本物の保留を作り、server 生存中の解除拒否、停止後の署名・証明一致、証跡不足・scope 不在・確認引数不在での拒否、正しい一度だけの解除、通常 JWT の直接 RPC 拒否、旧 slot の取得拒否、実 auditor CLI による新しい台帳署名検証を確認します。最後に独立 SQL で run / audit / ledger の状態および対象外の保留維持を突合します。故障注入コードは通常の server / 本番にはありません。実機・外部通信・本番認証情報は使いません。
+
 `secret_versions` と `secrets` は二つの外部キーで結ばれています。読み取り時に `secret_versions_secret_id_fkey` を指定し、PostgREST の結合先を固定します。所有者による復号まで確認してください。結合が正しくても、暗号化に使った作成時刻と DB から取得した時刻が異なると、復号時の AAD 認証に失敗します。
 
 ## 使い捨て環境での障害注入

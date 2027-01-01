@@ -15,6 +15,9 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("mipsorcu_disposable_preflight", ROOT / "e2e" / "disposable.py")
 DISPOSABLE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(DISPOSABLE)
+SETTLEMENT_SPEC = importlib.util.spec_from_file_location("mipsorcu_disposable_scheduler_settlement", ROOT / "e2e" / "disposable_scheduler_settlement.py")
+SETTLEMENT = importlib.util.module_from_spec(SETTLEMENT_SPEC)
+SETTLEMENT_SPEC.loader.exec_module(SETTLEMENT)
 DOCKER = ["docker", "--host", "unix:///fixture"]
 IMAGE_ID = b"sha256:" + b"a" * 64 + b"\n"
 OFFLINE_SCRIPT = (ROOT / "test-orchestrator-offline-container.sh").read_text()
@@ -437,6 +440,96 @@ cmp "$staged.before" "$staged.staged"
                 self.assertEqual(source.count(line), 1)
                 self.assertLess(source.index(line), source.index("RUN cargo build"))
                 self.assertNotIn("COPY orchestrator/vendor/ ./vendor", source)
+
+
+class SchedulerSettlementHarnessTest(unittest.TestCase):
+    def test_faults_are_scoped_and_ready_requires_matching_real_http_receipts(self):
+        fault = SETTLEMENT.SchedulerSettlementFault()
+        prefix = SETTLEMENT.PREFIX
+        jobs = (SETTLEMENT.POSITIVE, SETTLEMENT.NEGATIVE)
+        def body(value):
+            return json.dumps(value).encode()
+
+        # No unrelated read, auth, audit, or settlement request is intercepted.
+        for route in ("rpc_scheduler_recovery_snapshot", "rpc_scheduler_reconcile_verified",
+                      "rpc_append_audit_event", "rpc_export_ledger_verification_materials"):
+            self.assertIsNone(fault.disposition("POST", prefix + route, b"{}"))
+        self.assertIsNone(fault.disposition("GET", prefix + "rpc_acquire_scheduler_lock", b""))
+        self.assertEqual(
+            fault.disposition("POST", prefix + "rpc_acquire_scheduler_lock",
+                              body({"p_job_name":"monthly_archive_upload"})),
+            (200, {"acquired":False,"fencing_token":None}),
+        )
+        for job in jobs:
+            params = {"p_job_name":job,"p_owner_id":job,"p_fencing_token":1}
+            self.assertIsNone(fault.disposition("POST", prefix + "rpc_acquire_scheduler_lock", body(params)))
+            fault.observed("POST", prefix + "rpc_acquire_scheduler_lock", body(params),
+                           200, body({"acquired":True,"fencing_token":1}))
+        self.assertFalse(fault.ready())
+        positive = {"p_job_name":jobs[0],"p_owner_id":jobs[0],"p_fencing_token":1,"p_outcome":"completed"}
+        wrong_outcome = positive | {"p_outcome":"failed"}
+        self.assertIsNone(fault.disposition("POST", prefix + "rpc_complete_scheduler_run", body(wrong_outcome)))
+        self.assertEqual(fault.disposition("POST", prefix + "rpc_complete_scheduler_run", body(positive))[0],503)
+        negative = {"p_action":"scheduler_job_completed","p_entry_type":"scheduler_job_completed",
+                    "p_payload":{"job_name":jobs[1],"scheduler_owner_id":jobs[1],"scheduler_generation":1}}
+        self.assertIsNone(fault.disposition("POST", prefix + "rpc_append_audit_event_with_ledger",
+                                           body(negative | {"p_action":"scheduler_job_failed"})))
+        self.assertEqual(fault.disposition("POST", prefix + "rpc_append_audit_event_with_ledger", body(negative))[0],503)
+        self.assertFalse(fault.ready())
+        for job in jobs:
+            params = {"p_job_name":job,"p_owner_id":job,"p_fencing_token":1}
+            fault.observed("POST", prefix + "rpc_release_scheduler_lock", body(params), 500, b"{}")
+        self.assertFalse(fault.ready())
+        for job in jobs:
+            params = {"p_job_name":job,"p_owner_id":job,"p_fencing_token":1}
+            fault.observed("POST", prefix + "rpc_release_scheduler_lock", body(params), 200, b"true")
+        self.assertTrue(fault.ready())
+        self.assertTrue(fault.matches_run(jobs[0], {"owner_id":jobs[0],"fencing_token":1}))
+        self.assertFalse(fault.matches_run(jobs[0], {"owner_id":jobs[0],"fencing_token":2}))
+
+    def test_unprivileged_denial_and_one_mutation_capture_do_not_alter_fault_readiness(self):
+        fault = SETTLEMENT.SchedulerSettlementFault()
+        route = SETTLEMENT.PREFIX + "rpc_scheduler_reconcile_verified"
+        request = {"p_payload":{"job_name":SETTLEMENT.POSITIVE}}
+        self.assertIsNone(fault.disposition("POST", route, json.dumps(request).encode()))
+        fault.observed("POST",route,json.dumps(request).encode(),200,b"[]")
+        self.assertEqual(fault.settlements, [(request,200)])
+        self.assertFalse(fault.ready())
+
+    def test_host_independent_sql_rejects_mismatched_tuple_and_extra_record(self):
+        positive, negative = SETTLEMENT.POSITIVE, SETTLEMENT.NEGATIVE
+        held = {"owner_id":"synthetic-owner","fencing_token":1,"scheduled_at":"2026-04-01T02:00:00Z"}
+        tuple_data = {"job_name":positive,"scheduler_owner_id":"synthetic-owner","scheduler_generation":1,
+                      "scheduled_at":held["scheduled_at"]}
+        original_payload = tuple_data | {"trigger":"background","duration_ms":1}
+        reconciled_payload = tuple_data | {"target_sequence_no":1,"reconciled_entry_hash":"ab"*32}
+        original = {"id":"original","entry_hash":"\\x"+"ab"*32,"sequence_no":1,
+                    "entry_type":"scheduler_job_completed","payload":original_payload,
+                    "audit_id":"audit","source_event_id":"audit","request_id":"req","audit_request_id":"req",
+                    "audit_action":"scheduler_job_completed","audit_result":"success","audit_metadata":original_payload}
+        reconciled = {"id":"settled","entry_hash":"\\x"+"cd"*32,"sequence_no":2,
+                      "entry_type":"scheduler_job_reconciled","payload":reconciled_payload,
+                      "audit_id":"audit2","source_event_id":"audit2","request_id":"req2","audit_request_id":"req2",
+                      "audit_action":"scheduler_job_reconciled","audit_result":"success","audit_metadata":reconciled_payload}
+        result = {"positive":held,"negative":held,"completion":{"ledger_entry_id":"original",
+                  "entry_hash":original["entry_hash"],"sequence_no":1,"audit_event_id":"audit","request_id":"req"},
+                  "settled":{"ledger_entry_id":"settled","entry_hash":"cd"*32,"sequence_no":2}}
+        runs = {positive: held | {"last_scheduled_at":held["scheduled_at"],"status":"completed"},
+                negative: held | {"last_scheduled_at":held["scheduled_at"],"status":"started"}}
+        observed = {"runs":runs,"entries":[original,reconciled],"reconciliation_audits":1}
+        def execute(data):
+            with patch.object(DISPOSABLE,"checked",side_effect=[b"0",json.dumps(result).encode(),json.dumps(data).encode()]), contextlib.redirect_stdout(io.StringIO()):
+                DISPOSABLE.run_disposable_scheduler_settlement(DOCKER, "runner", ["psql"], {})
+        execute(observed)
+        for malformed in (
+            observed | {"entries":[original,reconciled,reconciled]},
+            observed | {"reconciliation_audits":2},
+            observed | {"runs":runs | {negative: runs[negative] | {"status":"completed"}}},
+            observed | {"entries":[original,reconciled | {"payload":reconciled_payload | {"scheduler_generation":2}}]},
+            observed | {"entries":[original,reconciled | {"audit_request_id":"wrong"}]},
+        ):
+            with self.subTest(malformed=malformed),self.assertRaises(RuntimeError):
+                execute(malformed)
 
 
 if __name__ == "__main__":

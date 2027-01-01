@@ -520,6 +520,107 @@ SELECT jsonb_build_object(
     print("Passed disposable operator scheduler recovery status, role boundary and no state mutation", flush=True)
 
 
+
+def run_disposable_scheduler_settlement(docker, runner, psql, config):
+    """Verify runner receipt against independent SQL in the owned database."""
+    from datetime import datetime
+
+    initial = checked("check fresh scheduler settlement fixtures", [*psql, "-c", """
+SELECT count(*) FROM public.scheduler_job_runs
+WHERE job_name IN ('monthly_hash_chain_verify','monthly_signature_verify')
+"""]).strip()
+    if initial != b"0":
+        raise RuntimeError("scheduler settlement fixture was not fresh")
+    result = json.loads(checked(
+        "execute real scheduler and operator settlement CLI",
+        runner_command(docker, runner, "_scheduler_settlement"),
+        data=json.dumps(config).encode(), timeout=240,
+    ))
+    observed = json.loads(checked(
+        "independent disposable scheduler settlement state", [*psql, "-c", """
+SELECT jsonb_build_object(
+  'runs', (SELECT jsonb_object_agg(r.job_name,to_jsonb(r))
+    FROM public.scheduler_job_runs r
+    WHERE r.job_name IN ('monthly_hash_chain_verify','monthly_signature_verify')),
+  'entries', (SELECT jsonb_agg(jsonb_build_object(
+    'id',l.id,'sequence_no',l.sequence_no,'entry_hash',l.entry_hash,
+    'entry_type',l.entry_type,'payload',l.payload,'request_id',l.request_id,
+    'source_event_id',l.source_event_id,'audit_id',a.id,'audit_request_id',a.request_id,
+    'audit_action',a.action,'audit_result',a.result,'audit_metadata',a.metadata_json
+  ) ORDER BY l.sequence_no)
+    FROM public.ledger_entries l LEFT JOIN public.audit_events a ON a.id=l.source_event_id
+    WHERE l.entry_type IN ('scheduler_job_completed','scheduler_job_reconciled')
+      AND l.payload ->> 'job_name' IN ('monthly_hash_chain_verify','monthly_signature_verify')),
+  'reconciliation_audits', (SELECT count(*) FROM public.audit_events
+    WHERE action='scheduler_job_reconciled')
+)
+"""],
+    ))
+    positive = "monthly_hash_chain_verify"
+    negative = "monthly_signature_verify"
+    runs = observed["runs"]
+    if set(runs) != {positive, negative}:
+        raise RuntimeError("unexpected disposable scheduler run set")
+    for job, key, status in (
+        (positive, "positive", "completed"), (negative, "negative", "started"),
+    ):
+        held = result[key]
+        row = runs[job]
+        if (
+            row["status"] != status
+            or row["owner_id"] != held["owner_id"]
+            or row["fencing_token"] != held["fencing_token"]
+            or datetime.fromisoformat(row["last_scheduled_at"])
+                != datetime.fromisoformat(held["scheduled_at"])
+        ):
+            raise RuntimeError("independent scheduler run identity/status mismatch")
+    entries = observed["entries"]
+    if not isinstance(entries, list) or len(entries) != 2 or observed["reconciliation_audits"] != 1:
+        raise RuntimeError("expected one original completion and one reconciliation audit/ledger")
+    original, reconciled = entries
+    completion = result["completion"]
+    settled = result["settled"]
+    if (
+        original["entry_type"] != "scheduler_job_completed"
+        or original["id"] != completion["ledger_entry_id"]
+        or original["entry_hash"] != completion["entry_hash"]
+        or original["sequence_no"] != completion["sequence_no"]
+        or original["audit_id"] != completion["audit_event_id"]
+        or original["request_id"] != completion["request_id"]
+        or reconciled["entry_type"] != "scheduler_job_reconciled"
+        or reconciled["id"] != settled["ledger_entry_id"]
+        or reconciled["sequence_no"] != settled["sequence_no"]
+        or reconciled["entry_hash"] != "\\x" + settled["entry_hash"]
+        or reconciled["payload"]["target_sequence_no"] != original["sequence_no"]
+        or reconciled["payload"]["reconciled_entry_hash"] != original["entry_hash"][2:]
+    ):
+        raise RuntimeError("independent completion/reconciliation receipt mismatch")
+    for entry in entries:
+        payload = entry["payload"]
+        audit = entry["audit_metadata"]
+        if (
+            payload["job_name"] != positive
+            or entry["source_event_id"] != entry["audit_id"]
+            or entry["request_id"] != entry["audit_request_id"]
+            or entry["audit_result"] != "success"
+            or entry["audit_action"] != entry["entry_type"]
+            or payload["scheduler_owner_id"] != runs[positive]["owner_id"]
+            or payload["scheduler_generation"] != runs[positive]["fencing_token"]
+            or datetime.fromisoformat(payload["scheduled_at"])
+                != datetime.fromisoformat(runs[positive]["last_scheduled_at"])
+            or any(audit[name] != payload[name] for name in (
+                "job_name", "scheduled_at", "scheduler_owner_id", "scheduler_generation"
+            ))
+        ):
+            raise RuntimeError("independent signed scheduler/audit tuple mismatch")
+    print(
+        "Passed disposable scheduler settlement: real scope-bound completion, "
+        "missing proof and live-process refusal, atomic reconciliation, role boundary, "
+        "no replay and independent signed ledger verification",
+        flush=True,
+    )
+
+
 def run_outage_scenario(docker, runner, postgres, postgrest, run_id, config):
     expected_identity = [
         postgrest,
@@ -727,6 +828,7 @@ def run(binary, pull, stage_command, cli_binary=None):
             test_stage = Path(stage)
             paths = {
                 "_outage_server": (),
+                "_scheduler_settlement": ("disposable_scheduler_settlement.py",),
                 "_failure_injection_auditor_boundary": (),
                 "_failure_injection_audit": ("disposable_audit.py",),
                 "_failure_injection_readonly_fallback": (
@@ -739,7 +841,7 @@ def run(binary, pull, stage_command, cli_binary=None):
                     *(file.name for file in source.glob("0[0-7]-*.sh")),
                     "lib.sh",
                     "run-all.sh",
-                    *(("disposable_cli.py",) if cli_binary is not None else ()),
+                    *(("disposable_cli.py", "disposable_scheduler_settlement.py") if cli_binary is not None else ()),
                 ),
             }[stage_command]
         for path in paths:
@@ -950,7 +1052,9 @@ FROM public.rpc_register_ledger_signing_public_key(1, decode(:'public_key', 'hex
             },
             [],
         )
-        if stage_command == "_outage_server":
+        if stage_command == "_scheduler_settlement":
+            run_disposable_scheduler_settlement(docker, runner, psql, config)
+        elif stage_command == "_outage_server":
             run_outage_scenario(docker, runner, postgres, postgrest, run_id, config)
         else:
             label = {
@@ -971,6 +1075,7 @@ FROM public.rpc_register_ledger_signing_public_key(1, decode(:'public_key', 'hex
             )
             if cli_binary is not None:
                 # The original suite has returned only after stopping its writer.
+                run_disposable_scheduler_settlement(docker, runner, psql, config)
                 run_disposable_kek_rotation(docker, runner, psql, config)
                 run_disposable_scheduler_recovery(docker, runner, psql, config)
     print("Disposable E2E resources removed.")
@@ -988,6 +1093,7 @@ class Gateway(BaseHTTPRequestHandler):
         audit_boundary_capture,
         audit_boundary_events,
         audit_boundary_lock,
+        scheduler_settlement_fault=None,
         **kwargs,
     ):
         self.jwks = jwks
@@ -998,6 +1104,7 @@ class Gateway(BaseHTTPRequestHandler):
         self.audit_boundary_capture = audit_boundary_capture
         self.audit_boundary_events = audit_boundary_events
         self.audit_boundary_lock = audit_boundary_lock
+        self.scheduler_settlement_fault = scheduler_settlement_fault
         super().__init__(*args, **kwargs)
 
     def log_message(self, *_args):
@@ -1021,6 +1128,17 @@ class Gateway(BaseHTTPRequestHandler):
             self.send_error(413)
             return
         request_body = self.rfile.read(length)
+        if self.scheduler_settlement_fault is not None:
+            fault = self.scheduler_settlement_fault.disposition(
+                self.command, self.path, request_body
+            )
+            if fault is not None:
+                status, body = fault
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps(body).encode())
+                return
         event = None
         if self.audit_boundary_capture.is_set():
             event = {"method": self.command, "path": self.path}
@@ -1095,6 +1213,10 @@ class Gateway(BaseHTTPRequestHandler):
                     return
             else:
                 body = response.read()
+            if self.scheduler_settlement_fault is not None:
+                self.scheduler_settlement_fault.observed(
+                    self.command, self.path, request_body, response.status, body,
+                )
             if response.status >= 300:
                 try:
                     code = json.loads(body).get("code")
@@ -1566,6 +1688,11 @@ def suite(stage):
             from disposable_ledger import LedgerSignatureFault
 
             ledger_fault = LedgerSignatureFault()
+        scheduler_settlement_fault = None
+        if stage == "_scheduler_settlement":
+            from disposable_scheduler_settlement import SchedulerSettlementFault
+
+            scheduler_settlement_fault = SchedulerSettlementFault()
         with ThreadingHTTPServer(
             (LOOPBACK, API_PORT),
             partial(
@@ -1578,9 +1705,21 @@ def suite(stage):
                 audit_boundary_capture=audit_boundary_capture,
                 audit_boundary_events=audit_boundary_events,
                 audit_boundary_lock=audit_boundary_lock,
+                scheduler_settlement_fault=scheduler_settlement_fault,
             ),
         ) as gateway:
             threading.Thread(target=gateway.serve_forever, daemon=True).start()
+            if stage == "_scheduler_settlement":
+                from disposable_scheduler_settlement import run_suite
+
+                try:
+                    result = run_suite(
+                        config, app_env, scratch, scheduler_settlement_fault, REST_PORT
+                    )
+                    sys.stdout.write(json.dumps(result))
+                finally:
+                    gateway.shutdown()
+                return
             if stage == "_scheduler_recovery_status":
                 job = config["recovery_job"]
                 if job != "monthly_archive_upload":
@@ -1786,6 +1925,7 @@ def main():
         ["_bootstrap_plan"],
         ["_kek_rotation"],
         ["_scheduler_recovery_status"],
+        ["_scheduler_settlement"],
         ["_suite"],
         ["_failure_injection_auth"],
         ["_failure_injection_auditor_boundary"],
@@ -1822,6 +1962,13 @@ def main():
         action="store_const",
         const="_prepare_images_only",
         help="verify fixed local test image digests (pull only with --pull-images); no containers or auth setup",
+    )
+    modes.add_argument(
+        "--scheduler-settlement",
+        dest="stage_command",
+        action="store_const",
+        const="_scheduler_settlement",
+        help="run only the real scheduler/operator CLI settlement in the isolated database",
     )
     modes.add_argument(
         "--failure-injection-auth",
