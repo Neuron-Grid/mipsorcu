@@ -2502,6 +2502,42 @@ values
         ]
     ),
     (
+        'scheduler_job_reconciled hash chain success',
+        'scheduler_job_reconciled',
+        'success',
+        jsonb_build_object(
+            'job_name', 'monthly_hash_chain_verify',
+            'scheduled_at', '2026-06-01T02:00:00Z',
+            'scheduler_owner_id', '11111111-1111-4111-8111-111111111111',
+            'scheduler_generation', 1,
+            'target_sequence_no', 10,
+            'reconciled_entry_hash', repeat('ab', 32),
+            'source_event_at', '2026-06-01T02:00:02Z'
+        ),
+        array[
+            'job_name', 'scheduled_at', 'scheduler_owner_id', 'scheduler_generation',
+            'target_sequence_no', 'reconciled_entry_hash', 'source_event_at'
+        ]
+    ),
+    (
+        'scheduler_job_reconciled signature success',
+        'scheduler_job_reconciled',
+        'success',
+        jsonb_build_object(
+            'job_name', 'monthly_signature_verify',
+            'scheduled_at', '2026-06-01T02:30:00Z',
+            'scheduler_owner_id', '22222222-2222-4222-8222-222222222222',
+            'scheduler_generation', 2,
+            'target_sequence_no', 11,
+            'reconciled_entry_hash', repeat('cd', 32),
+            'source_event_at', '2026-06-01T02:30:02Z'
+        ),
+        array[
+            'job_name', 'scheduled_at', 'scheduler_owner_id', 'scheduler_generation',
+            'target_sequence_no', 'reconciled_entry_hash', 'source_event_at'
+        ]
+    ),
+    (
         'scheduler_job_failed failure',
         'scheduler_job_failed',
         'failure',
