@@ -207,7 +207,7 @@ async fn run_scheduled_job(
     };
 
     let started_at = source_event_at_or(&scheduled_at_source);
-    let result = match mark_job_started(&state, spec, &scheduled_at_source, &started_at).await {
+    let result = match mark_job_started(&state, spec, lease, &started_at).await {
         Ok(()) => run_job_with_lease(&state, &config, spec, lease, scheduled_at).await,
         Err(error_code) => {
             tracing::error!(
@@ -222,8 +222,15 @@ async fn run_scheduled_job(
     match result {
         Ok(summary) => {
             let completed_at = source_event_at_or(&started_at);
-            match record_scheduler_completed(&state, spec, &started_at, &completed_at, &summary)
-                .await
+            match record_scheduler_completed(
+                &state,
+                spec,
+                Some(lease),
+                &started_at,
+                &completed_at,
+                &summary,
+            )
+            .await
             {
                 Ok(()) => {
                     match state
@@ -257,6 +264,7 @@ async fn run_scheduled_job(
                     record_job_failed(
                         &state,
                         spec,
+                        Some(lease),
                         &started_at,
                         &completed_at,
                         "scheduler_job_completion_audit_failed",
@@ -267,8 +275,15 @@ async fn run_scheduled_job(
         }
         Err(failure) => {
             let failed_at = source_event_at_or(&started_at);
-            let audited =
-                record_job_failed(&state, spec, &started_at, &failed_at, failure.code()).await;
+            let audited = record_job_failed(
+                &state,
+                spec,
+                Some(lease),
+                &started_at,
+                &failed_at,
+                failure.code(),
+            )
+            .await;
             if audited && failure.can_close_slot(spec) {
                 let receipt = state
                     .supabase_client
@@ -327,6 +342,7 @@ async fn acquire_job_lock(
                 record_job_failed(
                     state,
                     spec,
+                    None,
                     &scheduled_at,
                     &failed_at,
                     "scheduler_lock_acquire_failed",
@@ -363,11 +379,11 @@ async fn record_job_skipped(
 async fn mark_job_started(
     state: &AppState,
     spec: ScheduledJobSpec,
-    scheduled_at: &SourceEventAt,
+    lease: SchedulerLease,
     started_at: &SourceEventAt,
 ) -> Result<(), &'static str> {
     state.scheduler_status.mark_started(spec, started_at);
-    record_scheduler_started(state, spec, scheduled_at, started_at).await
+    record_scheduler_started(state, spec, lease, started_at).await
 }
 
 async fn renew_lease(
@@ -437,12 +453,14 @@ async fn run_job_with_lease(
 async fn record_job_failed(
     state: &AppState,
     spec: ScheduledJobSpec,
+    lease: Option<SchedulerLease>,
     started_at: &SourceEventAt,
     failed_at: &SourceEventAt,
     error_code: &'static str,
 ) -> bool {
     let failure_streak = state.scheduler_status.mark_failed(spec, failed_at);
-    let recorded = record_scheduler_failed(state, spec, started_at, failed_at, error_code).await;
+    let recorded =
+        record_scheduler_failed(state, spec, lease, started_at, failed_at, error_code).await;
     if failure_streak >= 3 {
         record_scheduler_failure_incident(state, spec, failure_streak, error_code).await;
     }

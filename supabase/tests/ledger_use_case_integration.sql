@@ -457,6 +457,46 @@ select throws_ok(
 select is((select count(*) from public.audit_events where action = 'digest_timestamping'),
     1::bigint, 'token conflict did not leave a second success audit');
 
+
+-- Exact new scheduler run evidence. All mismatches must roll back atomically.
+create function test_helpers.append_bound_scheduler(
+    p_metadata_override jsonb,
+    p_payload_override jsonb
+)
+returns void
+language plpgsql
+as $$
+begin
+    perform test_helpers.append_operational(
+        13, 'scheduler_job_completed', 'scheduler_job_completed',
+        '{"job_name":"monthly_digest_generate","started_at":"2026-04-08T12:00:59Z","completed_at":"2026-04-08T12:01:00Z","duration_ms":1000,"result_summary":{},"scheduled_at":"2026-04-08T12:00:00Z","scheduler_owner_id":"11111111-1111-4111-8111-111111111111","scheduler_generation":71}'::jsonb || p_metadata_override,
+        '{"job_name":"monthly_digest_generate","duration_ms":1000,"trigger":"background","scheduled_at":"2026-04-08T12:00:00Z","scheduler_owner_id":"11111111-1111-4111-8111-111111111111","scheduler_generation":71}'::jsonb || p_payload_override
+    );
+end;
+$$;
+select throws_ok($$select test_helpers.append_bound_scheduler('{}','{"scheduler_generation":72}')$$,
+    '22023', 'invalid_rpc_input', 'mismatching completion generation rejected');
+select throws_ok($$select test_helpers.append_bound_scheduler('{}','{"scheduled_at":"2026-04-08T12:01:00Z"}')$$,
+    '22023', 'invalid_rpc_input', 'mismatching completion slot rejected');
+select throws_ok($$select test_helpers.append_bound_scheduler('{}','{"scheduler_owner_id":"22222222-2222-4222-8222-222222222222"}')$$,
+    '22023', 'invalid_rpc_input', 'mismatching completion owner rejected');
+select throws_ok($$select test_helpers.append_bound_scheduler('{}','{"duration_ms":1001}')$$,
+    '22023', 'invalid_rpc_input', 'mismatching completion summary duration rejected');
+select throws_ok($$select test_helpers.append_bound_scheduler('{}','{"job_name":"monthly_archive_upload"}')$$,
+    '22023', 'invalid_rpc_input', 'mismatching completion job rejected');
+select is((select count(*) from public.audit_events where action = 'scheduler_job_completed'), 1::bigint,
+    'rejected identities did not append a success audit');
+select lives_ok($$select test_helpers.append_bound_scheduler('{}','{}')$$,
+    'matching exact identity appends both documents');
+select ok(exists(
+    select 1 from public.ledger_entries l join public.audit_events a
+      on l.source_event_id = a.id and l.request_id = a.request_id
+    where l.entry_type = 'scheduler_job_completed'
+      and l.payload ->> 'scheduler_generation' = '71'
+      and l.payload -> 'scheduled_at' = a.metadata_json -> 'scheduled_at'
+      and l.payload -> 'scheduler_owner_id' = a.metadata_json -> 'scheduler_owner_id'
+    ), 'successful signed payload and audit carry exact matching identity');
+
 select * from finish();
 
 rollback;

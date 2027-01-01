@@ -138,6 +138,19 @@ fn validate_metadata_values(
     validate_id_metadata_values(action, result, object)?;
     validate_string_metadata_values(action, result, object)?;
     validate_timestamp_metadata_values(object)?;
+    if matches!(
+        action,
+        AuditAction::SchedulerJobStarted
+            | AuditAction::SchedulerJobCompleted
+            | AuditAction::SchedulerJobFailed
+    ) && !crate::types::scheduler_identity_is_valid(
+        object,
+        action == AuditAction::SchedulerJobStarted,
+    ) {
+        return Err(AuditEventError::InvalidMetadataValue {
+            key: "scheduler_generation",
+        });
+    }
     validate_object_metadata_values(object)?;
     validate_bool_metadata_values(object)?;
     validate_integrity_violation_summary_values(action, object)?;

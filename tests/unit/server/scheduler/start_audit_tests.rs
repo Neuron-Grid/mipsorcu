@@ -198,6 +198,7 @@ impl Job {
     async fn calls(&self, name: ScheduledJobName) -> Vec<Call> {
         // Compare only safe operation names. Never dump a request on assertion failure.
         let mut owner = None;
+        let mut scheduled_at = None;
         let mut calls = Vec::new();
         for request in self
             .server
@@ -214,6 +215,7 @@ impl Job {
                 Some("rpc_acquire_scheduler_lock") => {
                     assert!(body["p_job_name"] == name.as_str());
                     owner = Some(body["p_owner_id"].as_str().expect("owner").to_owned());
+                    scheduled_at = Some(body["p_scheduled_at"].as_str().expect("slot").to_owned());
                     Acquire
                 }
                 Some("rpc_renew_scheduler_lock") => Renew,
@@ -242,6 +244,32 @@ impl Job {
                 assert!(body["p_job_name"] == name.as_str());
                 assert!(owner.is_some() && body["p_owner_id"].as_str() == owner.as_deref());
                 assert!(body["p_fencing_token"] == FENCE);
+            }
+            if matches!(call, Start | Completion | Failure) {
+                let meta = &body["p_metadata_json"];
+                let unclaimed =
+                    call == Failure && meta["error_code"] == "scheduler_lock_acquire_failed";
+                if unclaimed {
+                    assert!(meta.get("scheduler_generation").is_none());
+                    assert!(meta.get("scheduled_at").is_none());
+                    assert!(meta.get("scheduler_owner_id").is_none());
+                } else {
+                    assert!(meta["job_name"] == name.as_str());
+                    assert_eq!(meta["scheduled_at"].as_str(), scheduled_at.as_deref());
+                    assert_eq!(meta["scheduler_owner_id"].as_str(), owner.as_deref());
+                    assert_eq!(meta["scheduler_generation"], FENCE);
+                    if call == Completion {
+                        for key in [
+                            "job_name",
+                            "scheduled_at",
+                            "scheduler_owner_id",
+                            "scheduler_generation",
+                            "duration_ms",
+                        ] {
+                            assert_eq!(body["p_payload"][key], meta[key]);
+                        }
+                    }
+                }
             }
             calls.push(call);
         }

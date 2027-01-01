@@ -1,0 +1,732 @@
+-- Exact scheduler run correlation for future operator reconciliation.
+-- No hold is released here. Existing legacy audit/ledger records remain valid
+-- but a record without the full tuple is never proof of a particular run.
+-- Deploy guards before the new writer. Existing privileges are preserved.
+
+create function public.scheduler_run_identity_is_valid(
+    p_object jsonb,
+    p_allow_legacy_slot boolean
+)
+returns boolean
+language plpgsql
+stable
+security invoker
+set search_path = public, pg_temp
+as $$
+begin
+    if p_object is null or jsonb_typeof(p_object) <> 'object' then
+        return false;
+    end if;
+    if not (p_object ?| array['scheduler_generation', 'scheduler_owner_id']) then
+        return not (p_object ? 'scheduled_at') or p_allow_legacy_slot;
+    end if;
+    if not (p_object ?& array['job_name', 'scheduled_at', 'scheduler_generation', 'scheduler_owner_id']) then
+        return false;
+    end if;
+    return coalesce(
+        jsonb_typeof(p_object -> 'job_name') = 'string'
+        and btrim(p_object ->> 'job_name') <> ''
+        and jsonb_typeof(p_object -> 'scheduled_at') = 'string'
+        and public.audit_metadata_source_event_at_is_valid(jsonb_build_object('source_event_at', p_object ->> 'scheduled_at'))
+        and jsonb_typeof(p_object -> 'scheduler_owner_id') = 'string'
+        and (p_object ->> 'scheduler_owner_id') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+        and jsonb_typeof(p_object -> 'scheduler_generation') = 'number'
+        and (p_object ->> 'scheduler_generation') ~ '^[1-9][0-9]*$'
+        and (p_object ->> 'scheduler_generation')::bigint > 0,
+        false
+    );
+exception
+    when invalid_text_representation or numeric_value_out_of_range then
+        return false;
+end;
+$$;
+revoke execute on function public.scheduler_run_identity_is_valid(jsonb, boolean) from public, anon, authenticated, service_role;
+
+create or replace function public.audit_metadata_has_unknown_key_for_action(
+    p_action text,
+    p_result text,
+    p_metadata_json jsonb
+)
+returns boolean
+language plpgsql
+stable
+set search_path = public, pg_temp
+as $$
+declare
+    v_key text;
+    v_allowed_keys text[];
+    v_violation_summary_keys text[];
+begin
+    if jsonb_typeof(p_metadata_json) <> 'object' then
+        return true;
+    end if;
+
+    if p_action in ('encrypt_create', 'encrypt_rotate') and p_result = 'failure' and p_metadata_json ? 'phase' then
+        if p_action = 'encrypt_rotate' then
+            -- WRITE_PRE_PREPARE_ROTATE_ALLOWED_KEYS_START
+            v_allowed_keys := array['phase', 'error_code', 'attempted_secret_id', 'source_event_at'];
+            -- WRITE_PRE_PREPARE_ROTATE_ALLOWED_KEYS_END
+        else
+            -- WRITE_PRE_PREPARE_CREATE_ALLOWED_KEYS_START
+            v_allowed_keys := array['phase', 'error_code', 'source_event_at'];
+            -- WRITE_PRE_PREPARE_CREATE_ALLOWED_KEYS_END
+        end if;
+    else
+    -- ACTION_ALLOWLIST_START
+    case p_action
+        when 'encrypt_create', 'encrypt_rotate', 'version_purge' then
+            v_allowed_keys := array['version', 'secret_version_id', 'source_event_at'];
+        when 'decrypt' then
+            if p_result = 'failure' then
+                v_allowed_keys := array['attempted_secret_id', 'source_event_at'];
+            else
+                v_allowed_keys := array['source_event_at'];
+            end if;
+        when 'integrity_check' then
+            v_allowed_keys := array['check_name', 'checked_secret_count', 'checked_secret_version_count', 'checked_audit_event_count', 'duration_ms', 'violation_count', 'violation_summary', 'trigger', 'error_code', 'source_event_at'];
+            v_violation_summary_keys := array['current_version_invalid', 'version_invalid', 'retention_exceeded', 'ciphertext_empty', 'encrypted_data_key_empty', 'nonce_length_invalid', 'algorithm_invalid', 'nonce_duplicate', 'aad_keys_invalid', 'aad_row_mismatch', 'created_at_mismatch', 'audit_action_invalid', 'audit_result_invalid', 'audit_metadata_not_object', 'audit_metadata_forbidden_key', 'audit_source_event_at_invalid'];
+        when 'restore_test' then
+            v_allowed_keys := array['phase', 'sample_count', 'trigger', 'duration_ms', 'error_code', 'failed_version', 'reason', 'source_event_at'];
+        when 'auth_failure' then
+            v_allowed_keys := array['error_code', 'source_event_at'];
+        when 'key_rotation_start' then
+            v_allowed_keys := array['old_key_version', 'new_key_version', 'source_event_at'];
+        when 'key_rotation_reencrypt' then
+            v_allowed_keys := array['old_key_version', 'new_key_version', 'batch_size', 'processed_count', 'remaining_count', 'source_event_at'];
+        when 'key_rotation_complete' then
+            v_allowed_keys := array['old_key_version', 'new_key_version', 'remaining_count', 'source_event_at'];
+        when 'key_rotation_envelope_migrated' then
+            v_allowed_keys := array['batch_size', 'success_count', 'failure_count', 'source_event_at'];
+        when 'key_rotation_envelope_failed' then
+            v_allowed_keys := array['secret_version_id', 'version', 'error_code', 'source_event_at'];
+        when 'signature_key_created' then
+            v_allowed_keys := array['created_at', 'public_key_fingerprint', 'signature_key_version', 'source_event_at'];
+        when 'signature_key_activated' then
+            v_allowed_keys := array['activated_at', 'public_key_fingerprint', 'signature_key_version', 'source_event_at'];
+        when 'signature_key_retired' then
+            v_allowed_keys := array['public_key_fingerprint', 'retired_at', 'signature_key_version', 'source_event_at'];
+        when 'monthly_digest_generate' then
+            v_allowed_keys := array['error_code', 'target_year_month', 'source_event_at', 'start_sequence_no', 'end_sequence_no', 'entry_count', 'signature_key_version', 'digest_hash'];
+        when 'monthly_digest_verify' then
+            v_allowed_keys := array['error_code', 'target_year_month', 'verify_result', 'source_event_at'];
+        when 'archive_export' then
+            v_allowed_keys := array['archive_key', 'digest_hash', 'target_year_month', 'error_code', 'source_event_at'];
+        when 'digest_timestamping' then
+            v_allowed_keys := array['digest_hash', 'timestamp_token_hash', 'target_year_month', 'error_code', 'source_event_at'];
+        when 'siem_forward_failure' then
+            v_allowed_keys := array['error_code', 'event_type', 'event_count', 'source_event_at'];
+        when 'siem_event_forwarded' then
+            v_allowed_keys := array['exporter_kind', 'batch_size', 'source_event_at'];
+        when 'siem_event_failed' then
+            v_allowed_keys := array['exporter_kind', 'error_code', 'buffered', 'batch_size', 'source_event_at'];
+        when 'siem_buffer_flushed' then
+            v_allowed_keys := array['flushed_count', 'buffer_remaining_bytes', 'source_event_at'];
+        when 'audit_report_generate' then
+            v_allowed_keys := array['error_code', 'format', 'period_end', 'period_start', 'source_event_at'];
+        when 'audit_ui_read' then
+            v_allowed_keys := array['endpoint', 'method', 'resource', 'result_count', 'period_start', 'period_end', 'start_sequence_no', 'end_sequence_no', 'target_year_month', 'error_code', 'source_event_at'];
+        when 'scheduler_job' then
+            v_allowed_keys := array['duration_ms', 'error_code', 'job_name', 'target_year_month', 'trigger', 'source_event_at'];
+        when 'scheduler_job_started' then
+            v_allowed_keys := array['job_name', 'scheduled_at', 'scheduler_generation', 'scheduler_owner_id', 'started_at', 'source_event_at'];
+        when 'scheduler_job_completed' then
+            v_allowed_keys := array['completed_at', 'duration_ms', 'job_name', 'result_summary', 'scheduled_at', 'scheduler_generation', 'scheduler_owner_id', 'started_at', 'source_event_at'];
+        when 'scheduler_job_failed' then
+            v_allowed_keys := array['error_code', 'failed_at', 'job_name', 'retry_count', 'scheduled_at', 'scheduler_generation', 'scheduler_owner_id', 'started_at', 'source_event_at'];
+        when 'scheduler_job_skipped' then
+            v_allowed_keys := array['job_name', 'reason', 'skipped_at', 'source_event_at'];
+        when 'incident_detected' then
+            v_allowed_keys := array['incident_type', 'severity', 'detection_source', 'dedupe_key', 'notification_sink', 'notification_result', 'error_code', 'source_event_at', 'source_event_id', 'target_sequence_no', 'target_year_month'];
+        when 'incident_notification_sent' then
+            v_allowed_keys := array['incident_id', 'category', 'notifier_kind', 'duration_ms', 'source_event_at'];
+        when 'incident_notification_failed' then
+            v_allowed_keys := array['incident_id', 'category', 'notifier_kind', 'error_code', 'retry_count', 'source_event_at'];
+        when 'incident_notification_suppressed' then
+            v_allowed_keys := array['incident_id', 'category', 'reason', 'suppressed_count', 'window_remaining_sec', 'source_event_at'];
+        when 'secret_alias_create' then
+            v_allowed_keys := array['alias_fingerprint', 'alias_fingerprint_key_version', 'alias_fingerprint_schema_version', 'error_code', 'source_event_at'];
+        when 'secret_alias_update' then
+            v_allowed_keys := array['old_alias_fingerprint', 'new_alias_fingerprint', 'alias_fingerprint_key_version', 'alias_fingerprint_schema_version', 'error_code', 'source_event_at'];
+        when 'secret_alias_delete' then
+            v_allowed_keys := array['alias_fingerprint', 'alias_fingerprint_key_version', 'alias_fingerprint_schema_version', 'error_code', 'source_event_at'];
+        when 'secret_alias_list' then
+            v_allowed_keys := array['result_count', 'error_code', 'source_event_at'];
+        else
+            return true;
+    end case;
+    -- ACTION_ALLOWLIST_END
+    end if;
+
+    for v_key in select jsonb_object_keys(p_metadata_json)
+    loop
+        if not (v_key = any(v_allowed_keys)) then
+            return true;
+        end if;
+    end loop;
+
+    if p_action = 'integrity_check'
+        and p_metadata_json ? 'violation_summary'
+        and jsonb_typeof(p_metadata_json -> 'violation_summary') = 'object'
+    then
+        for v_key in select jsonb_object_keys(p_metadata_json -> 'violation_summary')
+        loop
+            if not (v_key = any(v_violation_summary_keys)) then
+                return true;
+            end if;
+        end loop;
+    end if;
+
+    return false;
+end;
+$$;
+
+create or replace function public.audit_metadata_has_invalid_value_for_action_before_1390(
+    p_action text,
+    p_result text,
+    p_metadata_json jsonb
+)
+returns boolean
+language plpgsql
+stable
+security invoker
+set search_path = public, pg_temp
+as $$
+declare
+    v_key text;
+    v_value jsonb;
+begin
+    if jsonb_typeof(p_metadata_json) <> 'object' then
+        return true;
+    end if;
+
+    if p_action not in (
+        'key_rotation_envelope_migrated',
+        'key_rotation_envelope_failed',
+        'scheduler_job_started',
+        'scheduler_job_completed',
+        'scheduler_job_failed',
+        'scheduler_job_skipped'
+    ) then
+        return public.audit_metadata_has_invalid_value_for_action_before_1380(
+            p_action,
+            p_result,
+            p_metadata_json
+        );
+    end if;
+
+    if p_action = 'key_rotation_envelope_migrated' then
+        if p_result <> 'success' then
+            return true;
+        end if;
+
+        v_value := p_metadata_json -> 'batch_size';
+        if jsonb_typeof(v_value) <> 'number'
+            or (v_value #>> '{}') !~ '^[0-9]+$'
+            or (v_value #>> '{}')::bigint <= 0
+        then
+            return true;
+        end if;
+
+        foreach v_value in array array[p_metadata_json -> 'success_count', p_metadata_json -> 'failure_count']
+        loop
+            if jsonb_typeof(v_value) <> 'number' or (v_value #>> '{}') !~ '^[0-9]+$' then
+                return true;
+            end if;
+        end loop;
+
+        v_value := p_metadata_json -> 'source_event_at';
+        if jsonb_typeof(v_value) <> 'string'
+            or not public.audit_metadata_source_event_at_is_valid(
+                jsonb_build_object('source_event_at', v_value #>> '{}')
+            )
+        then
+            return true;
+        end if;
+
+        return false;
+    end if;
+
+    if p_action = 'key_rotation_envelope_failed' then
+        if p_result <> 'failure' then
+            return true;
+        end if;
+
+        v_value := p_metadata_json -> 'secret_version_id';
+        if jsonb_typeof(v_value) <> 'string'
+            or (v_value #>> '{}') !~ '^[0-9a-fA-F-]{36}$'
+        then
+            return true;
+        end if;
+
+        v_value := p_metadata_json -> 'version';
+        if jsonb_typeof(v_value) <> 'number'
+            or (v_value #>> '{}') !~ '^[0-9]+$'
+            or (v_value #>> '{}')::bigint <= 0
+        then
+            return true;
+        end if;
+
+        v_value := p_metadata_json -> 'error_code';
+        if jsonb_typeof(v_value) <> 'string'
+            or btrim(v_value #>> '{}') = ''
+            or length(v_value #>> '{}') > 64
+        then
+            return true;
+        end if;
+
+        v_value := p_metadata_json -> 'source_event_at';
+        if jsonb_typeof(v_value) <> 'string'
+            or not public.audit_metadata_source_event_at_is_valid(
+                jsonb_build_object('source_event_at', v_value #>> '{}')
+            )
+        then
+            return true;
+        end if;
+
+        return false;
+    end if;
+
+    if p_action in ('scheduler_job_started', 'scheduler_job_completed', 'scheduler_job_failed')
+        and not public.scheduler_run_identity_is_valid(p_metadata_json, p_action = 'scheduler_job_started')
+    then
+        return true;
+    end if;
+
+    if p_action in ('scheduler_job_started', 'scheduler_job_completed', 'scheduler_job_skipped')
+        and p_result <> 'success'
+    then
+        return true;
+    end if;
+
+    if p_action = 'scheduler_job_failed' and p_result <> 'failure' then
+        return true;
+    end if;
+
+    v_value := p_metadata_json -> 'job_name';
+    if jsonb_typeof(v_value) <> 'string'
+        or btrim(v_value #>> '{}') = ''
+        or length(v_value #>> '{}') > 128
+    then
+        return true;
+    end if;
+
+    foreach v_key in array array['source_event_at', 'scheduled_at', 'started_at', 'completed_at', 'failed_at', 'skipped_at']
+    loop
+        if p_metadata_json ? v_key then
+            v_value := p_metadata_json -> v_key;
+            if jsonb_typeof(v_value) <> 'string'
+                or not public.audit_metadata_source_event_at_is_valid(
+                    jsonb_build_object('source_event_at', v_value #>> '{}')
+                )
+            then
+                return true;
+            end if;
+        end if;
+    end loop;
+
+    if p_metadata_json ? 'duration_ms' then
+        v_value := p_metadata_json -> 'duration_ms';
+        if jsonb_typeof(v_value) <> 'number' or (v_value #>> '{}') !~ '^[0-9]+$' then
+            return true;
+        end if;
+    end if;
+
+    if p_metadata_json ? 'retry_count' then
+        v_value := p_metadata_json -> 'retry_count';
+        if jsonb_typeof(v_value) <> 'number'
+            or (v_value #>> '{}') !~ '^[0-9]+$'
+            or (v_value #>> '{}')::bigint <> 0
+        then
+            return true;
+        end if;
+    end if;
+
+    if p_metadata_json ? 'error_code' then
+        v_value := p_metadata_json -> 'error_code';
+        if p_result <> 'failure'
+            or jsonb_typeof(v_value) <> 'string'
+            or btrim(v_value #>> '{}') = ''
+            or length(v_value #>> '{}') > 64
+        then
+            return true;
+        end if;
+    end if;
+
+    if p_metadata_json ? 'reason' then
+        v_value := p_metadata_json -> 'reason';
+        if p_action <> 'scheduler_job_skipped'
+            or jsonb_typeof(v_value) <> 'string'
+            or (v_value #>> '{}') not in (
+                -- SCHEDULER_SKIP_REASON_ALLOWLIST_START
+                'lock_not_acquired',
+                'missed_slot_not_reconcilable'
+                -- SCHEDULER_SKIP_REASON_ALLOWLIST_END
+            )
+        then
+            return true;
+        end if;
+    end if;
+
+    if p_metadata_json ? 'result_summary'
+        and jsonb_typeof(p_metadata_json -> 'result_summary') <> 'object'
+    then
+        return true;
+    end if;
+
+    return false;
+exception
+    when numeric_value_out_of_range then
+        return true;
+end;
+$$;
+
+create or replace function public.ledger_payload_allowed_keys(p_entry_type text)
+returns text[]
+language sql
+stable
+set search_path = public, pg_temp
+as $$
+    select case p_entry_type
+        when 'secret_created' then array['algorithm', 'classification', 'key_version', 'version']::text[]
+        when 'secret_version_created' then array['algorithm', 'classification', 'key_version', 'version']::text[]
+        when 'secret_decrypted' then array['algorithm', 'key_version', 'version']::text[]
+        when 'secret_version_purged' then array['key_version', 'retention_limit', 'version']::text[]
+        when 'integrity_check_completed' then array['checked_audit_event_count', 'checked_secret_count', 'checked_secret_version_count', 'duration_ms', 'violation_count']::text[]
+        when 'restore_test_completed' then array['duration_ms', 'failure_count', 'sample_count', 'success_count', 'trigger']::text[]
+        when 'key_rotation_started' then array['new_key_version', 'old_key_version']::text[]
+        when 'key_rotation_reencrypted' then array['batch_size', 'new_key_version', 'old_key_version', 'processed_count', 'remaining_count']::text[]
+        when 'key_rotation_completed' then array['new_key_version', 'old_key_version', 'remaining_count']::text[]
+        when 'key_rotation_aborted' then array['new_key_version', 'old_key_version', 'reason_code']::text[]
+        when 'envelope_migration_batch_completed' then array['batch_size', 'success_count', 'failure_count']::text[]
+        when 'signature_key_created' then array['created_at', 'public_key_fingerprint', 'signature_key_version']::text[]
+        when 'signature_key_activated' then array['activated_at', 'public_key_fingerprint', 'signature_key_version']::text[]
+        when 'signature_key_retired' then array['public_key_fingerprint', 'retired_at', 'signature_key_version']::text[]
+        when 'ledger_verified' then array['checked_count', 'duration_ms', 'end_sequence_no', 'start_sequence_no']::text[]
+        when 'ledger_verification_failed' then array['end_sequence_no', 'error_code', 'failed_count', 'start_sequence_no']::text[]
+        when 'audit_fallback_resent' then array['duration_ms', 'failed_count', 'resent_count']::text[]
+        when 'monthly_digest' then array['digest_hash', 'end_sequence_no', 'entry_count', 'sbc_signature', 'start_sequence_no', 'target_year_month']::text[]
+        when 'archive_exported' then array['archive_key', 'digest_hash', 'target_year_month']::text[]
+        when 'digest_timestamped' then array['digest_hash', 'target_year_month', 'timestamp_token_hash']::text[]
+        when 'scheduler_job_completed' then array['duration_ms', 'job_name', 'scheduled_at', 'scheduler_generation', 'scheduler_owner_id', 'target_year_month', 'trigger']::text[]
+        when 'incident_detected' then array['dedupe_key', 'detection_source', 'incident_type', 'notification_result', 'notification_sink', 'severity', 'target_sequence_no', 'target_year_month']::text[]
+        else null::text[]
+    end;
+$$;
+
+create or replace function public.ledger_payload_schema_is_valid(
+    p_entry_type text,
+    p_payload jsonb
+)
+returns boolean
+language plpgsql
+stable
+set search_path = public, pg_temp
+as $$
+declare
+    v_key text;
+    v_value jsonb;
+    v_text text;
+    v_integer bigint;
+    v_old_key_version bigint;
+    v_new_key_version bigint;
+begin
+    if p_payload is null or jsonb_typeof(p_payload) <> 'object' then
+        return false;
+    end if;
+
+    if not public.ledger_entry_type_allowed(p_entry_type) then
+        return false;
+    end if;
+
+    if public.ledger_payload_has_unknown_key(p_entry_type, p_payload) then
+        return false;
+    end if;
+
+    if exists (
+        select 1
+        from jsonb_each(p_payload) as fields(key, value)
+        where jsonb_typeof(fields.value) in ('object', 'array')
+    ) then
+        return false;
+    end if;
+
+    if p_entry_type = 'scheduler_job_completed' and (
+        not public.scheduler_run_identity_is_valid(p_payload, false)
+        or (p_payload ? 'scheduler_generation' and (
+            not (p_payload ? 'duration_ms')
+            or p_payload ->> 'trigger' is distinct from 'background'
+        ))
+    ) then
+        return false;
+    end if;
+
+    if p_entry_type = 'incident_detected'
+        and not (
+            p_payload ?& array['incident_type', 'severity', 'detection_source', 'dedupe_key', 'notification_sink', 'notification_result']
+        )
+    then
+        return false;
+    end if;
+
+    for v_key, v_value in
+        select fields.key, fields.value
+        from jsonb_each(p_payload) as fields(key, value)
+    loop
+        if v_key in ('version', 'key_version', 'old_key_version', 'new_key_version', 'retention_limit', 'start_sequence_no', 'end_sequence_no', 'entry_count', 'target_sequence_no', 'signature_key_version', 'scheduler_generation') then
+            if jsonb_typeof(v_value) <> 'number' or (v_value #>> '{}') !~ '^[0-9]+$' then
+                return false;
+            end if;
+            v_integer := (v_value #>> '{}')::bigint;
+            if v_integer <= 0 then
+                return false;
+            end if;
+            if v_key = 'retention_limit' and v_integer <> 4 then
+                return false;
+            end if;
+        elsif v_key in ('batch_size', 'checked_audit_event_count', 'checked_count', 'checked_secret_count', 'checked_secret_version_count', 'duration_ms', 'entry_count', 'failed_count', 'failure_count', 'processed_count', 'remaining_count', 'resent_count', 'sample_count', 'success_count', 'violation_count') then
+            if jsonb_typeof(v_value) <> 'number' or (v_value #>> '{}') !~ '^[0-9]+$' then
+                return false;
+            end if;
+        elsif v_key = 'algorithm' then
+            if jsonb_typeof(v_value) <> 'string' or v_value #>> '{}' <> 'xchacha20-poly1305' then
+                return false;
+            end if;
+        elsif v_key = 'classification' then
+            if jsonb_typeof(v_value) <> 'string' then
+                return false;
+            end if;
+            v_text := v_value #>> '{}';
+            if btrim(v_text) = '' or length(v_text) > 128 then
+                return false;
+            end if;
+        elsif v_key = 'trigger' then
+            if jsonb_typeof(v_value) <> 'string' or (v_value #>> '{}') not in ('background', 'cli', 'startup') then
+                return false;
+            end if;
+        elsif v_key in ('error_code', 'reason_code', 'archive_key', 'job_name', 'detection_source', 'dedupe_key', 'notification_sink') then
+            if jsonb_typeof(v_value) <> 'string' then
+                return false;
+            end if;
+            v_text := v_value #>> '{}';
+            if btrim(v_text) = '' or length(v_text) > 128 then
+                return false;
+            end if;
+        elsif v_key = 'incident_type' then
+            if jsonb_typeof(v_value) <> 'string' or not public.incident_type_allowed(v_value #>> '{}') then
+                return false;
+            end if;
+        elsif v_key = 'severity' then
+            if jsonb_typeof(v_value) <> 'string' or not public.incident_severity_allowed(v_value #>> '{}') then
+                return false;
+            end if;
+        elsif v_key = 'notification_result' then
+            if jsonb_typeof(v_value) <> 'string' or not public.incident_notification_result_allowed(v_value #>> '{}') then
+                return false;
+            end if;
+        elsif v_key in ('digest_hash', 'timestamp_token_hash', 'public_key_fingerprint') then
+            if jsonb_typeof(v_value) <> 'string' or (v_value #>> '{}') !~ '^[0-9a-f]{64}$' then
+                return false;
+            end if;
+        elsif v_key = 'sbc_signature' then
+            if jsonb_typeof(v_value) <> 'string' or (v_value #>> '{}') !~ '^[0-9a-f]{128}$' then
+                return false;
+            end if;
+        elsif v_key = 'target_year_month' then
+            if jsonb_typeof(v_value) <> 'string' or (v_value #>> '{}') !~ '^\d{4}-(0[1-9]|1[0-2])$' then
+                return false;
+            end if;
+        elsif v_key = 'scheduler_owner_id' then
+            if jsonb_typeof(v_value) <> 'string'
+                or (v_value #>> '{}') !~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+            then
+                return false;
+            end if;
+        elsif v_key in ('created_at', 'activated_at', 'retired_at', 'scheduled_at') then
+            if jsonb_typeof(v_value) <> 'string'
+                or not public.audit_metadata_source_event_at_is_valid(jsonb_build_object('source_event_at', v_value #>> '{}')) then
+                return false;
+            end if;
+        else
+            return false;
+        end if;
+    end loop;
+
+    if p_payload ? 'old_key_version' and p_payload ? 'new_key_version' then
+        v_old_key_version := (p_payload ->> 'old_key_version')::bigint;
+        v_new_key_version := (p_payload ->> 'new_key_version')::bigint;
+        if v_old_key_version = v_new_key_version then
+            return false;
+        end if;
+    end if;
+
+    return true;
+exception
+    when numeric_value_out_of_range then
+        return false;
+end;
+$$;
+
+create or replace function public.rpc_append_audit_event_with_ledger(
+    p_audit_event_id uuid,
+    p_request_id uuid,
+    p_actor_user_id uuid default null,
+    p_actor_device_id text default null,
+    p_action text default null,
+    p_target_secret_id uuid default null,
+    p_result text default null,
+    p_key_version integer default null,
+    p_metadata_json jsonb default '{}'::jsonb,
+    p_ledger_entry_id uuid default null,
+    p_sequence_no bigint default null,
+    p_entry_type text default null,
+    p_source_event_at text default null,
+    p_source_event_id uuid default null,
+    p_target_secret_version_id uuid default null,
+    p_error_code text default null,
+    p_payload jsonb default '{}'::jsonb,
+    p_canonicalization_version integer default null,
+    p_previous_entry_hash bytea default null,
+    p_entry_hash bytea default null,
+    p_hash_algorithm text default null,
+    p_signature bytea default null,
+    p_signature_algorithm text default null,
+    p_signature_key_version integer default null
+)
+returns table (
+    ledger_entry_id uuid,
+    sequence_no bigint,
+    entry_hash bytea,
+    chain_last_sequence_no bigint,
+    chain_last_entry_hash bytea,
+    replayed boolean
+)
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+begin
+    if p_audit_event_id is null
+        or p_request_id is null
+        or p_action is null
+        or p_entry_type is null
+        or p_result is null
+        or p_source_event_id is distinct from p_audit_event_id
+        or p_source_event_at is null
+    then
+        raise exception 'invalid_rpc_input' using errcode = '22023';
+    end if;
+
+    if p_source_event_at is distinct from p_metadata_json ->> 'source_event_at' then
+        raise exception 'invalid_rpc_input' using errcode = '22023';
+    end if;
+
+    if not (
+        (p_action = 'decrypt' and p_entry_type = 'secret_decrypted')
+        or (p_action = 'restore_test' and p_entry_type = 'restore_test_completed')
+        or (p_action = 'integrity_check' and p_entry_type = 'integrity_check_completed')
+        or (p_action = 'key_rotation_start' and p_entry_type = 'key_rotation_started')
+        or (p_action = 'key_rotation_reencrypt' and p_entry_type = 'key_rotation_reencrypted')
+        or (p_action = 'key_rotation_complete' and p_entry_type = 'key_rotation_completed')
+        or (p_action = 'signature_key_created' and p_entry_type = 'signature_key_created')
+        or (p_action = 'signature_key_activated' and p_entry_type = 'signature_key_activated')
+        or (p_action = 'signature_key_retired' and p_entry_type = 'signature_key_retired')
+        or (p_action = 'scheduler_job' and p_entry_type = 'scheduler_job_completed')
+        or (p_action = 'incident_detected' and p_entry_type = 'incident_detected')
+        or (
+            p_action = 'scheduler_job_completed'
+            and p_entry_type = 'scheduler_job_completed'
+            and p_result = 'success'
+        )
+        or (
+            p_action = 'monthly_digest_generate'
+            and p_entry_type = 'monthly_digest'
+            and p_result = 'success'
+        )
+        or (
+            p_action = 'archive_export'
+            and p_entry_type = 'archive_exported'
+            and p_result = 'success'
+        )
+        or (
+            p_action = 'digest_timestamping'
+            and p_entry_type = 'digest_timestamped'
+            and p_result = 'success'
+        )
+    ) then
+        raise exception 'invalid_rpc_input' using errcode = '22023';
+    end if;
+
+    -- New scheduler evidence has an exact identity in both documents. Old
+    -- records can still be read/replayed; partial or mismatched identity can
+    -- never become a completion receipt for an exact run.
+    if p_entry_type = 'scheduler_job_completed' and (
+        p_payload ?| array['scheduled_at', 'scheduler_generation', 'scheduler_owner_id']
+        or p_metadata_json ?| array['scheduled_at', 'scheduler_generation', 'scheduler_owner_id']
+    ) then
+        if p_action <> 'scheduler_job_completed'
+            or not (p_payload ?& array['job_name', 'scheduled_at', 'scheduler_generation', 'scheduler_owner_id'])
+            or not (p_metadata_json ?& array['job_name', 'scheduled_at', 'scheduler_generation', 'scheduler_owner_id'])
+            or not public.scheduler_run_identity_is_valid(p_payload, false)
+            or not public.scheduler_run_identity_is_valid(p_metadata_json, false)
+            or p_payload -> 'job_name' is distinct from p_metadata_json -> 'job_name'
+            or p_payload -> 'scheduled_at' is distinct from p_metadata_json -> 'scheduled_at'
+            or p_payload -> 'scheduler_generation' is distinct from p_metadata_json -> 'scheduler_generation'
+            or p_payload -> 'scheduler_owner_id' is distinct from p_metadata_json -> 'scheduler_owner_id'
+            or p_payload -> 'duration_ms' is distinct from p_metadata_json -> 'duration_ms'
+        then
+            raise exception 'invalid_rpc_input' using errcode = '22023';
+        end if;
+    end if;
+
+    -- A retry may reuse a verified archived token, but must not replace the
+    -- digest or token hash of a previously recorded month.
+    if p_action = 'digest_timestamping' and exists (
+        select 1 from public.ledger_entries as prior
+        where prior.entry_type = 'digest_timestamped'
+          and prior.payload ->> 'target_year_month' = p_payload ->> 'target_year_month'
+          and (
+              prior.payload ->> 'digest_hash' is distinct from p_payload ->> 'digest_hash'
+              or prior.payload ->> 'timestamp_token_hash' is distinct from p_payload ->> 'timestamp_token_hash'
+          )
+    ) then
+        raise exception 'invalid_rpc_input' using errcode = '22023';
+    end if;
+
+    perform public.rpc_append_audit_event(
+        p_audit_event_id,
+        p_request_id,
+        p_actor_user_id,
+        p_actor_device_id,
+        p_action,
+        p_target_secret_id,
+        p_result,
+        p_key_version,
+        p_metadata_json
+    );
+
+    return query
+    select *
+    from public.rpc_append_ledger_entry(
+        p_ledger_entry_id,
+        p_sequence_no,
+        p_entry_type,
+        p_source_event_at,
+        p_request_id,
+        p_source_event_id,
+        p_target_secret_id,
+        p_target_secret_version_id,
+        p_actor_user_id,
+        p_actor_device_id,
+        p_result,
+        p_error_code,
+        p_payload,
+        p_canonicalization_version,
+        p_previous_entry_hash,
+        p_entry_hash,
+        p_hash_algorithm,
+        p_signature,
+        p_signature_algorithm,
+        p_signature_key_version
+    );
+end;
+$$;

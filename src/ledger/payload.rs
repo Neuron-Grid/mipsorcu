@@ -124,6 +124,17 @@ fn validate_payload_object(
     }
 
     validate_required_payload_keys(entry_type, object)?;
+    if entry_type == LedgerEntryType::SchedulerJobCompleted
+        && (!crate::types::scheduler_identity_is_valid(object, false)
+            || (object.contains_key("scheduler_generation")
+                && (!object.contains_key("duration_ms")
+                    || object.get("trigger").and_then(Value::as_str) != Some("background"))))
+    {
+        return Err(LedgerError::InvalidPayloadField {
+            key: "scheduler_generation".to_owned(),
+            expected: "complete scheduler identity with background completion metadata",
+        });
+    }
     validate_old_new_key_versions(object)
 }
 
@@ -182,7 +193,15 @@ fn validate_payload_field(
             validate_digest_hash_value(key, value)
         }
         "sbc_signature" => validate_signature_hex_value(key, value),
-        "created_at" | "activated_at" | "retired_at" => validate_source_event_at_value(key, value),
+        "created_at" | "activated_at" | "retired_at" | "scheduled_at" => {
+            validate_source_event_at_value(key, value)
+        }
+        "scheduler_generation" => require_positive_json_u64(key, value).map(|_| ()),
+        "scheduler_owner_id" if crate::types::scheduler_owner_is_canonical(value) => Ok(()),
+        "scheduler_owner_id" => Err(LedgerError::InvalidPayloadField {
+            key: key.to_owned(),
+            expected: "a canonical lower-case UUID",
+        }),
         _ => Err(LedgerError::UnknownPayloadKey {
             key: key.to_owned(),
             entry_type,

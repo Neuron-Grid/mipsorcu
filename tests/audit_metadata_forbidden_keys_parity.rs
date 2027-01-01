@@ -738,6 +738,38 @@ fn rust_allowlist_accepts_scheduler_lifecycle_metadata() {
 }
 
 #[test]
+fn scheduler_completion_identity_is_optional_for_legacy_but_all_or_nothing() {
+    let complete = serde_json::json!({
+        "job_name": "monthly_hash_chain_verify",
+        "started_at": "2026-04-08T12:00:01Z",
+        "completed_at": "2026-04-08T12:00:02Z",
+        "duration_ms": 1000,
+        "result_summary": { "valid": true },
+        "source_event_at": "2026-04-08T12:00:02Z",
+        "scheduled_at": "2026-04-08T12:00:00Z",
+        "scheduler_generation": 71,
+        "scheduler_owner_id": "11111111-1111-4111-8111-111111111111"
+    });
+    let valid = |value| {
+        AuditMetadata::new(value)
+            .unwrap()
+            .validate_allowlist_for_action(AuditAction::SchedulerJobCompleted, AuditResult::Success)
+            .is_ok()
+    };
+    assert!(valid(complete.clone()));
+    for key in ["scheduled_at", "scheduler_generation", "scheduler_owner_id"] {
+        let mut incomplete = complete.clone();
+        incomplete.as_object_mut().unwrap().remove(key);
+        assert!(!valid(incomplete));
+    }
+    let mut legacy = complete;
+    for key in ["scheduled_at", "scheduler_generation", "scheduler_owner_id"] {
+        legacy.as_object_mut().unwrap().remove(key);
+    }
+    assert!(valid(legacy));
+}
+
+#[test]
 fn rust_allowlist_rejects_scheduler_lifecycle_invalid_values() {
     let retry = AuditMetadata::new(serde_json::json!({
         "job_name": "monthly_hash_chain_verify",
@@ -1448,7 +1480,14 @@ fn rust_allowlist_for_action_result(action: AuditAction, result: AuditResult) ->
             ]
         }
         AuditAction::SchedulerJobStarted => {
-            vec!["job_name", "scheduled_at", "source_event_at", "started_at"]
+            vec![
+                "job_name",
+                "scheduled_at",
+                "scheduler_generation",
+                "scheduler_owner_id",
+                "source_event_at",
+                "started_at",
+            ]
         }
         AuditAction::SchedulerJobCompleted => {
             vec![
@@ -1456,6 +1495,9 @@ fn rust_allowlist_for_action_result(action: AuditAction, result: AuditResult) ->
                 "duration_ms",
                 "job_name",
                 "result_summary",
+                "scheduled_at",
+                "scheduler_generation",
+                "scheduler_owner_id",
                 "source_event_at",
                 "started_at",
             ]
@@ -1466,6 +1508,9 @@ fn rust_allowlist_for_action_result(action: AuditAction, result: AuditResult) ->
                 "failed_at",
                 "job_name",
                 "retry_count",
+                "scheduled_at",
+                "scheduler_generation",
+                "scheduler_owner_id",
                 "source_event_at",
                 "started_at",
             ]

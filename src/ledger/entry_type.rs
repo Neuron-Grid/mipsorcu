@@ -168,9 +168,15 @@ impl LedgerEntryType {
             Self::DigestTimestamped => {
                 &["digest_hash", "target_year_month", "timestamp_token_hash"]
             }
-            Self::SchedulerJobCompleted => {
-                &["duration_ms", "job_name", "target_year_month", "trigger"]
-            }
+            Self::SchedulerJobCompleted => &[
+                "duration_ms",
+                "job_name",
+                "scheduled_at",
+                "scheduler_generation",
+                "scheduler_owner_id",
+                "target_year_month",
+                "trigger",
+            ],
             Self::IncidentDetected => &[
                 "dedupe_key",
                 "detection_source",

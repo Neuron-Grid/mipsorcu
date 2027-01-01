@@ -513,6 +513,57 @@ fn scheduler_job_completed_payload_accepts_valid_job_name() -> TestResult {
 }
 
 #[test]
+fn scheduler_completion_identity_participates_in_canonical_hash() -> TestResult {
+    let original = json!({
+        "duration_ms": 12,
+        "job_name": "monthly_digest_generate",
+        "scheduled_at": "2026-06-01T00:00:00Z",
+        "scheduler_generation": 71,
+        "scheduler_owner_id": "11111111-1111-4111-8111-111111111111",
+        "trigger": "background"
+    });
+    let digest = |payload| -> Result<LedgerHash, Box<dyn std::error::Error>> {
+        let draft = LedgerEntryDraft::new(LedgerEntryDraftParts {
+            ledger_entry_id: LedgerEntryId::parse("22222222-2222-4222-8222-222222222222")?,
+            sequence_no: LedgerSequenceNo::new(1)?,
+            entry_type: LedgerEntryType::SchedulerJobCompleted,
+            source_event_at: SourceEventAt::parse("2026-06-01T00:01:00Z")?,
+            request_id: RequestId::parse("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")?,
+            source_event_id: None,
+            target_secret_id: None,
+            target_secret_version_id: None,
+            actor_user_id: None,
+            actor_device_id: None,
+            result: LedgerResult::Success,
+            error_code: None,
+            payload: LedgerPayload::new(LedgerEntryType::SchedulerJobCompleted, payload)?,
+            previous_entry_hash: LedgerHash::genesis(),
+            signature_key_version: LedgerSignatureKeyVersion::new(1)?,
+        })?;
+        Ok(LedgerHash::from_canonical_payload(
+            &draft.canonical_payload()?,
+        ))
+    };
+    let baseline = digest(original.clone())?;
+    for (key, alternative) in [
+        ("scheduled_at", json!("2026-06-01T00:02:00Z")),
+        ("scheduler_generation", json!(72)),
+        (
+            "scheduler_owner_id",
+            json!("22222222-2222-4222-8222-222222222222"),
+        ),
+    ] {
+        let mut modified = original.clone();
+        modified[key] = alternative;
+        assert_ne!(digest(modified)?, baseline);
+        let mut partial = original.clone();
+        partial.as_object_mut().expect("object").remove(key);
+        assert!(digest(partial).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn scheduler_job_completed_payload_accepts_supported_triggers() -> TestResult {
     for trigger in ["startup", "background", "cli"] {
         let payload = LedgerPayload::new(

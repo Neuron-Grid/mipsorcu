@@ -9,7 +9,9 @@ use crate::server::audit_reporter::{OperationalAuditEvent, build_operational_aud
 use crate::server::incident::{DetectedIncident, record_and_dispatch_incident};
 use crate::server::ledger_appender::{LedgerAppendDraft, LedgerAppendDraftParts};
 use crate::server::state::AppState;
+use crate::server::supabase::SchedulerLease;
 use crate::types::SourceEventAt;
+use time::format_description::well_known::Rfc3339;
 
 use super::catalog::{ScheduledJobName, ScheduledJobSpec};
 use super::jobs::JobExecutionSummary;
@@ -17,15 +19,17 @@ use super::jobs::JobExecutionSummary;
 pub(crate) async fn record_scheduler_started(
     state: &AppState,
     spec: ScheduledJobSpec,
-    scheduled_at: &SourceEventAt,
+    lease: SchedulerLease,
     started_at: &SourceEventAt,
 ) -> Result<(), &'static str> {
-    let metadata = AuditMetadata::new(json!({
-        "job_name": spec.name.as_str(),
-        "scheduled_at": scheduled_at.as_str(),
-        "started_at": started_at.as_str(),
-        "source_event_at": started_at.as_str(),
-    }))
+    let metadata = AuditMetadata::new(with_run_identity(
+        json!({
+            "job_name": spec.name.as_str(),
+            "started_at": started_at.as_str(),
+            "source_event_at": started_at.as_str(),
+        }),
+        Some(lease),
+    )?)
     .map_err(|_| "scheduler_metadata_build_failed")?;
     record_scheduler_audit_event(
         state,
@@ -40,18 +44,22 @@ pub(crate) async fn record_scheduler_started(
 pub(crate) async fn record_scheduler_completed(
     state: &AppState,
     spec: ScheduledJobSpec,
+    lease: Option<SchedulerLease>,
     started_at: &SourceEventAt,
     completed_at: &SourceEventAt,
     summary: &JobExecutionSummary,
 ) -> Result<(), &'static str> {
-    let metadata = AuditMetadata::new(json!({
-        "job_name": spec.name.as_str(),
-        "started_at": started_at.as_str(),
-        "completed_at": completed_at.as_str(),
-        "duration_ms": summary.duration_ms,
-        "result_summary": summary.result_summary,
-        "source_event_at": completed_at.as_str(),
-    }))
+    let metadata = AuditMetadata::new(with_run_identity(
+        json!({
+            "job_name": spec.name.as_str(),
+            "started_at": started_at.as_str(),
+            "completed_at": completed_at.as_str(),
+            "duration_ms": summary.duration_ms,
+            "result_summary": summary.result_summary,
+            "source_event_at": completed_at.as_str(),
+        }),
+        lease,
+    )?)
     .map_err(|_| "scheduler_metadata_build_failed")?;
     let request_id = RequestId::generate().map_err(|_| "scheduler_request_id_failed")?;
     let audit_event_id = AuditEventId::generate().map_err(|_| "scheduler_audit_event_id_failed")?;
@@ -65,7 +73,7 @@ pub(crate) async fn record_scheduler_completed(
         metadata,
     })
     .map_err(|_| "scheduler_audit_event_build_failed")?;
-    let draft = build_scheduler_ledger_draft(spec.name, &event, summary)?;
+    let draft = build_scheduler_ledger_draft(spec.name, lease, &event, summary)?;
     state
         .ledger_appender
         .append_with_audit_event(&event, &draft)
@@ -77,18 +85,22 @@ pub(crate) async fn record_scheduler_completed(
 pub(crate) async fn record_scheduler_failed(
     state: &AppState,
     spec: ScheduledJobSpec,
+    lease: Option<SchedulerLease>,
     started_at: &SourceEventAt,
     failed_at: &SourceEventAt,
     error_code: &'static str,
 ) -> Result<(), &'static str> {
-    let metadata = AuditMetadata::new(json!({
-        "job_name": spec.name.as_str(),
-        "started_at": started_at.as_str(),
-        "failed_at": failed_at.as_str(),
-        "error_code": error_code,
-        "retry_count": 0,
-        "source_event_at": failed_at.as_str(),
-    }))
+    let metadata = AuditMetadata::new(with_run_identity(
+        json!({
+            "job_name": spec.name.as_str(),
+            "started_at": started_at.as_str(),
+            "failed_at": failed_at.as_str(),
+            "error_code": error_code,
+            "retry_count": 0,
+            "source_event_at": failed_at.as_str(),
+        }),
+        lease,
+    )?)
     .map_err(|_| "scheduler_metadata_build_failed")?;
     record_scheduler_audit_event(
         state,
@@ -170,8 +182,37 @@ async fn record_scheduler_audit_event(
         .map_err(|_| "scheduler_audit_record_failed")
 }
 
+// derive both audit and signed ledger correlation from the same acquired lease;
+// no identity is invented for acquisition failures or legacy fixtures.
+fn with_run_identity(
+    mut value: serde_json::Value,
+    lease: Option<SchedulerLease>,
+) -> Result<serde_json::Value, &'static str> {
+    if let Some(lease) = lease {
+        let fields = value
+            .as_object_mut()
+            .ok_or("scheduler_metadata_build_failed")?;
+        let slot = lease
+            .scheduled_at
+            .format(&Rfc3339)
+            .map_err(|_| "scheduler_slot_invalid")?;
+        SourceEventAt::parse(&slot).map_err(|_| "scheduler_slot_invalid")?;
+        fields.insert("scheduled_at".to_owned(), json!(slot));
+        fields.insert(
+            "scheduler_owner_id".to_owned(),
+            json!(lease.owner_id.hyphenated().to_string()),
+        );
+        fields.insert(
+            "scheduler_generation".to_owned(),
+            json!(lease.fencing_token),
+        );
+    }
+    Ok(value)
+}
+
 fn build_scheduler_ledger_draft(
     job_name: ScheduledJobName,
+    lease: Option<SchedulerLease>,
     event: &AuditEvent,
     summary: &JobExecutionSummary,
 ) -> Result<LedgerAppendDraft, &'static str> {
@@ -190,7 +231,7 @@ fn build_scheduler_ledger_draft(
             serde_json::Value::String(period.as_str().to_owned()),
         );
     }
-    let payload = LedgerPayload::new(entry_type, payload_value)
+    let payload = LedgerPayload::new(entry_type, with_run_identity(payload_value, lease)?)
         .map_err(|_| "scheduler_ledger_payload_failed")?;
     let draft = LedgerAppendDraft::new(LedgerAppendDraftParts {
         ledger_entry_id: LedgerEntryId::generate().map_err(|_| "scheduler_ledger_id_failed")?,

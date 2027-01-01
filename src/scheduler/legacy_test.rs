@@ -621,6 +621,7 @@ async fn record_scheduler_job_result(
         return super::audit::record_scheduler_completed(
             state,
             *spec,
+            None,
             &source_event_at,
             &source_event_at,
             &summary,

@@ -1,4 +1,5 @@
 mod ids;
+mod scheduler_identity;
 mod secret_material;
 mod secret_string;
 pub mod supabase;
@@ -16,3 +17,6 @@ pub use secret_material::{
 };
 pub use secret_string::{SecretString, SecretStringError};
 pub use time::{CreatedAt, SourceEventAt};
+
+pub(crate) use scheduler_identity::scheduler_identity_is_valid;
+pub(crate) use scheduler_identity::scheduler_owner_is_canonical;
