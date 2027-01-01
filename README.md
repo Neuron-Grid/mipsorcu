@@ -107,6 +107,8 @@ nonce、AAD、version ID は変更しません。更新対象の元の wrapped D
 
 `mipsorcu timestamping verify` は月次 digest の署名・台帳範囲、保存 token の message imprint、同月の署名済み `digest_timestamped` 記録にある token の SHA3-256 ハッシュを照合します。記録の欠損・不一致は合格にしません。旧版の `source_event_id` が NULL の記録も署名が正しければ照合できます。既存の公開鍵レジストリと読み取り RPC を前提とし、RFC 3161 の TSA 証明書チェーンおよび CMS 署名の検証は未実装です。
 
+SBC 管理用の `mipsorcu scheduler recovery-status --job <job_name> --format json` は migration 1540 の読み取り専用 RPC から、DB 時刻に対応する run と lease の状態を表示します。期限切れ・解放済みの lease は旧プロセス停止や外部副作用の証明ではありません。`reconciliation_required` の場合は旧プロセス、実行世代、監査・署名付き台帳、必要な外部保存先を照合してください。このコマンドは保留解除、再実行、DB 更新を行いません。
+
 ## テスト
 
 CI と同じ Rust 1.95.0 を使用し、リポジトリのルートで実行します。Rust の検証は `Cargo.lock` を維持したまま実行します。

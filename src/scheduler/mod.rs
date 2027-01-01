@@ -4,6 +4,7 @@ mod engine;
 mod jobs;
 #[cfg(test)]
 mod legacy_test;
+pub(crate) mod recovery;
 mod status;
 
 use std::path::PathBuf;

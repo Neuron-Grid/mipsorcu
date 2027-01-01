@@ -132,6 +132,17 @@ pub async fn run_entrypoint() {
                 std::process::exit(2);
             }
         }
+        EntrypointCommand::Scheduler(command_args) => {
+            init_tracing();
+            let config = config::load_config().unwrap_or_else(|error| {
+                tracing::error!(error = %error, "configuration loading failed");
+                std::process::exit(1);
+            });
+            if let Err(error) = crate::scheduler::recovery::run_cli(config, command_args).await {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }
+        }
         EntrypointCommand::Usage => {
             eprintln!("{}", usage());
             std::process::exit(2);
@@ -150,6 +161,7 @@ enum EntrypointCommand<'a> {
     AuditReport(&'a [String]),
     SignatureKey(&'a [String]),
     Timestamping(&'a [String]),
+    Scheduler(&'a [String]),
     Usage,
 }
 
@@ -167,6 +179,7 @@ fn parse_entrypoint_command(args: &[String]) -> EntrypointCommand<'_> {
             "audit-report" => EntrypointCommand::AuditReport(command_args),
             "signature-key" => EntrypointCommand::SignatureKey(command_args),
             "timestamping" => EntrypointCommand::Timestamping(command_args),
+            "scheduler" => EntrypointCommand::Scheduler(command_args),
             _ => EntrypointCommand::Usage,
         },
     }
@@ -792,6 +805,7 @@ fn usage() -> String {
         audit_report::usage(),
         signature_key::usage(),
         timestamping::usage(),
+        crate::scheduler::recovery::usage(),
     ]
     .join("\n")
 }

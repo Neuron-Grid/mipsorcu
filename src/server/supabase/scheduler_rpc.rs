@@ -20,6 +20,21 @@ pub(crate) enum SchedulerRunOutcome {
 }
 
 impl SupabaseClient {
+    pub(crate) async fn scheduler_recovery_snapshot(
+        &self,
+        job_name: &str,
+    ) -> Result<crate::scheduler::recovery::RecoverySnapshot, SupabaseRpcError> {
+        let params = serde_json::json!({"p_job_name": job_name});
+        let response = self
+            .post_rpc("rpc_scheduler_recovery_snapshot", &params)
+            .await?;
+        ensure_success(response)
+            .await?
+            .json()
+            .await
+            .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))
+    }
+
     pub(crate) async fn acquire_scheduler_lock(
         &self,
         job_name: &str,
