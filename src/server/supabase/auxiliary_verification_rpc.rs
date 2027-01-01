@@ -21,6 +21,19 @@ pub(super) async fn bounded_verification_json<T: DeserializeOwned>(
 }
 
 impl SupabaseClient {
+    pub(crate) async fn key_rotation_retirement_snapshot<T: DeserializeOwned>(
+        &self,
+        old_version: u32,
+        new_version: u32,
+        id: &str,
+    ) -> Result<T, SupabaseRpcError> {
+        bounded_verification_json(
+            self.post_rpc("rpc_key_rotation_retirement_snapshot", &json!({
+                "p_old_key_version": old_version, "p_new_key_version": new_version, "p_completion_id": id
+            })).await?, 8192
+        ).await
+    }
+
     pub(crate) async fn auxiliary_verification_summary<T: DeserializeOwned>(
         &self,
     ) -> Result<T, SupabaseRpcError> {

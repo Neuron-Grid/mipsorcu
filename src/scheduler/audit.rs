@@ -253,6 +253,76 @@ pub(crate) async fn record_scheduler_completed(
     } else {
         None
     };
+    let restore_scope_bound = lease.is_some_and(|lease| {
+        spec.name == ScheduledJobName::QuarterlyRestoreDrillReminder
+            && super::recovery_scope::server_owner(spec.name.as_str(), lease.scheduled_at)
+                .ok()
+                .flatten()
+                == Some(lease.owner_id)
+    });
+    // Restore business proof is an optional read of the exact existing
+    // signed result, not a second sample fetch, decryption, or SIEM send.
+    let restore_reference = if restore_scope_bound {
+        match summary.restore_context.as_ref() {
+            Some(context) if context.sample_count <= u64::from(context.sample_limit) => {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    state
+                        .supabase_client
+                        .scheduler_restore_reference(&context.request_id),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+                .filter(|r| u64::from(r.restore_sample_count) == context.sample_count)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let migration_reference = if spec.name == ScheduledJobName::DailyEnvelopeLazyMigration {
+        match summary.migration_context.as_ref() {
+            Some(context)
+                if lease.is_some_and(|lease| {
+                    super::recovery_scope::server_owner(spec.name.as_str(), lease.scheduled_at)
+                        .ok()
+                        .flatten()
+                        == Some(lease.owner_id)
+                        && lease.owner_id.hyphenated().to_string() == context.identity.owner
+                        && lease.fencing_token == context.identity.generation
+                        && lease.scheduled_at.format(&Rfc3339).ok().as_deref()
+                            == Some(context.identity.slot.as_str())
+                }) =>
+            {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    state
+                        .supabase_client
+                        .scheduler_migration_receipts(&context.identity),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+                .and_then(|rows| {
+                    crate::types::SchedulerMigrationReference::from_rows(
+                        &context.identity,
+                        rows,
+                        context.reference.batch_count,
+                        context.reference.selected_count,
+                        context.reference.success_count,
+                        context.reference.failure_count,
+                    )
+                })
+                .filter(|reference| reference == &context.reference)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
     #[cfg(unix)]
     let has_recovery_proof = match spec.name {
         ScheduledJobName::MonthlyDigestGenerate => digest_reference.is_some(),
@@ -262,6 +332,8 @@ pub(crate) async fn record_scheduler_completed(
         ScheduledJobName::MonthlyTimestampingObtain => {
             timestamp_reference.is_some() && digest_reference.is_some()
         }
+        ScheduledJobName::QuarterlyRestoreDrillReminder => restore_reference.is_some(),
+        ScheduledJobName::DailyEnvelopeLazyMigration => migration_reference.is_some(),
         _ => true,
     };
     #[cfg(unix)]
@@ -307,6 +379,12 @@ pub(crate) async fn record_scheduler_completed(
     if let Some(reference) = timestamp_reference.as_ref() {
         reference.insert_into(&mut metadata_value);
     }
+    if let Some(reference) = restore_reference.as_ref() {
+        reference.insert_into(&mut metadata_value);
+    }
+    if let Some(reference) = migration_reference.as_ref() {
+        reference.insert_into(&mut metadata_value);
+    }
     let metadata =
         AuditMetadata::new(metadata_value).map_err(|_| "scheduler_metadata_build_failed")?;
     let request_id = RequestId::generate().map_err(|_| "scheduler_request_id_failed")?;
@@ -328,7 +406,12 @@ pub(crate) async fn record_scheduler_completed(
         summary,
         ack_binding,
         digest_reference.as_ref(),
-        (archive_reference.as_ref(), timestamp_reference.as_ref()),
+        (
+            archive_reference.as_ref(),
+            timestamp_reference.as_ref(),
+            restore_reference.as_ref(),
+            migration_reference.as_ref(),
+        ),
     )?;
     let (receipt, signed_entry) = state
         .ledger_appender
@@ -495,6 +578,8 @@ fn build_scheduler_ledger_draft(
     external_references: (
         Option<&crate::types::SchedulerArchiveReference>,
         Option<&crate::types::SchedulerTimestampReference>,
+        Option<&crate::types::SchedulerRestoreReference>,
+        Option<&crate::types::SchedulerMigrationReference>,
     ),
 ) -> Result<LedgerAppendDraft, &'static str> {
     let entry_type = LedgerEntryType::SchedulerJobCompleted;
@@ -522,6 +607,12 @@ fn build_scheduler_ledger_draft(
         reference.insert_into(&mut payload_value);
     }
     if let Some(reference) = external_references.1 {
+        reference.insert_into(&mut payload_value);
+    }
+    if let Some(reference) = external_references.2 {
+        reference.insert_into(&mut payload_value);
+    }
+    if let Some(reference) = external_references.3 {
         reference.insert_into(&mut payload_value);
     }
     let payload = LedgerPayload::new(entry_type, with_run_identity(payload_value, lease)?)

@@ -152,6 +152,27 @@ pub(super) async fn run(config: &AppConfig, args: &[String]) -> Result<(), Audit
         options.get("--chain-id").copied().unwrap_or(""),
     )
     .map_err(|_| AuditorCliError::Usage(super::usage()))?;
+    let output = verify_full_history(config, selected, None).await?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&output).map_err(|_| invalid())?
+    );
+    Ok(())
+}
+
+pub(super) async fn verify_at_head(
+    config: &AppConfig,
+    expected: LedgerChainHead,
+) -> Result<(), AuditorCliError> {
+    verify_full_history(config, AuxiliaryChainId::KeyRotation, Some(expected)).await?;
+    Ok(())
+}
+
+async fn verify_full_history(
+    config: &AppConfig,
+    selected: AuxiliaryChainId,
+    expected: Option<LedgerChainHead>,
+) -> Result<VerifiedOutput, AuditorCliError> {
     let pin = config
         .auxiliary_runtime_pin
         .as_ref()
@@ -173,6 +194,9 @@ pub(super) async fn run(config: &AppConfig, args: &[String]) -> Result<(), Audit
         summary.global_head.last_sequence_no,
         &summary.global_head.last_entry_hash,
     )?;
+    if expected.is_some_and(|head| head != global) {
+        return Err(changed());
+    }
     let prior = head(
         summary.activation.prior_global_sequence_no,
         &summary.activation.prior_global_entry_hash,
@@ -374,9 +398,5 @@ pub(super) async fn run(config: &AppConfig, args: &[String]) -> Result<(), Audit
         global_last_sequence_no: global.last_sequence_no(),
         global_last_entry_hash: global.last_entry_hash().to_hex(),
     };
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&output).map_err(|_| invalid())?
-    );
-    Ok(())
+    Ok(output)
 }

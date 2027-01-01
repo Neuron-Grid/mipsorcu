@@ -1097,9 +1097,7 @@ async fn active_write_batch_requires_each_ordered_receipt_before_success() -> Te
 async fn active_lifecycle_and_migration_transport_require_bound_receipts() -> TestResult {
     use mipsorcu::ledger::{AuxiliaryActivation, LedgerChainHead, ObservedAuxiliarySnapshot};
     use mipsorcu::server::ledger_appender::{AuxiliaryWriteExpectation, auxiliary_head_request};
-    use mipsorcu::types::supabase::{
-        EnvelopeMigrationApplyRow, KeyRotationApplyRow, V02KeyRotationApplyRow,
-    };
+    use mipsorcu::types::supabase::{EnvelopeMigrationApplyRow, V02KeyRotationApplyRow};
     use mipsorcu::{
         AuditAction, AuditEvent, AuditResult, KeyRotationCompleteMetadata,
         KeyRotationEnvelopeMigratedMetadata, KeyRotationReencryptMetadata, KeyVersion,
@@ -1120,7 +1118,7 @@ async fn active_lifecycle_and_migration_transport_require_bound_receipts() -> Te
     let fingerprint = verifying.fingerprint_hex();
     let old = KeyVersion::new(1)?;
     let new = KeyVersion::new(2)?;
-    for writer in 0..7 {
+    for writer in [0, 1, 2, 4, 5, 6] {
         let at = SourceEventAt::now_utc()?;
         let (action, entry_type, metadata, payload, rpc) = match writer {
             0 => (
@@ -1147,16 +1145,12 @@ async fn active_lifecycle_and_migration_transport_require_bound_receipts() -> Te
                 json!({"signature_key_version":1,"public_key_fingerprint":fingerprint,"retired_at":at.as_str()}),
                 "rpc_retire_ledger_signing_public_key_with_ledger",
             ),
-            3 | 4 => (
+            4 => (
                 AuditAction::KeyRotationReencrypt,
                 LedgerEntryType::KeyRotationReencrypted,
                 KeyRotationReencryptMetadata::new(old, new, 1, 1, 0).build()?,
                 json!({"old_key_version":1,"new_key_version":2,"batch_size":1,"processed_count":1,"remaining_count":0}),
-                if writer == 3 {
-                    "rpc_apply_key_rotation_batch"
-                } else {
-                    "rpc_apply_v02_key_rotation_batch"
-                },
+                "rpc_apply_v02_key_rotation_batch",
             ),
             5 => (
                 AuditAction::KeyRotationComplete,
@@ -1261,19 +1255,6 @@ async fn active_lifecycle_and_migration_transport_require_bound_receipts() -> Te
                     .map(|_| ()),
                 2 => client
                     .retire_ledger_signing_public_key_with_ledger(&event, entry)
-                    .await
-                    .map(|_| ()),
-                3 => client
-                    .call_apply_key_rotation_batch(
-                        &event,
-                        entry,
-                        old,
-                        new,
-                        vec![KeyRotationApplyRow {
-                            id: TARGET_SECRET_VERSION_ID.to_owned(),
-                            encrypted_data_key: format!("\\x{}", "bb".repeat(73)),
-                        }],
-                    )
                     .await
                     .map(|_| ()),
                 4 => client

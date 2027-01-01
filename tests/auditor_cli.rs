@@ -1319,3 +1319,198 @@ async fn auxiliary_operator_plan_emits_only_exact_signed_owner_sql_after_full_pr
     }
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retirement_plan_binds_signed_completion_and_read_only_snapshot()
+-> Result<(), Box<dyn std::error::Error>> {
+    use mipsorcu::{AuditEventId, LedgerSignature};
+    use sha3::{Digest, Sha3_256};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    let version = LedgerSignatureKeyVersion::new(1)?;
+    let signer = LedgerSigningKey::from_secret_key_bytes(version, &LEDGER_SIGNING_KEY_BYTES)?;
+    let key = signer.verification_key();
+    let key_hex = hex::encode(key.as_bytes());
+    let id = "00000000-0000-4000-8000-000000000001";
+    let audit_id = "00000000-0000-4000-8000-000000000002";
+    let payload = json!({"old_key_version":1,"new_key_version":2,"remaining_count":0});
+    let entry = LedgerEntryDraft::new(LedgerEntryDraftParts {
+        ledger_entry_id: LedgerEntryId::parse(id)?,
+        sequence_no: LedgerSequenceNo::new(1)?,
+        entry_type: LedgerEntryType::KeyRotationCompleted,
+        source_event_at: SourceEventAt::parse("2026-04-08T12:00:00Z")?,
+        request_id: RequestId::parse(id)?,
+        source_event_id: Some(AuditEventId::parse(audit_id)?),
+        target_secret_id: None,
+        target_secret_version_id: None,
+        actor_user_id: None,
+        actor_device_id: None,
+        result: LedgerResult::Success,
+        error_code: None,
+        payload: LedgerPayload::new(LedgerEntryType::KeyRotationCompleted, payload.clone())?,
+        previous_entry_hash: LedgerHash::genesis(),
+        signature_key_version: version,
+    })?
+    .sign(&signer)?;
+    let hash = entry.entry_hash().to_hex();
+    let global = json!([{
+        "ledger_entry_id":id,"sequence_no":1,"entry_hash":format!("\\x{hash}"),
+        "previous_entry_hash":format!("\\x{}",LedgerHash::genesis().to_hex()),
+        "signature":entry.signature().to_bytea_hex(),"signature_key_version":1,
+        "entry_type":"key_rotation_completed","source_event_at":"2026-04-08T12:00:00Z",
+        "request_id":id,"source_event_id":audit_id,
+        "target_secret_id":null,"target_secret_version_id":null,
+        "actor_user_id":null,"actor_device_id":null,"result":"success","error_code":null,
+        "payload":payload,"canonicalization_version":1,"hash_algorithm":"sha3-256",
+        "signature_algorithm":"ed25519","pk_key_version":1,
+        "pk_public_key":format!("\\x{key_hex}"),"pk_algorithm":"ed25519","pk_status":"active",
+        "pk_created_at":null,"pk_activated_at":null,"pk_retired_at":null
+    }]);
+    for case in 0..7 {
+        let mock = MockServer::start().await;
+        let head = json!({"last_sequence_no":1,"last_entry_hash":hash});
+        let mut snapshot = json!({"schema":"mipsorcu.key-rotation.retirement-snapshot.v1","global_head":head,
+            "activation_digest":null,"old_key_dependencies":0,"legacy_rows":0,"migration_failures":0,
+            "inconsistent_rows":0,"completion":{"id":id,"sequence_no":1,"entry_hash":hash,"request_id":id,"source_event_id":audit_id},
+            "old_list_execute":true,"old_apply_execute":true,"other_old_execute_count":0,"remaining_service_grants":8});
+        if case == 1 {
+            snapshot["legacy_rows"] = json!(1);
+        }
+        if case == 2 {
+            snapshot["completion"]["entry_hash"] = json!("0".repeat(64));
+        }
+        if case == 3 {
+            snapshot
+                .as_object_mut()
+                .unwrap()
+                .remove("activation_digest");
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        Mock::given(method("POST"))
+            .and(path("/rest/v1/rpc/rpc_key_rotation_retirement_snapshot"))
+            .respond_with(move |_: &Request| {
+                let mut s = snapshot.clone();
+                if case == 4 && calls.fetch_add(1, Ordering::SeqCst) > 0 {
+                    s["migration_failures"] = json!(1);
+                }
+                ResponseTemplate::new(200).set_body_json(s)
+            })
+            .mount(&mock)
+            .await;
+        Mock::given(method("POST")).and(path("/rest/v1/rpc/rpc_auxiliary_verification_summary"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"global_head":head,"activation":null,"set_count":0,"link_count":0,"head_count":0}))).mount(&mock).await;
+        Mock::given(method("POST")).and(path("/rest/v1/rpc/rpc_get_ledger_signing_public_key_status"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"key_version":1,"public_key":format!("\\x{key_hex}"),"public_key_fingerprint":key.fingerprint_hex(),"algorithm":"ed25519","status":"active","created_at":"2026-04-08T12:00:00Z","activated_at":"2026-04-08T12:00:00Z","retired_at":null}]))).mount(&mock).await;
+        let mut rows = global.clone();
+        if case == 5 {
+            rows[0]["signature"] = json!(format!("\\x{}", "00".repeat(64)));
+        }
+        Mock::given(method("POST"))
+            .and(path(
+                "/rest/v1/rpc/rpc_export_ledger_verification_materials",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(rows))
+            .mount(&mock)
+            .await;
+        let dir = temp_dir(&format!("retirement-plan-{case}"));
+        fs::create_dir_all(&dir)?;
+        let cwd = dir.clone();
+        let url = mock.uri();
+        let registry=json!({"schema":"mipsorcu.ledger.auxiliary.operator-keys.v1","deployment_url":url,"keys":[{"signature_key_version":1,"public_key":key_hex}]}).to_string();
+        let expected = hash.clone();
+        let output = tokio::task::spawn_blocking(move || {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_mipsorcu"));
+            command
+                .current_dir(&cwd)
+                .env_clear()
+                .env("MIPSORCU_MASTER_KEY", hex::encode(MASTER_KEY_BYTES))
+                .env("MIPSORCU_KEY_VERSION", "1")
+                .env(
+                    "MIPSORCU_ALIAS_ENCRYPTION_KEY",
+                    hex::encode([3u8; MASTER_KEY_LENGTH]),
+                )
+                .env("MIPSORCU_ALIAS_ENCRYPTION_KEY_VERSION", "1")
+                .env(
+                    "MIPSORCU_ALIAS_FINGERPRINT_KEY",
+                    hex::encode([4u8; MASTER_KEY_LENGTH]),
+                )
+                .env("MIPSORCU_ALIAS_FINGERPRINT_KEY_VERSION", "1")
+                .env("MIPSORCU_SUPABASE_URL", url)
+                .env("MIPSORCU_SUPABASE_SERVICE_ROLE_KEY", SERVICE_ROLE_KEY)
+                .env("MIPSORCU_SUPABASE_PUBLISHABLE_KEY", PUBLISHABLE_KEY)
+                .env(
+                    "MIPSORCU_LEDGER_SIGNING_KEY",
+                    hex::encode(LEDGER_SIGNING_KEY_BYTES),
+                )
+                .env("MIPSORCU_LEDGER_SIGNATURE_KEY_VERSION", "1")
+                .env("MIPSORCU_JWT_ISSUER", "issuer")
+                .env("MIPSORCU_JWT_AUDIENCE", "authenticated")
+                .env("MIPSORCU_JWKS_URL", "http://127.0.0.1:1/jwks");
+            if case != 6 {
+                command.env("MIPSORCU_AUXILIARY_VERIFICATION_KEYS", registry);
+            }
+            command
+                .args([
+                    "key-rotation",
+                    "retirement-plan",
+                    "--old-key-version",
+                    "1",
+                    "--new-key-version",
+                    "2",
+                    "--expected-global-sequence",
+                    "1",
+                    "--expected-global-hash",
+                    &expected,
+                    "--completion-entry-id",
+                    id,
+                    "--format",
+                    "json",
+                ])
+                .output()
+        })
+        .await??;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), case == 0, "case {case}: {stderr}");
+        if case == 0 {
+            let value: Value = serde_json::from_slice(&output.stdout)?;
+            assert_eq!(value["database_mutated"], false);
+            assert_eq!(value["requires_owner_execution"], true);
+            assert_eq!(value["requires_independent_operator_qualification"], true);
+            let bytes = hex::decode(value["canonical_plan_hex"].as_str().unwrap())?;
+            assert_eq!(value["plan_digest"], hex::encode(Sha3_256::digest(&bytes)));
+            let signature = LedgerSignature::from_lower_hex(value["signature"].as_str().unwrap())?;
+            key.verify_digest_bytes(&bytes, &signature)?;
+            assert_eq!(value["plan"]["snapshot"]["completion"]["id"], id);
+        } else {
+            assert!(output.stdout.is_empty());
+        }
+        for value in [&stdout, &stderr] {
+            assert!(!value.contains(SERVICE_ROLE_KEY));
+            assert!(!value.contains(PUBLISHABLE_KEY));
+            assert!(!value.contains(&hex::encode(LEDGER_SIGNING_KEY_BYTES)));
+            assert!(!value.contains(&hex::encode(MASTER_KEY_BYTES)));
+        }
+        let requests = mock.received_requests().await.unwrap();
+        assert!(requests.iter().all(|r| matches!(
+            r.url.path(),
+            "/rest/v1/rpc/rpc_key_rotation_retirement_snapshot"
+                | "/rest/v1/rpc/rpc_auxiliary_verification_summary"
+                | "/rest/v1/rpc/rpc_get_ledger_signing_public_key_status"
+                | "/rest/v1/rpc/rpc_export_ledger_verification_materials"
+        )));
+        if case == 0 {
+            assert_eq!(requests.len(), 6);
+        }
+        if case == 6 {
+            assert!(requests.is_empty());
+        }
+        fs::remove_dir_all(dir)?;
+    }
+    Ok(())
+}

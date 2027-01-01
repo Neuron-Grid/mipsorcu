@@ -65,12 +65,19 @@ pub(crate) struct TimestampRecoveryContext {
     pub(crate) verifier: crate::timestamping::rfc3161::TsaRecoveryVerifier,
 }
 
+pub(crate) struct MigrationRecoveryContext {
+    pub(crate) identity: crate::types::MigrationRunIdentity,
+    pub(crate) reference: crate::types::SchedulerMigrationReference,
+}
+
 pub(crate) struct JobExecutionSummary {
     pub(crate) result_summary: Value,
     pub(crate) target_year_month: Option<MonthlyDigestPeriod>,
     pub(crate) duration_ms: u64,
     pub(crate) archive_context: Option<ArchiveRecoveryContext>,
     pub(crate) timestamp_context: Option<TimestampRecoveryContext>,
+    pub(crate) restore_context: Option<restore_test::RestoreTestCompletion>,
+    pub(crate) migration_context: Option<MigrationRecoveryContext>,
 }
 
 impl JobExecutionSummary {
@@ -85,15 +92,28 @@ impl JobExecutionSummary {
             duration_ms: elapsed_ms(started),
             archive_context: None,
             timestamp_context: None,
+            restore_context: None,
+            migration_context: None,
         }
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn run_job_body_for_slot(
     state: &AppState,
     config: &SchedulerConfig,
     spec: ScheduledJobSpec,
     scheduled_at: OffsetDateTime,
+) -> Result<JobExecutionSummary, &'static str> {
+    run_job_body_for_lease(state, config, spec, scheduled_at, None).await
+}
+
+pub(crate) async fn run_job_body_for_lease(
+    state: &AppState,
+    config: &SchedulerConfig,
+    spec: ScheduledJobSpec,
+    scheduled_at: OffsetDateTime,
+    lease: Option<crate::server::supabase::SchedulerLease>,
 ) -> Result<JobExecutionSummary, &'static str> {
     let started = Instant::now();
     match spec.name {
@@ -109,7 +129,7 @@ pub(crate) async fn run_job_body_for_slot(
             run_monthly_timestamping_scheduler_job(state, config, scheduled_at, started).await
         }
         ScheduledJobName::DailyEnvelopeLazyMigration => {
-            run_daily_envelope_scheduler_job(state, config, started).await
+            run_daily_envelope_scheduler_job(state, config, started, lease).await
         }
         ScheduledJobName::QuarterlyRestoreDrillReminder
         | ScheduledJobName::QuarterlySigningKeyReviewReminder
@@ -230,9 +250,48 @@ async fn run_daily_envelope_scheduler_job(
     state: &AppState,
     config: &SchedulerConfig,
     started: Instant,
+    lease: Option<crate::server::supabase::SchedulerLease>,
 ) -> Result<JobExecutionSummary, &'static str> {
-    run_daily_envelope_lazy_migration_job(state, config).await?;
-    Ok(daily_envelope_summary(config, started))
+    let identity = lease.and_then(|lease| {
+        if super::recovery_scope::server_owner(
+            ScheduledJobName::DailyEnvelopeLazyMigration.as_str(),
+            lease.scheduled_at,
+        )
+        .ok()
+        .flatten()
+            != Some(lease.owner_id)
+        {
+            return None;
+        }
+        crate::types::MigrationRunIdentity::new(
+            lease
+                .scheduled_at
+                .format(&time::format_description::well_known::Rfc3339)
+                .ok()?,
+            lease.owner_id.hyphenated().to_string(),
+            lease.fencing_token,
+        )
+    });
+    let outcome =
+        run_daily_envelope_lazy_migration_job_with_outcome(state, config, identity.as_ref())
+            .await?;
+    let mut summary = daily_envelope_summary(config, started);
+    if let (Some(identity), Some(rows)) = (identity, outcome.recovery_receipts)
+        && let Some(reference) = crate::types::SchedulerMigrationReference::from_rows(
+            &identity,
+            rows,
+            outcome.batches_executed,
+            outcome.selected_count,
+            outcome.success_count,
+            outcome.failure_count,
+        )
+    {
+        summary.migration_context = Some(MigrationRecoveryContext {
+            identity,
+            reference,
+        });
+    }
+    Ok(summary)
 }
 
 async fn run_quarterly_scheduler_job(
@@ -241,8 +300,31 @@ async fn run_quarterly_scheduler_job(
     job_name: ScheduledJobName,
     started: Instant,
 ) -> Result<JobExecutionSummary, &'static str> {
-    run_quarterly_job(state, config, job_name).await?;
-    Ok(quarterly_reminder_summary(job_name, started))
+    if job_name == ScheduledJobName::QuarterlyRestoreDrillReminder {
+        let completion = match restore_test::run_restore_test_once_with_completion(
+            state,
+            config.restore_test_sample_limit,
+            AuditTrigger::Background,
+        )
+        .await
+        {
+            Ok(completion) => completion,
+            Err(restore_test::RestoreTestOutcome::Failure { error_code }) => {
+                return Err(error_code);
+            }
+            Err(restore_test::RestoreTestOutcome::Success) => {
+                return Err("restore_test_completion_unavailable");
+            }
+        };
+        let mut summary = quarterly_reminder_summary(job_name, started);
+        // Keep the existing reminder result; only add a non-secret count when
+        // the exact successful business result can be bound for recovery.
+        summary.restore_context = Some(completion);
+        Ok(summary)
+    } else {
+        run_quarterly_job(state, config, job_name).await?;
+        Ok(quarterly_reminder_summary(job_name, started))
+    }
 }
 
 async fn run_siem_buffer_flush_job(
@@ -687,20 +769,34 @@ pub(crate) async fn persist_timestamping_token_to_archive(
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn run_daily_envelope_lazy_migration_job(
     state: &AppState,
     config: &SchedulerConfig,
 ) -> Result<(), &'static str> {
+    run_daily_envelope_lazy_migration_job_with_outcome(state, config, None)
+        .await
+        .map(|_| ())
+}
+async fn run_daily_envelope_lazy_migration_job_with_outcome(
+    state: &AppState,
+    config: &SchedulerConfig,
+    identity: Option<&crate::types::MigrationRunIdentity>,
+) -> Result<
+    crate::server::key_rotation::envelope_migration::RunScheduledEnvelopeMigrationOutcome,
+    &'static str,
+> {
     let outcome = run_scheduled_envelope_migration(
         state.supabase_client.clone(),
         state.ledger_appender.clone(),
         state.master_key_ring.clone(),
         config.envelope_migration_batch_size,
         config.envelope_migration_max_batches,
+        identity,
     )
     .await;
 
-    match &outcome {
+    match outcome {
         Ok(summary) => {
             tracing::info!(
                 job_name = ScheduledJobName::DailyEnvelopeLazyMigration.as_str(),
@@ -714,7 +810,7 @@ pub(crate) async fn run_daily_envelope_lazy_migration_job(
                 "daily envelope lazy migration completed"
             );
             if summary.failure_count == 0 {
-                Ok(())
+                Ok(summary)
             } else {
                 record_envelope_migration_failure_incident(
                     state,
@@ -730,7 +826,7 @@ pub(crate) async fn run_daily_envelope_lazy_migration_job(
                 error = %error,
                 "daily envelope lazy migration failed"
             );
-            let error_code = map_envelope_migration_error(error);
+            let error_code = map_envelope_migration_error(&error);
             record_envelope_migration_failure_incident(state, error_code).await;
             Err(error_code)
         }

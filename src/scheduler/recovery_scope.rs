@@ -620,11 +620,7 @@ mod unix {
                 owner
             );
             assert!(recovered.owner("monthly_archive_upload", slot).is_ok());
-            assert!(
-                recovered
-                    .owner("daily_envelope_lazy_migration", slot)
-                    .is_err()
-            );
+            assert!(recovered.owner("siem_buffer_flush", slot).is_err());
             let renamed = root.join("old");
             std::fs::rename(&path, &renamed).unwrap();
             assert!(recovered.recheck().is_err());

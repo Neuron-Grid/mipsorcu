@@ -101,12 +101,21 @@ pub(super) fn build_key_rotation_envelope_migrated_event(
     batch_size: u64,
     success_count: u64,
     failure_count: u64,
+    link: Option<(&crate::types::MigrationRunIdentity, u32)>,
 ) -> Result<AuditEvent, KeyRotationCliError> {
     let metadata =
         KeyRotationEnvelopeMigratedMetadata::new(batch_size, success_count, failure_count)
             .build()
             .and_then(|m| m.with_current_source_event_at())
             .map_err(|error| KeyRotationCliError::Audit(error.to_string()))?;
+    let metadata = if let Some((identity, ordinal)) = link {
+        let mut value = metadata.as_value().clone();
+        identity.insert_batch_link(&mut value, ordinal);
+        crate::audit::AuditMetadata::new(value)
+            .map_err(|error| KeyRotationCliError::Audit(error.to_string()))?
+    } else {
+        metadata
+    };
     let audit_event_id =
         AuditEventId::generate().map_err(|error| KeyRotationCliError::Audit(error.to_string()))?;
 

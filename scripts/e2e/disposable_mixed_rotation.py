@@ -1,5 +1,6 @@
 """Opt-in mixed-format key rotation on the existing owned disposable stack."""
 
+import hashlib
 import json
 import re
 import subprocess
@@ -101,6 +102,29 @@ def run_command_phase(stage, config, app_env, scratch, checked):
               and value.get("first_sequence_no") == 1 and value.get("last_sequence_no") == end,
               "mixed rotation signature verification failed")
         return {"ledger_checked": end}
+    if stage == "_mixed_retirement_plan":
+        args = ("retirement-plan", *VERSIONS, "--expected-global-sequence",
+                str(config["retirement_sequence"]), "--expected-global-hash",
+                config["retirement_hash"], "--completion-entry-id",
+                config["retirement_completion"], "--format", "json")
+        return bounded_json(command(checked, app_env, *args), dict)
+    if stage == "_mixed_retired_cli":
+        retired = subprocess.run(["mipsorcu", "key-rotation", "rewrap", *VERSIONS,
+                                  "--batch-limit", "1"], env=app_env,
+                                 capture_output=True, timeout=60, check=False)
+        check(retired.returncode == 2 and not retired.stdout
+              and b"legacy rewrap has been retired" in retired.stderr,
+              "old CLI was not explicitly refused")
+        return {"legacy_cli_retired": True}
+    if stage == "_mixed_retirement_migrate":
+        status(checked, app_env, 0, 0, 0)
+        migrated = bounded_json(command(checked, app_env, "--migrate-envelope",
+            "--batch-size", "1", "--dry-run", "--format", "json"), dict)["envelope_migration"]
+        check(migrated["dry_run"] is True and migrated["selected_count"] == 0
+              and migrated["remaining_legacy_rows"] == 0 and migrated["success_count"] == 0
+              and migrated["failure_count"] == 0,
+              "retirement blocked or changed envelope migration dry run")
+        return {"migration_read_only": True}
     keyring(config, app_env, scratch)
     if stage == "_mixed_attempt":
         status(checked, app_env, 4, 3, 0)
@@ -165,7 +189,7 @@ def run_server_phase(stage, config, request, port, eventually):
     return {"current_reads": 2, "historical_and_cross_owner_denials": 3, "restore_samples": 2}
 
 
-def run_mixed_e2e(docker, runner, postgres, run_id, psql, config, checked, runner_command):
+def run_mixed_e2e(docker, runner, postgres, run_id, psql, config, public_key, checked, runner_command):
     def owned_db():
         identity = checked("confirm owned mixed-rotation database", [*docker, "inspect", "--format",
             '{{.Id}}|{{index .Config.Labels "mipsorcu.disposable-e2e"}}|{{.HostConfig.NetworkMode}}|{{len .HostConfig.PortBindings}}',
@@ -347,3 +371,107 @@ from jsonb_array_elements(:'rows'::jsonb) with ordinality;
           == {"ledger_checked": proof["head"]}, "mixed rotation independent ledger verification missing")
     check(snapshot()["versions"] == final["versions"], "new-only verification mutated version rows")
     print("Passed isolated mixed legacy migration, failure-marker refusal/retry, signed completion, new-only current read/restore/integrity/ledger and pre-retirement ACL observation", flush=True)
+
+    # Only this opt-in owned disposable DB reaches the operator transition.
+    before_retirement = snapshot()
+    independent = bounded_json(sql("""select jsonb_build_object(
+      'head',jsonb_build_object('last_sequence_no',g.last_sequence_no,
+        'last_entry_hash',encode(g.last_entry_hash,'hex')),
+      'completion',(select jsonb_build_object('id',l.id::text,'sequence_no',l.sequence_no,
+        'entry_hash',encode(l.entry_hash,'hex'),'request_id',l.request_id::text,
+        'source_event_id',l.source_event_id::text) from public.ledger_entries l
+        where l.entry_type='key_rotation_completed' and l.result='success'),
+      'activation_count',(select count(*) from public.ledger_auxiliary_activation)
+      ) from public.ledger_chain_state g where chain_id='global';"""), dict)
+    head, completion = independent["head"], independent["completion"]
+    check(independent["activation_count"] == 0 and head["last_sequence_no"] == proof["head"]
+          and re.fullmatch(r"[0-9a-f]{64}", head["last_entry_hash"])
+          and isinstance(completion, dict) and all(canonical_uuid(completion[k])
+              for k in ("id", "request_id", "source_event_id"))
+          and type(completion["sequence_no"]) is int
+          and 1 <= completion["sequence_no"] <= proof["head"]
+          and re.fullmatch(r"[0-9a-f]{64}", completion["entry_hash"])
+          and re.fullmatch(r"[0-9a-f]{64}", public_key),
+          "independent retirement boundary invalid")
+    url = new_config["environment"]["MIPSORCU_SUPABASE_URL"]
+    registry = {"schema":"mipsorcu.ledger.auxiliary.operator-keys.v1", "deployment_url":url,
+                "keys":[{"signature_key_version":1,"public_key":public_key}]}
+    plan_config = new_config | {"environment":new_config["environment"] |
+                                {"MIPSORCU_AUXILIARY_VERIFICATION_KEYS":json.dumps(registry)},
+                                "retirement_sequence":head["last_sequence_no"],
+                                "retirement_hash":head["last_entry_hash"],
+                                "retirement_completion":completion["id"]}
+    plan = phase("_mixed_retirement_plan", plan_config)
+    check(plan.keys() == {"database_mutated","requires_owner_execution",
+                           "requires_independent_operator_qualification","plan",
+                           "canonical_plan_hex","plan_digest","signature","owner_sql"}
+          and plan["database_mutated"] is False and plan["requires_owner_execution"] is True
+          and plan["requires_independent_operator_qualification"] is True,
+          "invalid retirement plan shape")
+    expected_snapshot = {"schema":"mipsorcu.key-rotation.retirement-snapshot.v1",
+        "global_head":head,"activation_digest":None,"old_key_dependencies":0,
+        "legacy_rows":0,"migration_failures":0,"inconsistent_rows":0,"completion":completion,
+        "old_list_execute":True,"old_apply_execute":True,
+        "other_old_execute_count":0,"remaining_service_grants":8}
+    deployment_digest = hashlib.sha3_256(url.encode()).hexdigest()
+    expected_plan = {"schema":"mipsorcu.key-rotation.legacy-rewrap-retirement.v1",
+        "deployment_digest":deployment_digest,"old_key_version":1,"new_key_version":2,
+        "signature_key_version":1,"public_key":public_key,"snapshot":expected_snapshot}
+    digest, signature = plan["plan_digest"], plan["signature"]
+    raw = bytes.fromhex(plan["canonical_plan_hex"])
+    domain = b"mipsorcu.key-rotation.legacy-rewrap-retirement.v1\0"
+    check(plan["plan"] == expected_plan and raw.startswith(domain)
+          and json.loads(raw[len(domain):]) == expected_plan
+          and hashlib.sha3_256(raw).hexdigest() == digest
+          and re.fullmatch(r"[0-9a-f]{64}",digest) and re.fullmatch(r"[0-9a-f]{128}",signature),
+          "retirement plan does not bind independent evidence")
+    material = json.dumps(plan)
+    for name in ("MIPSORCU_LEDGER_SIGNING_KEY","MIPSORCU_MASTER_KEY",
+                 "MIPSORCU_ALIAS_ENCRYPTION_KEY","MIPSORCU_ALIAS_FINGERPRINT_KEY",
+                 "MIPSORCU_SUPABASE_SERVICE_ROLE_KEY","MIPSORCU_SUPABASE_PUBLISHABLE_KEY"):
+        check(plan_config["environment"][name] not in material,
+              "retirement plan exposed private fixture material")
+    # Reconstruct from independently checked values, never execute arbitrary
+    # commands returned by the CLI. The SBC already verifies its signature.
+    statement=(f"select public.ledger_retire_legacy_rewrap(1,2,'{completion['id']}'::uuid,"
+        f"{completion['sequence_no']},decode('{completion['entry_hash']}','hex'),"
+        f"{head['last_sequence_no']},decode('{head['last_entry_hash']}','hex'),null,"
+        f"decode('{deployment_digest}','hex'),decode('{digest}','hex'),1,"
+        f"decode('{public_key}','hex'),decode('{signature}','hex'));")
+    check(plan["owner_sql"]==statement,"owner SQL differs from reviewed retirement plan")
+    def other_acl():
+        return bounded_json(sql("""select coalesce(jsonb_object_agg(p.oid::regprocedure::text,
+            p.proacl::text),'{}') from pg_proc p join pg_namespace n on n.oid=p.pronamespace
+            where n.nspname='public' and p.oid not in
+            ('public.rpc_list_key_rotation_batch(integer,integer)'::regprocedure,
+             'public.rpc_apply_key_rotation_batch(uuid,integer,integer,jsonb,uuid,text,jsonb)'::regprocedure);"""),dict)
+    before_acl=other_acl()
+    receipt=bounded_json(sql(statement),dict)
+    check(receipt=={"schema":"mipsorcu.key-rotation.retirement-receipt.v1",
+          "retired":True,"plan_digest":digest,"snapshot":expected_snapshot |
+          {"old_list_execute":False,"old_apply_execute":False}},
+          "owner retirement receipt mismatch")
+    check(before_acl==other_acl() and snapshot()==before_retirement,
+          "retirement changed unrelated ACL or data")
+    # A second execution of precisely the same plan must fail; DO catches
+    # only the expected error from the owner function in the owned DB.
+    replay=statement.replace("select ","perform ",1)
+    sql("do $test$ begin begin "+replay+
+        " raise exception 'unexpected retirement replay success'; exception when check_violation then"
+        " if SQLERRM <> 'legacy_retirement_acl_changed' then raise; end if;"
+        " end; end $test$;")
+    check(phase("_mixed_retired_cli",new_config)=={"legacy_cli_retired":True},
+          "legacy CLI did not retire")
+    check(phase("_mixed_retirement_migrate",new_config)=={"migration_read_only":True},
+          "post-retirement migration read failed")
+    observed=bounded_json(sql("""select jsonb_build_object('old_exec',
+        (select count(*) from (values ('service_role'),('anon'),('authenticated'),('mipsorcu_auditor')) r(role_name)
+          cross join (values ('public.rpc_list_key_rotation_batch(integer,integer)'),
+           ('public.rpc_apply_key_rotation_batch(uuid,integer,integer,jsonb,uuid,text,jsonb)')) f(signature)
+          where has_function_privilege(r.role_name,f.signature,'execute')),
+        'retirement',public.rpc_key_rotation_retirement_snapshot(1,2,:'completion'::uuid));""",
+        ("completion",completion["id"])),dict)
+    check(observed=={"old_exec":0,"retirement":receipt["snapshot"]}
+          and before_acl==other_acl() and snapshot()==before_retirement,
+          "retirement final ACL or data differs")
+    print("Passed isolated explicit owner retirement; old RPC ACL zero, migration/read retained, exact replay denied",flush=True)

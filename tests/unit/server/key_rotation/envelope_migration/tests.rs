@@ -238,3 +238,118 @@ fn envelope_migration_conflict_maps_to_dedicated_incident_code() {
             .incident_error_code()
     );
 }
+
+#[tokio::test]
+async fn linked_batch_receipt_is_captured_only_after_validated_apply_preserving_operator_shape() {
+    use crate::ledger::{LedgerSignatureKeyVersion, LedgerSigningKey};
+    use wiremock::{
+        Mock, MockServer, Request, ResponseTemplate,
+        matchers::{method, path},
+    };
+    for linked in [false, true] {
+        let mock = MockServer::start().await;
+        let client = Arc::new(SupabaseClient::new(
+            reqwest::Client::new(),
+            mock.uri(),
+            "synthetic-service-role",
+            "synthetic-publishable",
+        ));
+        let mut seed = [0; 32];
+        getrandom::fill(&mut seed).unwrap();
+        let appender = LedgerAppender::new(
+            client.clone(),
+            LedgerSigningKey::from_secret_key_bytes(
+                LedgerSignatureKeyVersion::new(1).unwrap(),
+                &seed,
+            )
+            .unwrap(),
+        );
+        Mock::given(method("GET"))
+            .and(path("/rest/v1/ledger_chain_state"))
+            .respond_with(ResponseTemplate::new(200).set_body_json([
+                json!({"last_sequence_no":0,"last_entry_hash":format!("\\x{}","00".repeat(32))}),
+            ]))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        Mock::given(method("POST")).and(path("/rest/v1/rpc/rpc_apply_envelope_migration_batch"))
+            .respond_with(move |request:&Request|{
+                let body:serde_json::Value=request.body_json().unwrap();
+                let payload=&body["p_ledger_entry"]["p_payload"];
+                assert_eq!(payload["batch_size"],1);
+                assert_eq!(payload["success_count"],1);
+                assert_eq!(payload["failure_count"],0);
+                if linked {
+                    assert_eq!(payload["job_name"],"daily_envelope_lazy_migration");
+                    assert_eq!(payload["migration_batch_ordinal"],1);
+                    assert_eq!(payload["scheduled_at"],"2027-01-01T04:00:00Z");
+                } else {
+                    assert_eq!(payload,&json!({"batch_size":1,"success_count":1,"failure_count":0}));
+                }
+                ResponseTemplate::new(200).set_body_json([json!({"success_count":1,"failure_count":0,"remaining_legacy_rows":0,"ledger_receipt":null})])
+            }).expect(1).mount(&mock).await;
+        let prepared = PreparedBatch {
+            success_rows: vec![EnvelopeMigrationApplyRow {
+                id: "11111111-1111-4111-8111-111111111111".into(),
+                secret_id: "22222222-2222-4222-8222-222222222222".into(),
+                version: 1,
+                key_version: 1,
+                ciphertext: "synthetic".into(),
+                nonce_or_iv: "synthetic".into(),
+                wrapped_dek: "synthetic".into(),
+                dek_wrap_algorithm: "envvar-xchacha-v2".into(),
+                kek_version: 1,
+            }],
+            failure_rows: vec![],
+        };
+        let identity = crate::types::MigrationRunIdentity::new(
+            "2027-01-01T04:00:00Z".into(),
+            "33333333-3333-4333-8333-333333333333".into(),
+            1,
+        )
+        .unwrap();
+        let mut totals = RunTotals {
+            dry_run: false,
+            selected_count: 1,
+            success_count: 0,
+            failure_count: 0,
+            remaining_legacy_rows: 0,
+            last_request_id: None,
+        };
+        let receipt = apply_prepared_batch(
+            &client,
+            &appender,
+            &prepared,
+            &mut totals,
+            linked.then_some((&identity, 1)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(totals.success_count, 1);
+        assert_eq!(receipt.is_some(), linked);
+        if let Some(receipt) = receipt {
+            let requests = mock.received_requests().await.unwrap();
+            let body: serde_json::Value = requests
+                .iter()
+                .find(|r| r.url.path().ends_with("rpc_apply_envelope_migration_batch"))
+                .unwrap()
+                .body_json()
+                .unwrap();
+            assert_eq!(receipt.request_id, body["p_request_id"].as_str().unwrap());
+            assert_eq!(
+                receipt.audit_event_id,
+                body["p_audit_event_id"].as_str().unwrap()
+            );
+            assert_eq!(
+                receipt.ledger_entry_id,
+                body["p_ledger_entry"]["p_ledger_entry_id"]
+                    .as_str()
+                    .unwrap()
+            );
+            assert_eq!(
+                format!("\\x{}", receipt.entry_hash),
+                body["p_ledger_entry"]["p_entry_hash"].as_str().unwrap()
+            );
+        }
+    }
+}

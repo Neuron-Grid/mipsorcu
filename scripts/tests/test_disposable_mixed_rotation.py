@@ -52,6 +52,45 @@ class MixedRotationTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             mixed.bounded_json(b" " * 65537, dict)
 
+    def test_retirement_keeps_plan_read_only_and_rejects_old_cli(self):
+        config = {"retirement_sequence": 3, "retirement_hash": "ab" * 32,
+                  "retirement_completion": "00000000-0000-4000-8000-000000000001"}
+        def checked(_stage, args, **_kwargs):
+            self.assertEqual(args, ["mipsorcu", "key-rotation", "retirement-plan",
+                *mixed.VERSIONS, "--expected-global-sequence", "3",
+                "--expected-global-hash", "ab" * 32, "--completion-entry-id",
+                config["retirement_completion"], "--format", "json"])
+            return b'{"database_mutated":false}'
+        self.assertEqual(mixed.run_command_phase("_mixed_retirement_plan", config, {}, "", checked),
+                         {"database_mutated": False})
+        good = subprocess.CompletedProcess([], 2, b"", b"legacy rewrap has been retired")
+        with patch.object(mixed.subprocess, "run", return_value=good):
+            self.assertEqual(mixed.run_command_phase("_mixed_retired_cli", {}, {}, "", checked),
+                             {"legacy_cli_retired": True})
+        for result in (subprocess.CompletedProcess([], 0, b"", b""),
+                       subprocess.CompletedProcess([], 2, b"", b"network error"),
+                       subprocess.CompletedProcess([], 2, b"unexpected", good.stderr)):
+            with patch.object(mixed.subprocess, "run", return_value=result), self.assertRaises(RuntimeError):
+                mixed.run_command_phase("_mixed_retired_cli", {}, {}, "", checked)
+
+    def test_post_retirement_migration_requires_exact_no_op(self):
+        status = {"key_rotation":{"key_version":1,"remaining_count":0},
+                  "envelope_migration":{"total_legacy_rows":0,"blocked_failure_rows":0,
+                                        "migratable_legacy_rows":0}}
+        outcome = {"envelope_migration":{"dry_run":True,"selected_count":0,
+                   "remaining_legacy_rows":0,"success_count":0,"failure_count":0}}
+        def checked(_stage, args, **_kwargs):
+            return json.dumps(status if "status" in args else outcome).encode()
+        self.assertEqual(mixed.run_command_phase("_mixed_retirement_migrate", {}, {}, "", checked),
+                         {"migration_read_only": True})
+        for field, bad in (("dry_run",False),("selected_count",1),("remaining_legacy_rows",1),
+                           ("success_count",1),("failure_count",1)):
+            prior = outcome["envelope_migration"][field]
+            outcome["envelope_migration"][field] = bad
+            with self.assertRaises(RuntimeError):
+                mixed.run_command_phase("_mixed_retirement_migrate", {}, {}, "", checked)
+            outcome["envelope_migration"][field] = prior
+
     def test_new_only_server_refuses_any_historical_plaintext(self):
         legacy = "33a086a5-cc79-4db7-9835-cf4fb1131615"
         v02 = "d67e0cd2-e456-4685-9a6c-033623c462c1"

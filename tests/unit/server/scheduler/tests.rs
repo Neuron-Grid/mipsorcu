@@ -1178,3 +1178,42 @@ async fn stored_digest_range_timestamp_gapped_valid() -> Result<(), Box<dyn std:
 async fn stored_digest_range_archive_gapped_valid() -> Result<(), Box<dyn std::error::Error>> {
     assert_stored_digest_range_externalization("gapped_valid", false, true).await
 }
+
+#[tokio::test]
+async fn migration_body_explicit_zero_receipts_is_distinct_from_all_legacy_migrated() {
+    let mock = MockServer::start().await;
+    let state = test_app_state(&mock.uri(), unique_temp_path("migration-empty-proof")).unwrap();
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_list_envelope_migration_batch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST")).and(path("/rest/v1/rpc/rpc_envelope_migration_status"))
+        .respond_with(ResponseTemplate::new(200).set_body_json([json!({"total_legacy_rows":3,"migratable_legacy_rows":0,"blocked_failure_rows":3,
+            "last_run_at":null,"last_batch_size":null,"last_success_count":null,"last_failure_count":null})])).expect(1).mount(&mock).await;
+    let identity = crate::types::MigrationRunIdentity::new(
+        "2027-01-01T04:00:00Z".into(),
+        "11111111-1111-4111-8111-111111111111".into(),
+        1,
+    )
+    .unwrap();
+    let outcome =
+        crate::server::key_rotation::envelope_migration::run_scheduled_envelope_migration(
+            state.supabase_client.clone(),
+            state.ledger_appender.clone(),
+            state.master_key_ring.clone(),
+            100,
+            10,
+            Some(&identity),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.batches_executed, 0);
+    assert_eq!(outcome.selected_count, 0);
+    assert_eq!(outcome.success_count, 0);
+    assert_eq!(outcome.failure_count, 0);
+    assert_eq!(outcome.remaining_legacy_rows, 3);
+    assert_eq!(outcome.recovery_receipts, Some(vec![]));
+    assert_eq!(mock.received_requests().await.unwrap().len(), 2);
+}

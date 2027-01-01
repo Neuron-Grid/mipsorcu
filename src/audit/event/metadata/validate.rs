@@ -219,6 +219,36 @@ fn validate_metadata_values(
             key: "timestamp_key",
         });
     }
+    if matches!(
+        action,
+        AuditAction::SchedulerJobCompleted | AuditAction::SchedulerJobReconciled
+    ) && !crate::types::scheduler_restore_reference_is_valid(
+        object,
+        action == AuditAction::SchedulerJobReconciled,
+    ) {
+        return Err(AuditEventError::InvalidMetadataValue {
+            key: "restore_sample_count",
+        });
+    }
+    if matches!(
+        action,
+        AuditAction::SchedulerJobCompleted | AuditAction::SchedulerJobReconciled
+    ) && !crate::types::scheduler_migration_reference_is_valid(
+        object,
+        action == AuditAction::SchedulerJobReconciled,
+    ) {
+        return Err(AuditEventError::InvalidMetadataValue {
+            key: "migration_batch_manifest",
+        });
+    }
+
+    if action == AuditAction::KeyRotationEnvelopeMigrated
+        && !crate::types::scheduler_migration_batch_link_is_valid(object)
+    {
+        return Err(AuditEventError::InvalidMetadataValue {
+            key: "migration_batch_ordinal",
+        });
+    }
     validate_object_metadata_values(object)?;
     validate_bool_metadata_values(object)?;
     validate_integrity_violation_summary_values(action, object)?;

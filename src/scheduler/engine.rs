@@ -20,7 +20,7 @@ use super::audit::{
 use super::catalog::{
     SCHEDULED_JOB_SPECS, SCHEDULER_LOCK_TTL_SECONDS, ScheduledJobName, ScheduledJobSpec,
 };
-use super::jobs::{JobExecutionSummary, run_job_body_for_slot};
+use super::jobs::{JobExecutionSummary, run_job_body_for_lease};
 
 const LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -436,7 +436,7 @@ async fn run_job_with_lease(
         // A biased select can poll the body while the first tick is still pending.
         renewals.tick().await;
         renew_lease(state, spec, lease).await.map_err(JobFailure::Uncertain)?;
-        let body = run_job_body_for_slot(state, config, spec, scheduled_at);
+        let body = run_job_body_for_lease(state, config, spec, scheduled_at,Some(lease));
         tokio::pin!(body);
         loop {
             tokio::select! {

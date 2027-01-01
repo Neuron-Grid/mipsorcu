@@ -192,5 +192,40 @@ Rust example は合成旧鍵で3世代の旧形式を生成し、実 API で v0.
 確認します。テスト専用 example 内でのみ生成済み4世代の既知合成値を
 新鍵でオフライン照合し、出力は照合件数だけです。ユーザーや本番の
 非current復号機能は追加しません。旧 list/apply と残る移行/v0.2 RPC の
-実効 ACL は読取り観測のみで、変更しません。これは現行の
-旧 RPC 退役前の資格確認であり、旧 RPC の実際の撤回・本番鍵の削除は行いません。
+実効 ACL が退役前の契約と一致することを確認します。1720 以降はこの
+専用 DB に限り、独立確認した head・署名済み完了・公開鍵で読み取り計画を
+生成し、owner SQL を独立に再構成して同一専用 DB で実行します。
+両旧 RPC の実効 ACL ゼロ、他 RPC 権限・業務データ不変、同じ計画の再実行拒否、
+旧 CLI の無通信拒否、移行 dry-run の成功を照合します。標準 E2E では
+実行せず、本番退役・実鍵削除の認可にはなりません。
+
+### Explicit active business recovery (qualification only)
+
+This additional mode is not part of the default suite. Build the pinned
+Linux product and legacy example, and the separate library test executable:
+
+```sh
+cargo build --locked --release --bin mipsorcu --example disposable_legacy_fixture
+cargo test --locked --lib --no-run --message-format=json
+# Select the single compiler-artifact executable with profile.test=true and
+# target.name=mipsorcu from the JSON output (not a library or production binary).
+python3 scripts/e2e/disposable.py --binary target/release/mipsorcu \
+  --scheduler-business-recovery \
+  --mixed-fixture-binary target/release/examples/disposable_legacy_fixture \
+  --scheduler-fixture-binary /absolute/path/to/the/selected/libtest/executable
+```
+
+The owned network-none runner seeds three generated legacy rows before
+activation, uses the existing actual owner activation plan, and checks the
+exact synthetic workset before invoking one ignored Linux-only libtest.
+The test directly executes the linked daily migration and quarterly restore
+business bodies against the isolated database at explicit synthetic slots;
+it does not start or force the natural scheduler, change the clock, contact
+an external backend, or expose a production fixture command. Successful
+business receipts, completion signatures and durable ACKs are real. The
+test leaves the two runs held and exits, then the separate product CLI
+checks missing ACK refusal, exact operator settlement, ordinary-role
+denial, replay rejection and active auxiliary verification. The outer
+harness independently checks the DB workset and the canonical SHA3 manifest.
+This does not establish production scheduling, real backup restoration,
+provider delivery, or migration of any user data.

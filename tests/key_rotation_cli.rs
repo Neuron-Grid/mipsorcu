@@ -958,27 +958,31 @@ async fn assert_key_rotation_apply_receipt(
     label: &'static str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use mipsorcu::{
-        DATA_KEY_LENGTH, DataKey, EncryptedDataKey, KeyVersion, KeyWrapContext, MasterKey,
-        SecretId, unwrap_data_key, wrap_data_key,
+        DekPlaintext, EnvVarKek, KekProvider, KekVersion, MasterKey, SecretId, WrappedDek,
     };
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
     let server = MockServer::start().await;
-    let old_key = MasterKey::from_bytes(OLD_MASTER_KEY_BYTES);
-    let new_key = MasterKey::from_bytes(NEW_MASTER_KEY_BYTES);
+    let old_key = EnvVarKek::single(
+        KekVersion::new(1)?,
+        MasterKey::from_bytes(OLD_MASTER_KEY_BYTES),
+    )?;
+    let new_key = EnvVarKek::single(
+        KekVersion::new(2)?,
+        MasterKey::from_bytes(NEW_MASTER_KEY_BYTES),
+    )?;
     let secret_id = SecretId::parse("550e8400-e29b-41d4-a716-446655440000")?;
-    let old_context = KeyWrapContext::new(secret_id.clone(), KeyVersion::new(1)?);
-    let new_context = KeyWrapContext::new(secret_id.clone(), KeyVersion::new(2)?);
     let ids = [
         "750e8400-e29b-41d4-a716-446655440000",
         "850e8400-e29b-41d4-a716-446655440000",
     ];
     let mut batch = Vec::new();
     for (index, id) in ids.iter().enumerate() {
-        let data_key = DataKey::from_bytes([u8::try_from(index)? + 7; DATA_KEY_LENGTH]);
-        let wrapped = wrap_data_key(&old_key, &old_context, &data_key)?;
-        batch.push(json!({"id":id,"secret_id":secret_id.as_canonical_string(),"version":index+1,"encrypted_data_key":format!("\\x{}",hex::encode(wrapped.as_bytes())),"key_version":1}));
+        let data_key = DekPlaintext::generate()?;
+        let wrapped = old_key.wrap_dek(&data_key)?;
+        batch.push(json!({"id":id,"secret_id":secret_id.as_canonical_string(),"version":index+1,"wrapped_dek":format!("\\x{}",hex::encode(wrapped.as_bytes())),"key_version":1,"kek_version":1,"dek_wrap_algorithm":"envvar-xchacha-v2"}));
     }
+    let original_batch = batch.clone();
     Mock::given(method("POST"))
         .and(path(
             "/rest/v1/rpc/rpc_get_ledger_signing_public_key_status",
@@ -997,7 +1001,7 @@ async fn assert_key_rotation_apply_receipt(
         .mount(&server)
         .await;
     Mock::given(method("POST"))
-        .and(path("/rest/v1/rpc/rpc_list_key_rotation_batch"))
+        .and(path("/rest/v1/rpc/rpc_list_v02_key_rotation_batch"))
         .respond_with(ResponseTemplate::new(200).set_body_json(batch))
         .mount(&server)
         .await;
@@ -1010,7 +1014,7 @@ async fn assert_key_rotation_apply_receipt(
         .mount(&server)
         .await;
     Mock::given(method("POST"))
-        .and(path("/rest/v1/rpc/rpc_apply_key_rotation_batch"))
+        .and(path("/rest/v1/rpc/rpc_apply_v02_key_rotation_batch"))
         .respond_with(ResponseTemplate::new(200).set_body_json(response.clone()))
         .mount(&server)
         .await;
@@ -1029,7 +1033,7 @@ async fn assert_key_rotation_apply_receipt(
             label,
             &[
                 "key-rotation",
-                "rewrap",
+                "rewrap-v02",
                 "--old-key-version",
                 "1",
                 "--new-key-version",
@@ -1044,7 +1048,7 @@ async fn assert_key_rotation_apply_receipt(
     let requests = server.received_requests().await.expect("captured requests");
     let apply: Vec<_> = requests
         .iter()
-        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_apply_key_rotation_batch")
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_apply_v02_key_rotation_batch")
         .collect();
     let incident = requests
         .iter()
@@ -1052,7 +1056,7 @@ async fn assert_key_rotation_apply_receipt(
         .count();
     let list: Vec<_> = requests
         .iter()
-        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_list_key_rotation_batch")
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_list_v02_key_rotation_batch")
         .collect();
     let status: Vec<_> = requests
         .iter()
@@ -1062,7 +1066,7 @@ async fn assert_key_rotation_apply_receipt(
     let stderr = String::from_utf8_lossy(&run.output.stderr);
     let result = stdout
         .lines()
-        .any(|line| line.starts_with("key_rotation_rewrap request_id="));
+        .any(|line| line.starts_with("key_rotation_rewrap_v02 request_id="));
     eprintln!(
         "apply {label}: exit={:?}, rewrap_result={result}, apply_rpc={}, incident_rpc={incident}, stdout_bytes={}, stderr_bytes={}",
         run.output.status.code(),
@@ -1089,12 +1093,18 @@ async fn assert_key_rotation_apply_receipt(
     assert_eq!(rows.len(), 2);
     for (index, row) in rows.iter().enumerate() {
         assert_eq!(row["id"], ids[index]);
-        let encoded = required_str(&row["encrypted_data_key"], "encrypted_data_key")?;
-        let wrapped = EncryptedDataKey::parse(&hex::decode(
-            encoded.strip_prefix("\\x").expect("bytea prefix"),
+        assert_eq!(row["old_wrapped_dek"], original_batch[index]["wrapped_dek"]);
+        let encoded = required_str(&row["new_wrapped_dek"], "new_wrapped_dek")?;
+        let wrapped = WrappedDek::parse(
+            KekVersion::new(2)?,
+            &hex::decode(encoded.strip_prefix("\\x").expect("bytea prefix"))?,
+        )?;
+        let actual = new_key.unwrap_dek(&wrapped)?;
+        let old_encoded = required_str(&original_batch[index]["wrapped_dek"], "wrapped_dek")?;
+        let expected = old_key.unwrap_dek(&WrappedDek::parse(
+            KekVersion::new(1)?,
+            &hex::decode(old_encoded.strip_prefix("\\x").expect("bytea prefix"))?,
         )?)?;
-        let actual = unwrap_data_key(&new_key, &new_context, &wrapped)?;
-        let expected = DataKey::from_bytes([u8::try_from(index)? + 7; DATA_KEY_LENGTH]);
         assert!(
             actual.as_bytes() == expected.as_bytes(),
             "rewrapped synthetic data key mismatch"
@@ -1234,26 +1244,29 @@ async fn assert_rotation_list_set(
     success: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use mipsorcu::{
-        DATA_KEY_LENGTH, DataKey, EncryptedDataKey, KeyVersion, KeyWrapContext, MasterKey,
-        SecretId, unwrap_data_key, wrap_data_key,
+        DekPlaintext, EnvVarKek, KekProvider, KekVersion, MasterKey, SecretId, WrappedDek,
     };
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
     let server = MockServer::start().await;
-    let old_key = MasterKey::from_bytes(OLD_MASTER_KEY_BYTES);
-    let new_key = MasterKey::from_bytes(NEW_MASTER_KEY_BYTES);
+    let old_key = EnvVarKek::single(
+        KekVersion::new(1)?,
+        MasterKey::from_bytes(OLD_MASTER_KEY_BYTES),
+    )?;
+    let new_key = EnvVarKek::single(
+        KekVersion::new(2)?,
+        MasterKey::from_bytes(NEW_MASTER_KEY_BYTES),
+    )?;
     let secret_id = SecretId::parse("550e8400-e29b-41d4-a716-446655440000")?;
-    let old_context = KeyWrapContext::new(secret_id.clone(), KeyVersion::new(1)?);
-    let new_context = KeyWrapContext::new(secret_id.clone(), KeyVersion::new(2)?);
     let ids = [
         "750e8400-e29b-41d4-a716-4466554400aa",
         "850e8400-e29b-41d4-a716-4466554400bb",
     ];
     let mut batch = Vec::new();
     for (index, id) in ids.iter().enumerate() {
-        let data_key = DataKey::from_bytes([u8::try_from(index)? + 7; DATA_KEY_LENGTH]);
-        let wrapped = wrap_data_key(&old_key, &old_context, &data_key)?;
-        batch.push(json!({"id":id,"secret_id":secret_id.as_canonical_string(),"version":index+1,"encrypted_data_key":format!("\\x{}",hex::encode(wrapped.as_bytes())),"key_version":1}));
+        let data_key = DekPlaintext::generate()?;
+        let wrapped = old_key.wrap_dek(&data_key)?;
+        batch.push(json!({"id":id,"secret_id":secret_id.as_canonical_string(),"version":index+1,"wrapped_dek":format!("\\x{}",hex::encode(wrapped.as_bytes())),"key_version":1,"kek_version":1,"dek_wrap_algorithm":"envvar-xchacha-v2"}));
     }
     let limit = if label == "over_limit" { 1 } else { 2 };
     match label {
@@ -1287,7 +1300,7 @@ async fn assert_rotation_list_set(
         .mount(&server)
         .await;
     Mock::given(method("POST"))
-        .and(path("/rest/v1/rpc/rpc_list_key_rotation_batch"))
+        .and(path("/rest/v1/rpc/rpc_list_v02_key_rotation_batch"))
         .respond_with(ResponseTemplate::new(200).set_body_json(batch))
         .mount(&server)
         .await;
@@ -1300,7 +1313,7 @@ async fn assert_rotation_list_set(
         .mount(&server)
         .await;
     Mock::given(method("POST"))
-        .and(path("/rest/v1/rpc/rpc_apply_key_rotation_batch"))
+        .and(path("/rest/v1/rpc/rpc_apply_v02_key_rotation_batch"))
         .respond_with(
             ResponseTemplate::new(200)
                 .set_body_json(json!([{"processed_count":count,"remaining_count":5-count}])),
@@ -1320,7 +1333,7 @@ async fn assert_rotation_list_set(
         let limit_text = limit.to_string();
         let mut args = vec![
             "key-rotation",
-            "rewrap",
+            "rewrap-v02",
             "--batch-limit",
             &limit_text,
             "--new-key-version",
@@ -1337,11 +1350,11 @@ async fn assert_rotation_list_set(
     let requests = server.received_requests().await.expect("captured requests");
     let lists: Vec<_> = requests
         .iter()
-        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_list_key_rotation_batch")
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_list_v02_key_rotation_batch")
         .collect();
     let applies: Vec<_> = requests
         .iter()
-        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_apply_key_rotation_batch")
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_apply_v02_key_rotation_batch")
         .collect();
     let status = requests
         .iter()
@@ -1359,7 +1372,7 @@ async fn assert_rotation_list_set(
     let stderr = String::from_utf8_lossy(&run.output.stderr);
     let result = stdout
         .lines()
-        .any(|line| line.starts_with("key_rotation_rewrap "));
+        .any(|line| line.starts_with("key_rotation_rewrap_v02 "));
     let mut submitted = 0;
     for apply in &applies {
         let body: Value = serde_json::from_slice(&apply.body)?;
@@ -1368,12 +1381,18 @@ async fn assert_rotation_list_set(
         assert_eq!(rows.len(), count);
         for (index, row) in rows.iter().enumerate() {
             assert_eq!(row["id"], expected[index]["id"]);
-            let encoded = required_str(&row["encrypted_data_key"], "encrypted_data_key")?;
-            let wrapped = EncryptedDataKey::parse(&hex::decode(
-                encoded.strip_prefix("\\x").expect("bytea prefix"),
+            assert_eq!(row["old_wrapped_dek"], expected[index]["wrapped_dek"]);
+            let encoded = required_str(&row["new_wrapped_dek"], "new_wrapped_dek")?;
+            let wrapped = WrappedDek::parse(
+                KekVersion::new(2)?,
+                &hex::decode(encoded.strip_prefix("\\x").expect("bytea prefix"))?,
+            )?;
+            let actual = new_key.unwrap_dek(&wrapped)?;
+            let old_encoded = required_str(&expected[index]["wrapped_dek"], "wrapped_dek")?;
+            let expected = old_key.unwrap_dek(&WrappedDek::parse(
+                KekVersion::new(1)?,
+                &hex::decode(old_encoded.strip_prefix("\\x").expect("bytea prefix"))?,
             )?)?;
-            let actual = unwrap_data_key(&new_key, &new_context, &wrapped)?;
-            let expected = DataKey::from_bytes([u8::try_from(index)? + 7; DATA_KEY_LENGTH]);
             assert!(
                 actual.as_bytes() == expected.as_bytes(),
                 "synthetic rewrapped data key mismatch"
@@ -1424,7 +1443,7 @@ async fn assert_rotation_list_set(
         assert_eq!(chain, 0);
         assert_eq!(incident, 1);
         assert!(
-            stderr.contains("key rotation list RPC returned inconsistent batch")
+            stderr.contains("v0.2 key rotation list RPC returned inconsistent batch")
                 || (label == "wrong_key"
                     && stderr.contains(
                         "rotation row key_version does not match requested old key version"
@@ -1837,7 +1856,7 @@ async fn assert_signature_status_contract(
     let active = case == "active_wrong_version";
     if active {
         Mock::given(method("POST"))
-            .and(path("/rest/v1/rpc/rpc_list_key_rotation_batch"))
+            .and(path("/rest/v1/rpc/rpc_list_v02_key_rotation_batch"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
             .mount(&server)
             .await;
@@ -1854,7 +1873,7 @@ async fn assert_signature_status_contract(
         } else if active {
             vec![
                 "key-rotation",
-                "rewrap",
+                "rewrap-v02",
                 "--old-key-version",
                 "1",
                 "--new-key-version",
@@ -1886,7 +1905,7 @@ async fn assert_signature_status_contract(
         .collect();
     let lists = requests
         .iter()
-        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_list_key_rotation_batch")
+        .filter(|r| r.url.path() == "/rest/v1/rpc/rpc_list_v02_key_rotation_batch")
         .count();
     let chains = requests
         .iter()
@@ -1899,7 +1918,8 @@ async fn assert_signature_status_contract(
         .as_ref()
         .is_some_and(|v| v.get("key_version").is_some())
         || stdout.lines().any(|line| {
-            line.starts_with("signature_key_retired ") || line.starts_with("key_rotation_rewrap ")
+            line.starts_with("signature_key_retired ")
+                || line.starts_with("key_rotation_rewrap_v02 ")
         });
     for write in &writes {
         let body: Value = serde_json::from_slice(&write.body)?;
@@ -2313,5 +2333,35 @@ async fn signature_key_bootstrap_plan_rejects_wrong_options_offline()
             .expect("captured requests")
             .is_empty()
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retired_legacy_rewrap_rejects_before_any_rpc() -> Result<(), Box<dyn std::error::Error>> {
+    let server = wiremock::MockServer::start().await;
+    let url = server.uri();
+    let run = tokio::task::spawn_blocking(move || {
+        run_key_rotation_with_args(
+            &url,
+            "retired-legacy-rewrap",
+            &[
+                "key-rotation",
+                "rewrap",
+                "--old-key-version",
+                "1",
+                "--new-key-version",
+                "2",
+                "--batch-limit",
+                "2",
+            ],
+        )
+        .expect("CLI")
+    })
+    .await?;
+    assert_eq!(run.output.status.code(), Some(2));
+    assert!(run.output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&run.output.stderr).contains("legacy rewrap has been retired"));
+    assert!(server.received_requests().await.unwrap().is_empty());
+    fs::remove_dir_all(run.temp_dir)?;
     Ok(())
 }

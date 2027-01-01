@@ -185,21 +185,6 @@ impl IntegrityCheckViolationSummary {
 }
 
 #[derive(Deserialize)]
-pub struct KeyRotationBatchRow {
-    pub id: String,
-    pub secret_id: String,
-    pub version: i32,
-    pub encrypted_data_key: String,
-    pub key_version: i32,
-}
-
-#[derive(Clone, Serialize)]
-pub struct KeyRotationApplyRow {
-    pub id: String,
-    pub encrypted_data_key: String,
-}
-
-#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct V02KeyRotationBatchRow {
     pub id: String,

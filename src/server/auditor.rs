@@ -388,3 +388,10 @@ pub(crate) fn verify_trusted_global_row(
         .map_err(|_| invalid())?;
     Ok(entry)
 }
+
+pub(crate) async fn verify_auxiliary_at_head(
+    config: &AppConfig,
+    expected: LedgerChainHead,
+) -> Result<(), AuditorCliError> {
+    auxiliary::verify_at_head(config, expected).await
+}

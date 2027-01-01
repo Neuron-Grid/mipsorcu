@@ -619,6 +619,8 @@ async fn record_scheduler_job_result(
             target_year_month: period,
             archive_context: None,
             timestamp_context: None,
+            restore_context: None,
+            migration_context: None,
         };
         return super::audit::record_scheduler_completed(
             state,
