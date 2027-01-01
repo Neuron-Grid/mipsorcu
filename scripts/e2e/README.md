@@ -74,6 +74,8 @@ CI と同じ `--cli-binary` 指定では、既存の API E2E の後に実クラ�
 
 同じ CLI 指定では、既存の書き込みサーバーを停止した後に、テスト内で生成した旧・新 KEK で管理 CLI の start → 最大2件ずつの rewrap-v02 → complete を実行します。DB の全 version 行を前後で比較し、wrapped_dek と2つの鍵 version 以外が不変であること、旧鍵の残存0件、監査・署名台帳の対応と全チェーンの検証、および新鍵だけのサーバーからの合成値の復号を確認します。実運用の鍵や DB は使用しません。
 
+管理用 scheduler recovery-status も同じ使い捨て PostgreSQL / PostgREST に対して実行します。実行記録なし、有効な lease、lease 解放後も started のままの3状態を観測し、元の実行世代と予定時刻の一致、一般利用者の読み取り拒否、監査・台帳・run/lease の不変、保留解除・再実行が許可されないことを確認します。
+
 `secret_versions` と `secrets` は二つの外部キーで結ばれています。読み取り時に `secret_versions_secret_id_fkey` を指定し、PostgREST の結合先を固定します。所有者による復号まで確認してください。結合が正しくても、暗号化に使った作成時刻と DB から取得した時刻が異なると、復号時の AAD 認証に失敗します。
 
 ## 使い捨て環境での障害注入

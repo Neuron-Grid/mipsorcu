@@ -455,6 +455,71 @@ SELECT (SELECT count(*) FROM public.secret_versions WHERE key_version = 1 OR kek
     print("Passed disposable KEK rotation, immutable rows and bound audit/ledger evidence", flush=True)
 
 
+def run_disposable_scheduler_recovery(docker, runner, psql, config):
+    # The product runner has stopped. Only these disposable fixtures claim/release
+    # a slot; the recovery CLI must never write to any of these tables.
+    job = "monthly_archive_upload"
+    owner = "00000000-0000-4000-8000-000000000001"
+    lease_sql = f"'{job}', '{owner}'"
+
+    def snapshot():
+        raw = checked("read disposable recovery fixture", [*psql, "-c", f"""
+SELECT jsonb_build_object(
+  'run', (SELECT to_jsonb(r) FROM public.scheduler_job_runs r WHERE job_name = '{job}'),
+  'lease', (SELECT to_jsonb(l) FROM public.scheduler_locks l WHERE job_name = '{job}'),
+  'audit_count', (SELECT count(*) FROM public.audit_events),
+  'ledger_count', (SELECT count(*) FROM public.ledger_entries)
+)
+"""])
+        return json.loads(raw)
+
+    def observe(expected):
+        before = snapshot()
+        result = json.loads(checked(
+            "observe disposable scheduler recovery status",
+            runner_command(docker, runner, "_scheduler_recovery_status"),
+            data=json.dumps(config | {"recovery_job": job}).encode(),
+            timeout=60,
+        ))
+        if result.get("outcome") != expected or result.get("release_authorized") is not False or result.get("retry_authorized") is not False:
+            raise RuntimeError("unexpected recovery authorization or outcome")
+        observed = result.get("snapshot", {})
+        if observed.get("job_name") != job:
+            raise RuntimeError("recovery snapshot job mismatch")
+        for kind in ("run", "lease"):
+            row = before[kind]
+            actual = observed.get(kind)
+            if row is None:
+                if actual is not None or kind not in observed:
+                    raise RuntimeError("unexpected recovery row")
+                continue
+            if not isinstance(actual, dict) or any(
+                actual.get(key) != row[key] for key in ("owner_id", "fencing_token")
+            ):
+                raise RuntimeError("recovery snapshot generation mismatch")
+            # JSON timestamp spelling may differ; compare the actual UTC instant.
+            from datetime import datetime
+            source_slot = row["last_scheduled_at" if kind == "run" else "scheduled_at"]
+            if datetime.fromisoformat(actual["scheduled_at"]) != datetime.fromisoformat(source_slot):
+                raise RuntimeError("recovery snapshot slot mismatch")
+            if kind == "run" and actual.get("status") != row["status"]:
+                raise RuntimeError("recovery snapshot status mismatch")
+        if snapshot() != before:
+            raise RuntimeError("read-only recovery CLI changed persistent state")
+
+    observe("no_persisted_run_observed")
+    claim = json.loads(checked("claim disposable scheduler slot", [*psql, "-c",
+        f"select public.rpc_acquire_scheduler_lock({lease_sql}, statement_timestamp() - interval '1 second', 3600)"]))
+    if claim != {"acquired": True, "fencing_token": 1}:
+        raise RuntimeError("unexpected disposable scheduler claim")
+    observe("lease_observed_active")
+    if checked("release disposable scheduler lease", [*psql, "-c",
+        f"select public.rpc_release_scheduler_lock({lease_sql}, 1)"]).strip() != b"t":
+        raise RuntimeError("disposable scheduler fixture release failed")
+    observe("reconciliation_required")
+    print("Passed disposable operator scheduler recovery status, role boundary and no state mutation", flush=True)
+
+
 def run_outage_scenario(docker, runner, postgres, postgrest, run_id, config):
     expected_identity = [
         postgrest,
@@ -907,6 +972,7 @@ FROM public.rpc_register_ledger_signing_public_key(1, decode(:'public_key', 'hex
             if cli_binary is not None:
                 # The original suite has returned only after stopping its writer.
                 run_disposable_kek_rotation(docker, runner, psql, config)
+                run_disposable_scheduler_recovery(docker, runner, psql, config)
     print("Disposable E2E resources removed.")
 
 
@@ -1515,6 +1581,32 @@ def suite(stage):
             ),
         ) as gateway:
             threading.Thread(target=gateway.serve_forever, daemon=True).start()
+            if stage == "_scheduler_recovery_status":
+                job = config["recovery_job"]
+                if job != "monthly_archive_upload":
+                    raise RuntimeError("unexpected recovery fixture job")
+                try:
+                    # Confirm a real unprivileged request is rejected by PostgREST,
+                    # not merely rejected by client-side argument validation.
+                    with closing(HTTPConnection(LOOPBACK, REST_PORT, timeout=5)) as connection:
+                        connection.request(
+                            "POST", "/rpc/rpc_scheduler_recovery_snapshot",
+                            json.dumps({"p_job_name": job}),
+                            {"Authorization": f"Bearer {config['owner']}",
+                             "Content-Type": "application/json"},
+                        )
+                        response = connection.getresponse()
+                        response.read()
+                        if response.status not in (401, 403):
+                            raise RuntimeError("disposable owner could read operator scheduler state")
+                    sys.stdout.buffer.write(checked(
+                        "product scheduler recovery-status",
+                        ["mipsorcu", "scheduler", "recovery-status", "--job", job, "--format", "json"],
+                        env=app_env,
+                    ))
+                finally:
+                    gateway.shutdown()
+                return
             if stage == "_failure_injection_inactive_key":
                 assert_inactive_key_startup(app_env)
             if stage == "_kek_rotation":
@@ -1693,6 +1785,7 @@ def main():
         ["_public_key"],
         ["_bootstrap_plan"],
         ["_kek_rotation"],
+        ["_scheduler_recovery_status"],
         ["_suite"],
         ["_failure_injection_auth"],
         ["_failure_injection_auditor_boundary"],
