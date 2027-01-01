@@ -64,13 +64,8 @@ select is(
     8, 'all eight lifecycle mutation guards are enabled'
 );
 
-select is(
-    (select count(*)::integer from pg_constraint
-     where conrelid = 'public.ledger_auxiliary_activation'::regclass
-       and conname = 'ledger_auxiliary_activation_not_enabled'
-       and contype = 'c' and convalidated and pg_get_constraintdef(oid) = 'CHECK (false)'),
-    1, 'validated activation barrier requires a future explicit migration'
-);
+select is((select count(*)::integer from public.ledger_auxiliary_activation),0,
+    'migration does not automatically activate the auxiliary ledger');
 
 select is(
     (select count(*)::integer from pg_constraint
@@ -98,15 +93,17 @@ select ok(
     ), 'no new foreign key changes existing global or secret table behavior'
 );
 
+set local role service_role;
 select throws_ok(
     $$insert into public.ledger_auxiliary_activation (
         schema_version, prior_global_sequence_no, prior_global_entry_hash, activation_digest,
         signature_key_version, signature
       ) values (1, 0, decode(repeat('00',32),'hex'), decode(repeat('11',32),'hex'),
                 1, decode(repeat('22',64),'hex'))$$,
-    '23514', 'new row for relation "ledger_auxiliary_activation" violates check constraint "ledger_auxiliary_activation_not_enabled"',
-    'even a well-shaped activation cannot be inserted before integration'
+    '42501', 'permission denied for table ledger_auxiliary_activation',
+    'service role cannot directly insert even a well-shaped activation'
 );
+reset role;
 
 select throws_ok(
     $$insert into public.ledger_auxiliary_chain_heads (

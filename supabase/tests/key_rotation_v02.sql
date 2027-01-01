@@ -105,7 +105,13 @@ select throws_ok($$select * from public.rpc_apply_v02_key_rotation_batch(
     '00000000-0000-4000-8000-000000001504', 1, 2, (select rows from v02_request),
     '00000000-0000-4000-8000-000000001505', '2026-04-08T12:01:00Z', (select ledger_entry from v02_request))$$,
     '40001', 'key_rotation_conflict', 'old envelope cannot be applied twice');
-select throws_ok($$select * from public.rpc_complete_key_rotation('00000000-0000-4000-8000-000000001506', 1, 2)$$,
+select throws_ok($$select * from public.rpc_complete_key_rotation(
+    '00000000-0000-4000-8000-000000001506',1,2,
+    '00000000-0000-4000-8000-000000001516','2026-04-08T12:02:00Z',
+    test_helpers.key_rotation_completion_entry(
+        '00000000-0000-4000-8000-000000001526',2,
+        '00000000-0000-4000-8000-000000001506','00000000-0000-4000-8000-000000001516',
+        1,2,repeat('01',32),repeat('02',32)))$$,
     '23514', 'key_rotation_incomplete', 'remaining legacy rows prevent retirement');
 
 -- Synthetic historical inconsistency: the wrapper's KEK field must also count.

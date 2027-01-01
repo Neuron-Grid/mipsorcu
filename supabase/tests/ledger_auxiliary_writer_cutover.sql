@@ -42,17 +42,13 @@ select ok(not exists (
         ('public.ledger_append_auxiliary_v2(uuid,bigint,text,text,uuid,uuid,uuid,uuid,uuid,text,text,text,jsonb,integer,bytea,bytea,text,bytea,text,integer,jsonb)'),
         ('public.ledger_auxiliary_require_if_active()'),
         ('public.ledger_auxiliary_envelope_valid(jsonb)'),
-        ('public.ledger_auxiliary_receipt_for_entry(uuid)'),
-        ('public.rpc_auxiliary_ledger_head_snapshot(jsonb)')
+        ('public.ledger_auxiliary_receipt_for_entry(uuid)')
     ) functions(signature)
     where has_function_privilege(role_name,signature,'execute')
-), 'global core, auxiliary mutation and snapshot helpers remain inaccessible');
+), 'global core and auxiliary mutation helpers remain inaccessible');
 
-select is((select count(*)::integer from pg_constraint
-    where conrelid='public.ledger_auxiliary_activation'::regclass
-      and conname='ledger_auxiliary_activation_not_enabled'
-      and convalidated and pg_get_constraintdef(oid)='CHECK (false)'),1,
-    'activation barrier remains validated after writer cutover');
+select is((select count(*)::integer from public.ledger_auxiliary_activation),0,
+    'migration does not automatically activate the auxiliary ledger');
 
 select ok(public.ledger_auxiliary_envelope_valid(jsonb_build_object('bundle','{}'::jsonb,'bundle_digest',repeat('a',64))),
     'exact outer digest envelope shape is valid');
@@ -144,6 +140,12 @@ select is((select count(*)::integer from public.secret_versions
     where secret_id='550e8400-e29b-41d4-a716-446655440000'),4,'existing four-generation retention remains');
 select ok((select ledger_receipts is null from multi_purge_result),'inactive write receipt remains legacy with null supplemental field');
 select is((select count(*)::integer from public.ledger_auxiliary_link_sets),0,'inactive write produces no auxiliary data');
+
+select ok(has_function_privilege('service_role','public.rpc_auxiliary_ledger_head_snapshot(jsonb)','execute')
+ and not has_function_privilege('anon','public.rpc_auxiliary_ledger_head_snapshot(jsonb)','execute')
+ and not has_function_privilege('authenticated','public.rpc_auxiliary_ledger_head_snapshot(jsonb)','execute')
+ and not has_function_privilege('mipsorcu_auditor','public.rpc_auxiliary_ledger_head_snapshot(jsonb)','execute'),
+ 'writer snapshot read-only grant is limited to service_role');
 
 select * from finish();
 rollback;

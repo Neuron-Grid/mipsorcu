@@ -106,6 +106,21 @@ impl TsaTrustStore {
         }
         Ok(Self { anchors })
     }
+
+    /// Domain-separated canonical binding of the independent CA set, not an
+    /// authority acceptance result. Reordering the same set has no effect.
+    pub(crate) fn recovery_binding(&self) -> String {
+        let mut anchors: Vec<&[u8]> = self.anchors.iter().map(|a| a.as_ref()).collect();
+        anchors.sort_unstable();
+        let mut digest = Sha3_256::new();
+        digest.update(b"mipsorcu.timestamping.recovery-trust.v1\0");
+        for anchor in anchors {
+            // The configured CA size is already bounded to 64 KiB.
+            digest.update((anchor.len() as u32).to_be_bytes());
+            digest.update(anchor);
+        }
+        hex::encode(digest.finalize())
+    }
 }
 
 #[derive(Sequence)]

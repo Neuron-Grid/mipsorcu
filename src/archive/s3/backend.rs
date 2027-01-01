@@ -81,6 +81,31 @@ impl S3ImmutableArchiveBackend {
             .await
     }
 
+    /// Same strict current-version read as archive package proof; no PUT,
+    /// arbitrary URL, redirects or network fallback. Returned bytes are
+    /// untrusted until the caller validates the signed token/hash.
+    pub(crate) async fn observe_recovery_token(
+        &self,
+        key: &ArchiveObjectKey,
+        expected: Option<&crate::timestamping::TimestampingToken>,
+    ) -> Option<(
+        crate::timestamping::TimestampingToken,
+        super::recovery::AwsArchiveRecoveryEvidence,
+    )> {
+        let (bytes, observation) = self
+            .http_client()
+            .read_recovery_object(
+                key,
+                expected.map(crate::timestamping::TimestampingToken::as_bytes),
+                (self.now)(),
+            )
+            .await?;
+        Some((
+            crate::timestamping::TimestampingToken::new(bytes).ok()?,
+            observation,
+        ))
+    }
+
     fn http_client(&self) -> S3HttpClient<'_> {
         S3HttpClient {
             config: &self.config,

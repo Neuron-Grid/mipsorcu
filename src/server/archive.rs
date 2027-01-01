@@ -447,8 +447,7 @@ async fn record_archive_verify_incident(
         return;
     };
 
-    let signing_key = config.ledger_signing_key.clone();
-    let ledger_appender = Arc::new(LedgerAppender::new(supabase_client.clone(), signing_key));
+    let ledger_appender = config.ledger_appender(supabase_client.clone());
     let incident_recorder = IncidentRecorder::new(supabase_client, ledger_appender, "none");
 
     match incident_recorder.record(input).await {
@@ -502,10 +501,7 @@ pub(crate) fn build_ledger_appender(
     config: &AppConfig,
     supabase_client: Arc<SupabaseClient>,
 ) -> Arc<LedgerAppender> {
-    Arc::new(LedgerAppender::new(
-        supabase_client,
-        config.ledger_signing_key.clone(),
-    ))
+    config.ledger_appender(supabase_client)
 }
 
 #[cfg(test)]

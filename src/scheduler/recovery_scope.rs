@@ -622,7 +622,7 @@ mod unix {
             assert!(recovered.owner("monthly_archive_upload", slot).is_ok());
             assert!(
                 recovered
-                    .owner("monthly_timestamping_obtain", slot)
+                    .owner("daily_envelope_lazy_migration", slot)
                     .is_err()
             );
             let renamed = root.join("old");

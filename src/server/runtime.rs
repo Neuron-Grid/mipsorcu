@@ -16,8 +16,8 @@ use crate::server::siem_forwarding::SiemForwardingService;
 use crate::server::state::{AppState, ReadinessState};
 use crate::server::supabase::{SupabaseAuditAppender, SupabaseClient};
 use crate::server::{
-    archive, audit_report, auditor, background, config, digest, integrity_check, key_rotation,
-    restore_test, router, scheduler, signature_key, timestamping,
+    archive, audit_report, auditor, auxiliary_activation, background, config, digest,
+    integrity_check, key_rotation, restore_test, router, scheduler, signature_key, timestamping,
 };
 use crate::siem::{
     AnySiemSink, InMemorySiemSink, LocalSiemFallbackBuffer, OtlpSiemSink, SiemForwarder,
@@ -68,6 +68,17 @@ pub async fn run_entrypoint() {
             });
 
             if let Err(error) = auditor::run_cli(config, command_args).await {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }
+        }
+        EntrypointCommand::Auxiliary(command_args) => {
+            init_tracing();
+            let config = config::load_config().unwrap_or_else(|error| {
+                tracing::error!(error = %error, "configuration loading failed");
+                std::process::exit(1);
+            });
+            if let Err(error) = auxiliary_activation::run_cli(config, command_args).await {
                 eprintln!("{error}");
                 std::process::exit(2);
             }
@@ -156,6 +167,7 @@ enum EntrypointCommand<'a> {
     KeyRotation(&'a [String]),
     IntegrityCheck(&'a [String]),
     Auditor(&'a [String]),
+    Auxiliary(&'a [String]),
     Digest(&'a [String]),
     Archive(&'a [String]),
     AuditReport(&'a [String]),
@@ -174,6 +186,7 @@ fn parse_entrypoint_command(args: &[String]) -> EntrypointCommand<'_> {
             "key-rotation" => EntrypointCommand::KeyRotation(command_args),
             "integrity-check" => EntrypointCommand::IntegrityCheck(command_args),
             "auditor" => EntrypointCommand::Auditor(command_args),
+            "auxiliary" => EntrypointCommand::Auxiliary(command_args),
             "digest" => EntrypointCommand::Digest(command_args),
             "archive" => EntrypointCommand::Archive(command_args),
             "audit-report" => EntrypointCommand::AuditReport(command_args),
@@ -498,10 +511,7 @@ async fn build_ledger_appender(
 ) -> Arc<LedgerAppender> {
     let ledger_signing_key = config.ledger_signing_key.clone();
     ensure_active_ledger_signing_public_key_at_startup(supabase_client, &ledger_signing_key).await;
-    Arc::new(LedgerAppender::new(
-        supabase_client.clone(),
-        ledger_signing_key,
-    ))
+    config.ledger_appender(supabase_client.clone())
 }
 
 /// incident recorder を構築する。
@@ -719,10 +729,7 @@ async fn record_key_rotation_failure_incident(
     };
     let supabase_client = build_supabase_client(http_client.clone(), config);
     let (audit_recorder, _fallback_store) = build_audit_recorder(&supabase_client, config);
-    let ledger_appender = Arc::new(LedgerAppender::new(
-        supabase_client.clone(),
-        config.ledger_signing_key.clone(),
-    ));
+    let ledger_appender = config.ledger_appender(supabase_client.clone());
     let notification_sink = match build_notification_sink(config, http_client) {
         Ok(sink) => sink,
         Err(error) => {
@@ -810,6 +817,7 @@ fn usage() -> String {
         key_rotation::usage(),
         integrity_check::usage(),
         auditor::usage(),
+        auxiliary_activation::usage(),
         digest::usage(),
         archive::usage(),
         audit_report::usage(),

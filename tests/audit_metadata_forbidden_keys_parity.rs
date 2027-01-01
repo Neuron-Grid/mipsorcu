@@ -1519,6 +1519,18 @@ fn rust_allowlist_for_action_result(action: AuditAction, result: AuditResult) ->
                 "scheduler_owner_id",
                 "source_event_at",
                 "started_at",
+                "timestamp_audit_event_id",
+                "timestamp_destination_binding",
+                "timestamp_key",
+                "timestamp_ledger_entry_hash",
+                "timestamp_ledger_entry_id",
+                "timestamp_ledger_sequence_no",
+                "timestamp_package_binding",
+                "timestamp_request_id",
+                "timestamp_retain_until",
+                "timestamp_token_hash",
+                "timestamp_trust_binding",
+                "timestamp_version_binding",
             ]
         }
         AuditAction::SchedulerJobReconciled => vec![
@@ -1548,6 +1560,18 @@ fn rust_allowlist_for_action_result(action: AuditAction, result: AuditResult) ->
             "target_sequence_no",
             "reconciled_entry_hash",
             "source_event_at",
+            "timestamp_audit_event_id",
+            "timestamp_destination_binding",
+            "timestamp_key",
+            "timestamp_ledger_entry_hash",
+            "timestamp_ledger_entry_id",
+            "timestamp_ledger_sequence_no",
+            "timestamp_package_binding",
+            "timestamp_request_id",
+            "timestamp_retain_until",
+            "timestamp_token_hash",
+            "timestamp_trust_binding",
+            "timestamp_version_binding",
         ],
         AuditAction::SchedulerJobFailed => {
             vec![

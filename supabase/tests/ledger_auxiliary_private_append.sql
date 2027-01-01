@@ -15,13 +15,8 @@ select ok(not exists (
     where has_function_privilege(role_name,signature,'execute')
 ), 'all new mutation/lock/replay helpers are private');
 
-select is(
-    (select count(*)::integer from pg_constraint
-     where conrelid = 'public.ledger_auxiliary_activation'::regclass
-       and conname = 'ledger_auxiliary_activation_not_enabled'
-       and convalidated and pg_get_constraintdef(oid) = 'CHECK (false)'),
-    1, 'validated inactive barrier is retained'
-);
+select is((select count(*)::integer from public.ledger_auxiliary_activation),0,
+    'migration does not automatically activate the auxiliary ledger');
 
 -- Use a fixed synthetic SQL shape. The existing global RPC is intentionally
 -- a structural, not Ed25519 cryptographic, check.

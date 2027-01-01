@@ -93,9 +93,24 @@ nonce、AAD、version ID は変更しません。更新対象の元の wrapped D
   旧鍵を削除せず、旧鍵での新規書込みが発生しない運用にしてください。
 - `key-rotation status --key-version <old>` の remaining_count は両形式の
   合計です。形式別の空バッチは全体の完了を意味しません。
-- `key-rotation complete` は残存がないことを確認します。異常な応答や
-  競合時は再試行を自動化せず、保存状態と監査記録を確認してから再開します。
-  CLI は鍵ファイルを削除しません。実環境での切替・復元手順の検証は別途必要です。
+- `key-rotation complete` は全世代の旧鍵依存が0件であり、全鍵 version
+  の envelope 形式、必須列、v0.2 の key_version / kek_version の一致が
+  正しい場合のみ、成功監査と署名済み台帳 entry を同一トランザクションで
+  追加します（migration 1700）。移行失敗で残る旧鍵依存行も数えます。
+  署名なしの旧3引数完了 RPC は廃止されます。CLI は既に署名済み引数を
+  渡すため同じコマンドを使えます。秘密値の認証復号・復元性はこの判定とは
+  別です。
+- 完了は writer を停止した運用手順で実行し、旧鍵での追加書込みが
+  発生しないことを別途確かめます。異常応答・競合時は自動再試行せず、
+  保存状態と監査記録を確認してから再開します。CLI は鍵ファイルを
+  削除しません。旧鍵を外した再起動後の獲得・復号・整合性・署名検証、
+  復元手順の検証は運用者が隔離環境で資格確認する必要があります。
+
+旧形式専用の `rewrap` と対応する list/apply RPC の退役は別段階です。
+旧履歴の dual-path 読取りと `key-rotation --migrate-envelope` を継続し、
+全世代の残存・移行失敗を確認してから旧 writer を停止し、対応する DB
+migration とバイナリを同版で切り替えます。未移行の旧鍵を削除したり、
+旧バイナリと新しい RPC 契約の混在運用を行ったりしないでください。
 
 ## 利用者向け CLI（初期実装）
 
@@ -121,7 +136,7 @@ SBC 管理用の `mipsorcu scheduler recovery-status --job <job_name> --format j
 
 ### 監査付き保留解除 (単一 SBC / Unix)
 
-`monthly_hash_chain_verify`、`monthly_signature_verify`、`quarterly_signing_key_review_reminder`、`quarterly_auditor_privilege_review_reminder` の成功記録と、以下の追加条件を満たす `monthly_digest_generate` と `monthly_archive_upload` のみが対象です。四半期の2 reminder は監査のみを行い、鍵や権限を変更せず、自動補完も行いません。その他の job は外部副作用を独立確認できないため保留を維持します。従来のランダム owner の run も解除できません。
+`monthly_hash_chain_verify`、`monthly_signature_verify`、`quarterly_signing_key_review_reminder`、`quarterly_auditor_privilege_review_reminder` の成功記録と、以下の追加条件を満たす `monthly_digest_generate` 、`monthly_archive_upload`、`monthly_timestamping_obtain` のみが対象です。四半期の2 reminder は監査のみを行い、鍵や権限を変更せず、自動補完も行いません。その他の job は外部副作用を独立確認できないため保留を維持します。従来のランダム owner の run も解除できません。
 
 管理者は、SBC 上の排他ロックが有効な永続ローカルファイルシステム（NFS 等の共有 FS は対象外）の専用 0700 ディレクトリ下の絶対パスを `MIPSORCU_SCHEDULER_RECOVERY_SCOPE` に固定し、server と管理 CLI に同じ環境変数を渡します。server の初回起動時には 0600 の32バイト乱数ファイルを作成して同期し、以後は同一ファイルに排他ロックを保持して実行します。ファイルの内容・実体・権限を検査し、job・UTC slot と結び付けて owner を導出します。内容を出力しません。このファイルをコピー・削除・交換してはならず、ディレクトリの所有者・祖先・ファイルシステムを信頼できるホスト管理者が維持することが前提です。異なるホスト、異なる scope、旧 owner、破損したファイルからの保留解除はできません。scope 未設定なら従来の通常実行のみです。
 
@@ -132,6 +147,9 @@ server を停止した状態で `mipsorcu scheduler recovery-settle --job <job_n
 `monthly_digest_generate` は migration 1640 以後、対象月の唯一の署名済み digest が確認でき、完了受領の ACK と業務監査・台帳の正規参照が一致する run に限って追加の保留解除対象になります。既存 digest の再利用を「その run が digest を生成した」とは扱いません。再検証では read-only の月次 digest 全範囲検証・global 台帳・業務監査参照を照合し、DB の同一 transaction でその唯一性と対象月の範囲・識別子を再確認します。TSA・移行・復元試験・SIEM は引き続き対象外で、旧 run や ACK/参照が不足する場合も保留を維持します。
 
 `monthly_archive_upload` は migration 1660 以後、AWS general-purpose S3 の標準 HTTPS endpoint、COMPLIANCE、有効な保持期限、上書き禁止、運用者が独立確認した12桁AWS bucket owner ID（`MIPSORCU_ARCHIVE_S3_RECOVERY_EXPECTED_BUCKET_OWNER`）をすべて満たす限定経路を追加します。この設定は保留解除証跡専用で、未設定・非対応S3互換・GOVERNANCE・local_dummy・権限不足の場合も通常のarchive動作は変更しませんが、ACKは出さず保留解除対象外です。既存の保存先受領を確認するため、成功監査と署名済業務台帳のexact request/ledger ID、対象月、digest hash、決定的object key、同一保存先/VersionId/packageのhash、保持期限を完了署名とACKに結び付けます。復旧CLIは同じbucket ownerを署名したread-only GETで、現在の同一versionの正確なpackageと元のCOMPLIANCE保持期間が有効であることを確認し、署名済global chain・DB照合を経て解除します。PUT・再送・旧slot実行はしません。VersionIdやowner IDそのもの、資格情報は台帳に保存しません。追加確認に必要な `s3:GetObjectRetention` は運用者が別途判断してください。S3互換一般の復旧資格と実際のAWS本番接続は未検証です。これは受領済みversionの事実を検証するもので、将来の最新versionやprovider障害の不在を永続保証するものではありません。
+
+`monthly_timestamping_obtain` は migration 1680 以後、上記と同等のAWS保存先条件を満たす、既に保存された RFC3161 token（64KiB以下）の限定復旧経路です。通常のTSA発行と保存処理は変更せず、成功した業務台帳・監査と一意request・対象月・署名済digest・token hash・決定的 `timestamping/YYYY-MM/token.tsr`・同一version/保存先・独立CA集合のdigestを完了署名とACKに拘束します。解除時に追加のTSA通信やPUTを行わず、同じversionのread-only GET・独立CAの完全オフライン検証・元の保持期限の有効性・DB/署名/停止証明をすべて再確認します。dummy、不明、旧証跡、CA集合変更、非対応S3互換、権限不足は保留。TSAの実サービスやAWSへの実接続、本番での自然slotは未検証です。
+
 
 ## テスト
 
@@ -177,3 +195,74 @@ E2E は [scripts/e2e/README.md](scripts/e2e/README.md)、その他のテスト�
 ## ライセンス
 
 Apache License 2.0
+
+### Auxiliary ledger deployment boundary
+
+The auxiliary ledger cutover preserves the existing global v1 canonical payload,
+all old ledger entries, and monthly digest semantics. It does **not** support
+mixing a pre-1650 writer binary with a post-1650 database: the additional nullable
+receipt columns change RPC response shape even when auxiliary writes are inactive.
+Stop all old writers before a coordinated same-version database/binary deployment;
+rolling mixed-version writers are not supported. No migration or live activation
+is authorized merely by enabling the operator pin below.
+
+`MIPSORCU_AUXILIARY_ACTIVATION_PIN` is an optional, independent operator declaration
+(JSON schema `mipsorcu.ledger.auxiliary.operator-pin.v1`). It contains
+`deployment_url` (exact configured Supabase URL), `activation_digest`,
+`prior_global_sequence_no`, `prior_global_entry_hash`, `signature_key_version`,
+and `public_key`. Hashes and the public key are canonical lowercase hex. Absence
+preserves legacy inactive behavior; a present malformed declaration fails config
+loading. All writers use the same factory and a declared pin never falls back to
+legacy signing if the active snapshot is unavailable or inconsistent. The pin
+contains public verification material, not a private signing key. The operator
+must provision the expected evidence independently of the database. After the
+1690 migration, only the existing DB owner can execute the activation operation;
+the writer role receives only the read-only snapshot grant. The migration itself
+never activates or inserts a history row.
+
+`mipsorcu auditor verify-auxiliary --chain-type <secret|audit|restore_integrity|key_rotation> --chain-id <id> --format json`
+requires the activation pin and a separately provisioned
+`MIPSORCU_AUXILIARY_VERIFICATION_KEYS` declaration (schema
+`mipsorcu.ledger.auxiliary.operator-keys.v1`, exact `deployment_url`, `keys`
+array of `{signature_key_version, public_key}` in strictly increasing version
+order). Supply trusted public material for every retained global signature
+version, not a list inferred only from the database being verified. The audit
+checks the **entire** global history and all post-activation auxiliary sets and
+heads; the selected chain changes only the reported count/head. An absent
+auxiliary chain is explicitly reported as `chain_present: false` with its
+empty genesis; this does not assert the existence of a secret. Reads are
+paginated (64 records) and bounded to 1,000,000 global entries and 100,000
+auxiliary heads. Larger histories fail closed rather than truncate. A changing
+summary during observation is inconclusive and must be run again explicitly.
+No activation or mutation is performed by this command.
+
+### Explicit auxiliary activation (operator-controlled)
+
+Apply the matching 1690 migration and same-version binaries only in a controlled
+maintenance window, with all old and concurrent writers stopped. Migration
+application alone does not activate anything. Provision the independent
+`MIPSORCU_AUXILIARY_VERIFICATION_KEYS` declaration beforehand; it can be present
+without an activation pin for planning, but the verifier still requires both.
+Use the separately confirmed expected global sequence/hash (not a head chosen
+only by the current DB response) and the configured SBC signing key:
+
+```text
+mipsorcu auxiliary activation-plan --expected-global-sequence <n> --expected-global-hash <64-lower-hex> --format json
+```
+
+The command verifies the full prior ledger with the independent registry,
+checks the currently active registered public key and stable inactive summary,
+then signs and verifies the boundary. It emits only public material, the
+operator pin and a single exact SQL statement; it does not execute SQL. The
+existing trusted database owner is responsible for reviewing and executing
+those exact signed bytes, not an application credential. SQL independently
+checks structural fields, registered active key, exact prior head under the
+global append lock, and an empty auxiliary state. The SBC handles Ed25519 and
+canonical SHA3 verification; the database does not claim cryptographic
+verification. There is no application permission to activate, repeat activation
+or rewrite history. Keep per-deployment signing/verification keys independent.
+After controlled activation, provision the returned verified operator pin on
+all writers and independent registry on the auditor, restart only same-version
+writers, and verify the complete history. A missing or contradictory pin fails
+closed; activation is not an opportunity to fall back to legacy-only writes.
+Production application of this procedure requires separate operator authorization.

@@ -159,11 +159,16 @@ select ok(not exists (
     cross join (values
         ('public.ledger_auxiliary_expected_chains(text,uuid,uuid)'),
         ('public.ledger_auxiliary_chain_scope_valid(jsonb)'),
-        ('public.ledger_auxiliary_bundle_is_valid(jsonb,uuid,bigint,bytea,integer,text,uuid,uuid,bytea,bigint,jsonb)'),
-        ('public.rpc_auxiliary_ledger_head_snapshot(jsonb)')
+        ('public.ledger_auxiliary_bundle_is_valid(jsonb,uuid,bigint,bytea,integer,text,uuid,uuid,bytea,bigint,jsonb)')
     ) functions(signature)
     where has_function_privilege(role_name,signature,'execute')
-), 'private validators and read RPC are not executable by runtime roles');
+), 'private validators are not executable by runtime roles');
+
+select ok(has_function_privilege('service_role','public.rpc_auxiliary_ledger_head_snapshot(jsonb)','execute')
+ and not has_function_privilege('anon','public.rpc_auxiliary_ledger_head_snapshot(jsonb)','execute')
+ and not has_function_privilege('authenticated','public.rpc_auxiliary_ledger_head_snapshot(jsonb)','execute')
+ and not has_function_privilege('mipsorcu_auditor','public.rpc_auxiliary_ledger_head_snapshot(jsonb)','execute'),
+ 'writer snapshot read-only grant is limited to service_role');
 
 select * from finish();
 rollback;

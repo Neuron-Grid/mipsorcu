@@ -33,7 +33,6 @@ use crate::server::archive::{
     build_supabase_client,
 };
 use crate::server::config::AppConfig;
-use crate::server::ledger_appender::LedgerAppender;
 use crate::server::supabase::{
     AuditUiLedgerEntriesParams, AuditUiLedgerEntryRow, LedgerVerificationMaterialRow,
     SupabaseClient,
@@ -723,6 +722,18 @@ pub(crate) fn build_provider(
     }
 }
 
+/// Recovery intentionally does not construct a timestamp-request provider or
+/// read credentials. It only uses the independent operator CA set.
+pub(crate) fn build_recovery_verifier() -> Option<crate::timestamping::rfc3161::TsaRecoveryVerifier>
+{
+    if std::env::var(ENV_PROVIDER).ok()?.trim() != PROVIDER_RFC3161 {
+        return None;
+    }
+    Some(crate::timestamping::rfc3161::TsaRecoveryVerifier::new(
+        load_tsa_trust_anchors().ok()?,
+    ))
+}
+
 /// `MIPSORCU_TSA_URL`（`,` 区切り）から fallback 順の URL 列を取り出す。
 fn parse_tsa_urls() -> Result<Vec<String>, TimestampingCliError> {
     let raw = std::env::var(ENV_TSA_URL)
@@ -822,8 +833,7 @@ async fn record_timestamping_verify_incident(
         return;
     };
 
-    let signing_key = config.ledger_signing_key.clone();
-    let ledger_appender = Arc::new(LedgerAppender::new(supabase_client.clone(), signing_key));
+    let ledger_appender = config.ledger_appender(supabase_client.clone());
     let incident_recorder = IncidentRecorder::new(supabase_client, ledger_appender, "none");
 
     match incident_recorder.record(input).await {

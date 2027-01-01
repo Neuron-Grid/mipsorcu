@@ -381,10 +381,7 @@ fn build_client(config: &AppConfig) -> Result<Arc<SupabaseClient>, SignatureKeyC
 }
 
 fn build_ledger_appender(config: &AppConfig, client: Arc<SupabaseClient>) -> Arc<LedgerAppender> {
-    Arc::new(LedgerAppender::new(
-        client,
-        config.ledger_signing_key.clone(),
-    ))
+    config.ledger_appender(client)
 }
 
 fn build_signature_key_event(

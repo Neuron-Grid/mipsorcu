@@ -1,5 +1,9 @@
 mod ids;
 mod scheduler_archive;
+mod scheduler_timestamp;
+pub(crate) use scheduler_timestamp::{
+    SchedulerTimestampReference, TimestampBusinessReference, scheduler_timestamp_reference_is_valid,
+};
 mod scheduler_identity;
 mod secret_material;
 mod secret_string;

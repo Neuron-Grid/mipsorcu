@@ -201,14 +201,15 @@ select is(
     'apply key rotation batch rejects rows no longer on old_key_version'
 );
 
-select is(
-    test_helpers.try_complete_key_rotation(
-        '00000000-0000-4000-8000-000000000105',
-        1,
-        2
-    ),
-    'key_rotation_incomplete',
-    'complete key rotation rejects while old key rows remain'
+select throws_ok($$select * from public.rpc_complete_key_rotation(
+    '00000000-0000-4000-8000-000000000105', 1, 2,
+    '00000000-0000-4000-8000-000000000115','2026-04-08T12:02:00Z',
+    test_helpers.key_rotation_completion_entry(
+        '00000000-0000-4000-8000-000000000125',1,
+        '00000000-0000-4000-8000-000000000105','00000000-0000-4000-8000-000000000115',
+        1,2,repeat('00',32),repeat('11',32)))$$,
+    '23514','key_rotation_incomplete',
+    'signed completion rejects while old key rows remain'
 );
 
 select is(
@@ -254,13 +255,49 @@ select is(
     'final apply key rotation batch clears old-key rows'
 );
 
+-- ADR 0052 explicitly retires the previous unsigned-success contract.
+select throws_ok(
+    $$select * from public.rpc_complete_key_rotation(
+        '00000000-0000-4000-8000-000000000107',1,2)$$,
+    '42883', null, 'old three-argument completion is no longer callable');
+select throws_ok(
+    $$select * from public.rpc_complete_key_rotation(
+        '00000000-0000-4000-8000-000000000107',1,2,
+        '00000000-0000-4000-8000-000000000117','2026-04-08T12:02:00Z',null)$$,
+    '22023','invalid_rpc_input','unsigned completion is rejected even when old rows are absent');
+select is((select count(*)::integer from public.audit_events
+    where request_id='00000000-0000-4000-8000-000000000107'),0,
+    'unsigned completion adds no success audit');
+select is((select count(*)::integer from public.ledger_entries),0,
+    'unsigned completion adds no ledger row');
+
+select lives_ok($$select * from public.rpc_register_ledger_signing_public_key(
+    1,decode(repeat('11',32),'hex'))$$,'synthetic signing key registered');
+
+create temp table complete_rotation_entry as
+select test_helpers.key_rotation_completion_entry(
+    '00000000-0000-4000-8000-000000000127',1,
+    '00000000-0000-4000-8000-000000000107','00000000-0000-4000-8000-000000000117',
+    1,2,repeat('00',32),repeat('11',32)) as entry;
+
+select throws_ok($$select * from public.rpc_complete_key_rotation(
+    '00000000-0000-4000-8000-000000000107',1,2,
+    '00000000-0000-4000-8000-000000000117','2026-04-08T12:02:00Z',
+    (select jsonb_set(entry,'{p_sequence_no}','2') from complete_rotation_entry))$$,
+    '40001','ledger_sequence_mismatch','invalid ledger head rejects completion');
+select is((select count(*)::integer from public.audit_events
+    where request_id='00000000-0000-4000-8000-000000000107'),0,
+    'ledger rejection rolls back the successful audit');
+select is((select count(*)::integer from public.ledger_entries),0,
+    'ledger rejection adds no entry');
+select is((select last_sequence_no from public.ledger_chain_state where chain_id='global'),
+    0::bigint,'ledger rejection does not advance the head');
+
 create temp table complete_rotation_result as
-select *
-from public.rpc_complete_key_rotation(
-    '00000000-0000-4000-8000-000000000107',
-    1,
-    2
-);
+select * from public.rpc_complete_key_rotation(
+    '00000000-0000-4000-8000-000000000107',1,2,
+    '00000000-0000-4000-8000-000000000117','2026-04-08T12:02:00Z',
+    (select entry from complete_rotation_entry));
 
 select is(
     (
@@ -285,12 +322,22 @@ select is(
                 'new_key_version',
                 2,
                 'remaining_count',
-                0
+                0,
+                'source_event_at',
+                '2026-04-08T12:02:00Z'
             )
     ),
     1,
-    'complete key rotation records completion audit'
+    'signed completion records completion audit'
 );
+select is((select count(*)::integer from public.ledger_entries l
+    join public.audit_events a on a.id=l.source_event_id
+    where l.request_id='00000000-0000-4000-8000-000000000107'
+        and l.entry_type='key_rotation_completed'
+        and a.action='key_rotation_complete'),1,
+    'signed completion records exactly one corresponding ledger entry');
+select is((select last_sequence_no from public.ledger_chain_state where chain_id='global'),
+    1::bigint,'signed completion advances the global chain once');
 
 select is(
     public.audit_metadata_has_forbidden_key(

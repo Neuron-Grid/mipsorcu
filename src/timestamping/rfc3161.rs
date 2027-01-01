@@ -104,6 +104,10 @@ impl Rfc3161TimestampingService {
     pub fn tsa_url(&self) -> &str {
         &self.tsa_url
     }
+
+    pub(crate) fn recovery_verifier(&self) -> TsaRecoveryVerifier {
+        TsaRecoveryVerifier::new(self.trust.clone())
+    }
 }
 
 impl std::fmt::Debug for Rfc3161TimestampingService {
@@ -258,6 +262,30 @@ fn build_timestamp_request(
         })
 }
 
+/// Offline-only verification capability. No HTTP client, provider URL,
+/// credential or timestamp-request method is carried into recovery.
+#[derive(Clone)]
+pub(crate) struct TsaRecoveryVerifier {
+    trust: TsaTrustStore,
+}
+
+impl TsaRecoveryVerifier {
+    pub(crate) fn new(trust: TsaTrustStore) -> Self {
+        Self { trust }
+    }
+
+    pub(crate) fn trust_binding(&self) -> String {
+        self.trust.recovery_binding()
+    }
+
+    pub(crate) fn verifies(&self, token: &TimestampingToken, expected: &DigestHash) -> bool {
+        matches!(
+            verify_token_against_hash(token, expected, &self.trust),
+            TimestampVerification::Valid(_)
+        )
+    }
+}
+
 /// 保存済み token を digest および独立設定の TSA 信頼アンカーと照合する。
 fn verify_token_against_hash(
     token: &TimestampingToken,
@@ -409,3 +437,6 @@ fn classify_reqwest_error(error: &reqwest::Error) -> String {
 #[cfg(test)]
 #[path = "../../tests/unit/timestamping/rfc3161/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(crate) mod recovery_fixture;

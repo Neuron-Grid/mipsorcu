@@ -65,6 +65,14 @@ impl<S: TimestampingService> RetryingTimestampingService<S> {
     }
 }
 
+impl RetryingTimestampingService<super::rfc3161::Rfc3161TimestampingService> {
+    pub(crate) fn recovery_verifier(&self) -> Option<super::rfc3161::TsaRecoveryVerifier> {
+        self.backends
+            .first()
+            .map(|backend| backend.recovery_verifier())
+    }
+}
+
 impl<S: TimestampingService> TimestampingService for RetryingTimestampingService<S> {
     async fn request_timestamp(
         &self,

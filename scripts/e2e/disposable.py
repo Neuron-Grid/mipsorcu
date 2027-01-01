@@ -778,7 +778,7 @@ def linux_elf(binary, label):
     return binary
 
 
-def run(binary, pull, stage_command, cli_binary=None):
+def run(binary, pull, stage_command, cli_binary=None, mixed_fixture_binary=None):
     source = Path(__file__).resolve().parent
     binary = linux_elf(binary, "mipsorcu")
     if cli_binary is not None:
@@ -787,6 +787,14 @@ def run(binary, pull, stage_command, cli_binary=None):
         cli_binary = linux_elf(cli_binary, "mipsorcu-cli")
         if cli_binary.samefile(binary):
             raise RuntimeError("the client and server test binaries must be distinct")
+    if stage_command == "_mixed_rotation":
+        if mixed_fixture_binary is None:
+            raise RuntimeError("mixed rotation requires its separately built Linux fixture example")
+        mixed_fixture_binary = linux_elf(mixed_fixture_binary, "disposable legacy fixture")
+        if mixed_fixture_binary.samefile(binary):
+            raise RuntimeError("the disposable fixture and product binaries must be distinct")
+    elif mixed_fixture_binary is not None:
+        raise RuntimeError("legacy fixture binary is valid only in mixed rotation mode")
     docker = local_docker()
     prepare_test_images(docker, pull)
     if stage_command == "_prepare_images_only":
@@ -799,7 +807,7 @@ def run(binary, pull, stage_command, cli_binary=None):
     image = f"mipsorcu-disposable-e2e:{run_id}"
     password = secrets.token_hex(24)
     jwks, tokens, users = create_auth(
-        include_other_user=stage_command == "_failure_injection_auth",
+        include_other_user=stage_command in ("_failure_injection_auth", "_mixed_rotation"),
     )
     config = {
         "jwks": jwks,
@@ -824,8 +832,16 @@ def run(binary, pull, stage_command, cli_binary=None):
         "auditor": tokens["auditor"],
         "test_cli": cli_binary is not None,
     }
-    if stage_command == "_failure_injection_auth":
+    if stage_command in ("_failure_injection_auth", "_mixed_rotation"):
         config["other_user"] = tokens["other_user"]
+    if stage_command == "_mixed_rotation":
+        config["mixed_owner_id"] = users["owner"]
+        config["mixed_new_key"] = secrets.token_hex(32)
+        config["environment"].update({
+            "MIPSORCU_SCHEDULER_ENABLED": "false",
+            "MIPSORCU_RESTORE_TEST_STARTUP_DELAY_SECONDS": "3600",
+            "MIPSORCU_INTEGRITY_CHECK_STARTUP_DELAY_SECONDS": "3600",
+        })
     if stage_command == "_outage_server":
         config["environment"]["MIPSORCU_HEALTH_READINESS_POLL_INTERVAL_SECONDS"] = "1"
     if stage_command == "_failure_injection_audit":
@@ -838,6 +854,8 @@ def run(binary, pull, stage_command, cli_binary=None):
     ):
         shutil.copy2(binary, Path(stage) / "mipsorcu")
         shutil.copy2(source / "disposable.py", stage)
+        if mixed_fixture_binary is not None:
+            shutil.copy2(mixed_fixture_binary, Path(stage) / "disposable_legacy_fixture")
         if cli_binary is not None:
             shutil.copy2(cli_binary, Path(stage) / "mipsorcu-cli")
         if stage_command == "_failure_injection_auth":
@@ -850,6 +868,8 @@ def run(binary, pull, stage_command, cli_binary=None):
             paths = {
                 "_outage_server": (),
                 "_scheduler_settlement": ("disposable_scheduler_settlement.py",),
+                "_auxiliary_activation": ("disposable_auxiliary_activation.py",),
+                "_mixed_rotation": ("disposable_mixed_rotation.py",),
                 "_failure_injection_auditor_boundary": (),
                 "_failure_injection_audit": ("disposable_audit.py",),
                 "_failure_injection_readonly_fallback": (
@@ -1073,7 +1093,15 @@ FROM public.rpc_register_ledger_signing_public_key(1, decode(:'public_key', 'hex
             },
             [],
         )
-        if stage_command == "_scheduler_settlement":
+        if stage_command == "_mixed_rotation":
+            from disposable_mixed_rotation import run_mixed_e2e
+
+            run_mixed_e2e(docker, runner, postgres, run_id, psql, config, checked, runner_command)
+        elif stage_command == "_auxiliary_activation":
+            from disposable_auxiliary_activation import run_activation_e2e
+
+            run_activation_e2e(docker, runner, postgres, run_id, psql, config, key, checked, runner_command)
+        elif stage_command == "_scheduler_settlement":
             run_disposable_scheduler_settlement(docker, runner, psql, config)
         elif stage_command == "_outage_server":
             run_outage_scenario(docker, runner, postgres, postgrest, run_id, config)
@@ -1651,6 +1679,30 @@ def suite(stage):
                 "MIPSORCU_SCHEDULER_LOCAL_ARCHIVE_DIR": f"{scratch}/scheduler-archive",
             }
         )
+        if stage == "_mixed_fixture_verify":
+            sys.stdout.buffer.write(checked(
+                "verify four converted synthetic versions",
+                [str(INPUTS / "disposable_legacy_fixture"), "--verify"],
+                data=json.dumps({
+                    "owner": config["mixed_owner_id"],
+                    "legacy_id": config["mixed_legacy_id"],
+                    "v02_id": config["mixed_v02_id"],
+                    "key": app_env["MIPSORCU_MASTER_KEY"],
+                    "rows": config["mixed_verify_rows"],
+                }).encode(), env=env, timeout=30,
+            ))
+            return
+
+        if stage == "_mixed_fixture":
+            # The example receives only ephemeral synthetic values over stdin.
+            sys.stdout.buffer.write(checked(
+                "generate disposable legacy rows", [str(INPUTS / "disposable_legacy_fixture")],
+                data=json.dumps({"owner": config["mixed_owner_id"],
+                                 "old_key": app_env["MIPSORCU_MASTER_KEY"]}).encode(),
+                env=env, timeout=30,
+            ))
+            return
+
         if stage == "_public_key":
             sys.stdout.buffer.write(
                 checked(
@@ -1730,6 +1782,22 @@ def suite(stage):
             ),
         ) as gateway:
             threading.Thread(target=gateway.serve_forever, daemon=True).start()
+            if stage in ("_mixed_attempt", "_mixed_finish", "_mixed_verify", "_mixed_ledger"):
+                from disposable_mixed_rotation import run_command_phase
+
+                try:
+                    sys.stdout.write(json.dumps(run_command_phase(stage, config, app_env, scratch, checked)))
+                finally:
+                    gateway.shutdown()
+                return
+            if stage in ("_auxiliary_plan", "_auxiliary_verify"):
+                from disposable_auxiliary_activation import run_read_phase
+
+                try:
+                    sys.stdout.write(json.dumps(run_read_phase(stage, config, app_env, checked)))
+                finally:
+                    gateway.shutdown()
+                return
             if stage == "_scheduler_settlement":
                 from disposable_scheduler_settlement import run_suite
 
@@ -1807,7 +1875,16 @@ def suite(stage):
                         == "ready"
                     ),
                 )
-                if stage == "_kek_rotation":
+                if stage in ("_mixed_before", "_mixed_after"):
+                    from disposable_mixed_rotation import run_server_phase
+
+                    sys.stdout.write(json.dumps(run_server_phase(
+                        stage, config, loopback_request, APP_PORT, eventually)))
+                elif stage in ("_auxiliary_before", "_auxiliary_no_pin", "_auxiliary_after"):
+                    from disposable_auxiliary_activation import run_server_phase
+
+                    sys.stdout.write(json.dumps(run_server_phase(stage, config, loopback_request, APP_PORT)))
+                elif stage == "_kek_rotation":
                     from disposable_cli import call
 
                     # New-only server must return the known synthetic latest value.
@@ -1947,6 +2024,19 @@ def main():
         ["_kek_rotation"],
         ["_scheduler_recovery_status"],
         ["_scheduler_settlement"],
+        ["_mixed_fixture"],
+        ["_mixed_fixture_verify"],
+        ["_mixed_before"],
+        ["_mixed_attempt"],
+        ["_mixed_finish"],
+        ["_mixed_after"],
+        ["_mixed_verify"],
+        ["_mixed_ledger"],
+        ["_auxiliary_before"],
+        ["_auxiliary_plan"],
+        ["_auxiliary_no_pin"],
+        ["_auxiliary_after"],
+        ["_auxiliary_verify"],
         ["_suite"],
         ["_failure_injection_auth"],
         ["_failure_injection_auditor_boundary"],
@@ -1983,6 +2073,24 @@ def main():
         action="store_const",
         const="_prepare_images_only",
         help="verify fixed local test image digests (pull only with --pull-images); no containers or auth setup",
+    )
+    modes.add_argument(
+        "--mixed-rotation",
+        dest="stage_command",
+        action="store_const",
+        const="_mixed_rotation",
+        help="verify mixed legacy/v0.2 migration and old-key retirement eligibility in the owned disposable stack",
+    )
+    parser.add_argument(
+        "--mixed-fixture-binary", type=Path,
+        help="Linux disposable_legacy_fixture example; required only by --mixed-rotation",
+    )
+    modes.add_argument(
+        "--auxiliary-activation",
+        dest="stage_command",
+        action="store_const",
+        const="_auxiliary_activation",
+        help="verify explicit owner activation and independent auditor in the owned isolated disposable stack",
     )
     modes.add_argument(
         "--scheduler-settlement",
@@ -2049,7 +2157,10 @@ def main():
     args = parser.parse_args()
     if os.getuid() == 0:
         raise RuntimeError("refusing to run disposable E2E as host root")
-    run(args.binary, args.pull_images, args.stage_command, args.cli_binary)
+    if args.mixed_fixture_binary is None:
+        run(args.binary, args.pull_images, args.stage_command, args.cli_binary)
+    else:
+        run(args.binary, args.pull_images, args.stage_command, args.cli_binary, args.mixed_fixture_binary)
 
 
 def interrupted(_signum, _frame):

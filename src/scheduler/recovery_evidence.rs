@@ -72,6 +72,8 @@ struct VerifiedRecord {
     digest_reference: Option<crate::types::SchedulerDigestReference>,
     #[serde(skip_serializing_if = "Option::is_none")]
     archive_reference: Option<crate::types::SchedulerArchiveReference>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timestamp_reference: Option<crate::types::SchedulerTimestampReference>,
     #[serde(skip)]
     digest_material: Option<crate::ledger::SignedMonthlyDigest>,
     observed_chain_head_sequence: u64,
@@ -424,6 +426,73 @@ async fn verify_archive_reference(
     Some(reference)
 }
 
+async fn verify_timestamp_reference(
+    client: &SupabaseClient,
+    candidate: &RecoveryCompletionCandidate,
+    completion: &LedgerVerificationMaterialRow,
+    rows: &[LedgerVerificationMaterialRow],
+    digest: &crate::types::SchedulerDigestReference,
+    material: &crate::ledger::SignedMonthlyDigest,
+) -> Option<crate::types::SchedulerTimestampReference> {
+    let reference =
+        crate::types::SchedulerTimestampReference::from_record(completion.payload.as_object()?)?;
+    let audit = crate::types::SchedulerTimestampReference::from_record(
+        candidate.audit_metadata.as_ref()?.as_object()?,
+    )?;
+    let business = &reference.business;
+    if reference.business != audit.business
+        || reference.observation != audit.observation
+        || reference.trust_binding != audit.trust_binding
+        || candidate.audit_metadata.as_ref()?["result_summary"]["timestamp_token_hash"].as_str()
+            != Some(business.timestamp_token_hash.as_str())
+        || business.target_year_month != digest.target_year_month
+        || business.digest_hash != digest.digest_hash
+        || business.timestamp_ledger_sequence_no <= digest.digest_ledger_sequence_no
+        || business.timestamp_ledger_sequence_no >= candidate.sequence_no
+    {
+        return None;
+    }
+    let mut matches = rows.iter().filter(|row| {
+        row.entry_type == "digest_timestamped" && row.request_id == business.timestamp_request_id
+    });
+    let row = matches.next()?;
+    let row_time = OffsetDateTime::parse(&row.source_event_at, &Rfc3339).ok()?;
+    let completed = OffsetDateTime::parse(&completion.source_event_at, &Rfc3339).ok()?;
+    if matches.next().is_some()
+        || row.sequence_no.as_i64().ok() != Some(business.timestamp_ledger_sequence_no)
+        || row.ledger_entry_id.as_canonical_string() != business.timestamp_ledger_entry_id
+        || row.entry_hash.to_hex() != business.timestamp_ledger_entry_hash
+        || row.source_event_id.as_deref() != Some(business.timestamp_audit_event_id.as_str())
+        || row.result != "success"
+        || row.error_code.is_some()
+        || row.actor_user_id.is_some()
+        || row.actor_device_id.is_some()
+        || row.target_secret_id.is_some()
+        || row.target_secret_version_id.is_some()
+        || row.payload["timestamp_token_hash"].as_str()
+            != Some(business.timestamp_token_hash.as_str())
+        || row.payload["target_year_month"].as_str() != Some(business.target_year_month.as_str())
+        || row.payload["digest_hash"].as_str() != Some(business.digest_hash.as_str())
+        || row_time < OffsetDateTime::parse(material.digest_generated_at.as_str(), &Rfc3339).ok()?
+        || row_time > completed
+        || reference.observation.retain_time()? <= completed
+    {
+        return None;
+    }
+    let request = RequestId::parse(&business.timestamp_request_id).ok()?;
+    if client
+        .scheduler_timestamp_reference(&request)
+        .await
+        .ok()
+        .flatten()
+        .as_ref()
+        != Some(business)
+    {
+        return None;
+    }
+    Some(reference)
+}
+
 pub(super) async fn observe_completion(
     client: &std::sync::Arc<SupabaseClient>,
     observation: RecoveryReport,
@@ -487,7 +556,7 @@ pub(super) async fn observe_completion(
             .find(|row| row.sequence_no.as_i64().ok() == Some(candidate.sequence_no));
         let needs_digest = matches!(
             snapshot.job_name.as_str(),
-            "monthly_digest_generate" | "monthly_archive_upload"
+            "monthly_digest_generate" | "monthly_archive_upload" | "monthly_timestamping_obtain"
         );
         let needs_archive = snapshot.job_name == "monthly_archive_upload";
         let (digest_reference, digest_material) = if needs_digest {
@@ -515,8 +584,25 @@ pub(super) async fn observe_completion(
         } else {
             None
         };
+        let needs_timestamp = snapshot.job_name == "monthly_timestamping_obtain";
+        let timestamp_reference = if needs_timestamp {
+            match (
+                material,
+                digest_reference.as_ref(),
+                digest_material.as_ref(),
+            ) {
+                (Some(row), Some(digest), Some(verified)) => {
+                    verify_timestamp_reference(client, candidate, row, &rows, digest, verified)
+                        .await
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         let verified = (!needs_digest || digest_reference.is_some())
             && (!needs_archive || archive_reference.is_some())
+            && (!needs_timestamp || timestamp_reference.is_some())
             && start_id.is_some()
             && material.is_some_and(|row| matches_record(candidate, row, snapshot, run, &slot))
             && super::super::jobs::verify_signature_rows(rows.clone())?.valid
@@ -546,6 +632,7 @@ pub(super) async fn observe_completion(
                     .map(str::to_owned),
                 digest_reference,
                 archive_reference,
+                timestamp_reference,
                 digest_material,
                 observed_chain_head_sequence: head.last_sequence_no(),
                 observed_chain_head_hash: head.last_entry_hash().to_hex(),
@@ -594,7 +681,10 @@ pub(super) async fn settle(
     let client =
         build_supabase_client(config).map_err(|_| "scheduler recovery configuration failed")?;
     let appender = build_ledger_appender(config, client.clone());
-    let archive_backend = if job == "monthly_archive_upload" {
+    let archive_backend = if matches!(
+        job,
+        "monthly_archive_upload" | "monthly_timestamping_obtain"
+    ) {
         match crate::server::archive::build_backend(config)
             .map_err(|_| "scheduler archive recovery backend unavailable")?
         {
@@ -604,8 +694,23 @@ pub(super) async fn settle(
     } else {
         None
     };
-    let result =
-        settle_with_scope(&client, &appender, &scope, job, archive_backend.as_deref()).await?;
+    let timestamp_verifier = if job == "monthly_timestamping_obtain" {
+        Some(
+            crate::server::timestamping::build_recovery_verifier()
+                .ok_or("scheduler timestamp recovery independent trust unavailable")?,
+        )
+    } else {
+        None
+    };
+    let result = settle_with_scope(
+        &client,
+        &appender,
+        &scope,
+        job,
+        archive_backend.as_deref(),
+        timestamp_verifier.as_ref(),
+    )
+    .await?;
     println!("{result}");
     Ok(())
 }
@@ -619,6 +724,15 @@ trait ArchiveRecoveryRead {
         key: &crate::archive::ArchiveObjectKey,
         package: &crate::archive::ArchiveExportPackage,
     ) -> Option<crate::archive::s3::recovery::AwsArchiveRecoveryEvidence>;
+    async fn read_token(
+        &self,
+        _key: &crate::archive::ArchiveObjectKey,
+    ) -> Option<(
+        crate::timestamping::TimestampingToken,
+        crate::archive::s3::recovery::AwsArchiveRecoveryEvidence,
+    )> {
+        None
+    }
 }
 #[cfg(unix)]
 impl ArchiveRecoveryRead for crate::archive::s3::S3ImmutableArchiveBackend {
@@ -629,6 +743,15 @@ impl ArchiveRecoveryRead for crate::archive::s3::S3ImmutableArchiveBackend {
     ) -> Option<crate::archive::s3::recovery::AwsArchiveRecoveryEvidence> {
         self.observe_recovery_package(key, package).await
     }
+    async fn read_token(
+        &self,
+        key: &crate::archive::ArchiveObjectKey,
+    ) -> Option<(
+        crate::timestamping::TimestampingToken,
+        crate::archive::s3::recovery::AwsArchiveRecoveryEvidence,
+    )> {
+        self.observe_recovery_token(key, None).await
+    }
 }
 
 #[cfg(unix)]
@@ -638,6 +761,7 @@ async fn settle_with_scope(
     scope: &super::super::recovery_scope::RecoveryScope,
     job: &str,
     archive_backend: Option<&impl ArchiveRecoveryRead>,
+    timestamp_verifier: Option<&crate::timestamping::rfc3161::TsaRecoveryVerifier>,
 ) -> Result<Value, &'static str> {
     use crate::ledger::{LedgerChainHead, LedgerPayload};
     use crate::server::audit_reporter::{OperationalAuditEvent, build_operational_audit_event};
@@ -733,6 +857,50 @@ async fn settle_with_scope(
     } else {
         None
     };
+    let timestamp_reference = if job == "monthly_timestamping_obtain" {
+        let reference = record
+            .timestamp_reference
+            .as_ref()
+            .ok_or("scheduler timestamp recovery reference absent")?;
+        let digest = record
+            .digest_material
+            .as_ref()
+            .ok_or("scheduler timestamp recovery digest absent")?;
+        let backend = archive_backend.ok_or("scheduler timestamp recovery backend unavailable")?;
+        let verifier =
+            timestamp_verifier.ok_or("scheduler timestamp recovery trust unavailable")?;
+        if verifier.trust_binding() != reference.trust_binding {
+            return Err("scheduler timestamp recovery trust changed");
+        }
+        let key = crate::archive::ArchiveObjectKey::for_timestamping_token(&digest.period)
+            .map_err(|_| "scheduler timestamp recovery key invalid")?;
+        let (token, current) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), backend.read_token(&key))
+                .await
+                .ok()
+                .flatten()
+                .ok_or("scheduler timestamp recovery storage proof unavailable")?;
+        if crate::timestamping::TimestampingTokenHash::from_token(&token).to_hex()
+            != reference.business.timestamp_token_hash
+            || !verifier.verifies(&token, &digest.digest_hash)
+        {
+            return Err("scheduler timestamp recovery token unverified");
+        }
+        let latest = client
+            .scheduler_recovery_snapshot(job)
+            .await
+            .map_err(|_| "scheduler timestamp recovery observation unavailable")?;
+        if !same_observation(&evidence.observation.snapshot, &latest)
+            || !reference
+                .observation
+                .matches_retained_postcondition(&current, latest.observed_at.0)
+        {
+            return Err("scheduler timestamp recovery storage proof changed");
+        }
+        Some(reference)
+    } else {
+        None
+    };
     let mut payload_value = serde_json::json!({
         "job_name":job,
         "scheduled_at":run.scheduled_at.0.to_offset(UtcOffset::UTC).format(&Rfc3339).map_err(|_| "scheduler recovery slot invalid")?,
@@ -747,6 +915,9 @@ async fn settle_with_scope(
         reference.insert_into(&mut payload_value);
     }
     if let Some(reference) = archive_reference {
+        reference.insert_into(&mut payload_value);
+    }
+    if let Some(reference) = timestamp_reference {
         reference.insert_into(&mut payload_value);
     }
     let timestamp = SourceEventAt::now_utc().map_err(|_| "scheduler recovery time invalid")?;
@@ -802,7 +973,7 @@ async fn settle_with_scope(
     scope.verify_completion_ack(job, lease, &receipt_proof)?;
     Ok(serde_json::json!({
         "outcome":"reconciled_completed", "job_name":job, "previous_process_stopped":true,
-        "external_side_effects_applicable":job=="monthly_archive_upload", "external_side_effects_verified":job=="monthly_archive_upload", "old_slot_retry_authorized":false,
+        "external_side_effects_applicable":matches!(job,"monthly_archive_upload"|"monthly_timestamping_obtain"), "external_side_effects_verified":matches!(job,"monthly_archive_upload"|"monthly_timestamping_obtain"), "old_slot_retry_authorized":false,
         "ledger_entry_id":receipt.ledger_entry_id().as_canonical_string(),
         "sequence_no":receipt.sequence_no().get(), "entry_hash":receipt.entry_hash().to_hex()
     }))
@@ -1176,9 +1347,16 @@ mod tests {
         expected_bytes: Vec<u8>,
     }
     #[cfg(unix)]
+    struct TimestampFixture {
+        reference: crate::types::SchedulerTimestampReference,
+        token: crate::timestamping::TimestampingToken,
+        verifier: crate::timestamping::rfc3161::TsaRecoveryVerifier,
+    }
+    #[cfg(unix)]
     struct SyntheticArchiveRead {
         evidence: crate::archive::s3::recovery::AwsArchiveRecoveryEvidence,
         expected: Vec<u8>,
+        token: Option<crate::timestamping::TimestampingToken>,
         calls: std::sync::atomic::AtomicUsize,
     }
     #[cfg(unix)]
@@ -1193,6 +1371,19 @@ mod tests {
                 && package.to_json_bytes().ok()?.as_slice() == self.expected.as_slice())
             .then(|| self.evidence.clone())
         }
+        async fn read_token(
+            &self,
+            key: &crate::archive::ArchiveObjectKey,
+        ) -> Option<(
+            crate::timestamping::TimestampingToken,
+            crate::archive::s3::recovery::AwsArchiveRecoveryEvidence,
+        )> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if key.as_str() != "timestamping/2026-12/token.tsr" {
+                return None;
+            }
+            Some((self.token.clone()?, self.evidence.clone()))
+        }
     }
 
     #[cfg(unix)]
@@ -1202,6 +1393,7 @@ mod tests {
         verification: Value,
         range: Value,
         archive: Option<ArchiveFixture>,
+        timestamp: Option<TimestampFixture>,
     }
 
     #[cfg(unix)]
@@ -1311,7 +1503,8 @@ mod tests {
             json!({"target_year_month":period.as_str(),"digest_hash":digest_hash});
         audit["completion_ack_binding"] = json!(binding);
         let mut preceding_rows = vec![row(&first), row(&digest)];
-        let (archive, completion_sequence, previous) = if job == "monthly_archive_upload" {
+        let (archive, timestamp, completion_sequence, previous) = if job == "monthly_archive_upload"
+        {
             let archive_time = (OffsetDateTime::parse(slot, &Rfc3339).unwrap()
                 + time::Duration::seconds(3))
             .format(&Rfc3339)
@@ -1379,11 +1572,68 @@ mod tests {
                     reference: archive_reference,
                     expected_bytes,
                 }),
+                None,
                 4,
                 archive_entry.entry_hash(),
             )
+        } else if job == "monthly_timestamping_obtain" {
+            let digest_value = DigestHash::from_canonical_bytes(&canonical);
+            let (token, verifier) =
+                crate::timestamping::rfc3161::recovery_fixture::signed_token_and_verifier(
+                    &digest_value,
+                );
+            let token_hash =
+                crate::timestamping::TimestampingTokenHash::from_token(&token).to_hex();
+            let at = (OffsetDateTime::parse(slot, &Rfc3339).unwrap() + time::Duration::seconds(3))
+                .format(&Rfc3339)
+                .unwrap();
+            let business_entry = make(
+                3,
+                LedgerEntryType::DigestTimestamped,
+                &at,
+                json!({
+                    "target_year_month":period.as_str(),"digest_hash":digest_hash,"timestamp_token_hash":token_hash
+                }),
+                digest.entry_hash(),
+            );
+            let business = crate::types::TimestampBusinessReference {
+                target_year_month: period.as_str().into(),
+                digest_hash: digest_hash.clone(),
+                timestamp_key: "timestamping/2026-12/token.tsr".into(),
+                timestamp_token_hash: token_hash.clone(),
+                timestamp_ledger_entry_id: business_entry.ledger_entry_id().as_canonical_string(),
+                timestamp_ledger_entry_hash: business_entry.entry_hash().to_hex(),
+                timestamp_ledger_sequence_no: 3,
+                timestamp_audit_event_id: business_entry
+                    .source_event_id()
+                    .unwrap()
+                    .as_canonical_string(),
+                timestamp_request_id: business_entry.request_id().as_canonical_string(),
+            };
+            let observation=serde_json::from_value(json!({
+                "archive_destination_binding":"ab".repeat(32),"archive_version_binding":"bc".repeat(32),"archive_package_binding":"cd".repeat(32),"archive_retain_until":"2027-02-01T00:00:00Z"
+            })).unwrap();
+            let timestamp_reference = crate::types::SchedulerTimestampReference {
+                business,
+                observation,
+                trust_binding: verifier.trust_binding(),
+            };
+            timestamp_reference.insert_into(&mut payload);
+            timestamp_reference.insert_into(audit);
+            audit["result_summary"]["timestamp_token_hash"] = json!(token_hash);
+            preceding_rows.push(row(&business_entry));
+            (
+                None,
+                Some(TimestampFixture {
+                    reference: timestamp_reference,
+                    token,
+                    verifier,
+                }),
+                4,
+                business_entry.entry_hash(),
+            )
         } else {
-            (None, 3, digest.entry_hash())
+            (None, None, 3, digest.entry_hash())
         };
         let completion = make(
             completion_sequence,
@@ -1437,6 +1687,7 @@ mod tests {
                 verification,
                 range,
                 archive,
+                timestamp,
             },
         )
     }
@@ -1493,6 +1744,17 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn timestamp_settlement_validates_a_preserved_signed_token_without_resend() {
+        settlement_for("monthly_timestamping_obtain", "2027-01-01T04:00:00Z", false).await;
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn replaced_timestamp_token_cannot_settle() {
+        settlement_for("monthly_timestamping_obtain", "2027-01-01T04:00:00Z", true).await;
+    }
+
+    #[cfg(unix)]
     async fn settlement_for(job: &'static str, slot: &'static str, reject_reference: bool) {
         use super::super::super::recovery_scope::RecoveryScope;
         use crate::ledger::{LedgerSignature, SignedLedgerEntry, SignedLedgerEntryParts};
@@ -1524,16 +1786,18 @@ mod tests {
         };
         let intent = scope.prepare_ack(job, lease).unwrap();
         let binding = intent.binding().to_owned();
-        let (snapshot, candidate, material, digest_fixture) =
-            if matches!(job, "monthly_digest_generate" | "monthly_archive_upload") {
-                let (snapshot, candidate, material, fixture) =
-                    digest_settlement_fixture(job, slot, &owner, &binding);
-                (snapshot, candidate, material, Some(fixture))
-            } else {
-                let (snapshot, candidate, material) =
-                    fixture_for_ack(job, slot, &owner, Some(&binding));
-                (snapshot, candidate, material, None)
-            };
+        let (snapshot, candidate, material, digest_fixture) = if matches!(
+            job,
+            "monthly_digest_generate" | "monthly_archive_upload" | "monthly_timestamping_obtain"
+        ) {
+            let (snapshot, candidate, material, fixture) =
+                digest_settlement_fixture(job, slot, &owner, &binding);
+            (snapshot, candidate, material, Some(fixture))
+        } else {
+            let (snapshot, candidate, material) =
+                fixture_for_ack(job, slot, &owner, Some(&binding));
+            (snapshot, candidate, material, None)
+        };
         let original_sequence = material.sequence_no.get();
         let next_sequence = original_sequence + 1;
         let signed = material.try_restore_signed_ledger_entry().unwrap();
@@ -1610,11 +1874,17 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/rest/v1/rpc/rpc_scheduler_recovery_snapshot"))
             .respond_with(ResponseTemplate::new(200).set_body_json(&snapshot))
-            .expect(if job == "monthly_archive_upload" {
-                3
-            } else {
-                2
-            })
+            .expect(
+                if matches!(
+                    job,
+                    "monthly_archive_upload" | "monthly_timestamping_obtain"
+                ) && !(job == "monthly_timestamping_obtain" && reject_reference)
+                {
+                    3
+                } else {
+                    2
+                },
+            )
             .mount(&mock)
             .await;
         Mock::given(method("POST"))
@@ -1648,6 +1918,12 @@ mod tests {
         let digest_reference = digest_fixture
             .as_ref()
             .map(|fixture| fixture.reference.clone());
+        let timestamp_reference = digest_fixture
+            .as_ref()
+            .and_then(|f| f.timestamp.as_ref())
+            .map(|t| t.reference.clone());
+        let mut timestamp_verifier = None;
+
         let mut materials = Vec::new();
         if let Some(mut fixture) = digest_fixture {
             if reject_digest {
@@ -1709,8 +1985,34 @@ mod tests {
                 synthetic_archive = Some(SyntheticArchiveRead {
                     evidence: serde_json::from_value(evidence).unwrap(),
                     expected: archive.expected_bytes,
+                    token: None,
                     calls: std::sync::atomic::AtomicUsize::new(0),
                 });
+            }
+            if let Some(timestamp) = fixture.timestamp {
+                Mock::given(method("POST"))
+                    .and(path("/rest/v1/rpc/rpc_scheduler_timestamp_reference"))
+                    .and(body_json(
+                        json!({"p_request_id":timestamp.reference.business.timestamp_request_id}),
+                    ))
+                    .respond_with(
+                        ResponseTemplate::new(200).set_body_json([&timestamp.reference.business]),
+                    )
+                    .expect(1)
+                    .mount(&mock)
+                    .await;
+                let token = if reject_reference {
+                    crate::timestamping::TimestampingToken::new(vec![1, 2, 3]).unwrap()
+                } else {
+                    timestamp.token
+                };
+                synthetic_archive = Some(SyntheticArchiveRead {
+                    evidence: timestamp.reference.observation,
+                    expected: Vec::new(),
+                    token: Some(token),
+                    calls: std::sync::atomic::AtomicUsize::new(0),
+                });
+                timestamp_verifier = Some(timestamp.verifier);
             }
             materials = fixture.preceding_rows;
         }
@@ -1743,6 +2045,7 @@ mod tests {
                 assert_eq!(body["p_payload"]["start_audit_event_id"],start_id);
                 assert_eq!(body["p_payload"]["completion_ack_binding"],binding);
                 if let Some(reference)=archive_reference.as_ref(){let actual=crate::types::SchedulerArchiveReference::from_record(body["p_payload"].as_object().unwrap()).unwrap();assert_eq!(actual.business,reference.business);assert_eq!(actual.observation,reference.observation);}
+                if let Some(reference)=timestamp_reference.as_ref(){let actual=crate::types::SchedulerTimestampReference::from_record(body["p_payload"].as_object().unwrap()).unwrap();assert_eq!(&actual,reference);}
                 assert_eq!(body["p_payload"]["reconciled_entry_hash"],previous.to_hex());
                 assert_eq!(body["p_previous_entry_hash"],previous.to_bytea_hex());
                 let mut audit=body["p_metadata_json"].clone();
@@ -1770,8 +2073,15 @@ mod tests {
                     "chain_last_sequence_no":next_sequence,"chain_last_entry_hash":field("p_entry_hash"),"replayed":false
                 })])
             }).expect(if reject_reference {0} else {1}).mount(&mock).await;
-        let outcome =
-            settle_with_scope(&client, &appender, &scope, job, synthetic_archive.as_ref()).await;
+        let outcome = settle_with_scope(
+            &client,
+            &appender,
+            &scope,
+            job,
+            synthetic_archive.as_ref(),
+            timestamp_verifier.as_ref(),
+        )
+        .await;
         if let Some(observer) = synthetic_archive.as_ref() {
             assert_eq!(observer.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         }
@@ -1780,6 +2090,8 @@ mod tests {
                 outcome.unwrap_err(),
                 if job == "monthly_archive_upload" {
                     "scheduler archive recovery external proof changed"
+                } else if job == "monthly_timestamping_obtain" {
+                    "scheduler timestamp recovery token unverified"
                 } else {
                     "scheduler recovery signed completion not verified"
                 }
@@ -1793,6 +2105,8 @@ mod tests {
             mock.received_requests().await.unwrap().len(),
             if job == "monthly_archive_upload" {
                 if reject_reference { 12 } else { 13 }
+            } else if job == "monthly_timestamping_obtain" {
+                if reject_reference { 11 } else { 13 }
             } else if job == "monthly_digest_generate" && !reject_reference {
                 11
             } else {
@@ -1851,7 +2165,8 @@ mod tests {
                 &appender,
                 &scope,
                 job,
-                None::<&crate::archive::s3::S3ImmutableArchiveBackend>
+                None::<&crate::archive::s3::S3ImmutableArchiveBackend>,
+                None,
             )
             .await
             .unwrap_err(),
@@ -1862,8 +2177,9 @@ mod tests {
                 &client,
                 &appender,
                 &scope,
-                "monthly_timestamping_obtain",
-                None::<&crate::archive::s3::S3ImmutableArchiveBackend>
+                "daily_envelope_lazy_migration",
+                None::<&crate::archive::s3::S3ImmutableArchiveBackend>,
+                None,
             )
             .await
             .unwrap_err(),

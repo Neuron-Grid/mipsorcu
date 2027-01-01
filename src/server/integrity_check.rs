@@ -247,9 +247,9 @@ async fn build_cli_state(config: AppConfig) -> Result<AppState, IntegrityCheckEr
     .map_err(|error| IntegrityCheckError::Config(error.to_string()))?;
     let supabase_client = Arc::new(SupabaseClient::new(
         http_client,
-        config.supabase_url,
-        config.supabase_service_role_key,
-        config.supabase_publishable_key,
+        config.supabase_url.clone(),
+        config.supabase_service_role_key.clone(),
+        config.supabase_publishable_key.clone(),
     ));
     supabase_client
         .ensure_active_ledger_signing_public_key(&config.ledger_signing_key.verification_key())
@@ -265,10 +265,7 @@ async fn build_cli_state(config: AppConfig) -> Result<AppState, IntegrityCheckEr
         audit_appender,
         audit_fallback_store.clone(),
     ));
-    let ledger_appender = Arc::new(crate::server::ledger_appender::LedgerAppender::new(
-        supabase_client.clone(),
-        config.ledger_signing_key.clone(),
-    ));
+    let ledger_appender = config.ledger_appender(supabase_client.clone());
     let notification_sink =
         crate::incident::AnyNotificationSink::Dummy(DummyNotificationSink::new());
     let incident_recorder = Arc::new(IncidentRecorder::new(

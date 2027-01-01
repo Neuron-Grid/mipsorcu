@@ -66,7 +66,7 @@ struct RecoveryGetPlan<'a> {
     host: String,
     canonical_uri: String,
     target: AwsRecoveryTarget<'a>,
-    expected: &'a [u8],
+    expected: Option<&'a [u8]>,
     now: OffsetDateTime,
 }
 
@@ -80,6 +80,20 @@ impl<'a> S3HttpClient<'a> {
         expected: &[u8],
         now: OffsetDateTime,
     ) -> Option<AwsArchiveRecoveryEvidence> {
+        self.read_recovery_object(key, Some(expected), now)
+            .await
+            .map(|(_, observation)| observation)
+    }
+
+    /// Returns bounded raw object bytes and their qualified observation even
+    /// when the expected bytes are not known. The caller must verify an
+    /// independently signed expected hash and the complete token signature.
+    pub(super) async fn read_recovery_object(
+        &self,
+        key: &crate::archive::ArchiveObjectKey,
+        expected: Option<&[u8]>,
+        now: OffsetDateTime,
+    ) -> Option<(Vec<u8>, AwsArchiveRecoveryEvidence)> {
         let target = AwsRecoveryTarget::from_config(self.config, key)?;
         let (url, host) = self.build_url_and_host(key.as_str()).ok()?;
         let proof_http = reqwest::Client::builder()
@@ -107,8 +121,11 @@ impl<'a> S3HttpClient<'a> {
         &self,
         http: &reqwest::Client,
         plan: RecoveryGetPlan<'_>,
-    ) -> Option<AwsArchiveRecoveryEvidence> {
-        if plan.expected.is_empty() || plan.expected.len() > MAX_RECOVERY_PACKAGE_BYTES {
+    ) -> Option<(Vec<u8>, AwsArchiveRecoveryEvidence)> {
+        let limit = plan
+            .expected
+            .map_or(MAX_RECOVERY_PACKAGE_BYTES, <[u8]>::len);
+        if limit == 0 || limit > MAX_RECOVERY_PACKAGE_BYTES {
             return None;
         }
         let amz_date = format_amz_date(plan.now).ok()?;
@@ -158,25 +175,26 @@ impl<'a> S3HttpClient<'a> {
             || response.url() != &url
             || response
                 .content_length()
-                .is_some_and(|n| n != plan.expected.len() as u64)
+                .is_some_and(|n| n > limit as u64 || plan.expected.is_some() && n != limit as u64)
         {
             return None;
         }
         let response_headers = response.headers().clone();
-        let mut body = Vec::with_capacity(plan.expected.len());
+        let mut body = Vec::with_capacity(limit);
         while let Some(chunk) = response.chunk().await.ok()? {
-            if body.len().checked_add(chunk.len())? > plan.expected.len() {
+            if body.len().checked_add(chunk.len())? > limit {
                 return None;
             }
             body.extend_from_slice(&chunk);
         }
-        AwsArchiveRecoveryEvidence::from_observed_parts(
+        let observation = AwsArchiveRecoveryEvidence::from_observed_parts(
             &plan.target,
             &response_headers,
-            plan.expected,
+            plan.expected.unwrap_or(&body),
             &body,
             plan.now,
-        )
+        )?;
+        Some((body, observation))
     }
 
     pub async fn put_object(
