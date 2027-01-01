@@ -656,7 +656,6 @@ fn matches_timestamp_ledger_record(
         || entry.sequence_no() <= digest.end_sequence_no
         || entry.entry_type() != LedgerEntryType::DigestTimestamped
         || entry.result() != LedgerResult::Success
-        || entry.source_event_id().is_none()
         || entry.recompute_entry_hash() != entry.entry_hash()
         || entry.verify_signature(&key).is_err()
     {

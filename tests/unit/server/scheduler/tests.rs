@@ -832,6 +832,58 @@ async fn timestamping_restart_reuses_verified_token_and_rejects_changed_bytes()
 }
 
 #[tokio::test]
+async fn timestamping_resumes_after_atomic_db_recording_failure_without_issuing_again()
+-> Result<(), Box<dyn std::error::Error>> {
+    let server = mock_scheduler_supabase().await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_append_audit_event_with_ledger"))
+        .respond_with(
+            ResponseTemplate::new(400).set_body_json(json!({"message": "invalid_rpc_input"})),
+        )
+        .with_priority(1)
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    let state = test_app_state(&server.uri(), unique_temp_path("job-db-retry-audit"))?;
+    let archive = unique_temp_path("job-db-retry");
+    let digest = test_signed_monthly_digest();
+    let period = digest.period.clone();
+    let service = Arc::new(AnyTimestampingProvider::LocalDummy(
+        InMemoryTimestampingService::new(),
+    ));
+    let config = test_scheduler_config(archive.clone(), None, Some(service.clone()));
+    assert_eq!(
+        run_monthly_timestamping_obtain_job(&state, &config, digest.clone()).await,
+        Err("monthly_timestamping_success_audit_failed")
+    );
+    let stored = fs::read(token_path(&archive, &period))?;
+    let recovered = run_monthly_timestamping_obtain_job(&state, &config, digest)
+        .await
+        .map_err(std::io::Error::other)?;
+    assert_eq!(recovered.as_bytes(), stored.as_slice());
+    assert_eq!(fs::read(token_path(&archive, &period))?, stored);
+    let AnyTimestampingProvider::LocalDummy(provider) = service.as_ref() else {
+        unreachable!()
+    };
+    assert_eq!(provider.issued_count(), 1);
+    let requests = server.received_requests().await.expect("captured requests");
+    let commits: Vec<Value> = requests
+        .iter()
+        .filter(|r| r.url.path().ends_with("rpc_append_audit_event_with_ledger"))
+        .map(|r| serde_json::from_slice(&r.body).expect("JSON body"))
+        .collect();
+    assert_eq!(commits.len(), 2);
+    assert_eq!(commits[0]["p_payload"], commits[1]["p_payload"]);
+    assert_eq!(
+        commits[1]["p_payload"]["timestamp_token_hash"],
+        crate::timestamping::TimestampingTokenHash::from_token(&recovered).to_hex()
+    );
+    fs::remove_dir_all(archive)?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn monthly_timestamping_job_archive_persist_error_is_failure()
 -> Result<(), Box<dyn std::error::Error>> {
     let supabase = mock_scheduler_supabase().await;

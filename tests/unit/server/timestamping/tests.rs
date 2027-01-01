@@ -164,6 +164,15 @@ fn format_check_precedes_month_parse() {
 
 #[tokio::test]
 async fn persisted_token_requires_matching_signed_ledger_record() {
+    assert_persisted_token_requires_matching_signed_ledger_record(false).await;
+}
+
+#[tokio::test]
+async fn legacy_timestamp_record_without_source_event_id_remains_verifiable() {
+    assert_persisted_token_requires_matching_signed_ledger_record(true).await;
+}
+
+async fn assert_persisted_token_requires_matching_signed_ledger_record(legacy: bool) {
     use crate::audit::AuditEventId;
     use crate::ledger::{
         DigestHash, LedgerEntryDraft, LedgerEntryDraftParts, LedgerPayload, LedgerSignature,
@@ -213,7 +222,7 @@ async fn persisted_token_requires_matching_signed_ledger_record() {
         entry_type: LedgerEntryType::DigestTimestamped,
         source_event_at: generated_at.clone(),
         request_id: RequestId::generate().expect("request"),
-        source_event_id: Some(AuditEventId::generate().expect("audit id")),
+        source_event_id: (!legacy).then(|| AuditEventId::generate().expect("audit id")),
         target_secret_id: None,
         target_secret_version_id: None,
         actor_user_id: None,

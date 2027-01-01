@@ -3,18 +3,19 @@
 //! SBC 内で完結する処理:
 //! 1. `ArchiveExportPackage::from_digest` — 型安全パッケージ構築
 //! 2. `ArchiveObjectKey::for_monthly_digest` — 決定的キー生成
-//! 3. `backend.put_object` — 外部アーカイブへ PUT
+//! 3. 保存済みの内容を照合し、未保存なら PUT 後に再照合する
 //! 4. 失敗: `archive_export` 失敗監査を記録し `Err(BackendFailed)` を返す
-//! 5. 成功: `archive_exported` ledger entry を追記
-//!    - ledger 追記失敗: ログのみ、成功監査を記録、`Err(LedgerAppendFailed)` を返す
-//!    - ledger 追記成功: 成功監査を記録、`Ok(key)` を返す
+//! 5. 成功: `archive_exported` ledger entry と成功監査を同一 RPC で記録する
+//!    - DB への記録失敗: 失敗監査を記録し `Err(LedgerAppendFailed)` を返す
 //!
 //! 信頼境界ノート: `ArchiveExportPackage` は `SignedMonthlyDigest` からのみ構築可能。
 //! 平文・Master Key・Data Key・JWT が型レベルでアーカイブバックエンドに渡せない。
 
 use std::sync::Arc;
 
-use crate::archive::backend::{ArchiveBackend, ArchiveBackendError, ArchiveObjectKey};
+use crate::archive::backend::{
+    ArchiveBackend, ArchiveBackendError, ArchiveObjectKey, ArchiveVerifyOutcome,
+};
 use crate::archive::export::ArchiveExportPackage;
 use crate::audit::{
     ArchiveExportMetadata, AuditAction, AuditEventId, AuditRecorder, AuditResult, RequestId,
@@ -90,31 +91,26 @@ pub async fn export_digest_to_archive<B: ArchiveBackend>(
     })?;
     let digest_hash_hex = digest.digest_hash.to_hex();
 
-    // ── 3. PUT ──
-    if let Err(error) = backend.put_object(&key, &package).await {
-        let error_code = backend_error_code(&error);
+    // 既存オブジェクトを上書きせず再利用する。未保存の場合だけ PUT し、再照合する。
+    // 競合時の原子的な上書き拒否は本番 S3 の条件付き PUT に依存する。
+    let saved = match backend.verify_object(&key, &package).await {
+        Ok(ArchiveVerifyOutcome::Valid) => Ok(()),
+        Ok(ArchiveVerifyOutcome::NotFound) => match backend.put_object(&key, &package).await {
+            Ok(()) => verify_archived_object(backend, &key, &package, &request_id, period).await,
+            Err(error) => Err(backend_error_code(&error)),
+        },
+        Ok(ArchiveVerifyOutcome::ContentMismatch) => {
+            Err("archive_export_content_mismatch".to_owned())
+        }
+        Err(error) => Err(backend_error_code(&error)),
+    };
+    if let Err(error_code) = saved {
         tracing::error!(
             request_id = %request_id.as_canonical_string(),
             period = period.as_str(),
-            error = %error,
             error_code = %error_code,
-            "archive export PUT failed"
+            "archive export storage or verification failed"
         );
-        record_archive_export_failure_audit(
-            audit_recorder,
-            &request_id,
-            period,
-            &error_code,
-            &exported_at,
-        )
-        .await;
-        return Err(ExportDigestToArchiveError::BackendFailed { code: error_code });
-    }
-
-    // ── 3.5. verify_object で外部アーカイブ不一致を検知する ──
-    if let Err(error_code) =
-        verify_archived_object(backend, &key, &package, &request_id, period).await
-    {
         record_archive_export_failure_audit(
             audit_recorder,
             &request_id,

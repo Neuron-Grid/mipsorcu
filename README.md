@@ -103,7 +103,9 @@ nonce、AAD、version ID は変更しません。更新対象の元の wrapped D
 
 新規 alias の登録・名前変更では、UUID と解釈できる名前をサーバー側でも拒否します。既存の alias は API の一覧・明示的な alias 解決と ID 指定による名前変更・削除で扱えます。
 
-`mipsorcu timestamping verify` は月次 digest の署名・台帳範囲、保存 token の message imprint、同月の署名済み `digest_timestamped` 記録にある token の SHA3-256 ハッシュを照合します。記録の欠損・不一致は合格にしません。既存の公開鍵レジストリと読み取り RPC を前提とし、RFC 3161 の TSA 証明書チェーンおよび CMS 署名の検証は未実装です。
+`mipsorcu archive send` は保存済み package の一致を確認して再利用します。不一致は上書きせず失敗とし、未保存の場合だけ PUT と再照合を行います。本番 S3 では未保存を識別できる読み取り権限と条件付き PUT による競合時の上書き拒否が必要です。
+
+`mipsorcu timestamping verify` は月次 digest の署名・台帳範囲、保存 token の message imprint、同月の署名済み `digest_timestamped` 記録にある token の SHA3-256 ハッシュを照合します。記録の欠損・不一致は合格にしません。旧版の `source_event_id` が NULL の記録も署名が正しければ照合できます。既存の公開鍵レジストリと読み取り RPC を前提とし、RFC 3161 の TSA 証明書チェーンおよび CMS 署名の検証は未実装です。
 
 ## テスト
 

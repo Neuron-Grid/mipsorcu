@@ -197,6 +197,7 @@ struct CapturedRequest {
 #[derive(Clone, Copy)]
 struct MockConfig {
     chain_head_status: u16,
+    append_status: u16,
     expected_requests: usize,
 }
 
@@ -247,7 +248,16 @@ fn spawn_mock_supabase(config: MockConfig) -> std::io::Result<MockServer> {
                     )?;
                 }
             } else if let Some(body) = response_body_for_append {
-                write_http_response(&mut stream, 200, "OK", &body)?;
+                if config.append_status == 200 {
+                    write_http_response(&mut stream, 200, "OK", &body)?;
+                } else {
+                    write_http_response(
+                        &mut stream,
+                        config.append_status,
+                        "Bad Request",
+                        r#"{"message":"invalid_rpc_input"}"#,
+                    )?;
+                }
             } else {
                 write_http_response(&mut stream, 200, "OK", r#"{"status":"ok"}"#)?;
             }
@@ -416,7 +426,8 @@ impl ArchiveBackend for FailingPutBackend {
     }
 }
 
-struct MismatchAfterPutBackend;
+#[derive(Default)]
+struct MismatchAfterPutBackend(std::sync::atomic::AtomicBool);
 
 impl ArchiveBackend for MismatchAfterPutBackend {
     async fn put_object(
@@ -424,6 +435,7 @@ impl ArchiveBackend for MismatchAfterPutBackend {
         _key: &ArchiveObjectKey,
         _package: &ArchiveExportPackage,
     ) -> Result<(), ArchiveBackendError> {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
@@ -432,7 +444,11 @@ impl ArchiveBackend for MismatchAfterPutBackend {
         _key: &ArchiveObjectKey,
         _package: &ArchiveExportPackage,
     ) -> Result<ArchiveVerifyOutcome, ArchiveBackendError> {
-        Ok(ArchiveVerifyOutcome::ContentMismatch)
+        Ok(if self.0.load(std::sync::atomic::Ordering::Relaxed) {
+            ArchiveVerifyOutcome::ContentMismatch
+        } else {
+            ArchiveVerifyOutcome::NotFound
+        })
     }
 
     async fn list_objects(&self) -> Result<Vec<ArchiveObjectKey>, ArchiveBackendError> {
@@ -461,6 +477,7 @@ impl ArchiveBackend for MismatchAfterPutBackend {
 async fn happy_path_records_ledger_and_success_audit() -> Result<(), Box<dyn std::error::Error>> {
     let server = spawn_mock_supabase(MockConfig {
         chain_head_status: 200,
+        append_status: 200,
         expected_requests: 2,
     })?;
     let supabase_client = test_supabase_client(server.url.clone());
@@ -522,6 +539,7 @@ async fn backend_put_failure_records_failure_audit_and_skips_ledger()
 -> Result<(), Box<dyn std::error::Error>> {
     let server = spawn_mock_supabase(MockConfig {
         chain_head_status: 200,
+        append_status: 200,
         expected_requests: 1,
     })?;
     let supabase_client = test_supabase_client(server.url.clone());
@@ -570,6 +588,7 @@ async fn archive_mismatch_records_failure_audit_and_does_not_auto_repair()
 -> Result<(), Box<dyn std::error::Error>> {
     let server = spawn_mock_supabase(MockConfig {
         chain_head_status: 200,
+        append_status: 200,
         expected_requests: 1,
     })?;
     let supabase_client = test_supabase_client(server.url.clone());
@@ -578,7 +597,7 @@ async fn archive_mismatch_records_failure_audit_and_does_not_auto_repair()
     let digest = test_signed_monthly_digest();
 
     let result = export_digest_to_archive(
-        &MismatchAfterPutBackend,
+        &MismatchAfterPutBackend::default(),
         &audit_recorder,
         &ledger_appender,
         &digest,
@@ -613,5 +632,116 @@ async fn archive_mismatch_records_failure_audit_and_does_not_auto_repair()
             .ends_with("/rest/v1/rpc/rpc_append_ledger_entry")),
         "mismatch detection must not auto-repair by writing ledger entries"
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn archive_reuse_after_failed_db_recording_preserves_bytes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let digest = test_signed_monthly_digest();
+    let backend = InMemoryArchiveBackend::new();
+    let key = ArchiveObjectKey::for_monthly_digest(&digest.period)?;
+    let failing = spawn_mock_supabase(MockConfig {
+        chain_head_status: 200,
+        append_status: 400,
+        expected_requests: 3,
+    })?;
+    let client = test_supabase_client(failing.url.clone());
+    assert!(matches!(
+        export_digest_to_archive(
+            &backend,
+            &test_audit_recorder(client.clone()),
+            &test_ledger_appender(client),
+            &digest,
+            test_request_id(),
+            test_exported_at()
+        )
+        .await,
+        Err(ExportDigestToArchiveError::LedgerAppendFailed { .. })
+    ));
+    let first = backend
+        .get_bytes(key.as_str())
+        .expect("archive persisted before DB failure");
+    let requests = drain_requests(failing)?;
+    let attempted = requests
+        .iter()
+        .find(|r| r.path.ends_with("rpc_append_audit_event_with_ledger"))
+        .expect("attempted atomic commit");
+    assert!(
+        requests
+            .iter()
+            .any(|r| r.path.ends_with("rpc_append_audit_event") && r.body["p_result"] == "failure")
+    );
+
+    let recovered = spawn_mock_supabase(MockConfig {
+        chain_head_status: 200,
+        append_status: 200,
+        expected_requests: 2,
+    })?;
+    let client = test_supabase_client(recovered.url.clone());
+    assert_eq!(
+        export_digest_to_archive(
+            &backend,
+            &test_audit_recorder(client.clone()),
+            &test_ledger_appender(client),
+            &digest,
+            RequestId::generate()?,
+            test_exported_at()
+        )
+        .await?,
+        key
+    );
+    assert_eq!(
+        backend.get_bytes(key.as_str()).as_deref(),
+        Some(first.as_slice())
+    );
+    assert_eq!(backend.len(), 1);
+    let requests = drain_requests(recovered)?;
+    let committed = requests
+        .iter()
+        .find(|r| r.path.ends_with("rpc_append_audit_event_with_ledger"))
+        .expect("atomic commit");
+    assert_eq!(attempted.body["p_payload"], committed.body["p_payload"]);
+    assert_eq!(committed.body["p_result"], "success");
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn existing_archive_mismatch_is_not_overwritten() -> Result<(), Box<dyn std::error::Error>> {
+    let digest = test_signed_monthly_digest();
+    let mut different = test_signed_monthly_digest();
+    different.sbc_signature = LedgerSignature::from_bytes(&[1; 64])?;
+    let backend = InMemoryArchiveBackend::new();
+    let key = ArchiveObjectKey::for_monthly_digest(&digest.period)?;
+    backend
+        .put_object(&key, &ArchiveExportPackage::from_digest(&different)?)
+        .await?;
+    let first = backend.get_bytes(key.as_str()).expect("existing bytes");
+    let server = spawn_mock_supabase(MockConfig {
+        chain_head_status: 200,
+        append_status: 200,
+        expected_requests: 1,
+    })?;
+    let client = test_supabase_client(server.url.clone());
+    assert_eq!(
+        export_digest_to_archive(
+            &backend,
+            &test_audit_recorder(client.clone()),
+            &test_ledger_appender(client),
+            &digest,
+            test_request_id(),
+            test_exported_at()
+        )
+        .await,
+        Err(ExportDigestToArchiveError::BackendFailed {
+            code: "archive_export_content_mismatch".to_owned()
+        })
+    );
+    assert_eq!(
+        backend.get_bytes(key.as_str()).as_deref(),
+        Some(first.as_slice())
+    );
+    let requests = drain_requests(server)?;
+    assert_eq!(requests[0].body["p_result"], "failure");
     Ok(())
 }
