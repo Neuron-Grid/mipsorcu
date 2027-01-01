@@ -164,6 +164,18 @@ fn validate_payload_object(
             expected: "bound recoverable scheduler completion",
         });
     }
+    if matches!(
+        entry_type,
+        LedgerEntryType::SchedulerJobCompleted | LedgerEntryType::SchedulerJobReconciled
+    ) && !crate::types::scheduler_digest_reference_is_valid(
+        object,
+        entry_type == LedgerEntryType::SchedulerJobReconciled,
+    ) {
+        return Err(LedgerError::InvalidPayloadField {
+            key: "digest_hash".into(),
+            expected: "complete scheduler digest reference",
+        });
+    }
     validate_old_new_key_versions(object)
 }
 
@@ -222,18 +234,29 @@ fn validate_payload_field(
         | "timestamp_token_hash"
         | "public_key_fingerprint"
         | "reconciled_entry_hash"
+        | "digest_ledger_entry_hash"
         | "completion_ack_binding" => validate_digest_hash_value(key, value),
         "sbc_signature" => validate_signature_hex_value(key, value),
         "created_at" | "activated_at" | "retired_at" | "scheduled_at" => {
             validate_source_event_at_value(key, value)
         }
-        "scheduler_generation" => require_positive_json_u64(key, value).map(|_| ()),
-        "scheduler_owner_id" | "start_audit_event_id"
+        "scheduler_generation" | "digest_ledger_sequence_no" => {
+            require_positive_json_u64(key, value).map(|_| ())
+        }
+        "scheduler_owner_id"
+        | "start_audit_event_id"
+        | "digest_ledger_entry_id"
+        | "digest_audit_event_id"
+        | "digest_request_id"
             if crate::types::scheduler_owner_is_canonical(value) =>
         {
             Ok(())
         }
-        "scheduler_owner_id" | "start_audit_event_id" => Err(LedgerError::InvalidPayloadField {
+        "scheduler_owner_id"
+        | "start_audit_event_id"
+        | "digest_ledger_entry_id"
+        | "digest_audit_event_id"
+        | "digest_request_id" => Err(LedgerError::InvalidPayloadField {
             key: key.to_owned(),
             expected: "a canonical lower-case UUID",
         }),

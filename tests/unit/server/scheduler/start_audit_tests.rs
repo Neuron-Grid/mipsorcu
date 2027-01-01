@@ -703,3 +703,56 @@ async fn verification_timeout_cannot_settle_even_with_a_recorded_failure() {
     assert!(!calls.contains(&SettleCompleted));
     job.assert_failed_once("scheduler_job_timeout").await;
 }
+
+#[tokio::test]
+async fn optional_digest_proof_timeout_or_absence_does_not_change_successful_completion() {
+    for delayed in [false, true] {
+        let job = Job::new().await;
+        let response = if delayed {
+            ok(json!([])).set_delay(Duration::from_secs(3))
+        } else {
+            ok(json!([]))
+        };
+        rpc("rpc_scheduler_monthly_digest_reference")
+            .respond_with(response)
+            .expect(1)
+            .mount(&job.server)
+            .await;
+        let source = SourceEventAt::parse("2026-06-01T03:00:01Z").unwrap();
+        let lease = crate::server::supabase::SchedulerLease {
+            owner_id: uuid::Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap(),
+            fencing_token: 1,
+            scheduled_at: datetime!(2026-06-01 03:00 UTC),
+        };
+        let summary = super::super::jobs::JobExecutionSummary {
+            result_summary: json!({"target_year_month":"2026-05","digest_hash":"ab".repeat(32)}),
+            target_year_month: Some(crate::ledger::MonthlyDigestPeriod::parse("2026-05").unwrap()),
+            duration_ms: 1000,
+        };
+        super::super::audit::record_scheduler_completed(
+            &job.state,
+            spec(MonthlyDigestGenerate),
+            Some(lease),
+            &source,
+            &source,
+            &summary,
+        )
+        .await
+        .unwrap();
+        let requests = job.server.received_requests().await.unwrap();
+        let mut append = requests
+            .iter()
+            .filter(|r| r.url.path().ends_with("rpc_append_audit_event_with_ledger"));
+        let body: Value = append.next().unwrap().body_json().unwrap();
+        assert!(append.next().is_none());
+        assert_eq!(body["p_result"], "success");
+        assert_eq!(body["p_payload"]["target_year_month"], "2026-05");
+        assert!(body["p_payload"].get("completion_ack_binding").is_none());
+        assert!(body["p_payload"].get("digest_ledger_entry_id").is_none());
+        assert!(
+            body["p_metadata_json"]
+                .get("completion_ack_binding")
+                .is_none()
+        );
+    }
+}

@@ -129,7 +129,7 @@ fn validate_single_append_receipt(
 // The SQL RPC binds a successful insert/replay to the submitted entry.
 // A fresh append returns that entry as the head. Only an exact replay may
 // return a later head; a head at the entry sequence must have its hash.
-pub(super) fn validate_append_receipt(
+pub(crate) fn validate_append_receipt(
     entry: &SignedLedgerEntry,
     outcome: AppendLedgerEntryOutcome,
 ) -> Result<AppendLedgerEntryOutcome, SupabaseRpcError> {

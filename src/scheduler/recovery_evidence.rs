@@ -68,6 +68,8 @@ struct VerifiedRecord {
     request_id: String,
     start_audit_event_id: String,
     completion_ack_binding: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    digest_reference: Option<crate::types::SchedulerDigestReference>,
     observed_chain_head_sequence: u64,
     observed_chain_head_hash: String,
 }
@@ -267,8 +269,90 @@ fn matches_lifecycle<'a>(
     Some(start.audit_event_id.as_str())
 }
 
+/// Confirm the referenced postcondition from the full observed ledger and an
+/// independently retrieved business audit. No digest is generated or retried.
+async fn verify_digest_reference(
+    client: &std::sync::Arc<SupabaseClient>,
+    candidate: &RecoveryCompletionCandidate,
+    completion: &LedgerVerificationMaterialRow,
+    rows: &[LedgerVerificationMaterialRow],
+) -> Option<crate::types::SchedulerDigestReference> {
+    use crate::server::use_cases::verify_monthly_digest::{
+        VerifyMonthlyDigestInput, verify_monthly_digest,
+    };
+    let reference =
+        crate::types::SchedulerDigestReference::from_record(completion.payload.as_object()?)?;
+    let audit_reference = crate::types::SchedulerDigestReference::from_record(
+        candidate.audit_metadata.as_ref()?.as_object()?,
+    )?;
+    if reference != audit_reference
+        || reference.digest_ledger_sequence_no >= candidate.sequence_no
+        || candidate.audit_metadata.as_ref()?["result_summary"]["digest_hash"].as_str()
+            != Some(reference.digest_hash.as_str())
+    {
+        return None;
+    }
+    let mut digest_rows = rows.iter().filter(|row| {
+        row.entry_type == "monthly_digest"
+            && row.payload["target_year_month"].as_str()
+                == Some(reference.target_year_month.as_str())
+    });
+    let row = digest_rows.next()?;
+    if digest_rows.next().is_some()
+        || row.sequence_no.as_i64().ok() != Some(reference.digest_ledger_sequence_no)
+        || row.ledger_entry_id.as_canonical_string() != reference.digest_ledger_entry_id
+        || row.entry_hash.to_hex() != reference.digest_ledger_entry_hash
+        || row.source_event_id.as_deref() != Some(reference.digest_audit_event_id.as_str())
+        || row.request_id != reference.digest_request_id
+        || row.result != "success"
+        || row.error_code.is_some()
+        || row.actor_user_id.is_some()
+        || row.actor_device_id.is_some()
+        || row.target_secret_id.is_some()
+        || row.target_secret_version_id.is_some()
+        || row.payload["digest_hash"].as_str() != Some(reference.digest_hash.as_str())
+        || OffsetDateTime::parse(&row.source_event_at, &Rfc3339).ok()?
+            > OffsetDateTime::parse(&completion.source_event_at, &Rfc3339).ok()?
+    {
+        return None;
+    }
+    if client
+        .scheduler_digest_reference(&reference.target_year_month)
+        .await
+        .ok()
+        .flatten()
+        .as_ref()
+        != Some(&reference)
+    {
+        return None;
+    }
+    let period = crate::ledger::MonthlyDigestPeriod::parse(&reference.target_year_month).ok()?;
+    let verified = verify_monthly_digest(
+        client,
+        &VerifyMonthlyDigestInput {
+            period,
+            request_id: RequestId::generate().ok()?,
+        },
+    )
+    .await
+    .ok()?;
+    if verified.digest_hash.to_hex() != reference.digest_hash
+        || row.payload["start_sequence_no"].as_u64() != Some(verified.start_sequence_no.get())
+        || row.payload["end_sequence_no"].as_u64() != Some(verified.end_sequence_no.get())
+        || verified.end_sequence_no >= row.sequence_no
+        || row.payload["entry_count"].as_u64() != Some(verified.entry_count)
+        || row.source_event_at != verified.digest_generated_at.as_str()
+        || row.signature_key_version != verified.signature_key_version
+        || row.payload["sbc_signature"].as_str()
+            != Some(hex::encode(verified.sbc_signature.as_bytes()).as_str())
+    {
+        return None;
+    }
+    Some(reference)
+}
+
 pub(super) async fn observe_completion(
-    client: &SupabaseClient,
+    client: &std::sync::Arc<SupabaseClient>,
     observation: RecoveryReport,
 ) -> Result<EvidenceReport, &'static str> {
     if observation.outcome != "reconciliation_required" {
@@ -328,7 +412,17 @@ pub(super) async fn observe_completion(
         let material = rows
             .iter()
             .find(|row| row.sequence_no.as_i64().ok() == Some(candidate.sequence_no));
-        let verified = start_id.is_some()
+        let digest_reference = if snapshot.job_name == "monthly_digest_generate" {
+            match material {
+                Some(row) => verify_digest_reference(client, candidate, row, &rows).await,
+                None => None,
+            }
+        } else {
+            None
+        };
+        let verified = (snapshot.job_name != "monthly_digest_generate"
+            || digest_reference.is_some())
+            && start_id.is_some()
             && material.is_some_and(|row| matches_record(candidate, row, snapshot, run, &slot))
             && super::super::jobs::verify_signature_rows(rows.clone())?.valid
             && super::super::jobs::verify_hash_chain_rows(head, rows)?.valid;
@@ -355,6 +449,7 @@ pub(super) async fn observe_completion(
                     .and_then(|a| a.get("completion_ack_binding"))
                     .and_then(Value::as_str)
                     .map(str::to_owned),
+                digest_reference,
                 observed_chain_head_sequence: head.last_sequence_no(),
                 observed_chain_head_hash: head.last_entry_hash().to_hex(),
             })
@@ -409,7 +504,7 @@ pub(super) async fn settle(
 
 #[cfg(unix)]
 async fn settle_with_scope(
-    client: &SupabaseClient,
+    client: &std::sync::Arc<SupabaseClient>,
     appender: &crate::server::ledger_appender::LedgerAppender,
     scope: &super::super::recovery_scope::RecoveryScope,
     job: &str,
@@ -471,7 +566,7 @@ async fn settle_with_scope(
         request_id: record.request_id.clone(),
     };
     scope.verify_completion_ack(job, lease, &receipt_proof)?;
-    let payload_value = serde_json::json!({
+    let mut payload_value = serde_json::json!({
         "job_name":job,
         "scheduled_at":run.scheduled_at.0.to_offset(UtcOffset::UTC).format(&Rfc3339).map_err(|_| "scheduler recovery slot invalid")?,
         "scheduler_owner_id":run.owner_id.0.hyphenated().to_string(),
@@ -481,6 +576,9 @@ async fn settle_with_scope(
         "completion_ack_binding":binding,
         "reconciled_entry_hash":LedgerHash::from_bytea_hex(&record.entry_hash).map_err(|_| "scheduler recovery entry hash invalid")?.to_hex()
     });
+    if let Some(reference) = record.digest_reference.as_ref() {
+        reference.insert_into(&mut payload_value);
+    }
     let timestamp = SourceEventAt::now_utc().map_err(|_| "scheduler recovery time invalid")?;
     let mut audit_value = payload_value.clone();
     audit_value["source_event_at"] = serde_json::json!(timestamp.as_str());
@@ -902,9 +1000,193 @@ mod tests {
     }
 
     #[cfg(unix)]
+    struct DigestFixture {
+        reference: crate::types::SchedulerDigestReference,
+        preceding_rows: Vec<Value>,
+        verification: Value,
+        range: Value,
+    }
+
+    #[cfg(unix)]
+    fn digest_settlement_fixture(
+        slot: &str,
+        owner: &str,
+        binding: &str,
+    ) -> (
+        RecoverySnapshot,
+        RecoveryCompletionCandidate,
+        LedgerVerificationMaterialRow,
+        DigestFixture,
+    ) {
+        use crate::ledger::{
+            DigestHash, MonthlyDigestPeriod, SignedLedgerEntry, build_monthly_digest_canonical_form,
+        };
+        let job = "monthly_digest_generate";
+        let (snapshot, mut candidate, _) = fixture_for(job, slot, owner);
+        let mut seed = [0; 32];
+        getrandom::fill(&mut seed).unwrap();
+        let version = LedgerSignatureKeyVersion::new(1).unwrap();
+        let key = LedgerSigningKey::from_secret_key_bytes(version, &seed).unwrap();
+        let pubkey = format!("\\x{}", hex::encode(key.verification_key().as_bytes()));
+        let make = |n, kind, at: &str, payload, prev| {
+            LedgerEntryDraft::new(LedgerEntryDraftParts {
+                ledger_entry_id: LedgerEntryId::generate().unwrap(),
+                sequence_no: LedgerSequenceNo::new(n).unwrap(),
+                entry_type: kind,
+                source_event_at: SourceEventAt::parse(at).unwrap(),
+                request_id: RequestId::generate().unwrap(),
+                source_event_id: Some(AuditEventId::generate().unwrap()),
+                target_secret_id: None,
+                target_secret_version_id: None,
+                actor_user_id: None,
+                actor_device_id: None,
+                result: LedgerResult::Success,
+                error_code: None,
+                payload: LedgerPayload::new(kind, payload).unwrap(),
+                previous_entry_hash: prev,
+                signature_key_version: version,
+            })
+            .unwrap()
+            .sign(&key)
+            .unwrap()
+        };
+        let row = |entry: &SignedLedgerEntry| {
+            json!({
+                "ledger_entry_id":entry.ledger_entry_id().as_canonical_string(),"sequence_no":entry.sequence_no().get(),
+                "entry_hash":entry.entry_hash().to_bytea_hex(),"previous_entry_hash":entry.previous_entry_hash().to_bytea_hex(),
+                "signature":entry.signature().to_bytea_hex(),"signature_key_version":version.get(),"entry_type":entry.entry_type().as_str(),
+                "source_event_at":entry.source_event_at().as_str(),"request_id":entry.request_id().as_canonical_string(),
+                "source_event_id":entry.source_event_id().unwrap().as_canonical_string(),"target_secret_id":null,"target_secret_version_id":null,
+                "actor_user_id":null,"actor_device_id":null,"result":"success","error_code":null,"payload":entry.payload().as_value(),
+                "canonicalization_version":LEDGER_CANONICALIZATION_VERSION_V1 as i32,"hash_algorithm":LEDGER_HASH_ALGORITHM_SHA3_256,
+                "signature_algorithm":LEDGER_SIGNATURE_ALGORITHM_ED25519,"pk_key_version":1,"pk_public_key":pubkey,
+                "pk_algorithm":"ed25519","pk_status":"active","pk_created_at":null,"pk_activated_at":null,"pk_retired_at":null,
+            })
+        };
+        let first = make(
+            1,
+            LedgerEntryType::IntegrityCheckCompleted,
+            "2026-12-31T12:00:00Z",
+            json!({
+                "checked_secret_count":0,"checked_secret_version_count":0,"checked_audit_event_count":0,"violation_count":0,"duration_ms":1,
+            }),
+            LedgerHash::genesis(),
+        );
+        let period = MonthlyDigestPeriod::parse("2026-12").unwrap();
+        let generated = SourceEventAt::parse("2027-01-01T01:00:00Z").unwrap();
+        let canonical = build_monthly_digest_canonical_form(
+            &period,
+            first.sequence_no(),
+            first.sequence_no(),
+            first.entry_hash(),
+            first.entry_hash(),
+            1,
+            &generated,
+            version,
+        )
+        .unwrap();
+        let digest_hash = DigestHash::from_canonical_bytes(&canonical).to_hex();
+        let signature = hex::encode(
+            key.sign_raw_bytes(version, canonical.as_bytes())
+                .unwrap()
+                .as_bytes(),
+        );
+        let digest = make(
+            2,
+            LedgerEntryType::MonthlyDigest,
+            generated.as_str(),
+            json!({
+                "target_year_month":period.as_str(),"digest_hash":digest_hash,"start_sequence_no":1,"end_sequence_no":1,"entry_count":1,"sbc_signature":signature,
+            }),
+            first.entry_hash(),
+        );
+        let reference = crate::types::SchedulerDigestReference {
+            target_year_month: period.as_str().into(),
+            digest_hash: digest_hash.clone(),
+            digest_ledger_entry_id: digest.ledger_entry_id().as_canonical_string(),
+            digest_ledger_entry_hash: digest.entry_hash().to_hex(),
+            digest_ledger_sequence_no: 2,
+            digest_audit_event_id: digest.source_event_id().unwrap().as_canonical_string(),
+            digest_request_id: digest.request_id().as_canonical_string(),
+        };
+        let mut payload = json!({"job_name":job,"scheduled_at":slot,"scheduler_owner_id":owner,"scheduler_generation":1,"trigger":"background","duration_ms":58000,"completion_ack_binding":binding});
+        reference.insert_into(&mut payload);
+        let audit = candidate.audit_metadata.as_mut().unwrap();
+        reference.insert_into(audit);
+        audit["result_summary"] =
+            json!({"target_year_month":period.as_str(),"digest_hash":digest_hash});
+        audit["completion_ack_binding"] = json!(binding);
+        let completion = make(
+            3,
+            LedgerEntryType::SchedulerJobCompleted,
+            audit["source_event_at"].as_str().unwrap(),
+            payload,
+            digest.entry_hash(),
+        );
+        candidate.sequence_no = 3;
+        candidate.ledger_entry_id = completion.ledger_entry_id().as_canonical_string();
+        candidate.entry_hash = completion.entry_hash().to_bytea_hex();
+        candidate.audit_event_id =
+            Some(completion.source_event_id().unwrap().as_canonical_string());
+        candidate.audit_request_id = Some(completion.request_id().as_canonical_string());
+        let verification = json!({"start_sequence_no":1,"end_sequence_no":1,"stored_entry_count":1,"stored_digest_hash":digest_hash,
+            "target_year_month":period.as_str(),"digest_generated_at":generated.as_str(),"signature":digest.signature().to_bytea_hex(),
+            "sbc_signature":signature,"signature_key_version":1,"public_key":pubkey,"start_entry_hash":first.entry_hash().to_bytea_hex(),"end_entry_hash":first.entry_hash().to_bytea_hex()});
+        let range = json!({"start_sequence_no":1,"end_sequence_no":1,"entry_count":1,"start_entry_hash":first.entry_hash().to_bytea_hex(),"end_entry_hash":first.entry_hash().to_bytea_hex()});
+        (
+            snapshot,
+            candidate,
+            LedgerVerificationMaterialRow {
+                ledger_entry_id: completion.ledger_entry_id().clone(),
+                sequence_no: completion.sequence_no(),
+                entry_hash: completion.entry_hash(),
+                previous_entry_hash: completion.previous_entry_hash(),
+                signature: completion.signature(),
+                signature_key_version: version,
+                entry_type: completion.entry_type().as_str().into(),
+                source_event_at: completion.source_event_at().as_str().into(),
+                request_id: completion.request_id().as_canonical_string(),
+                source_event_id: Some(completion.source_event_id().unwrap().as_canonical_string()),
+                target_secret_id: None,
+                target_secret_version_id: None,
+                actor_user_id: None,
+                actor_device_id: None,
+                result: "success".into(),
+                error_code: None,
+                payload: completion.payload().as_value(),
+                canonicalization_version: LEDGER_CANONICALIZATION_VERSION_V1 as i32,
+                hash_algorithm: LEDGER_HASH_ALGORITHM_SHA3_256.into(),
+                signature_algorithm: LEDGER_SIGNATURE_ALGORITHM_ED25519.into(),
+                pk_key_version: Some(1),
+                pk_public_key: Some(pubkey.clone()),
+                pk_algorithm: Some("ed25519".into()),
+                pk_status: Some("active".into()),
+            },
+            DigestFixture {
+                reference,
+                preceding_rows: vec![row(&first), row(&digest)],
+                verification,
+                range,
+            },
+        )
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn monthly_digest_settlement_checks_exact_signed_postcondition() {
+        settlement_for("monthly_digest_generate", "2027-01-01T03:00:00Z", false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn monthly_digest_wrong_business_reference_keeps_hold() {
+        settlement_for("monthly_digest_generate", "2027-01-01T03:00:00Z", true).await;
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn held_scope_and_signed_completion_reach_only_one_atomic_settlement() {
-        settlement_for("monthly_hash_chain_verify", "2027-01-01T02:00:00Z").await;
+        settlement_for("monthly_hash_chain_verify", "2027-01-01T02:00:00Z", false).await;
     }
 
     #[cfg(unix)]
@@ -913,6 +1195,7 @@ mod tests {
         settlement_for(
             "quarterly_signing_key_review_reminder",
             "2027-01-01T05:10:00Z",
+            false,
         )
         .await;
     }
@@ -923,19 +1206,20 @@ mod tests {
         settlement_for(
             "quarterly_auditor_privilege_review_reminder",
             "2027-01-01T05:20:00Z",
+            false,
         )
         .await;
     }
 
     #[cfg(unix)]
-    async fn settlement_for(job: &'static str, slot: &'static str) {
+    async fn settlement_for(job: &'static str, slot: &'static str, reject_reference: bool) {
         use super::super::super::recovery_scope::RecoveryScope;
         use crate::ledger::{LedgerSignature, SignedLedgerEntry, SignedLedgerEntryParts};
         use crate::server::ledger_appender::LedgerAppender;
         use std::{os::unix::fs::PermissionsExt, sync::Arc};
         use wiremock::{
             Mock, MockServer, Request, ResponseTemplate,
-            matchers::{method, path},
+            matchers::{body_json, method, path},
         };
 
         let mut random = [0; 16];
@@ -959,7 +1243,17 @@ mod tests {
         };
         let intent = scope.prepare_ack(job, lease).unwrap();
         let binding = intent.binding().to_owned();
-        let (snapshot, candidate, material) = fixture_for_ack(job, slot, &owner, Some(&binding));
+        let (snapshot, candidate, material, digest_fixture) = if job == "monthly_digest_generate" {
+            let (snapshot, candidate, material, fixture) =
+                digest_settlement_fixture(slot, &owner, &binding);
+            (snapshot, candidate, material, Some(fixture))
+        } else {
+            let (snapshot, candidate, material) =
+                fixture_for_ack(job, slot, &owner, Some(&binding));
+            (snapshot, candidate, material, None)
+        };
+        let original_sequence = material.sequence_no.get();
+        let next_sequence = original_sequence + 1;
         let signed = material.try_restore_signed_ledger_entry().unwrap();
         let outcome = crate::types::supabase::AppendLedgerEntryOutcome::new(
             signed.ledger_entry_id().clone(),
@@ -974,7 +1268,7 @@ mod tests {
             scheduled_at: slot.into(),
             scheduler_owner_id: owner.clone(),
             scheduler_generation: 1,
-            sequence_no: 1,
+            sequence_no: original_sequence,
             ledger_entry_id: signed.ledger_entry_id().as_canonical_string(),
             entry_hash: signed.entry_hash().to_hex(),
             audit_event_id: signed.source_event_id().unwrap().as_canonical_string(),
@@ -1054,16 +1348,67 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/rest/v1/ledger_chain_state"))
             .respond_with(ResponseTemplate::new(200).set_body_json([
-                json!({"last_sequence_no":1,"last_entry_hash":material.entry_hash.to_bytea_hex()}),
+                json!({"last_sequence_no":original_sequence,"last_entry_hash":material.entry_hash.to_bytea_hex()}),
             ]))
             .expect(1)
             .mount(&mock)
             .await;
+        let digest_reference = digest_fixture
+            .as_ref()
+            .map(|fixture| fixture.reference.clone());
+        let mut materials = Vec::new();
+        if let Some(mut fixture) = digest_fixture {
+            if reject_reference {
+                fixture.reference.digest_request_id =
+                    RequestId::generate().unwrap().as_canonical_string();
+            }
+            Mock::given(method("POST"))
+                .and(path("/rest/v1/rpc/rpc_scheduler_monthly_digest_reference"))
+                .and(body_json(json!({"p_year_month":"2026-12"})))
+                .respond_with(ResponseTemplate::new(200).set_body_json([&fixture.reference]))
+                .expect(1)
+                .mount(&mock)
+                .await;
+            Mock::given(method("POST"))
+                .and(path(
+                    "/rest/v1/rpc/rpc_fetch_monthly_digest_for_verification",
+                ))
+                .and(body_json(json!({"p_year_month":"2026-12"})))
+                .respond_with(ResponseTemplate::new(200).set_body_json([fixture.verification]))
+                .expect(if reject_reference { 0 } else { 1 })
+                .mount(&mock)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/rest/v1/rpc/rpc_fetch_ledger_range_for_month"))
+                .and(body_json(json!({"p_year_month":"2026-12"})))
+                .respond_with(ResponseTemplate::new(200).set_body_json([fixture.range]))
+                .expect(if reject_reference { 0 } else { 1 })
+                .mount(&mock)
+                .await;
+            Mock::given(method("POST"))
+                .and(path(
+                    "/rest/v1/rpc/rpc_export_ledger_verification_materials",
+                ))
+                .and(body_json(
+                    json!({"p_start_sequence_no":1,"p_end_sequence_no":1}),
+                ))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json([&fixture.preceding_rows[0]]),
+                )
+                .expect(if reject_reference { 0 } else { 1 })
+                .mount(&mock)
+                .await;
+            materials = fixture.preceding_rows;
+        }
+        materials.push(material_json);
         Mock::given(method("POST"))
             .and(path(
                 "/rest/v1/rpc/rpc_export_ledger_verification_materials",
             ))
-            .respond_with(ResponseTemplate::new(200).set_body_json([material_json]))
+            .and(body_json(
+                json!({"p_start_sequence_no":1,"p_end_sequence_no":original_sequence}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(materials))
             .expect(1)
             .mount(&mock)
             .await;
@@ -1074,10 +1419,13 @@ mod tests {
                 let field=|name: &str| body[name].as_str().unwrap();
                 assert_eq!(field("p_action"),"scheduler_job_reconciled");
                 assert_eq!(field("p_entry_type"),"scheduler_job_reconciled");
-                assert_eq!(body["p_sequence_no"],2);
+                assert_eq!(body["p_sequence_no"],next_sequence);
                 assert_eq!(body["p_payload"]["scheduler_owner_id"],owner);
                 assert_eq!(body["p_payload"]["scheduled_at"],slot);
-                assert_eq!(body["p_payload"]["target_sequence_no"],1);
+                assert_eq!(body["p_payload"]["target_sequence_no"],original_sequence);
+                if let Some(reference)=digest_reference.as_ref() {
+                    assert_eq!(crate::types::SchedulerDigestReference::from_record(body["p_payload"].as_object().unwrap()).as_ref(),Some(reference));
+                }
                 assert_eq!(body["p_payload"]["start_audit_event_id"],start_id);
                 assert_eq!(body["p_payload"]["completion_ack_binding"],binding);
                 assert_eq!(body["p_payload"]["reconciled_entry_hash"],previous.to_hex());
@@ -1087,7 +1435,7 @@ mod tests {
                 assert_eq!(audit,body["p_payload"]);
                 let entry=SignedLedgerEntry::from_stored_parts(SignedLedgerEntryParts{
                     ledger_entry_id:LedgerEntryId::parse(field("p_ledger_entry_id")).unwrap(),
-                    sequence_no:LedgerSequenceNo::new(2).unwrap(),
+                    sequence_no:LedgerSequenceNo::new(next_sequence).unwrap(),
                     entry_type:LedgerEntryType::SchedulerJobReconciled,
                     source_event_at:SourceEventAt::parse(field("p_source_event_at")).unwrap(),
                     request_id:RequestId::parse(field("p_request_id")).unwrap(),
@@ -1103,16 +1451,29 @@ mod tests {
                 assert_eq!(entry.recompute_entry_hash(),entry.entry_hash());
                 assert!(entry.verify_signature(&verifying_key).is_ok());
                 ResponseTemplate::new(200).set_body_json([json!({
-                    "ledger_entry_id":field("p_ledger_entry_id"), "sequence_no":2,"entry_hash":field("p_entry_hash"),
-                    "chain_last_sequence_no":2,"chain_last_entry_hash":field("p_entry_hash"),"replayed":false
+                    "ledger_entry_id":field("p_ledger_entry_id"), "sequence_no":next_sequence,"entry_hash":field("p_entry_hash"),
+                    "chain_last_sequence_no":next_sequence,"chain_last_entry_hash":field("p_entry_hash"),"replayed":false
                 })])
-            }).expect(1).mount(&mock).await;
-        let outcome = settle_with_scope(&client, &appender, &scope, job)
-            .await
-            .unwrap();
-        assert_eq!(outcome["outcome"], "reconciled_completed");
-        assert_eq!(outcome["old_slot_retry_authorized"], false);
-        assert_eq!(mock.received_requests().await.unwrap().len(), 7);
+            }).expect(if reject_reference {0} else {1}).mount(&mock).await;
+        let outcome = settle_with_scope(&client, &appender, &scope, job).await;
+        if reject_reference {
+            assert_eq!(
+                outcome.unwrap_err(),
+                "scheduler recovery signed completion not verified"
+            );
+        } else {
+            let outcome = outcome.unwrap();
+            assert_eq!(outcome["outcome"], "reconciled_completed");
+            assert_eq!(outcome["old_slot_retry_authorized"], false);
+        }
+        assert_eq!(
+            mock.received_requests().await.unwrap().len(),
+            if job == "monthly_digest_generate" && !reject_reference {
+                11
+            } else {
+                7
+            }
+        );
         drop(scope);
         std::fs::remove_dir_all(root).unwrap();
     }

@@ -5,8 +5,8 @@ use uuid::Uuid;
 
 use super::SourceEventAt;
 
-/// Only jobs whose successful body has no external or data-mutation side
-/// effects may use the scope-backed manual success reconciliation.
+/// Only jobs with no external effects and independently verifiable internal
+/// postconditions may use scope-backed manual success reconciliation.
 pub(crate) fn scheduler_success_recovery_job_allowed(job: &str) -> bool {
     matches!(
         job,
@@ -14,7 +14,110 @@ pub(crate) fn scheduler_success_recovery_job_allowed(job: &str) -> bool {
             | "monthly_signature_verify"
             | "quarterly_signing_key_review_reminder"
             | "quarterly_auditor_privilege_review_reminder"
+            | "monthly_digest_generate"
     )
+}
+
+/// Public metadata identity of the unique signed monthly digest result. This
+/// proves the run's result, not that it created an already-existing digest.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SchedulerDigestReference {
+    pub(crate) target_year_month: String,
+    pub(crate) digest_hash: String,
+    pub(crate) digest_ledger_entry_id: String,
+    pub(crate) digest_ledger_entry_hash: String,
+    pub(crate) digest_ledger_sequence_no: i64,
+    pub(crate) digest_audit_event_id: String,
+    pub(crate) digest_request_id: String,
+}
+const DIGEST_REFERENCE_KEYS: [&str; 6] = [
+    "digest_hash",
+    "digest_ledger_entry_id",
+    "digest_ledger_entry_hash",
+    "digest_ledger_sequence_no",
+    "digest_audit_event_id",
+    "digest_request_id",
+];
+impl SchedulerDigestReference {
+    pub(crate) fn checked(&self) -> bool {
+        let hex = |s: &str| {
+            s.len() == 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        };
+        let uuid = |s: &str| Uuid::parse_str(s).is_ok_and(|id| id.hyphenated().to_string() == s);
+        crate::ledger::MonthlyDigestPeriod::parse(&self.target_year_month).is_ok()
+            && hex(&self.digest_hash)
+            && hex(&self.digest_ledger_entry_hash)
+            && self.digest_ledger_sequence_no > 0
+            && uuid(&self.digest_ledger_entry_id)
+            && uuid(&self.digest_audit_event_id)
+            && uuid(&self.digest_request_id)
+    }
+    pub(crate) fn from_record(object: &Map<String, Value>) -> Option<Self> {
+        let mut fields = Map::new();
+        for key in DIGEST_REFERENCE_KEYS
+            .into_iter()
+            .chain(["target_year_month"])
+        {
+            fields.insert(key.into(), object.get(key)?.clone());
+        }
+        let reference: Self = serde_json::from_value(Value::Object(fields)).ok()?;
+        reference.checked().then_some(reference)
+    }
+    pub(crate) fn insert_into(&self, object: &mut Value) {
+        if let Ok(Value::Object(fields)) = serde_json::to_value(self)
+            && let Some(target) = object.as_object_mut()
+        {
+            target.extend(fields);
+        }
+    }
+}
+/// Existing keyless completions remain readable. The complete reference is
+/// mandatory whenever a digest ACK or reconciliation is created.
+pub(crate) fn scheduler_digest_reference_is_valid(
+    object: &Map<String, Value>,
+    reconciled: bool,
+) -> bool {
+    let is_digest =
+        object.get("job_name").and_then(Value::as_str) == Some("monthly_digest_generate");
+    let has_reference = DIGEST_REFERENCE_KEYS
+        .iter()
+        .any(|key| object.contains_key(*key));
+    if !is_digest {
+        return !has_reference && (!reconciled || !object.contains_key("target_year_month"));
+    }
+    if !(has_reference || reconciled || object.contains_key("completion_ack_binding")) {
+        return true;
+    }
+    let Some(reference) = SchedulerDigestReference::from_record(object) else {
+        return false;
+    };
+    let Some(slot) = object
+        .get("scheduled_at")
+        .and_then(Value::as_str)
+        .and_then(|s| SourceEventAt::parse(s).ok())
+    else {
+        return false;
+    };
+    let Ok(at) = time::OffsetDateTime::parse(
+        slot.as_str(),
+        &time::format_description::well_known::Rfc3339,
+    ) else {
+        return false;
+    };
+    let date = at.to_offset(time::UtcOffset::UTC).date();
+    let Some(previous) = time::Date::from_calendar_date(date.year(), date.month(), 1)
+        .ok()
+        .and_then(time::Date::previous_day)
+    else {
+        return false;
+    };
+    reference.target_year_month
+        == format!("{:04}-{:02}", previous.year(), u8::from(previous.month()))
+        && scheduler_identity_is_valid(object, false)
+        && object.contains_key("scheduler_generation")
 }
 
 pub(crate) fn scheduler_owner_is_canonical(value: &Value) -> bool {
@@ -62,6 +165,50 @@ mod tests {
         .as_object()
         .expect("object")
         .clone()
+    }
+
+    #[test]
+    fn digest_recovery_reference_is_exact_and_legacy_completion_only() {
+        let mut old = complete();
+        old.insert("target_year_month".into(), json!("2026-05"));
+        assert!(scheduler_digest_reference_is_valid(&old, false));
+        assert!(!scheduler_digest_reference_is_valid(&old, true));
+        old.insert("completion_ack_binding".into(), json!("ab".repeat(32)));
+        assert!(!scheduler_digest_reference_is_valid(&old, false));
+        let mut complete = Value::Object(old);
+        let reference = SchedulerDigestReference {
+            target_year_month: "2026-05".into(),
+            digest_hash: "ab".repeat(32),
+            digest_ledger_entry_id: "11111111-1111-4111-8111-111111111111".into(),
+            digest_ledger_entry_hash: "cd".repeat(32),
+            digest_ledger_sequence_no: 12,
+            digest_audit_event_id: "22222222-2222-4222-8222-222222222222".into(),
+            digest_request_id: "33333333-3333-4333-8333-333333333333".into(),
+        };
+        reference.insert_into(&mut complete);
+        let object = complete.as_object().unwrap();
+        assert!(scheduler_digest_reference_is_valid(object, true));
+        for k in DIGEST_REFERENCE_KEYS
+            .into_iter()
+            .chain(["target_year_month"])
+        {
+            let mut incomplete = object.clone();
+            incomplete.remove(k);
+            assert!(
+                !scheduler_digest_reference_is_valid(&incomplete, true),
+                "{k}"
+            );
+        }
+        for (k, v) in [
+            ("target_year_month", json!("2026-06")),
+            ("digest_hash", json!("AB".repeat(32))),
+            ("digest_ledger_sequence_no", json!(0)),
+            ("job_name", json!("monthly_archive_upload")),
+        ] {
+            let mut wrong = object.clone();
+            wrong.insert(k.into(), v);
+            assert!(!scheduler_digest_reference_is_valid(&wrong, true), "{k}");
+        }
     }
 
     #[test]

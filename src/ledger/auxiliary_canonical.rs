@@ -249,6 +249,44 @@ impl SignedAuxiliaryLinks {
         self.signature
     }
 
+    /// Encode the separately signed bundle for the future RPC. The exact
+    /// canonical bytes are reconstructed by Rust; JSON object order on the
+    /// wire is not a signature-verification boundary.
+    pub fn rpc_bundle(
+        &self,
+        activation: &VerifiedAuxiliaryActivation,
+        entry: &SignedLedgerEntry,
+        independently_observed_heads: &[(AuxiliaryChainId, LedgerChainHead)],
+        key: &LedgerVerifyingKey,
+    ) -> Result<serde_json::Value, AuxiliaryError> {
+        self.rpc_bundle_with_digest(activation, entry, independently_observed_heads, key)
+            .map(|(bundle, _)| bundle)
+    }
+
+    pub(crate) fn rpc_bundle_with_digest(
+        &self,
+        activation: &VerifiedAuxiliaryActivation,
+        entry: &SignedLedgerEntry,
+        independently_observed_heads: &[(AuxiliaryChainId, LedgerChainHead)],
+        key: &LedgerVerifyingKey,
+    ) -> Result<(serde_json::Value, LedgerHash), AuxiliaryError> {
+        if entry.signature_key_version().get() > i32::MAX as u32 {
+            return Err(AuxiliaryError::InvalidSignature);
+        }
+        super::AuxiliaryHeadRequest::new(entry_auxiliary_membership(entry))
+            .map_err(|_| AuxiliaryError::MembershipMismatch)?;
+        self.verify_against_entry(activation, entry, independently_observed_heads, key)?;
+        let bytes = canonical_links(activation, entry, &self.links, independently_observed_heads)?;
+        let mut value: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&bytes)
+            .map_err(|error| LedgerError::SerializationFailed(error.to_string()))?;
+        value.insert(
+            "signature".to_owned(),
+            serde_json::Value::String(self.signature.to_lower_hex()),
+        );
+        let digest = LedgerHash::from_bytes(&Sha3_256::digest(&bytes))?;
+        Ok((serde_json::Value::Object(value), digest))
+    }
+
     /// Verifies one record against known heads and its global entry. The caller
     /// must independently verify the entire global chain and enumerate every
     /// post-activation entry; this method alone cannot prove completeness.
@@ -675,6 +713,55 @@ mod tests {
                 &mismatched_keys
             )
             .is_err()
+        );
+    }
+    #[test]
+    fn rpc_bundle_is_bound_to_signed_canonical_entry_and_batch_scope() {
+        let key = key();
+        let public = key.verification_key();
+        let genesis = LedgerChainHead::genesis();
+        let signed_activation = AuxiliaryActivation::sign(genesis, &key).unwrap();
+        let digest = signed_activation.digest().unwrap();
+        let activation = signed_activation.verify(digest, genesis, &public).unwrap();
+        let secret = SecretId::generate().unwrap();
+        let first = entry(genesis, &secret, &key);
+        let first_head = LedgerChainHead::new(1, first.entry_hash()).unwrap();
+        let second = entry(first_head, &secret, &key);
+        let called =
+            super::super::AuxiliaryHeadRequest::for_entries(&[first.clone(), second.clone()])
+                .unwrap();
+        assert_eq!(
+            called.rpc_params(),
+            serde_json::json!({"p_chain_ids":[
+                {"chain_type":"secret","chain_id":format!("secret:{}",secret.as_canonical_string())},
+                {"chain_type":"audit","chain_id":"audit"}
+            ]})
+        );
+        let other = entry(first_head, &SecretId::generate().unwrap(), &key);
+        assert!(super::super::AuxiliaryHeadRequest::for_entries(&[first.clone(), other]).is_err());
+        let heads = heads(&first, genesis);
+        let signed = SignedAuxiliaryLinks::sign(&activation, &first, &heads, &key).unwrap();
+        let bundle = signed
+            .rpc_bundle(&activation, &first, &heads, &public)
+            .unwrap();
+        let mut expected: serde_json::Value = serde_json::from_slice(
+            &canonical_links(&activation, &first, signed.links(), &heads).unwrap(),
+        )
+        .unwrap();
+        expected["signature"] = serde_json::json!(signed.signature().to_lower_hex());
+        assert_eq!(bundle, expected);
+        assert_eq!(bundle["schema"], LINKS_SCHEMA);
+        assert_eq!(bundle["activation_digest"], digest.to_hex());
+        assert_eq!(
+            bundle["global_ledger_entry_id"],
+            first.ledger_entry_id().as_canonical_string()
+        );
+        assert_eq!(bundle["chain_links"][0]["chain_type"], "secret");
+        assert_eq!(bundle["chain_links"][1]["chain_type"], "audit");
+        assert!(
+            signed
+                .rpc_bundle(&activation, &second, &heads, &public)
+                .is_err()
         );
     }
 }

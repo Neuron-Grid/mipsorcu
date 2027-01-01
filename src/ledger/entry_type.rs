@@ -173,6 +173,12 @@ impl LedgerEntryType {
             }
             Self::SchedulerJobCompleted => &[
                 "completion_ack_binding",
+                "digest_audit_event_id",
+                "digest_hash",
+                "digest_ledger_entry_hash",
+                "digest_ledger_entry_id",
+                "digest_ledger_sequence_no",
+                "digest_request_id",
                 "duration_ms",
                 "job_name",
                 "scheduled_at",
@@ -183,6 +189,12 @@ impl LedgerEntryType {
             ],
             Self::SchedulerJobReconciled => &[
                 "completion_ack_binding",
+                "digest_audit_event_id",
+                "digest_hash",
+                "digest_ledger_entry_hash",
+                "digest_ledger_entry_id",
+                "digest_ledger_sequence_no",
+                "digest_request_id",
                 "job_name",
                 "reconciled_entry_hash",
                 "scheduled_at",
@@ -190,6 +202,7 @@ impl LedgerEntryType {
                 "scheduler_owner_id",
                 "start_audit_event_id",
                 "target_sequence_no",
+                "target_year_month",
             ],
             Self::IncidentDetected => &[
                 "dedupe_key",

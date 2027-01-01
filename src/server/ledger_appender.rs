@@ -1,3 +1,10 @@
+mod auxiliary;
+
+pub use auxiliary::{
+    AuxiliaryAppendReceipt, AuxiliaryPreparationError, AuxiliaryWriteExpectation,
+    PreparedLedgerAppend, auxiliary_head_request, validate_auxiliary_batch_receipts,
+};
+
 use std::fmt;
 use std::sync::Arc;
 

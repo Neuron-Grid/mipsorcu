@@ -52,8 +52,46 @@ pub(crate) async fn record_scheduler_completed(
     // Intents are prepared before the signed completion, but only a fresh
     // validated append receipt may publish an ACK. Unavailable ACK evidence
     // does not turn normal job execution into a failure.
+    // This optional read executes *after* the business job has returned and
+    // renewed its lease. It has its own short deadline, so an unavailable
+    // recovery reference cannot turn the successful job body into a timeout.
+    let digest_reference =
+        if spec.name == ScheduledJobName::MonthlyDigestGenerate && lease.is_some() {
+            match (
+                summary.target_year_month.as_ref(),
+                summary.result_summary["digest_hash"].as_str(),
+            ) {
+                (Some(period), Some(hash)) => tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    state
+                        .supabase_client
+                        .scheduler_digest_reference(period.as_str()),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+                .filter(|reference| reference.digest_hash == hash),
+                _ => None,
+            }
+        } else {
+            None
+        };
+    if spec.name == ScheduledJobName::MonthlyDigestGenerate
+        && lease.is_some()
+        && digest_reference.is_none()
+    {
+        tracing::warn!(
+            "monthly digest recovery reference unavailable; normal completion may not be reconcilable"
+        );
+    }
     #[cfg(unix)]
-    let ack = if let Some(lease) = lease {
+    let has_recovery_proof =
+        spec.name != ScheduledJobName::MonthlyDigestGenerate || digest_reference.is_some();
+    #[cfg(unix)]
+    let ack = if let Some(lease) = lease
+        && has_recovery_proof
+    {
         let job = spec.name.as_str();
         match tokio::task::spawn_blocking(move || {
             super::recovery_scope::prepare_completion_ack(job, lease)
@@ -84,6 +122,9 @@ pub(crate) async fn record_scheduler_completed(
     if let Some(binding) = ack_binding {
         metadata_value["completion_ack_binding"] = json!(binding);
     }
+    if let Some(reference) = digest_reference.as_ref() {
+        reference.insert_into(&mut metadata_value);
+    }
     let metadata =
         AuditMetadata::new(metadata_value).map_err(|_| "scheduler_metadata_build_failed")?;
     let request_id = RequestId::generate().map_err(|_| "scheduler_request_id_failed")?;
@@ -98,7 +139,14 @@ pub(crate) async fn record_scheduler_completed(
         metadata,
     })
     .map_err(|_| "scheduler_audit_event_build_failed")?;
-    let draft = build_scheduler_ledger_draft(spec.name, lease, &event, summary, ack_binding)?;
+    let draft = build_scheduler_ledger_draft(
+        spec.name,
+        lease,
+        &event,
+        summary,
+        ack_binding,
+        digest_reference.as_ref(),
+    )?;
     let (receipt, signed_entry) = state
         .ledger_appender
         .append_with_audit_event(&event, &draft)
@@ -260,6 +308,7 @@ fn build_scheduler_ledger_draft(
     event: &AuditEvent,
     summary: &JobExecutionSummary,
     ack_binding: Option<&str>,
+    digest_reference: Option<&crate::types::SchedulerDigestReference>,
 ) -> Result<LedgerAppendDraft, &'static str> {
     let entry_type = LedgerEntryType::SchedulerJobCompleted;
     let mut payload_value = serde_json::json!({
@@ -278,6 +327,9 @@ fn build_scheduler_ledger_draft(
     }
     if let Some(binding) = ack_binding {
         payload_value["completion_ack_binding"] = json!(binding);
+    }
+    if let Some(reference) = digest_reference {
+        reference.insert_into(&mut payload_value);
     }
     let payload = LedgerPayload::new(entry_type, with_run_identity(payload_value, lease)?)
         .map_err(|_| "scheduler_ledger_payload_failed")?;
