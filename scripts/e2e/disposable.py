@@ -264,6 +264,87 @@ def runner_command(docker, runner, *args):
     ]
 
 
+def bootstrap_disposable_signing_key(docker, runner, psql, config, public_key):
+    """Exercise the actual product bootstrap plan only on the owned empty test DB."""
+    plan = checked(
+        "generate disposable signing-key bootstrap plan",
+        runner_command(docker, runner, "_bootstrap_plan"),
+        data=json.dumps(config).encode(),
+    )
+    if (
+        not 0 < len(plan) <= 16384
+        or not plan.startswith(b"-- INITIAL LEDGER KEY ONLY.")
+        or not plan.endswith(b"$mipsorcu_bootstrap$;\n")
+        or b"expected_version integer := 1;" not in plan
+        or public_key.encode() not in plan
+        or any(line.lstrip().startswith(b"\\") for line in plan.splitlines())
+    ):
+        raise RuntimeError("invalid disposable signing-key bootstrap plan")
+    for name in (
+        "MIPSORCU_LEDGER_SIGNING_KEY",
+        "MIPSORCU_MASTER_KEY",
+        "MIPSORCU_ALIAS_ENCRYPTION_KEY",
+        "MIPSORCU_ALIAS_FINGERPRINT_KEY",
+        "MIPSORCU_SUPABASE_SERVICE_ROLE_KEY",
+        "MIPSORCU_SUPABASE_PUBLISHABLE_KEY",
+    ):
+        if config["environment"][name].encode() in plan:
+            raise RuntimeError("bootstrap plan contained private fixture material")
+
+    def rejected(statement, diagnostic):
+        result = subprocess.run(
+            psql, input=statement, capture_output=True, timeout=30, check=False,
+        )
+        if (
+            result.returncode != 3
+            or result.stdout.strip()
+            or b"ERROR:  " + diagnostic not in result.stderr
+        ):
+            raise RuntimeError("disposable bootstrap rejection did not match the contract")
+
+    def ledger_state():
+        return checked(
+            "read disposable ledger bootstrap state", psql,
+            data=b"""SELECT count(*) FROM public.ledger_entries;
+SELECT count(*) FROM public.ledger_chain_state;
+SELECT count(*) FROM public.ledger_chain_state WHERE chain_id = 'global'
+  AND last_sequence_no = 0 AND last_entry_hash = decode(repeat('00', 32), 'hex');
+SELECT count(*) FROM public.ledger_signing_public_keys;
+SELECT key_version, encode(public_key, 'hex'), algorithm, status,
+  created_at IS NOT NULL, activated_at IS NOT NULL, retired_at IS NULL
+FROM public.ledger_signing_public_keys ORDER BY key_version;
+""",
+        ).strip()
+
+    empty = b"0\n1\n1\n0"
+    active = b"0\n1\n1\n1\n1|" + public_key.encode() + b"|ed25519|active|t|t|t"
+    if ledger_state() != empty:
+        raise RuntimeError("disposable signing-key bootstrap did not start at genesis")
+    rejected(b"SET ROLE service_role;\n" + plan, b"ledger_bootstrap_operator_required")
+    if ledger_state() != empty:
+        raise RuntimeError("unauthorized disposable bootstrap changed the ledger")
+    if checked("apply disposable bootstrap plan", psql, data=plan).strip():
+        raise RuntimeError("unexpected disposable bootstrap output")
+    if ledger_state() != active:
+        raise RuntimeError("disposable bootstrap did not register the expected public key")
+    # Capture the timestamp values as well as the public key and flags, so that
+    # a replay cannot silently replace or reactivate the existing registration.
+    def registration_times():
+        return checked(
+            "read disposable signing-key registration timestamps", psql,
+            data=b"""SELECT created_at, activated_at FROM public.ledger_signing_public_keys
+WHERE key_version = 1;""",
+        ).strip()
+
+    initial_times = registration_times()
+    if len(initial_times.split(b"|")) != 2 or not all(initial_times.split(b"|")):
+        raise RuntimeError("disposable signing-key registration times are missing")
+    rejected(plan, b"ledger_bootstrap_not_empty")
+    if ledger_state() != active or registration_times() != initial_times:
+        raise RuntimeError("repeated disposable bootstrap changed the ledger")
+    print("Passed disposable signing-key bootstrap, operator boundary and repeat rejection", flush=True)
+
+
 def run_outage_scenario(docker, runner, postgres, postgrest, run_id, config):
     expected_identity = [
         postgrest,
@@ -652,10 +733,13 @@ BEGIN
   END IF;
 END
 $fixture$;
+"""
+        if cli_binary is None:
+            fixture += """
 SELECT status || ':' || replayed
 FROM public.rpc_register_ledger_signing_public_key(1, decode(:'public_key', 'hex'));
-COMMIT;
 """
+        fixture += "COMMIT;\n"
         result = checked(
             "seed disposable identities and initial public key",
             [
@@ -667,7 +751,11 @@ COMMIT;
             ],
             data=fixture.encode(),
         )
-        if result.strip() != b"active:false":
+        if cli_binary is not None:
+            if result.strip():
+                raise RuntimeError("unexpected disposable identity fixture output")
+            bootstrap_disposable_signing_key(docker, runner, psql, config, key)
+        elif result.strip() != b"active:false":
             raise RuntimeError("initial test signing key was not newly activated")
         postgrest = create_container(
             docker,
@@ -1193,6 +1281,16 @@ def suite(stage):
             )
             return
 
+        if stage == "_bootstrap_plan":
+            sys.stdout.buffer.write(
+                checked(
+                    "product signature-key bootstrap-plan",
+                    ["mipsorcu", "signature-key", "bootstrap-plan", "--format", "sql"],
+                    env=app_env,
+                )
+            )
+            return
+
         probe = partial(checked, "check loopback health")
         eventually(
             "PostgREST",
@@ -1408,6 +1506,7 @@ def suite(stage):
 def main():
     if sys.argv[1:] in (
         ["_public_key"],
+        ["_bootstrap_plan"],
         ["_suite"],
         ["_failure_injection_auth"],
         ["_failure_injection_auditor_boundary"],

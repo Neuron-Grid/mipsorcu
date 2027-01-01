@@ -157,6 +157,96 @@ class DisposableClientTest(unittest.TestCase):
                 self.cli.call({}, "fixture", "auth", "check", expected=2)
 
 
+class DisposableBootstrapTest(unittest.TestCase):
+    """Exercise the bootstrap harness with synthetic output only."""
+    key = "a" * 64
+    plan = (
+        b"-- INITIAL LEDGER KEY ONLY.\n"
+        b"expected_version integer := 1;\n"
+        + key.encode() + b"\n$mipsorcu_bootstrap$;\n"
+    )
+    empty = b"0\n1\n1\n0"
+    active = b"0\n1\n1\n1\n1|" + key.encode() + b"|ed25519|active|t|t|t"
+    psql = DOCKER + ["exec", "-i", "owned-fixture", "psql", "-X", "-d", "postgres",
+                     "-v", "ON_ERROR_STOP=1", "-qAt", "-U", "postgres"]
+    config = {"environment": {
+        name: f"synthetic-private-{name}" for name in (
+            "MIPSORCU_LEDGER_SIGNING_KEY", "MIPSORCU_MASTER_KEY",
+            "MIPSORCU_ALIAS_ENCRYPTION_KEY", "MIPSORCU_ALIAS_FINGERPRINT_KEY",
+            "MIPSORCU_SUPABASE_SERVICE_ROLE_KEY", "MIPSORCU_SUPABASE_PUBLISHABLE_KEY",
+        )
+    }}
+
+    def rejected(self, diagnostic):
+        return subprocess.CompletedProcess(
+            [], 3, stdout=b"", stderr=b"ERROR:  " + diagnostic + b"\n"
+        )
+
+    def invoke(self):
+        DISPOSABLE.bootstrap_disposable_signing_key(
+            DOCKER, "owned-runner", self.psql, self.config, self.key,
+        )
+
+    def test_actual_plan_requires_genesis_operator_and_nonreplay(self):
+        times = b"2027-01-01 00:00:00+00|2027-01-01 00:00:00+00"
+        checked_results = [self.plan, self.empty, self.empty, b"", self.active, times,
+                           self.active, times]
+        failed_results = [
+            self.rejected(b"ledger_bootstrap_operator_required"),
+            self.rejected(b"ledger_bootstrap_not_empty"),
+        ]
+        with patch.object(DISPOSABLE, "checked", side_effect=checked_results) as checked, \
+             patch.object(DISPOSABLE.subprocess, "run", side_effect=failed_results) as run, \
+             contextlib.redirect_stdout(io.StringIO()) as stdout:
+            self.invoke()
+        self.assertEqual(checked.call_count, 8)
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(checked.call_args_list[0].args[1],
+                         DISPOSABLE.runner_command(DOCKER, "owned-runner", "_bootstrap_plan"))
+        self.assertEqual(checked.call_args_list[3].kwargs["data"], self.plan)
+        self.assertEqual(run.call_args_list[0].kwargs["input"],
+                         b"SET ROLE service_role;\n" + self.plan)
+        self.assertEqual(run.call_args_list[1].kwargs["input"], self.plan)
+        self.assertIn("Passed disposable signing-key bootstrap", stdout.getvalue())
+        self.assertNotIn(self.key, stdout.getvalue())
+
+    def test_malformed_or_private_plan_is_never_sent_to_psql(self):
+        secret = self.config["environment"]["MIPSORCU_LEDGER_SIGNING_KEY"].encode()
+        for plan in (
+            b"", self.plan.replace(self.key.encode(), b"b" * 64),
+            self.plan.replace(b"expected_version", secret + b"\nexpected_version"),
+            self.plan.replace(b"expected_version", b"\\echo unsafe\nexpected_version"),
+            self.plan + b"x" * 16384,
+        ):
+            with self.subTest(plan_length=len(plan)), \
+                 patch.object(DISPOSABLE, "checked", return_value=plan) as checked, \
+                 patch.object(DISPOSABLE.subprocess, "run") as run:
+                with self.assertRaises(RuntimeError):
+                    self.invoke()
+                self.assertEqual(checked.call_count, 1)
+                run.assert_not_called()
+
+    def test_bad_genesis_rejection_or_active_state_is_not_accepted(self):
+        denial = self.rejected(b"ledger_bootstrap_operator_required")
+        duplicate = self.rejected(b"ledger_bootstrap_not_empty")
+        for outputs, failures in (
+            ([self.plan, b"wrong-state"], []),
+            ([self.plan, self.empty], [self.rejected(b"different_error")]),
+            ([self.plan, self.empty, self.active], [denial]),
+            ([self.plan, self.empty, self.empty, b"", b"wrong-active"], [denial]),
+            ([self.plan, self.empty, self.empty, b"", self.active, b""], [denial]),
+            ([self.plan, self.empty, self.empty, b"", self.active, b"one|two", self.empty],
+             [denial, duplicate]),
+            ([self.plan, self.empty, self.empty, b"", self.active, b"one|two",
+              self.active, b"one|changed"], [denial, duplicate]),
+        ):
+            with self.subTest(checked_calls=len(outputs)), \
+                 patch.object(DISPOSABLE, "checked", side_effect=outputs), \
+                 patch.object(DISPOSABLE.subprocess, "run", side_effect=failures):
+                with self.assertRaises(RuntimeError):
+                    self.invoke()
+
+
 class OfflineSourceInputTest(unittest.TestCase):
     """Exercise just the real source-staging functions, without Docker."""
 

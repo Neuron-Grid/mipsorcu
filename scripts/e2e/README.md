@@ -70,7 +70,7 @@ CI と同じ `--cli-binary` 指定では、既存の API E2E の後に実クラ�
 
 製品 E2E の container は `network none` と PostgreSQL の network namespace を使い、アプリ、PostgREST、認証 gateway を loopback にだけ bind します。実行時の外部 network route はありません。ホストの環境変数、Docker socket、production の DB やデータは test container に渡しません。入力 mount は read-only です。通常の終了経路では test 用の一時ファイル、container、image を削除します。強制終了後の cleanup は保証しません。
 
-使い捨て DB には Supabase Auth のマイグレーションを適用し、PostgREST が渡す JWT の claims を `auth.uid()` で参照できるようにします。認証にはテスト内で生成した JWT と JWKS を使います。最初の ledger 公開鍵は製品バイナリで導出し、使い捨て DB の owner role から `rpc_register_ledger_signing_public_key` を呼び出して登録します。検証範囲は、この初期設定後の製品 API と CLI です。
+使い捨て DB には Supabase Auth のマイグレーションを適用し、PostgREST が渡す JWT の claims を `auth.uid()` で参照できるようにします。認証にはテスト内で生成した JWT と JWKS を使います。最初の ledger 公開鍵は製品バイナリで導出します。CI と同じ `--cli-binary` 指定では、製品の `signature-key bootstrap-plan --format sql` が生成した公開鍵のみの SQL を新規の使い捨て DB に適用し、service role による拒否、owner role による登録、同じ SQL の再実行拒否、公開鍵・有効状態と空の台帳を独立に照合した後で API と CLI を検証します。CLI を指定しない従来の API E2E と障害注入では、既存の owner role による登録方法を維持します。本番 DB に SQL を適用する検査ではありません。
 
 `secret_versions` と `secrets` は二つの外部キーで結ばれています。読み取り時に `secret_versions_secret_id_fkey` を指定し、PostgREST の結合先を固定します。所有者による復号まで確認してください。結合が正しくても、暗号化に使った作成時刻と DB から取得した時刻が異なると、復号時の AAD 認証に失敗します。
 
