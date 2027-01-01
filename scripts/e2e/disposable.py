@@ -778,7 +778,7 @@ def linux_elf(binary, label):
     return binary
 
 
-def run(binary, pull, stage_command, cli_binary=None, mixed_fixture_binary=None):
+def run(binary, pull, stage_command, cli_binary=None, mixed_fixture_binary=None, scheduler_fixture_binary=None):
     source = Path(__file__).resolve().parent
     binary = linux_elf(binary, "mipsorcu")
     if cli_binary is not None:
@@ -787,14 +787,22 @@ def run(binary, pull, stage_command, cli_binary=None, mixed_fixture_binary=None)
         cli_binary = linux_elf(cli_binary, "mipsorcu-cli")
         if cli_binary.samefile(binary):
             raise RuntimeError("the client and server test binaries must be distinct")
-    if stage_command == "_mixed_rotation":
+    if stage_command in ("_mixed_rotation", "_scheduler_business_recovery"):
         if mixed_fixture_binary is None:
             raise RuntimeError("mixed rotation requires its separately built Linux fixture example")
         mixed_fixture_binary = linux_elf(mixed_fixture_binary, "disposable legacy fixture")
         if mixed_fixture_binary.samefile(binary):
             raise RuntimeError("the disposable fixture and product binaries must be distinct")
     elif mixed_fixture_binary is not None:
-        raise RuntimeError("legacy fixture binary is valid only in mixed rotation mode")
+        raise RuntimeError("legacy fixture binary is valid only in mixed rotation or business recovery mode")
+    if stage_command == "_scheduler_business_recovery":
+        if scheduler_fixture_binary is None:
+            raise RuntimeError("business recovery requires its separate Linux libtest executable")
+        scheduler_fixture_binary = linux_elf(scheduler_fixture_binary, "disposable scheduler libtest")
+        if scheduler_fixture_binary.samefile(binary) or scheduler_fixture_binary.samefile(mixed_fixture_binary):
+            raise RuntimeError("business fixture executables must be distinct")
+    elif scheduler_fixture_binary is not None:
+        raise RuntimeError("scheduler fixture binary is valid only in business recovery mode")
     docker = local_docker()
     prepare_test_images(docker, pull)
     if stage_command == "_prepare_images_only":
@@ -834,7 +842,7 @@ def run(binary, pull, stage_command, cli_binary=None, mixed_fixture_binary=None)
     }
     if stage_command in ("_failure_injection_auth", "_mixed_rotation"):
         config["other_user"] = tokens["other_user"]
-    if stage_command == "_mixed_rotation":
+    if stage_command in ("_mixed_rotation", "_scheduler_business_recovery"):
         config["mixed_owner_id"] = users["owner"]
         config["mixed_new_key"] = secrets.token_hex(32)
         config["environment"].update({
@@ -856,6 +864,8 @@ def run(binary, pull, stage_command, cli_binary=None, mixed_fixture_binary=None)
         shutil.copy2(source / "disposable.py", stage)
         if mixed_fixture_binary is not None:
             shutil.copy2(mixed_fixture_binary, Path(stage) / "disposable_legacy_fixture")
+        if scheduler_fixture_binary is not None:
+            shutil.copy2(scheduler_fixture_binary, Path(stage) / "disposable_scheduler_fixture")
         if cli_binary is not None:
             shutil.copy2(cli_binary, Path(stage) / "mipsorcu-cli")
         if stage_command == "_failure_injection_auth":
@@ -869,6 +879,8 @@ def run(binary, pull, stage_command, cli_binary=None, mixed_fixture_binary=None)
                 "_outage_server": (),
                 "_scheduler_settlement": ("disposable_scheduler_settlement.py",),
                 "_auxiliary_activation": ("disposable_auxiliary_activation.py",),
+                "_scheduler_business_recovery": ("disposable_auxiliary_activation.py",
+                    "disposable_scheduler_business_recovery.py", "disposable_scheduler_settlement.py"),
                 "_mixed_rotation": ("disposable_mixed_rotation.py",),
                 "_failure_injection_auditor_boundary": (),
                 "_failure_injection_audit": ("disposable_audit.py",),
@@ -1096,7 +1108,10 @@ FROM public.rpc_register_ledger_signing_public_key(1, decode(:'public_key', 'hex
         if stage_command == "_mixed_rotation":
             from disposable_mixed_rotation import run_mixed_e2e
 
-            run_mixed_e2e(docker, runner, postgres, run_id, psql, config, checked, runner_command)
+            run_mixed_e2e(docker, runner, postgres, run_id, psql, config, key, checked, runner_command)
+        elif stage_command == "_scheduler_business_recovery":
+            from disposable_scheduler_business_recovery import run_business_recovery_e2e
+            run_business_recovery_e2e(docker, runner, postgres, run_id, psql, config, key, checked, runner_command)
         elif stage_command == "_auxiliary_activation":
             from disposable_auxiliary_activation import run_activation_e2e
 
@@ -1764,8 +1779,10 @@ def suite(stage):
         scheduler_settlement_fault = None
         if stage == "_scheduler_settlement":
             from disposable_scheduler_settlement import SchedulerSettlementFault
-
             scheduler_settlement_fault = SchedulerSettlementFault()
+        elif stage == "_scheduler_business_fixture":
+            from disposable_scheduler_business_recovery import BusinessRecoveryObservation
+            scheduler_settlement_fault = BusinessRecoveryObservation()
         with ThreadingHTTPServer(
             (LOOPBACK, API_PORT),
             partial(
@@ -1782,11 +1799,17 @@ def suite(stage):
             ),
         ) as gateway:
             threading.Thread(target=gateway.serve_forever, daemon=True).start()
-            if stage in ("_mixed_attempt", "_mixed_finish", "_mixed_verify", "_mixed_ledger"):
+            if stage in ("_mixed_attempt", "_mixed_finish", "_mixed_verify", "_mixed_ledger",
+                         "_mixed_retirement_plan", "_mixed_retired_cli", "_mixed_retirement_migrate"):
                 from disposable_mixed_rotation import run_command_phase
 
                 try:
-                    sys.stdout.write(json.dumps(run_command_phase(stage, config, app_env, scratch, checked)))
+                    if stage == "_mixed_retired_cli":
+                        audit_boundary_capture.set()
+                    result = run_command_phase(stage, config, app_env, scratch, checked)
+                    if stage == "_mixed_retired_cli" and audit_boundary_events:
+                        raise RuntimeError("retired CLI unexpectedly sent a request")
+                    sys.stdout.write(json.dumps(result))
                 finally:
                     gateway.shutdown()
                 return
@@ -1795,6 +1818,15 @@ def suite(stage):
 
                 try:
                     sys.stdout.write(json.dumps(run_read_phase(stage, config, app_env, checked)))
+                finally:
+                    gateway.shutdown()
+                return
+            if stage == "_scheduler_business_fixture":
+                from disposable_scheduler_business_recovery import run_fixture_phase
+                try:
+                    result = run_fixture_phase(config, app_env, scratch, scheduler_settlement_fault,
+                                               REST_PORT, INPUTS, checked)
+                    sys.stdout.write(json.dumps(result))
                 finally:
                     gateway.shutdown()
                 return
@@ -2024,6 +2056,7 @@ def main():
         ["_kek_rotation"],
         ["_scheduler_recovery_status"],
         ["_scheduler_settlement"],
+        ["_scheduler_business_fixture"],
         ["_mixed_fixture"],
         ["_mixed_fixture_verify"],
         ["_mixed_before"],
@@ -2032,6 +2065,9 @@ def main():
         ["_mixed_after"],
         ["_mixed_verify"],
         ["_mixed_ledger"],
+        ["_mixed_retirement_plan"],
+        ["_mixed_retired_cli"],
+        ["_mixed_retirement_migrate"],
         ["_auxiliary_before"],
         ["_auxiliary_plan"],
         ["_auxiliary_no_pin"],
@@ -2092,6 +2128,13 @@ def main():
         const="_auxiliary_activation",
         help="verify explicit owner activation and independent auditor in the owned isolated disposable stack",
     )
+    modes.add_argument(
+        "--scheduler-business-recovery",
+        dest="stage_command", action="store_const", const="_scheduler_business_recovery",
+        help="explicit synthetic linked migration/restore bodies and active auxiliary operator settlement",
+    )
+    parser.add_argument("--scheduler-fixture-binary", type=Path,
+        help="Linux libtest executable; required exclusively by --scheduler-business-recovery")
     modes.add_argument(
         "--scheduler-settlement",
         dest="stage_command",
@@ -2157,7 +2200,10 @@ def main():
     args = parser.parse_args()
     if os.getuid() == 0:
         raise RuntimeError("refusing to run disposable E2E as host root")
-    if args.mixed_fixture_binary is None:
+    if args.scheduler_fixture_binary is not None:
+        run(args.binary, args.pull_images, args.stage_command, args.cli_binary,
+            args.mixed_fixture_binary, args.scheduler_fixture_binary)
+    elif args.mixed_fixture_binary is None:
         run(args.binary, args.pull_images, args.stage_command, args.cli_binary)
     else:
         run(args.binary, args.pull_images, args.stage_command, args.cli_binary, args.mixed_fixture_binary)

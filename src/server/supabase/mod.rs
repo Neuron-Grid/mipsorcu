@@ -58,8 +58,8 @@ pub use crate::types::supabase::{
     AppendLedgerEntryOutcome, EnvelopeMigrationApplyOutcome, EnvelopeMigrationApplyRow,
     EnvelopeMigrationBatchRow, EnvelopeMigrationFailureRow, EnvelopeMigrationStatus,
     IntegrityCheckSummary, IntegrityCheckViolationSummary, KeyRotationApplyOutcome,
-    KeyRotationApplyRow, KeyRotationBatchRow, KeyRotationCompleteOutcome, KeyRotationStatus,
-    LedgerAppendRpcFailure, LedgerEntryRpcParams, RestoreTestSampleRow, SecretAliasListRow,
-    SecretAliasResolveRow, SecretReadJoin, SecretVersionReadRow, SecretVersionRetentionSnapshot,
-    SecretVersionWriteStateRow, WriteSecretVersionOutcome, WriteSecretVersionParams,
+    KeyRotationCompleteOutcome, KeyRotationStatus, LedgerAppendRpcFailure, LedgerEntryRpcParams,
+    RestoreTestSampleRow, SecretAliasListRow, SecretAliasResolveRow, SecretReadJoin,
+    SecretVersionReadRow, SecretVersionRetentionSnapshot, SecretVersionWriteStateRow,
+    WriteSecretVersionOutcome, WriteSecretVersionParams,
 };

@@ -55,3 +55,7 @@ mod tests;
 #[cfg(test)]
 #[path = "../../tests/unit/server/scheduler/ledger_verification_count_tests.rs"]
 mod ledger_verification_count_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../tests/unit/server/scheduler/disposable_business_fixture.rs"]
+mod disposable_business_fixture;

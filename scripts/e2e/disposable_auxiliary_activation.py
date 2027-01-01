@@ -177,3 +177,6 @@ def run_activation_e2e(docker, runner, postgres, run_id, psql, config, public_ke
            and verified.get("checked_chain_count") == final["heads"] and verified.get("chain_entry_count") == final["secret_count"],
            "independent auditor and owned SQL evidence disagree")
     print("Passed genuine disposable owner plan, activation, unpinned denial, active user write/purge/decrypt and full auxiliary verification", flush=True)
+    # In-memory continuation for the separate opt-in fixture only. Ordinary
+    # activation mode ignores the returned value; no key material is printed.
+    return active, outcome

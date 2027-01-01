@@ -15,6 +15,8 @@ pub(crate) fn scheduler_success_recovery_job_allowed(job: &str) -> bool {
             | "monthly_signature_verify"
             | "quarterly_signing_key_review_reminder"
             | "quarterly_auditor_privilege_review_reminder"
+            | "quarterly_restore_drill_reminder"
+            | "daily_envelope_lazy_migration"
             | "monthly_digest_generate"
             | "monthly_archive_upload"
             | "monthly_timestamping_obtain"

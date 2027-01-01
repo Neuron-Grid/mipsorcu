@@ -1,7 +1,5 @@
-# DRAFT: do not publish or dispatch without owner authorization.
-# Replace EXPECTED_PRODUCT_TREE with the independently frozen final
-# source tree; placeholder fails closed before building.
-name: Isolated product activation and mixed rotation qualification
+# Owner-approved one-run isolated qualification; never deploy.
+name: Isolated product recovery and retirement qualification
 
 on:
   push:
@@ -14,22 +12,24 @@ concurrency:
   group: product-active-mixed-20270101
   cancel-in-progress: false
 
+env:
+  EXPECTED_PRODUCT_TREE: 3a6f1f3a60bd1ee720cf9a31634e2c891639cc93
+  WORKFLOW_PATH: .github/workflows/product-qualification.yml
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_BUILD_JOBS: '2'
+
 jobs:
-  isolated-product-qualification:
+  source:
     if: ${{ github.repository == 'Neuron-Grid/mipsorcu' && github.run_attempt == 1 }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    env:
-      EXPECTED_PRODUCT_TREE: b128ccf1188a251f2f7a1ffa85d032db32b9d914
-      WORKFLOW_PATH: .github/workflows/product-qualification.yml
-      CARGO_INCREMENTAL: '0'
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_BUILD_JOBS: '2'
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
           fetch-depth: 1
+          ref: ${{ github.sha }}
       - name: Independently bind exact source tree and scan tracked blobs
         shell: bash
         run: |
@@ -89,6 +89,16 @@ jobs:
           if bad:
               sys.exit("source shape scan failed; no build or test executed")
           PY
+  isolated-product-qualification:
+    needs: source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+          ref: ${{ github.sha }}
       - name: Standard runner and disk preflight
         shell: bash
         run: |
@@ -114,7 +124,31 @@ jobs:
           rustc +1.95.0 --version
           cargo +1.95.0 --version
           cargo +1.95.0 build --locked --bin mipsorcu --example disposable_legacy_fixture
+          cargo +1.95.0 test --locked --lib --no-run --message-format=json > "$RUNNER_TEMP/product-libtest.jsonl"
+          python3 - "$RUNNER_TEMP/product-libtest.jsonl" <<'PY'
+          import json, os, pathlib, sys
+          paths = []
+          for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
+              row = json.loads(line)
+              if (row.get('reason') == 'compiler-artifact' and row.get('profile', {}).get('test') is True
+                  and row.get('target', {}).get('name') == 'mipsorcu' and row.get('executable')):
+                  paths.append(pathlib.Path(row['executable']).resolve(strict=True))
+          assert len(paths) == 1
+          fixture = paths[0]
+          assert fixture.is_relative_to(pathlib.Path('target/debug/deps').resolve(strict=True))
+          assert fixture.is_file() and os.access(fixture, os.X_OK)
+          assert '\n' not in str(fixture) and '\r' not in str(fixture)
+          with open(os.environ['GITHUB_ENV'], 'a') as out:
+              out.write(f'SCHEDULER_FIXTURE_BINARY={fixture}\n')
+          PY
           sha256sum target/debug/mipsorcu target/debug/examples/disposable_legacy_fixture
+          # Independently bind one ignored test; do not run it outside the isolated harness.
+          fixture=$(sed -n 's/^SCHEDULER_FIXTURE_BINARY=//p' "$GITHUB_ENV" | tail -1)
+          test -x "$fixture"
+          sha256sum "$fixture"
+          listing=$("$fixture" --list --ignored --exact scheduler::disposable_business_fixture::disposable_linked_business_runs)
+          grep -Fx 'scheduler::disposable_business_fixture::disposable_linked_business_runs: test' <<< "$listing"
+          grep -Fx '1 test, 0 benchmarks' <<< "$listing"
           git diff --exit-code
       - name: Prepare fixed existing test images once
         id: images
@@ -151,6 +185,26 @@ jobs:
         run: >-
           python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu
           --mixed-rotation --mixed-fixture-binary target/debug/examples/disposable_legacy_fixture
+      - name: Check scope cleanup after retirement run
+        id: clean_mixed
+        if: ${{ !cancelled() && steps.images.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -z "$(docker ps -aq --filter label=mipsorcu.disposable-e2e)"
+          test -z "$(docker image ls -q --filter label=mipsorcu.disposable-e2e)"
+          free="$(df -Pk "$GITHUB_WORKSPACE")"
+          awk 'NR == 2 { ok = ($4 >= 3145728) } END { exit !ok }' <<< "$free"
+      - name: Actual isolated linked business recovery and signed settlement
+        id: business
+        if: ${{ !cancelled() && steps.images.outcome == 'success' && steps.clean_mixed.outcome == 'success' }}
+        timeout-minutes: 12
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu \
+            --scheduler-business-recovery --mixed-fixture-binary target/debug/examples/disposable_legacy_fixture \
+            --scheduler-fixture-binary "$SCHEDULER_FIXTURE_BINARY"
       - name: Record explicit qualification outcomes and cleanup status
         if: ${{ always() }}
         env:
@@ -159,10 +213,12 @@ jobs:
           ACTIVATION: ${{ steps.activation.outcome }}
           BETWEEN: ${{ steps.clean_activation.outcome }}
           MIXED: ${{ steps.mixed.outcome }}
+          BETWEEN_MIXED: ${{ steps.clean_mixed.outcome }}
+          BUSINESS: ${{ steps.business.outcome }}
         shell: bash
         run: |
           set -euo pipefail
-          printf 'build=%s images=%s activation=%s between=%s mixed=%s\n' "$BUILD" "$IMAGES" "$ACTIVATION" "$BETWEEN" "$MIXED"
+          printf 'build=%s images=%s activation=%s between=%s mixed=%s between_mixed=%s business=%s\n' "$BUILD" "$IMAGES" "$ACTIVATION" "$BETWEEN" "$MIXED" "$BETWEEN_MIXED" "$BUSINESS"
           owned_containers="$(docker ps -aq --filter label=mipsorcu.disposable-e2e)"
           owned_images="$(docker image ls -q --filter label=mipsorcu.disposable-e2e)"
           test -z "$owned_containers"
@@ -173,3 +229,53 @@ jobs:
           test "$ACTIVATION" = success
           test "$BETWEEN" = success
           test "$MIXED" = success
+          test "$BETWEEN_MIXED" = success
+          test "$BUSINESS" = success
+
+  rust-regression:
+    needs: source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+          ref: ${{ github.sha }}
+      - name: Full locked Rust and formatting
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.95.0 --profile minimal --component rustfmt --component clippy
+          rustup default 1.95.0
+          rustc --version
+          cargo --version
+          bash scripts/check-core.sh rust
+      - name: All disposable harness unit controls
+        run: |
+          set -euo pipefail
+          python3 -B scripts/tests/test_disposable_image_preflight.py
+          python3 -B scripts/tests/test_disposable_mixed_rotation.py
+          python3 -B scripts/tests/test_disposable_scheduler_business_recovery.py
+          git diff --exit-code
+
+  db-regression:
+    needs: source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+          ref: ${{ github.sha }}
+      - uses: supabase/setup-cli@d239d1052f6f024a8d746d7e5aeddead63b9cb53
+        with:
+          version: 2.122.1
+      - name: Start local disposable Supabase
+        id: supabase_start
+        run: supabase start > /dev/null
+      - name: All pgTAP including recovery and retirement SQL
+        run: bash scripts/check-core.sh db
+      - name: Stop this local Supabase only
+        if: ${{ always() && steps.supabase_start.outcome == 'success' }}
+        run: supabase stop --no-backup > /dev/null

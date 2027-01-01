@@ -3,16 +3,12 @@ use std::sync::Arc;
 use serde_json::json;
 
 use crate::audit::RequestId;
-use crate::crypto::{KeyWrapContext, unwrap_data_key, wrap_data_key};
 use crate::server::config::AppConfig;
 use crate::server::ledger_appender::LedgerAppender;
 use crate::server::supabase::SupabaseClient;
 use crate::types::KeyVersion;
-use crate::types::supabase::{
-    EnvelopeMigrationStatus, KeyRotationApplyRow, KeyRotationBatchRow, KeyRotationStatus,
-    V02KeyRotationApplyRow,
-};
-use crate::{LedgerEntryType, MasterKey, SecretVersionId, WrappedDek};
+use crate::types::supabase::{EnvelopeMigrationStatus, KeyRotationStatus, V02KeyRotationApplyRow};
+use crate::{LedgerEntryType, SecretVersionId, WrappedDek};
 
 use super::KeyRotationCliError;
 use super::audit_event::{
@@ -22,7 +18,6 @@ use super::audit_event::{
 use super::bytea::{decode_bytea, encode_bytea};
 use super::flags::{parse_key_version_flag, parse_positive_u32_flag};
 use super::ledger::{build_key_rotation_ledger_draft, sign_single_ledger_entry};
-use super::rotation_row::parse_rotation_batch_row;
 
 pub(super) async fn status(
     supabase_client: Arc<SupabaseClient>,
@@ -212,99 +207,6 @@ pub(super) async fn start_with_ledger(
     Ok(())
 }
 
-pub(super) async fn rewrap(
-    supabase_client: Arc<SupabaseClient>,
-    ledger_appender: Arc<LedgerAppender>,
-    config: &AppConfig,
-    args: &[String],
-) -> Result<(), KeyRotationCliError> {
-    let old_key_version = parse_key_version_flag(args, "--old-key-version")?;
-    let new_key_version = parse_key_version_flag(args, "--new-key-version")?;
-    let batch_limit = parse_positive_u32_flag(args, "--batch-limit")?;
-    let old_master_key = config
-        .master_key_ring
-        .get(old_key_version)
-        .map_err(|error| KeyRotationCliError::Config(error.to_string()))?;
-    let new_master_key = config
-        .master_key_ring
-        .get(new_key_version)
-        .map_err(|error| KeyRotationCliError::Config(error.to_string()))?;
-    let batch_rows = supabase_client
-        .call_list_key_rotation_batch(old_key_version, batch_limit)
-        .await?;
-
-    if batch_rows.is_empty() {
-        // A format-specific empty batch does not prove all old-key rows were rotated.
-        let status = supabase_client
-            .call_key_rotation_status(old_key_version)
-            .await?;
-        println!(
-            "key_rotation_rewrap processed_count=0 remaining_count={} old_key_version={} new_key_version={}",
-            status.remaining_count,
-            old_key_version.get(),
-            new_key_version.get()
-        );
-        return Ok(());
-    }
-
-    let apply_rows = rewrap_batch_rows(
-        old_master_key,
-        new_master_key,
-        old_key_version,
-        new_key_version,
-        batch_rows,
-    )?;
-
-    let status_before_apply = supabase_client
-        .call_key_rotation_status(old_key_version)
-        .await?;
-    let batch_size = u64::try_from(apply_rows.len())
-        .map_err(|_| KeyRotationCliError::Config("rotation batch size is invalid".to_owned()))?;
-    let remaining_count = compute_remaining_count(&status_before_apply, batch_size)?;
-    let request_id =
-        RequestId::generate().map_err(|error| KeyRotationCliError::Audit(error.to_string()))?;
-    let event = build_key_rotation_reencrypt_event(
-        &request_id,
-        old_key_version,
-        new_key_version,
-        batch_size,
-        batch_size,
-        remaining_count,
-    )?;
-    let ledger_draft = build_key_rotation_ledger_draft(
-        &event,
-        LedgerEntryType::KeyRotationReencrypted,
-        json!({
-            "old_key_version": old_key_version.get(),
-            "new_key_version": new_key_version.get(),
-            "batch_size": batch_size,
-            "processed_count": batch_size,
-            "remaining_count": remaining_count,
-        }),
-    )?;
-    let signed_entry = sign_single_ledger_entry(&ledger_appender, &ledger_draft).await?;
-    let outcome = supabase_client
-        .call_apply_key_rotation_batch(
-            &event,
-            &signed_entry,
-            old_key_version,
-            new_key_version,
-            apply_rows,
-        )
-        .await?;
-
-    println!(
-        "key_rotation_rewrap request_id={} processed_count={} remaining_count={} old_key_version={} new_key_version={}",
-        request_id.as_canonical_string(),
-        outcome.processed_count,
-        outcome.remaining_count,
-        old_key_version.get(),
-        new_key_version.get()
-    );
-    Ok(())
-}
-
-/// Rotate only the DEK envelope of v0.2 rows; all payload bytes remain unchanged.
 pub(super) async fn rewrap_v02(
     supabase_client: Arc<SupabaseClient>,
     ledger_appender: Arc<LedgerAppender>,
@@ -408,32 +310,6 @@ pub(super) async fn rewrap_v02(
         new_version.get()
     );
     Ok(())
-}
-
-/// バッチ各行のデータ鍵を旧マスター鍵で復号し新マスター鍵で再ラップする。
-fn rewrap_batch_rows(
-    old_master_key: &MasterKey,
-    new_master_key: &MasterKey,
-    old_key_version: KeyVersion,
-    new_key_version: KeyVersion,
-    batch_rows: Vec<KeyRotationBatchRow>,
-) -> Result<Vec<KeyRotationApplyRow>, KeyRotationCliError> {
-    let mut apply_rows = Vec::with_capacity(batch_rows.len());
-    for row in batch_rows {
-        let parsed = parse_rotation_batch_row(row, old_key_version)?;
-        let old_context = KeyWrapContext::new(parsed.secret_id.clone(), old_key_version);
-        let data_key = unwrap_data_key(old_master_key, &old_context, &parsed.encrypted_data_key)
-            .map_err(|error| KeyRotationCliError::Crypto(error.to_string()))?;
-        let new_context = KeyWrapContext::new(parsed.secret_id, new_key_version);
-        let rewrapped = wrap_data_key(new_master_key, &new_context, &data_key)
-            .map_err(|error| KeyRotationCliError::Crypto(error.to_string()))?;
-
-        apply_rows.push(KeyRotationApplyRow {
-            id: parsed.id,
-            encrypted_data_key: encode_bytea(rewrapped.as_bytes()),
-        });
-    }
-    Ok(apply_rows)
 }
 
 /// 適用前の残数からバッチ件数を差し引いた残数を算出する。

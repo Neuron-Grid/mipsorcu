@@ -82,8 +82,8 @@ curl -fsS "http://127.0.0.1:3000/ready"
 ## Master Key / KEK 更新（管理 CLI）
 
 v0.2 の KEK 更新では新旧鍵を同時に保持し、書込み側を新しい
-active key version に切り替えてから管理 CLI を使用します。旧形式の
-`rewrap` と v0.2 の `rewrap-v02` は処理対象を区別します。`rewrap-v02`
+active key version に切り替えてから管理 CLI を使用します。旧形式は
+`key-rotation --migrate-envelope` で移行します。v0.2 の `rewrap-v02`
 は既存の DEK を新しい active KEK へ再ラップし、秘密値の ciphertext、
 nonce、AAD、version ID は変更しません。更新対象の元の wrapped DEK と
 両方の version を DB でも照合し、監査イベント・署名台帳の追加と一つの
@@ -106,11 +106,35 @@ nonce、AAD、version ID は変更しません。更新対象の元の wrapped D
   削除しません。旧鍵を外した再起動後の獲得・復号・整合性・署名検証、
   復元手順の検証は運用者が隔離環境で資格確認する必要があります。
 
-旧形式専用の `rewrap` と対応する list/apply RPC の退役は別段階です。
-旧履歴の dual-path 読取りと `key-rotation --migrate-envelope` を継続し、
-全世代の残存・移行失敗を確認してから旧 writer を停止し、対応する DB
-migration とバイナリを同版で切り替えます。未移行の旧鍵を削除したり、
-旧バイナリと新しい RPC 契約の混在運用を行ったりしないでください。
+旧形式専用の `key-rotation rewrap` はこの版の SBC CLI から退役します。
+旧形式の dual-path 読取りと `key-rotation --migrate-envelope` は維持します。
+migration 1720 の適用だけでは旧 list/apply RPC の実行権を取り消しません。
+実環境で次の資格を完了した運用者が明示的に DB owner の既存接続で実行します。
+
+1. 全 writer を停止し、全世代の移行および署名付き完了を確認します。旧鍵なしの
+   再起動・current の認証復号、復元、整合性、台帳署名検証を隔離環境で確認します。
+2. 独立経路で固定した署名公開鍵 registry、対象 DB の global head と
+   完了 entry ID を使用して、SBC で読み取り専用の計画を生成します。
+
+   `mipsorcu key-rotation retirement-plan --old-key-version <old> --new-key-version <new> --expected-global-sequence <seq> --expected-global-hash <hash> --completion-entry-id <uuid> --format json`
+
+   全局台帳の署名・連鎖と選択した完了 entry、全世代の旧鍵依存、
+   旧形式残存、移行失敗、形式不整合、実効 RPC 権限を照合します。補助 chain
+   有効時は独立 pin と全補助履歴も照合します。計画は deployment digest
+   に結び付けられ、独立登録済み active SBC 鍵で署名します。DB 更新、旧鍵の
+   削除、退役の承認は行いません。
+3. 運用者が実ターゲット・同版切替・署名済み計画の完全性を確認し、出力の
+   owner SQL を同じ対象の DB owner 接続で明示的に実行します。SQL は状態を
+   ロックして再照合し、両旧 RPC の権限取消を一つのトランザクションで行い、
+   残る移行 RPC の権限を確認します。不一致時は中断し、自動再実行しません。
+   DB owner が署名済み計画を判断・確認する信頼境界であり、SQL 自体は
+   SBC の Ed25519 署名を暗号検証する実装ではありません。計画と receipt を
+   運用記録として保持してください。
+4. 同版 DB とバイナリを切り替えます。新旧 writer の混在運用は禁止です。
+   旧 RPC の権限取消後も、旧データ読取り・envelope 移行と DB legacy 互換
+   書込み分岐は維持します。通常 SBC 新規 writer は v0.2 のみを使用します。
+   DB owner の信頼前提は不変であり、新しい legacy 行の出現を永久に禁止する
+   DB 制約や不可逆な singleton 状態を導入する機能ではありません。
 
 ## 利用者向け CLI（初期実装）
 
@@ -136,7 +160,7 @@ SBC 管理用の `mipsorcu scheduler recovery-status --job <job_name> --format j
 
 ### 監査付き保留解除 (単一 SBC / Unix)
 
-`monthly_hash_chain_verify`、`monthly_signature_verify`、`quarterly_signing_key_review_reminder`、`quarterly_auditor_privilege_review_reminder` の成功記録と、以下の追加条件を満たす `monthly_digest_generate` 、`monthly_archive_upload`、`monthly_timestamping_obtain` のみが対象です。四半期の2 reminder は監査のみを行い、鍵や権限を変更せず、自動補完も行いません。その他の job は外部副作用を独立確認できないため保留を維持します。従来のランダム owner の run も解除できません。
+`monthly_hash_chain_verify`、`monthly_signature_verify`、`quarterly_signing_key_review_reminder`、`quarterly_auditor_privilege_review_reminder` の成功記録と、以下の追加条件を満たす `monthly_digest_generate` 、`monthly_archive_upload`、`monthly_timestamping_obtain`、`quarterly_restore_drill_reminder`、`daily_envelope_lazy_migration` のみが対象です。四半期の2 reminder は監査のみを行い、鍵や権限を変更せず、自動補完も行いません。その他の job は外部副作用を独立確認できないため保留を維持します。従来のランダム owner の run も解除できません。
 
 管理者は、SBC 上の排他ロックが有効な永続ローカルファイルシステム（NFS 等の共有 FS は対象外）の専用 0700 ディレクトリ下の絶対パスを `MIPSORCU_SCHEDULER_RECOVERY_SCOPE` に固定し、server と管理 CLI に同じ環境変数を渡します。server の初回起動時には 0600 の32バイト乱数ファイルを作成して同期し、以後は同一ファイルに排他ロックを保持して実行します。ファイルの内容・実体・権限を検査し、job・UTC slot と結び付けて owner を導出します。内容を出力しません。このファイルをコピー・削除・交換してはならず、ディレクトリの所有者・祖先・ファイルシステムを信頼できるホスト管理者が維持することが前提です。異なるホスト、異なる scope、旧 owner、破損したファイルからの保留解除はできません。scope 未設定なら従来の通常実行のみです。
 
@@ -149,6 +173,12 @@ server を停止した状態で `mipsorcu scheduler recovery-settle --job <job_n
 `monthly_archive_upload` は migration 1660 以後、AWS general-purpose S3 の標準 HTTPS endpoint、COMPLIANCE、有効な保持期限、上書き禁止、運用者が独立確認した12桁AWS bucket owner ID（`MIPSORCU_ARCHIVE_S3_RECOVERY_EXPECTED_BUCKET_OWNER`）をすべて満たす限定経路を追加します。この設定は保留解除証跡専用で、未設定・非対応S3互換・GOVERNANCE・local_dummy・権限不足の場合も通常のarchive動作は変更しませんが、ACKは出さず保留解除対象外です。既存の保存先受領を確認するため、成功監査と署名済業務台帳のexact request/ledger ID、対象月、digest hash、決定的object key、同一保存先/VersionId/packageのhash、保持期限を完了署名とACKに結び付けます。復旧CLIは同じbucket ownerを署名したread-only GETで、現在の同一versionの正確なpackageと元のCOMPLIANCE保持期間が有効であることを確認し、署名済global chain・DB照合を経て解除します。PUT・再送・旧slot実行はしません。VersionIdやowner IDそのもの、資格情報は台帳に保存しません。追加確認に必要な `s3:GetObjectRetention` は運用者が別途判断してください。S3互換一般の復旧資格と実際のAWS本番接続は未検証です。これは受領済みversionの事実を検証するもので、将来の最新versionやprovider障害の不在を永続保証するものではありません。
 
 `monthly_timestamping_obtain` は migration 1680 以後、上記と同等のAWS保存先条件を満たす、既に保存された RFC3161 token（64KiB以下）の限定復旧経路です。通常のTSA発行と保存処理は変更せず、成功した業務台帳・監査と一意request・対象月・署名済digest・token hash・決定的 `timestamping/YYYY-MM/token.tsr`・同一version/保存先・独立CA集合のdigestを完了署名とACKに拘束します。解除時に追加のTSA通信やPUTを行わず、同じversionのread-only GET・独立CAの完全オフライン検証・元の保持期限の有効性・DB/署名/停止証明をすべて再確認します。dummy、不明、旧証跡、CA集合変更、非対応S3互換、権限不足は保留。TSAの実サービスやAWSへの実接続、本番での自然slotは未検証です。
+
+`quarterly_restore_drill_reminder` は migration 1710 以後、そのrunの成功したSBC内current ciphertextサンプル復号検査に限ります。成功監査・署名済み `restore_test_completed` のexact request/ledger/hash、サンプル件数、全件成功・失敗0、空なら正規の `no_current_secret_versions`、時系列と独立DB照合、完了ACKと旧プロセス停止をすべて要求します。実バックアップ復元・将来の復号可能性・SIEM配信成否を証明するものではありません。sampleの再取得や再復号、SIEM再送は保留解除から行いません。旧runや証拠不足の場合は保留を維持します。
+
+`daily_envelope_lazy_migration` は migration 1730 以後、永続scope付き新runの各成功batchをexact job/slot/owner/generationと連続ordinalに拘束する限定解除を追加します。既存のバッチ処理・max_batches設定・通常operator CLIは維持し、復旧資格は最大20件、選択=全件成功、失敗0、独立確認できる全署名済みreceiptと当該実行時に捕捉したreceiptの一致のみです。正規scalar manifestとSHA3-256 bindingを完了署名/ACKへ含め、DBは同一tx内で全typed行を独立抽出しmanifestを完全照合します。DBで新規hash方式を使わず、secret/version row ID・暗号文は監査に追加しません。資格上限超・証拠不足・旧runは保留し、通常業務成功は変更しません。0 batchは実bodyの選択/成功/失敗0と空manifestの一致を要求します。全legacy移行完了は主張せず、旧slotの移行再実行はしません。
+
+
 
 
 ## テスト

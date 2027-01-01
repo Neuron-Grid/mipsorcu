@@ -74,6 +74,10 @@ struct VerifiedRecord {
     archive_reference: Option<crate::types::SchedulerArchiveReference>,
     #[serde(skip_serializing_if = "Option::is_none")]
     timestamp_reference: Option<crate::types::SchedulerTimestampReference>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    restore_reference: Option<crate::types::SchedulerRestoreReference>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    migration_reference: Option<crate::types::SchedulerMigrationReference>,
     #[serde(skip)]
     digest_material: Option<crate::ledger::SignedMonthlyDigest>,
     observed_chain_head_sequence: u64,
@@ -493,6 +497,149 @@ async fn verify_timestamp_reference(
     Some(reference)
 }
 
+/// Independently check the exact completed restore-test business audit and
+/// signed global-ledger row. The result is historical local sample success,
+/// not external backup restore, SIEM delivery or current data availability.
+async fn verify_restore_reference(
+    client: &SupabaseClient,
+    candidate: &RecoveryCompletionCandidate,
+    completion: &LedgerVerificationMaterialRow,
+    rows: &[LedgerVerificationMaterialRow],
+) -> Option<crate::types::SchedulerRestoreReference> {
+    let reference =
+        crate::types::SchedulerRestoreReference::from_record(completion.payload.as_object()?)?;
+    let metadata = candidate.audit_metadata.as_ref()?;
+    let audit = crate::types::SchedulerRestoreReference::from_record(metadata.as_object()?)?;
+    if reference != audit || reference.restore_ledger_sequence_no >= candidate.sequence_no {
+        return None;
+    }
+    let mut matches = rows.iter().filter(|row| {
+        row.entry_type == "restore_test_completed" && row.request_id == reference.restore_request_id
+    });
+    let row = matches.next()?;
+    let row_time = OffsetDateTime::parse(&row.source_event_at, &Rfc3339).ok()?;
+    let completed = OffsetDateTime::parse(&completion.source_event_at, &Rfc3339).ok()?;
+    let started = OffsetDateTime::parse(metadata["started_at"].as_str()?, &Rfc3339).ok()?;
+    if matches.next().is_some()
+        || row.sequence_no.as_i64().ok() != Some(reference.restore_ledger_sequence_no)
+        || row.ledger_entry_id.as_canonical_string() != reference.restore_ledger_entry_id
+        || row.entry_hash.to_hex() != reference.restore_ledger_entry_hash
+        || row.source_event_id.as_deref() != Some(reference.restore_audit_event_id.as_str())
+        || row.result != "success"
+        || row.error_code.is_some()
+        || row.actor_user_id.is_some()
+        || row.actor_device_id.is_some()
+        || row.target_secret_id.is_some()
+        || row.target_secret_version_id.is_some()
+        || row.payload["sample_count"].as_u64() != Some(u64::from(reference.restore_sample_count))
+        || row.payload["success_count"].as_u64() != Some(u64::from(reference.restore_sample_count))
+        || row.payload["failure_count"].as_u64() != Some(0)
+        || row.payload["trigger"].as_str() != Some("background")
+        || started > row_time
+        || row_time > completed
+    {
+        return None;
+    }
+    let request = RequestId::parse(&reference.restore_request_id).ok()?;
+    if client
+        .scheduler_restore_reference(&request)
+        .await
+        .ok()
+        .flatten()
+        .as_ref()
+        != Some(&reference)
+    {
+        return None;
+    }
+    Some(reference)
+}
+
+/// Check every linked migration business transaction in the exact historical
+/// workset. This proves only the bounded run's successful mutations, not that
+/// all legacy data was converted or that the rows remain unchanged today.
+async fn verify_migration_reference(
+    client: &SupabaseClient,
+    candidate: &RecoveryCompletionCandidate,
+    completion: &LedgerVerificationMaterialRow,
+    rows: &[LedgerVerificationMaterialRow],
+) -> Option<crate::types::SchedulerMigrationReference> {
+    use crate::types::{MigrationRunIdentity, SchedulerMigrationReference};
+    let payload = completion.payload.as_object()?;
+    let identity = MigrationRunIdentity::from_record(payload)?;
+    let reference = SchedulerMigrationReference::from_record(payload)?;
+    let metadata = candidate.audit_metadata.as_ref()?;
+    let audit = SchedulerMigrationReference::from_record(metadata.as_object()?)?;
+    if reference != audit {
+        return None;
+    }
+    let started = OffsetDateTime::parse(metadata["started_at"].as_str()?, &Rfc3339).ok()?;
+    let completed = OffsetDateTime::parse(&completion.source_event_at, &Rfc3339).ok()?;
+    let max_batches = metadata["result_summary"]["max_batches"].as_u64()?;
+    let batch_size = metadata["result_summary"]["batch_size"].as_u64()?;
+    if u64::from(reference.batch_count) > max_batches || batch_size == 0 || batch_size > 1000 {
+        return None;
+    }
+    let actual = client
+        .scheduler_migration_receipts(&identity)
+        .await
+        .ok()
+        .flatten()?;
+    if SchedulerMigrationReference::from_rows(
+        &identity,
+        actual,
+        reference.batch_count,
+        reference.selected_count,
+        reference.success_count,
+        reference.failure_count,
+    )
+    .as_ref()
+        != Some(&reference)
+    {
+        return None;
+    }
+    let linked_rows: Vec<_> = rows
+        .iter()
+        .filter(|row| {
+            row.entry_type == "envelope_migration_batch_completed"
+                && row
+                    .payload
+                    .as_object()
+                    .and_then(MigrationRunIdentity::from_record)
+                    .as_ref()
+                    == Some(&identity)
+        })
+        .collect();
+    if linked_rows.len() != reference.rows.len() {
+        return None;
+    }
+    for (row, receipt) in linked_rows.into_iter().zip(&reference.rows) {
+        let row_time = OffsetDateTime::parse(&row.source_event_at, &Rfc3339).ok()?;
+        if row.sequence_no.as_i64().ok() != Some(receipt.sequence_no)
+            || receipt.sequence_no >= candidate.sequence_no
+            || row.ledger_entry_id.as_canonical_string() != receipt.ledger_entry_id
+            || row.entry_hash.to_hex() != receipt.entry_hash
+            || row.source_event_id.as_deref() != Some(receipt.audit_event_id.as_str())
+            || row.request_id != receipt.request_id
+            || row.result != "success"
+            || row.error_code.is_some()
+            || row.actor_user_id.is_some()
+            || row.actor_device_id.is_some()
+            || row.target_secret_id.is_some()
+            || row.target_secret_version_id.is_some()
+            || row.payload["migration_batch_ordinal"].as_u64() != Some(u64::from(receipt.ordinal))
+            || row.payload["batch_size"].as_u64() != Some(u64::from(receipt.batch_size))
+            || row.payload["success_count"].as_u64() != Some(u64::from(receipt.success_count))
+            || row.payload["failure_count"].as_u64() != Some(0)
+            || u64::from(receipt.batch_size) > batch_size
+            || started > row_time
+            || row_time > completed
+        {
+            return None;
+        }
+    }
+    Some(reference)
+}
+
 pub(super) async fn observe_completion(
     client: &std::sync::Arc<SupabaseClient>,
     observation: RecoveryReport,
@@ -600,9 +747,29 @@ pub(super) async fn observe_completion(
         } else {
             None
         };
+        let needs_restore = snapshot.job_name == "quarterly_restore_drill_reminder";
+        let restore_reference = if needs_restore {
+            match material {
+                Some(row) => verify_restore_reference(client, candidate, row, &rows).await,
+                None => None,
+            }
+        } else {
+            None
+        };
+        let needs_migration = snapshot.job_name == "daily_envelope_lazy_migration";
+        let migration_reference = if needs_migration {
+            match material {
+                Some(row) => verify_migration_reference(client, candidate, row, &rows).await,
+                None => None,
+            }
+        } else {
+            None
+        };
         let verified = (!needs_digest || digest_reference.is_some())
             && (!needs_archive || archive_reference.is_some())
             && (!needs_timestamp || timestamp_reference.is_some())
+            && (!needs_restore || restore_reference.is_some())
+            && (!needs_migration || migration_reference.is_some())
             && start_id.is_some()
             && material.is_some_and(|row| matches_record(candidate, row, snapshot, run, &slot))
             && super::super::jobs::verify_signature_rows(rows.clone())?.valid
@@ -633,6 +800,8 @@ pub(super) async fn observe_completion(
                 digest_reference,
                 archive_reference,
                 timestamp_reference,
+                restore_reference,
+                migration_reference,
                 digest_material,
                 observed_chain_head_sequence: head.last_sequence_no(),
                 observed_chain_head_hash: head.last_entry_hash().to_hex(),
@@ -920,6 +1089,13 @@ async fn settle_with_scope(
     if let Some(reference) = timestamp_reference {
         reference.insert_into(&mut payload_value);
     }
+    if let Some(reference) = record.restore_reference.as_ref() {
+        reference.insert_into(&mut payload_value);
+    }
+    if let Some(reference) = record.migration_reference.as_ref() {
+        reference.insert_into(&mut payload_value);
+    }
+
     let timestamp = SourceEventAt::now_utc().map_err(|_| "scheduler recovery time invalid")?;
     let mut audit_value = payload_value.clone();
     audit_value["source_event_at"] = serde_json::json!(timestamp.as_str());
@@ -1755,6 +1931,359 @@ mod tests {
     }
 
     #[cfg(unix)]
+    struct RestoreFixture {
+        reference: crate::types::SchedulerRestoreReference,
+        row: Value,
+    }
+
+    #[cfg(unix)]
+    fn restore_settlement_fixture(
+        slot: &str,
+        owner: &str,
+        binding: &str,
+    ) -> (
+        RecoverySnapshot,
+        RecoveryCompletionCandidate,
+        LedgerVerificationMaterialRow,
+        RestoreFixture,
+    ) {
+        let job = "quarterly_restore_drill_reminder";
+        let (snapshot, mut candidate, _) = fixture_for(job, slot, owner);
+        let mut seed = [0; 32];
+        getrandom::fill(&mut seed).unwrap();
+        let version = LedgerSignatureKeyVersion::new(1).unwrap();
+        let key = LedgerSigningKey::from_secret_key_bytes(version, &seed).unwrap();
+        let pubkey = format!("\\x{}", hex::encode(key.verification_key().as_bytes()));
+        let make = |n, kind, at: &str, payload, prev| {
+            LedgerEntryDraft::new(LedgerEntryDraftParts {
+                ledger_entry_id: LedgerEntryId::generate().unwrap(),
+                sequence_no: LedgerSequenceNo::new(n).unwrap(),
+                entry_type: kind,
+                source_event_at: SourceEventAt::parse(at).unwrap(),
+                request_id: RequestId::generate().unwrap(),
+                source_event_id: Some(AuditEventId::generate().unwrap()),
+                target_secret_id: None,
+                target_secret_version_id: None,
+                actor_user_id: None,
+                actor_device_id: None,
+                result: LedgerResult::Success,
+                error_code: None,
+                payload: LedgerPayload::new(kind, payload).unwrap(),
+                previous_entry_hash: prev,
+                signature_key_version: version,
+            })
+            .unwrap()
+            .sign(&key)
+            .unwrap()
+        };
+        let row = |entry: &crate::ledger::SignedLedgerEntry| {
+            json!({
+                "ledger_entry_id":entry.ledger_entry_id().as_canonical_string(),"sequence_no":entry.sequence_no().get(),
+                "entry_hash":entry.entry_hash().to_bytea_hex(),"previous_entry_hash":entry.previous_entry_hash().to_bytea_hex(),
+                "signature":entry.signature().to_bytea_hex(),"signature_key_version":version.get(),"entry_type":entry.entry_type().as_str(),
+                "source_event_at":entry.source_event_at().as_str(),"request_id":entry.request_id().as_canonical_string(),
+                "source_event_id":entry.source_event_id().unwrap().as_canonical_string(),"target_secret_id":null,"target_secret_version_id":null,
+                "actor_user_id":null,"actor_device_id":null,"result":"success","error_code":null,"payload":entry.payload().as_value(),
+                "canonicalization_version":LEDGER_CANONICALIZATION_VERSION_V1 as i32,"hash_algorithm":LEDGER_HASH_ALGORITHM_SHA3_256,
+                "signature_algorithm":LEDGER_SIGNATURE_ALGORITHM_ED25519,"pk_key_version":1,"pk_public_key":pubkey,
+                "pk_algorithm":"ed25519","pk_status":"active","pk_created_at":null,"pk_activated_at":null,"pk_retired_at":null
+            })
+        };
+        let count = if slot.starts_with("2026-10") { 0 } else { 2 };
+        let at = (OffsetDateTime::parse(slot, &Rfc3339).unwrap() + time::Duration::seconds(3))
+            .format(&Rfc3339)
+            .unwrap();
+        let business = make(
+            1,
+            LedgerEntryType::RestoreTestCompleted,
+            &at,
+            json!({
+                "sample_count":count,"success_count":count,"failure_count":0,"trigger":"background","duration_ms":10
+            }),
+            LedgerHash::genesis(),
+        );
+        let reference = crate::types::SchedulerRestoreReference {
+            restore_ledger_entry_id: business.ledger_entry_id().as_canonical_string(),
+            restore_ledger_entry_hash: business.entry_hash().to_hex(),
+            restore_ledger_sequence_no: 1,
+            restore_request_id: business.request_id().as_canonical_string(),
+            restore_audit_event_id: business.source_event_id().unwrap().as_canonical_string(),
+            restore_sample_count: count,
+        };
+        let mut payload = json!({"job_name":job,"scheduled_at":slot,"scheduler_owner_id":owner,"scheduler_generation":1,"trigger":"background","duration_ms":58000,"completion_ack_binding":binding});
+        reference.insert_into(&mut payload);
+        let audit = candidate.audit_metadata.as_mut().unwrap();
+        reference.insert_into(audit);
+        audit["completion_ack_binding"] = json!(binding);
+        let completion = make(
+            2,
+            LedgerEntryType::SchedulerJobCompleted,
+            audit["source_event_at"].as_str().unwrap(),
+            payload,
+            business.entry_hash(),
+        );
+        candidate.sequence_no = 2;
+        candidate.ledger_entry_id = completion.ledger_entry_id().as_canonical_string();
+        candidate.entry_hash = completion.entry_hash().to_bytea_hex();
+        candidate.audit_event_id =
+            Some(completion.source_event_id().unwrap().as_canonical_string());
+        candidate.audit_request_id = Some(completion.request_id().as_canonical_string());
+        (
+            snapshot,
+            candidate,
+            LedgerVerificationMaterialRow {
+                ledger_entry_id: completion.ledger_entry_id().clone(),
+                sequence_no: completion.sequence_no(),
+                entry_hash: completion.entry_hash(),
+                previous_entry_hash: completion.previous_entry_hash(),
+                signature: completion.signature(),
+                signature_key_version: version,
+                entry_type: completion.entry_type().as_str().into(),
+                source_event_at: completion.source_event_at().as_str().into(),
+                request_id: completion.request_id().as_canonical_string(),
+                source_event_id: Some(completion.source_event_id().unwrap().as_canonical_string()),
+                target_secret_id: None,
+                target_secret_version_id: None,
+                actor_user_id: None,
+                actor_device_id: None,
+                result: "success".into(),
+                error_code: None,
+                payload: completion.payload().as_value(),
+                canonicalization_version: LEDGER_CANONICALIZATION_VERSION_V1 as i32,
+                hash_algorithm: LEDGER_HASH_ALGORITHM_SHA3_256.into(),
+                signature_algorithm: LEDGER_SIGNATURE_ALGORITHM_ED25519.into(),
+                pk_key_version: Some(1),
+                pk_public_key: Some(pubkey.clone()),
+                pk_algorithm: Some("ed25519".into()),
+                pk_status: Some("active".into()),
+            },
+            RestoreFixture {
+                reference,
+                row: row(&business),
+            },
+        )
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restore_settlement_requires_the_exact_signed_internal_result() {
+        settlement_for(
+            "quarterly_restore_drill_reminder",
+            "2027-01-01T05:00:00Z",
+            false,
+        )
+        .await;
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn empty_but_successful_restore_sample_can_settle_without_repeating() {
+        settlement_for(
+            "quarterly_restore_drill_reminder",
+            "2026-10-01T05:00:00Z",
+            false,
+        )
+        .await;
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mismatched_restore_business_reference_keeps_held_run() {
+        settlement_for(
+            "quarterly_restore_drill_reminder",
+            "2027-01-01T05:00:00Z",
+            true,
+        )
+        .await;
+    }
+
+    #[cfg(unix)]
+    struct MigrationFixture {
+        reference: crate::types::SchedulerMigrationReference,
+        rows: Vec<Value>,
+    }
+
+    #[cfg(unix)]
+    fn migration_settlement_fixture(
+        slot: &str,
+        owner: &str,
+        binding: &str,
+    ) -> (
+        RecoverySnapshot,
+        RecoveryCompletionCandidate,
+        LedgerVerificationMaterialRow,
+        MigrationFixture,
+    ) {
+        let job = "daily_envelope_lazy_migration";
+        let (snapshot, mut candidate, _) = fixture_for(job, slot, owner);
+        let mut seed = [0; 32];
+        getrandom::fill(&mut seed).unwrap();
+        let version = LedgerSignatureKeyVersion::new(1).unwrap();
+        let key = LedgerSigningKey::from_secret_key_bytes(version, &seed).unwrap();
+        let pubkey = format!("\\x{}", hex::encode(key.verification_key().as_bytes()));
+        let make = |n, kind, at: &str, payload, prev| {
+            LedgerEntryDraft::new(LedgerEntryDraftParts {
+                ledger_entry_id: LedgerEntryId::generate().unwrap(),
+                sequence_no: LedgerSequenceNo::new(n).unwrap(),
+                entry_type: kind,
+                source_event_at: SourceEventAt::parse(at).unwrap(),
+                request_id: RequestId::generate().unwrap(),
+                source_event_id: Some(AuditEventId::generate().unwrap()),
+                target_secret_id: None,
+                target_secret_version_id: None,
+                actor_user_id: None,
+                actor_device_id: None,
+                result: LedgerResult::Success,
+                error_code: None,
+                payload: LedgerPayload::new(kind, payload).unwrap(),
+                previous_entry_hash: prev,
+                signature_key_version: version,
+            })
+            .unwrap()
+            .sign(&key)
+            .unwrap()
+        };
+        let row = |entry: &crate::ledger::SignedLedgerEntry| {
+            json!({
+                "ledger_entry_id":entry.ledger_entry_id().as_canonical_string(),"sequence_no":entry.sequence_no().get(),
+                "entry_hash":entry.entry_hash().to_bytea_hex(),"previous_entry_hash":entry.previous_entry_hash().to_bytea_hex(),
+                "signature":entry.signature().to_bytea_hex(),"signature_key_version":version.get(),"entry_type":entry.entry_type().as_str(),
+                "source_event_at":entry.source_event_at().as_str(),"request_id":entry.request_id().as_canonical_string(),
+                "source_event_id":entry.source_event_id().unwrap().as_canonical_string(),"target_secret_id":null,"target_secret_version_id":null,
+                "actor_user_id":null,"actor_device_id":null,"result":"success","error_code":null,"payload":entry.payload().as_value(),
+                "canonicalization_version":LEDGER_CANONICALIZATION_VERSION_V1 as i32,"hash_algorithm":LEDGER_HASH_ALGORITHM_SHA3_256,
+                "signature_algorithm":LEDGER_SIGNATURE_ALGORITHM_ED25519,"pk_key_version":1,"pk_public_key":pubkey,
+                "pk_algorithm":"ed25519","pk_status":"active","pk_created_at":null,"pk_activated_at":null,"pk_retired_at":null
+            })
+        };
+        let identity =
+            crate::types::MigrationRunIdentity::new(slot.into(), owner.into(), 1).unwrap();
+        let count: u32 = if slot.starts_with("2026-12-31") { 0 } else { 2 };
+        let mut business_rows = Vec::new();
+        let mut receipts = Vec::new();
+        let mut previous = LedgerHash::genesis();
+        for ordinal in 1..=count {
+            let at = (OffsetDateTime::parse(slot, &Rfc3339).unwrap()
+                + time::Duration::seconds(2 + i64::from(ordinal)))
+            .format(&Rfc3339)
+            .unwrap();
+            let mut batch = json!({"batch_size":1,"success_count":1,"failure_count":0});
+            identity.insert_batch_link(&mut batch, ordinal);
+            let entry = make(
+                u64::from(ordinal),
+                LedgerEntryType::EnvelopeMigrationBatchCompleted,
+                &at,
+                batch,
+                previous,
+            );
+            receipts.push(crate::types::MigrationBatchReceipt {
+                ordinal,
+                sequence_no: i64::from(ordinal),
+                ledger_entry_id: entry.ledger_entry_id().as_canonical_string(),
+                entry_hash: entry.entry_hash().to_hex(),
+                audit_event_id: entry.source_event_id().unwrap().as_canonical_string(),
+                request_id: entry.request_id().as_canonical_string(),
+                batch_size: 1,
+                success_count: 1,
+                failure_count: 0,
+            });
+            previous = entry.entry_hash();
+            business_rows.push(row(&entry));
+        }
+        let reference = crate::types::SchedulerMigrationReference::from_rows(
+            &identity,
+            receipts,
+            count,
+            u64::from(count),
+            u64::from(count),
+            0,
+        )
+        .unwrap();
+        let mut payload = json!({"job_name":job,"scheduled_at":slot,"scheduler_owner_id":owner,"scheduler_generation":1,"trigger":"background","duration_ms":58000,"completion_ack_binding":binding});
+        reference.insert_into(&mut payload);
+        let audit = candidate.audit_metadata.as_mut().unwrap();
+        reference.insert_into(audit);
+        audit["completion_ack_binding"] = json!(binding);
+        audit["result_summary"] = json!({"batch_size":10,"max_batches":10});
+        let completion = make(
+            u64::from(count) + 1,
+            LedgerEntryType::SchedulerJobCompleted,
+            audit["source_event_at"].as_str().unwrap(),
+            payload,
+            previous,
+        );
+        candidate.sequence_no = i64::from(count) + 1;
+        candidate.ledger_entry_id = completion.ledger_entry_id().as_canonical_string();
+        candidate.entry_hash = completion.entry_hash().to_bytea_hex();
+        candidate.audit_event_id =
+            Some(completion.source_event_id().unwrap().as_canonical_string());
+        candidate.audit_request_id = Some(completion.request_id().as_canonical_string());
+        (
+            snapshot,
+            candidate,
+            LedgerVerificationMaterialRow {
+                ledger_entry_id: completion.ledger_entry_id().clone(),
+                sequence_no: completion.sequence_no(),
+                entry_hash: completion.entry_hash(),
+                previous_entry_hash: completion.previous_entry_hash(),
+                signature: completion.signature(),
+                signature_key_version: version,
+                entry_type: completion.entry_type().as_str().into(),
+                source_event_at: completion.source_event_at().as_str().into(),
+                request_id: completion.request_id().as_canonical_string(),
+                source_event_id: Some(completion.source_event_id().unwrap().as_canonical_string()),
+                target_secret_id: None,
+                target_secret_version_id: None,
+                actor_user_id: None,
+                actor_device_id: None,
+                result: "success".into(),
+                error_code: None,
+                payload: completion.payload().as_value(),
+                canonicalization_version: LEDGER_CANONICALIZATION_VERSION_V1 as i32,
+                hash_algorithm: LEDGER_HASH_ALGORITHM_SHA3_256.into(),
+                signature_algorithm: LEDGER_SIGNATURE_ALGORITHM_ED25519.into(),
+                pk_key_version: Some(1),
+                pk_public_key: Some(pubkey.clone()),
+                pk_algorithm: Some("ed25519".into()),
+                pk_status: Some("active".into()),
+            },
+            MigrationFixture {
+                reference,
+                rows: business_rows,
+            },
+        )
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn migration_settlement_checks_every_linked_signed_batch() {
+        settlement_for(
+            "daily_envelope_lazy_migration",
+            "2027-01-01T04:00:00Z",
+            false,
+        )
+        .await;
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn migration_settlement_zero_workset_is_explicit_success_only() {
+        settlement_for(
+            "daily_envelope_lazy_migration",
+            "2026-12-31T04:00:00Z",
+            false,
+        )
+        .await;
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mismatched_migration_business_receipt_keeps_hold() {
+        settlement_for(
+            "daily_envelope_lazy_migration",
+            "2027-01-01T04:00:00Z",
+            true,
+        )
+        .await;
+    }
+
+    #[cfg(unix)]
     async fn settlement_for(job: &'static str, slot: &'static str, reject_reference: bool) {
         use super::super::super::recovery_scope::RecoveryScope;
         use crate::ledger::{LedgerSignature, SignedLedgerEntry, SignedLedgerEntryParts};
@@ -1786,18 +2315,29 @@ mod tests {
         };
         let intent = scope.prepare_ack(job, lease).unwrap();
         let binding = intent.binding().to_owned();
-        let (snapshot, candidate, material, digest_fixture) = if matches!(
-            job,
-            "monthly_digest_generate" | "monthly_archive_upload" | "monthly_timestamping_obtain"
-        ) {
-            let (snapshot, candidate, material, fixture) =
-                digest_settlement_fixture(job, slot, &owner, &binding);
-            (snapshot, candidate, material, Some(fixture))
-        } else {
-            let (snapshot, candidate, material) =
-                fixture_for_ack(job, slot, &owner, Some(&binding));
-            (snapshot, candidate, material, None)
-        };
+        let (snapshot, candidate, material, digest_fixture, restore_fixture, migration_fixture) =
+            if matches!(
+                job,
+                "monthly_digest_generate"
+                    | "monthly_archive_upload"
+                    | "monthly_timestamping_obtain"
+            ) {
+                let (snapshot, candidate, material, fixture) =
+                    digest_settlement_fixture(job, slot, &owner, &binding);
+                (snapshot, candidate, material, Some(fixture), None, None)
+            } else if job == "quarterly_restore_drill_reminder" {
+                let (snapshot, candidate, material, fixture) =
+                    restore_settlement_fixture(slot, &owner, &binding);
+                (snapshot, candidate, material, None, Some(fixture), None)
+            } else if job == "daily_envelope_lazy_migration" {
+                let (snapshot, candidate, material, fixture) =
+                    migration_settlement_fixture(slot, &owner, &binding);
+                (snapshot, candidate, material, None, None, Some(fixture))
+            } else {
+                let (snapshot, candidate, material) =
+                    fixture_for_ack(job, slot, &owner, Some(&binding));
+                (snapshot, candidate, material, None, None, None)
+            };
         let original_sequence = material.sequence_no.get();
         let next_sequence = original_sequence + 1;
         let signed = material.try_restore_signed_ledger_entry().unwrap();
@@ -1924,7 +2464,24 @@ mod tests {
             .map(|t| t.reference.clone());
         let mut timestamp_verifier = None;
 
+        let restore_reference = restore_fixture.as_ref().map(|f| f.reference.clone());
+        let migration_reference = migration_fixture.as_ref().map(|f| f.reference.clone());
         let mut materials = Vec::new();
+        if let Some(mut fixture) = restore_fixture {
+            if reject_reference {
+                fixture.reference.restore_sample_count = 3;
+            }
+            Mock::given(method("POST"))
+                .and(path("/rest/v1/rpc/rpc_scheduler_restore_reference"))
+                .and(body_json(
+                    json!({"p_request_id":fixture.reference.restore_request_id}),
+                ))
+                .respond_with(ResponseTemplate::new(200).set_body_json([&fixture.reference]))
+                .expect(1)
+                .mount(&mock)
+                .await;
+            materials.push(fixture.row);
+        }
         if let Some(mut fixture) = digest_fixture {
             if reject_digest {
                 fixture.reference.digest_request_id =
@@ -2016,6 +2573,24 @@ mod tests {
             }
             materials = fixture.preceding_rows;
         }
+        if let Some(mut fixture) = migration_fixture {
+            if reject_reference {
+                fixture.reference.rows[0].entry_hash = "cd".repeat(32);
+            }
+            Mock::given(method("POST"))
+                .and(path("/rest/v1/rpc/rpc_scheduler_migration_receipts"))
+                .and(body_json(
+                    json!({"p_slot":slot,"p_owner":owner,"p_generation":1}),
+                ))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"rows":fixture.reference.rows})),
+                )
+                .expect(1)
+                .mount(&mock)
+                .await;
+            materials = fixture.rows;
+        }
         materials.push(material_json);
         Mock::given(method("POST"))
             .and(path(
@@ -2046,6 +2621,8 @@ mod tests {
                 assert_eq!(body["p_payload"]["completion_ack_binding"],binding);
                 if let Some(reference)=archive_reference.as_ref(){let actual=crate::types::SchedulerArchiveReference::from_record(body["p_payload"].as_object().unwrap()).unwrap();assert_eq!(actual.business,reference.business);assert_eq!(actual.observation,reference.observation);}
                 if let Some(reference)=timestamp_reference.as_ref(){let actual=crate::types::SchedulerTimestampReference::from_record(body["p_payload"].as_object().unwrap()).unwrap();assert_eq!(&actual,reference);}
+                if let Some(reference)=restore_reference.as_ref(){let actual=crate::types::SchedulerRestoreReference::from_record(body["p_payload"].as_object().unwrap()).unwrap();assert_eq!(&actual,reference);}
+                if let Some(reference)=migration_reference.as_ref(){let actual=crate::types::SchedulerMigrationReference::from_record(body["p_payload"].as_object().unwrap()).unwrap();assert_eq!(&actual,reference);}
                 assert_eq!(body["p_payload"]["reconciled_entry_hash"],previous.to_hex());
                 assert_eq!(body["p_previous_entry_hash"],previous.to_bytea_hex());
                 let mut audit=body["p_metadata_json"].clone();
@@ -2107,6 +2684,11 @@ mod tests {
                 if reject_reference { 12 } else { 13 }
             } else if job == "monthly_timestamping_obtain" {
                 if reject_reference { 11 } else { 13 }
+            } else if matches!(
+                job,
+                "quarterly_restore_drill_reminder" | "daily_envelope_lazy_migration"
+            ) {
+                if reject_reference { 7 } else { 8 }
             } else if job == "monthly_digest_generate" && !reject_reference {
                 11
             } else {
@@ -2177,7 +2759,7 @@ mod tests {
                 &client,
                 &appender,
                 &scope,
-                "daily_envelope_lazy_migration",
+                "siem_buffer_flush",
                 None::<&crate::archive::s3::S3ImmutableArchiveBackend>,
                 None,
             )

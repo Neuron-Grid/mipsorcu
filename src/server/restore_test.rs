@@ -16,11 +16,30 @@ pub(crate) enum RestoreTestOutcome {
     Failure { error_code: &'static str },
 }
 
+/// Business result metadata available only after the existing audit and
+/// signed ledger success path completes; no sample identity or plaintext.
+pub(crate) struct RestoreTestCompletion {
+    pub(crate) request_id: RequestId,
+    pub(crate) sample_count: u64,
+    pub(crate) sample_limit: u32,
+}
+
 pub async fn run_restore_test_once(
     state: &AppState,
     sample_limit: u32,
     trigger: AuditTrigger,
 ) -> RestoreTestOutcome {
+    match run_restore_test_once_with_completion(state, sample_limit, trigger).await {
+        Ok(_) => RestoreTestOutcome::Success,
+        Err(outcome) => outcome,
+    }
+}
+
+pub(crate) async fn run_restore_test_once_with_completion(
+    state: &AppState,
+    sample_limit: u32,
+    trigger: AuditTrigger,
+) -> Result<RestoreTestCompletion, RestoreTestOutcome> {
     let started_at = Instant::now();
     let request_id = match RequestId::generate() {
         Ok(request_id) => request_id,
@@ -32,9 +51,9 @@ pub async fn run_restore_test_once(
                 error_code = "request_id_generation_failed",
                 "restore test setup failed"
             );
-            return RestoreTestOutcome::Failure {
+            return Err(RestoreTestOutcome::Failure {
                 error_code: "request_id_generation_failed",
-            };
+            });
         }
     };
 
@@ -65,7 +84,7 @@ pub async fn run_restore_test_once(
             )
             .await
             {
-                return outcome;
+                return Err(outcome);
             }
             tracing::info!(
                 request_id = %request_id.as_canonical_string(),
@@ -73,7 +92,11 @@ pub async fn run_restore_test_once(
                 result = "success",
                 sample_count = 0,
             );
-            return RestoreTestOutcome::Success;
+            return Ok(RestoreTestCompletion {
+                request_id,
+                sample_count: 0,
+                sample_limit,
+            });
         }
         Ok(rows) => rows,
         Err(_error) => {
@@ -97,7 +120,7 @@ pub async fn run_restore_test_once(
             )
             .await
             {
-                return outcome;
+                return Err(outcome);
             }
             tracing::error!(
                 request_id = %request_id.as_canonical_string(),
@@ -107,9 +130,9 @@ pub async fn run_restore_test_once(
                 sample_count = 0,
                 "restore test sample fetch failed"
             );
-            return RestoreTestOutcome::Failure {
+            return Err(RestoreTestOutcome::Failure {
                 error_code: "sample_fetch_failed",
-            };
+            });
         }
     };
 
@@ -117,7 +140,7 @@ pub async fn run_restore_test_once(
 
     // ── 2. 各サンプルを検証・復号（最初の失敗で確定する） ──
     for sample_row in sample_rows {
-        if let Err(outcome) = process_restore_test_sample(
+        process_restore_test_sample(
             state,
             &request_id,
             sample_row,
@@ -125,10 +148,7 @@ pub async fn run_restore_test_once(
             trigger,
             started_at,
         )
-        .await
-        {
-            return outcome;
-        }
+        .await?;
     }
 
     // ── 3. 全件成功を記録する ──
@@ -152,7 +172,7 @@ pub async fn run_restore_test_once(
     )
     .await
     {
-        return outcome;
+        return Err(outcome);
     }
     tracing::info!(
         request_id = %request_id.as_canonical_string(),
@@ -160,7 +180,11 @@ pub async fn run_restore_test_once(
         result = "success",
         sample_count = sample_count,
     );
-    RestoreTestOutcome::Success
+    Ok(RestoreTestCompletion {
+        request_id,
+        sample_count,
+        sample_limit,
+    })
 }
 
 /// restore test サンプル1件を検証・復号する。

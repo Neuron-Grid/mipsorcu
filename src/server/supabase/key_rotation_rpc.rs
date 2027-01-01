@@ -8,8 +8,8 @@ use crate::server::ledger_appender::LedgerWriteEntry;
 use crate::types::supabase::{
     EnvelopeMigrationApplyOutcome, EnvelopeMigrationApplyRow, EnvelopeMigrationBatchRow,
     EnvelopeMigrationFailureRow, EnvelopeMigrationStatus, KeyRotationApplyOutcome,
-    KeyRotationApplyRow, KeyRotationBatchRow, KeyRotationCompleteOutcome, KeyRotationStatus,
-    LedgerEntryRpcParams, V02KeyRotationApplyRow, V02KeyRotationBatchRow,
+    KeyRotationCompleteOutcome, KeyRotationStatus, LedgerEntryRpcParams, V02KeyRotationApplyRow,
+    V02KeyRotationBatchRow,
 };
 use crate::{KeyVersion, SecretId, SecretVersionId};
 
@@ -55,49 +55,6 @@ impl SupabaseClient {
             ));
         }
         Ok(KeyRotationStatus::from(row))
-    }
-
-    pub async fn call_list_key_rotation_batch(
-        &self,
-        old_key_version: KeyVersion,
-        batch_limit: u32,
-    ) -> Result<Vec<KeyRotationBatchRow>, SupabaseRpcError> {
-        let params = KeyRotationBatchParams {
-            p_old_key_version: old_key_version.get(),
-            p_limit: batch_limit,
-        };
-        let response = self
-            .post_rpc("rpc_list_key_rotation_batch", &params)
-            .await?;
-
-        let rows: Vec<KeyRotationBatchRow> = ensure_success(response)
-            .await?
-            .json()
-            .await
-            .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?;
-        // SQL 0700 bounds the result and selects distinct old-key versions.
-        let inconsistent_batch = || {
-            SupabaseRpcError::InvalidResponse(
-                "key rotation list RPC returned inconsistent batch".to_owned(),
-            )
-        };
-        if rows.len() > batch_limit as usize {
-            return Err(inconsistent_batch());
-        }
-        let mut version_ids = HashSet::with_capacity(rows.len());
-        let mut secret_versions = HashSet::with_capacity(rows.len());
-        for row in &rows {
-            let version_id = SecretVersionId::parse(&row.id).map_err(|_| inconsistent_batch())?;
-            let secret = SecretId::parse(&row.secret_id).map_err(|_| inconsistent_batch())?;
-            if row.version <= 0
-                || u32::try_from(row.key_version).ok() != Some(old_key_version.get())
-                || !version_ids.insert(version_id)
-                || !secret_versions.insert((secret, row.version))
-            {
-                return Err(inconsistent_batch());
-            }
-        }
-        Ok(rows)
     }
 
     pub async fn call_list_v02_key_rotation_batch(
@@ -147,25 +104,6 @@ impl SupabaseClient {
         Ok(rows)
     }
 
-    pub async fn call_apply_key_rotation_batch<'a>(
-        &self,
-        event: &AuditEvent,
-        ledger_entry: impl Into<LedgerWriteEntry<'a>>,
-        old_key_version: KeyVersion,
-        new_key_version: KeyVersion,
-        rows: Vec<KeyRotationApplyRow>,
-    ) -> Result<KeyRotationApplyOutcome, SupabaseRpcError> {
-        self.call_apply_rotation_batch(
-            "rpc_apply_key_rotation_batch",
-            event,
-            ledger_entry.into(),
-            old_key_version,
-            new_key_version,
-            rows,
-        )
-        .await
-    }
-
     pub async fn call_apply_v02_key_rotation_batch<'a>(
         &self,
         event: &AuditEvent,
@@ -201,7 +139,6 @@ impl SupabaseClient {
             }
         }
         self.call_apply_rotation_batch(
-            "rpc_apply_v02_key_rotation_batch",
             event,
             ledger_entry.into(),
             old_key_version,
@@ -211,14 +148,13 @@ impl SupabaseClient {
         .await
     }
 
-    async fn call_apply_rotation_batch<Row: Serialize>(
+    async fn call_apply_rotation_batch(
         &self,
-        rpc: &str,
         event: &AuditEvent,
         ledger_entry: LedgerWriteEntry<'_>,
         old_key_version: KeyVersion,
         new_key_version: KeyVersion,
-        rows: Vec<Row>,
+        rows: Vec<V02KeyRotationApplyRow>,
     ) -> Result<KeyRotationApplyOutcome, SupabaseRpcError> {
         let source_event_at = event.source_event_at().map_err(|error| {
             SupabaseRpcError::InvalidResponse(format!(
@@ -234,7 +170,9 @@ impl SupabaseClient {
             p_source_event_at: source_event_at.as_str().to_owned(),
             p_ledger_entry: LedgerEntryRpcParams::from_write_entry(ledger_entry),
         };
-        let response = self.post_rpc(rpc, &params).await?;
+        let response = self
+            .post_rpc("rpc_apply_v02_key_rotation_batch", &params)
+            .await?;
         let rows: Vec<KeyRotationApplyResponse> = ensure_success(response)
             .await?
             .json()
@@ -474,11 +412,11 @@ struct KeyRotationBatchParams {
 }
 
 #[derive(Serialize)]
-struct ApplyKeyRotationBatchParams<Row> {
+struct ApplyKeyRotationBatchParams {
     p_request_id: String,
     p_old_key_version: u32,
     p_new_key_version: u32,
-    p_rows: Vec<Row>,
+    p_rows: Vec<V02KeyRotationApplyRow>,
     p_audit_event_id: String,
     p_source_event_at: String,
     p_ledger_entry: LedgerEntryRpcParams,
