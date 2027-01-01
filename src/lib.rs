@@ -136,7 +136,7 @@ pub use timestamping::{
     RetryingTimestampingService, Rfc3161TimestampingService, TimestampVerification,
     TimestampVerificationFailureKind, TimestampingProviderKind, TimestampingRetryPolicy,
     TimestampingService, TimestampingServiceError, TimestampingToken, TimestampingTokenHash,
-    TsaCredentials, VerifiedTimestamp,
+    TsaCredentials, TsaTrustStore, VerifiedTimestamp,
 };
 pub use types::{
     AliasEncryptionKey, AliasFingerprintKey, AliasFingerprintSchemaVersion, Ciphertext,

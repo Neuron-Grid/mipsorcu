@@ -1,8 +1,5 @@
-//! RFC 3161 backend の parse / bounded verify ユニットテスト。
-//!
-//! 署名検証は bounded（v0.2.0）であり、ここでは未署名でも構造的に妥当な
-//! `TimeStampResp` を組み立てて parse 経路（ContentInfo -> SignedData ->
-//! eContent OCTET STRING -> TSTInfo）と imprint 一致判定を検証する。
+//! RFC 3161 backend の parse ユニットテスト。未署名tokenは構造解析のみ。
+//! 署名検証と未署名tokenの拒否は動的生成証明書による統合テストで確認する。
 
 use super::*;
 
@@ -38,7 +35,7 @@ fn test_digest_hash(seed: u8) -> DigestHash {
     DigestHash::from_canonical_bytes(&canonical)
 }
 
-/// 構造的に妥当な `TimeStampResp` DER を組み立てる（署名なし: bounded verify 用）。
+/// 構造的に妥当な `TimeStampResp` DER を組み立てる（署名なし: parse 用）。
 fn build_response(
     imprint_oid: ObjectIdentifier,
     imprint_hash: &[u8],
@@ -97,93 +94,57 @@ fn build_response(
 }
 
 #[test]
-fn verify_valid_token_returns_valid_with_serial_and_gen_time() {
+fn parses_metadata_without_claiming_signature_validity() {
     let digest = test_digest_hash(0xaa);
-    let der = build_response(
-        SHA3_256_OID,
-        digest.as_bytes(),
-        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
-        &[0x2a],
-        true,
-    );
-    let token = TimestampingToken::new(der).unwrap();
-    match verify_token_against_hash(&token, &digest) {
-        TimestampVerification::Valid(meta) => {
-            assert_eq!(meta.tsa_serial_hex, "2a");
-            assert_eq!(meta.gen_time.as_deref(), Some("2026-05-31T12:00:00Z"));
-        }
-        other => panic!("expected Valid, got {other:?}"),
-    }
+    let nonce = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    let der = build_response(SHA3_256_OID, digest.as_bytes(), &nonce, &[0x2a], true);
+    let ParseOutcome::Granted(parsed) = parse_timestamp_response(&der) else {
+        panic!("expected structurally valid response");
+    };
+    assert_eq!(parsed.serial_hex, "2a");
+    assert_eq!(parsed.gen_time, "2026-05-31T12:00:00Z");
+    assert_eq!(parsed.imprint_oid, SHA3_256_OID);
+    assert_eq!(parsed.imprint_hash, digest.as_bytes());
+    assert_eq!(parsed.nonce.as_deref(), Some(nonce.as_slice()));
+    assert!(parsed.signed_data.signer_infos.0.is_empty());
 }
 
 #[test]
-fn verify_wrong_hash_returns_imprint_mismatch() {
-    let issued_for = test_digest_hash(0xaa);
+fn parses_wrong_imprint_without_claiming_validity() {
+    let digest = test_digest_hash(0xaa);
     let other = test_digest_hash(0xbb);
-    let der = build_response(
-        SHA3_256_OID,
-        issued_for.as_bytes(),
-        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
-        &[0x2a],
-        true,
-    );
-    let token = TimestampingToken::new(der).unwrap();
-    assert_eq!(
-        verify_token_against_hash(&token, &other),
-        TimestampVerification::Invalid {
-            failure_kind: TimestampVerificationFailureKind::ImprintMismatch,
-        }
-    );
+    let der = build_response(SHA3_256_OID, digest.as_bytes(), &[1, 2], &[0x2a], true);
+    let ParseOutcome::Granted(parsed) = parse_timestamp_response(&der) else {
+        panic!("expected structurally valid response");
+    };
+    assert_ne!(parsed.imprint_hash, other.as_bytes());
 }
 
 #[test]
-fn verify_non_sha3_imprint_returns_imprint_mismatch() {
+fn parses_non_sha3_imprint_without_claiming_validity() {
     let digest = test_digest_hash(0xaa);
-    // SHA-256 OID（2.16.840.1.101.3.4.2.1）— SHA3-256 ではないので拒否される。
     let sha256_oid = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.1");
-    let der = build_response(
-        sha256_oid,
-        digest.as_bytes(),
-        &[1, 2, 3, 4, 5, 6, 7, 8],
-        &[0x2a],
-        true,
-    );
-    let token = TimestampingToken::new(der).unwrap();
-    assert_eq!(
-        verify_token_against_hash(&token, &digest),
-        TimestampVerification::Invalid {
-            failure_kind: TimestampVerificationFailureKind::ImprintMismatch,
-        }
-    );
+    let der = build_response(sha256_oid, digest.as_bytes(), &[1, 2], &[0x2a], true);
+    let ParseOutcome::Granted(parsed) = parse_timestamp_response(&der) else {
+        panic!("expected structurally valid response");
+    };
+    assert_ne!(parsed.imprint_oid, SHA3_256_OID);
 }
 
 #[test]
-fn verify_rejected_status_returns_not_granted() {
+fn parse_rejected_status() {
     let digest = test_digest_hash(0xaa);
-    let der = build_response(
-        SHA3_256_OID,
-        digest.as_bytes(),
-        &[1, 2, 3, 4],
-        &[0x2a],
-        false,
-    );
-    let token = TimestampingToken::new(der).unwrap();
-    assert_eq!(
-        verify_token_against_hash(&token, &digest),
-        TimestampVerification::Invalid {
-            failure_kind: TimestampVerificationFailureKind::NotGranted,
-        }
-    );
+    let der = build_response(SHA3_256_OID, digest.as_bytes(), &[1, 2], &[0x2a], false);
+    assert!(matches!(
+        parse_timestamp_response(&der),
+        ParseOutcome::NotGranted
+    ));
 }
 
 #[test]
-fn verify_garbage_returns_malformed() {
-    let digest = test_digest_hash(0xaa);
-    let token = TimestampingToken::new(vec![0x00, 0x01, 0x02, 0x03]).unwrap();
-    assert_eq!(
-        verify_token_against_hash(&token, &digest),
-        TimestampVerification::Invalid {
-            failure_kind: TimestampVerificationFailureKind::Malformed,
-        }
-    );
+fn parse_malformed_token() {
+    assert!(matches!(
+        parse_timestamp_response(&[0, 1, 2, 3]),
+        ParseOutcome::Malformed
+    ));
 }

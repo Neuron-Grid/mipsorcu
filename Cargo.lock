@@ -1306,6 +1306,8 @@ dependencies = [
  "pkcs8",
  "proptest",
  "reqwest",
+ "rustls-pki-types",
+ "rustls-webpki",
  "serde",
  "serde_json",
  "sha2",

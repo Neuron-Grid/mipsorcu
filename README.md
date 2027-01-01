@@ -105,7 +105,15 @@ nonce、AAD、version ID は変更しません。更新対象の元の wrapped D
 
 `mipsorcu archive send` は保存済み package の一致を確認して再利用します。不一致は上書きせず失敗とし、未保存の場合だけ PUT と再照合を行います。本番 S3 では対象 prefix の読み取り・書き込み権限、未保存を 404 と識別するための `s3:ListBucket`、Object Lock の保持設定に必要な権限、および条件付き PUT による競合時の上書き拒否が必要です。403 は未保存扱いにしません。Object Lock 付き PUT は同じ送信バイトに対する SHA-256 チェックサムを Base64 で付け、SigV4 署名対象に含めます。
 
-`mipsorcu timestamping verify` は月次 digest の署名・台帳範囲、保存 token の message imprint、同月の署名済み `digest_timestamped` 記録にある token の SHA3-256 ハッシュを照合します。記録の欠損・不一致は合格にしません。旧版の `source_event_id` が NULL の記録も署名が正しければ照合できます。既存の公開鍵レジストリと読み取り RPC を前提とし、RFC 3161 の TSA 証明書チェーンおよび CMS 署名の検証は未実装です。
+`mipsorcu timestamping verify` は月次 digest の署名・台帳範囲、保存 token の message imprint、同月の署名済み `digest_timestamped` 記録にある token の SHA3-256 ハッシュを照合します。記録の欠損・不一致は合格にしません。旧版の `source_event_id` が NULL の記録も署名が正しければ照合できます。既存の公開鍵レジストリと読み取り RPC を前提とします。RFC 3161 provider は取得時とオフライン検証時の両方で TSA の CMS 署名・署名済み属性・証明書チェーンを検証します。
+
+### RFC 3161 TSA の独立信頼設定
+
+`MIPSORCU_TIMESTAMPING_PROVIDER=rfc3161` では、通常の TLS 証明書検証とは別に、運用者が信頼できる経路から取得・照合した TSA 専用 CA の DER 証明書ファイルを `MIPSORCU_TSA_TRUST_ANCHOR_FILES` にカンマ区切りで明示します（最大 16 件、各 64 KiB）。SBC から読み取り専用で参照し、token 内の証明書や OS/TLS の trust store を暗黙に信頼アンカーとしては使用しません。複数 URL の fallback と既存 token の検証では同じ設定済み CA 集合を用います。過去の署名を検証するときは適切な旧 CA 証明書も維持してください。
+
+- PKIStatus、SHA3-256 message imprint、取得要求の CSPRNG nonce を照合し、CMS の単一 signer、content-type、message-digest、SigningCertificateV2、署名、独立した信頼アンカーへの証明書チェーン、署名の genTime 時点の証明書有効期間および署名者の critical な timestamping 専用 EKU を検証します。保存済み token では署名済み nonce の存在とアプリケーション形式、および署名済み台帳への結び付けを確認します。取得時 nonce の独立した再照合は元の要求を保存していないため行いません。
+- 対応 profile は DER、SHA-2 の CMS RSA PKCS#1 v1.5 / ECDSA、単一証明書識別子を持つ SigningCertificateV2 です。SHA-1 ESS、RSA-PSS、未対応の署名・属性制約、追加の signer、署名のない旧 token は拒否します。既存 ASN.1 parser の genTime 形式制約（秒単位）があります。公開 TSA の SHA3-256 imprint 対応・実際の相互運用は別途確認が必要です。
+- CRL/OCSP による証明書の失効状態確認は未実装です。上記の検証は署名・チェーンと TSA が署名した時刻の主張を照合するもので、失効状態や TSA の実際の時刻精度・法的保証までは証明しません。設定が不正、署名・属性・証明書が不一致、または署名のない保存済み token は成功扱いしません。不正な既存 token を黙って置換しません。
 
 SBC 管理用の `mipsorcu scheduler recovery-status --job <job_name> --format json` は migration 1540 の読み取り専用 RPC から、DB 時刻に対応する run と lease の状態を表示します。期限切れ・解放済みの lease は旧プロセス停止や外部副作用の証明ではありません。`reconciliation_required` の場合は旧プロセス、実行世代、監査・署名付き台帳、必要な外部保存先を照合してください。このコマンドは保留解除、再実行、DB 更新を行いません。
 

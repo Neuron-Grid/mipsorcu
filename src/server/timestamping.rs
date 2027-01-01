@@ -6,6 +6,7 @@
 //!
 //! provider は `MIPSORCU_TIMESTAMPING_PROVIDER`（`local_dummy` | `rfc3161`）で選択する。
 //! RFC 3161 の TSA URL は `MIPSORCU_TSA_URL`（`,` 区切りで複数指定可、順次 fallback）。
+//! 独立設定の TSA CA DER ファイルは `MIPSORCU_TSA_TRUST_ANCHOR_FILES`（`,` 区切り）で必須。
 //! credential は `MIPSORCU_TSA_USERNAME` / `MIPSORCU_TSA_PASSWORD`（任意、ログに出さない）。
 //! TSA token の保管先 archive backend は `MIPSORCU_ARCHIVE_BACKEND`（archive CLI と共通）。
 //!
@@ -48,12 +49,13 @@ use crate::server::use_cases::verify_monthly_digest::{
 use crate::timestamping::{
     AnyTimestampingProvider, InMemoryTimestampingService, RetryingTimestampingService,
     Rfc3161TimestampingService, TimestampVerification, TimestampingRetryPolicy,
-    TimestampingService, TimestampingToken, TimestampingTokenHash, TsaCredentials,
+    TimestampingService, TimestampingToken, TimestampingTokenHash, TsaCredentials, TsaTrustStore,
 };
 use crate::types::{SecretString, SourceEventAt};
 
 const ENV_PROVIDER: &str = "MIPSORCU_TIMESTAMPING_PROVIDER";
 const ENV_TSA_URL: &str = "MIPSORCU_TSA_URL";
+const ENV_TSA_TRUST_ANCHORS: &str = "MIPSORCU_TSA_TRUST_ANCHOR_FILES";
 const ENV_TSA_USERNAME: &str = "MIPSORCU_TSA_USERNAME";
 const ENV_TSA_PASSWORD: &str = "MIPSORCU_TSA_PASSWORD";
 const PROVIDER_LOCAL_DUMMY: &str = "local_dummy";
@@ -677,7 +679,7 @@ fn map_request_error(error: RequestTimestampingError) -> TimestampingCliError {
 /// `MIPSORCU_TIMESTAMPING_PROVIDER` に従って provider を構築する。
 ///
 /// 値は必須（誤って production digest を dummy provider へ送らないため）。
-/// rfc3161 の場合 `MIPSORCU_TSA_URL`（`,` 区切り）を必須とし、credential は
+/// rfc3161 の場合 TSA URL と独立 CA 証明書の設定を必須とし、credential は
 /// `SecretString` に閉じる。
 pub(crate) fn build_provider(
     config: &AppConfig,
@@ -694,12 +696,18 @@ pub(crate) fn build_provider(
         Some(PROVIDER_RFC3161) => {
             let urls = parse_tsa_urls()?;
             let credentials = parse_tsa_credentials()?;
+            let trust = load_tsa_trust_anchors()?;
             let http_client = crate::server::config::build_outbound_http_client(config)
                 .map_err(|error| TimestampingCliError::Config(error.to_string()))?;
             let backends = urls
                 .into_iter()
                 .map(|url| {
-                    Rfc3161TimestampingService::new(http_client.clone(), url, credentials.clone())
+                    Rfc3161TimestampingService::new(
+                        http_client.clone(),
+                        url,
+                        credentials.clone(),
+                        trust.clone(),
+                    )
                 })
                 .collect::<Vec<_>>();
             Ok(AnyTimestampingProvider::Rfc3161(
@@ -737,6 +745,43 @@ fn parse_tsa_urls() -> Result<Vec<String>, TimestampingCliError> {
         )));
     }
     Ok(urls)
+}
+
+/// 運用者が独立に用意した DER CA 証明書だけを trust anchor にする。
+fn load_tsa_trust_anchors() -> Result<TsaTrustStore, TimestampingCliError> {
+    use crate::timestamping::cms_verify::{MAX_CERTIFICATE_BYTES, MAX_TRUST_ANCHORS};
+    use std::io::Read as _;
+
+    let invalid = || {
+        TimestampingCliError::Config(format!(
+            "{ENV_TSA_TRUST_ANCHORS} must name 1 to {MAX_TRUST_ANCHORS} valid DER CA certificate files"
+        ))
+    };
+    let raw = std::env::var(ENV_TSA_TRUST_ANCHORS).map_err(|_| invalid())?;
+    let paths = raw.split(',').map(str::trim).collect::<Vec<_>>();
+    if paths.is_empty()
+        || paths.len() > MAX_TRUST_ANCHORS
+        || paths.iter().any(|path| path.is_empty())
+    {
+        return Err(invalid());
+    }
+    let mut certificates = Vec::with_capacity(paths.len());
+    for path in paths {
+        // Check before opening to reject an accidentally configured FIFO/device.
+        if !std::fs::metadata(path).map_err(|_| invalid())?.is_file() {
+            return Err(invalid());
+        }
+        let file = std::fs::File::open(path).map_err(|_| invalid())?;
+        if !file.metadata().map_err(|_| invalid())?.is_file() {
+            return Err(invalid());
+        }
+        let mut bytes = Vec::new();
+        file.take((MAX_CERTIFICATE_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|_| invalid())?;
+        certificates.push(bytes);
+    }
+    TsaTrustStore::from_der_certificates(certificates).map_err(|_| invalid())
 }
 
 /// 任意の TSA Basic 認証 credential を読む。password は `SecretString` に閉じる。

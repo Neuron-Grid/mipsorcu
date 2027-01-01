@@ -13,9 +13,9 @@
 //!   で **bypass しない**。
 //! - credential（Basic 認証）は [`SecretString`](crate::SecretString) に閉じ、
 //!   ログ・stdout・stderr に出さない。
-//! - **verify は bounded（v0.2.0）**: PKIStatus / TSTInfo 解析 / MessageImprint
-//!   （algorithm + value）一致まで。TSA 署名の暗号検証は `known-limitations-v0.2.0.md`
-//!   記載のとおり後続で扱う（自前 crypto を持ち込まない方針）。
+//! - 取得・検証とも PKIStatus / MessageImprint / CMS 署名・signed attributes /
+//!   TSA 証明書チェーン（genTime で検証）を確認する。TSA の信頼アンカーは独立設定とし、
+//!   token 内の証明書や TLS の trust store を信頼アンカーにしない。
 //!
 //! 信頼境界ノート: `request_timestamp` / `verify_timestamp` は `&DigestHash` と
 //! token のみを受け取り、平文・鍵・JWT を構造的に扱えない。
@@ -32,9 +32,11 @@ use x509_tsp::{MessageImprint, TimeStampReq, TimeStampResp, TspVersion, TstInfo}
 use crate::SecretString;
 use crate::ledger::DigestHash;
 
+use super::cms_verify::{TsaTrustStore, verify_signed_tst};
 use super::service::{
-    TimestampVerification, TimestampVerificationFailureKind, TimestampingProviderKind,
-    TimestampingService, TimestampingServiceError, TimestampingToken, VerifiedTimestamp,
+    TIMESTAMPING_TOKEN_MAX_LENGTH, TimestampVerification, TimestampVerificationFailureKind,
+    TimestampingProviderKind, TimestampingService, TimestampingServiceError, TimestampingToken,
+    VerifiedTimestamp,
 };
 
 /// SHA3-256 の OID（NIST、ADR-0050 でハッシュを SHA3 に統一）。
@@ -81,6 +83,7 @@ pub struct Rfc3161TimestampingService {
     http: reqwest::Client,
     tsa_url: String,
     credentials: Option<TsaCredentials>,
+    trust: TsaTrustStore,
 }
 
 impl Rfc3161TimestampingService {
@@ -88,11 +91,13 @@ impl Rfc3161TimestampingService {
         http: reqwest::Client,
         tsa_url: impl Into<String>,
         credentials: Option<TsaCredentials>,
+        trust: TsaTrustStore,
     ) -> Self {
         Self {
             http,
             tsa_url: tsa_url.into(),
             credentials,
+            trust,
         }
     }
 
@@ -137,7 +142,7 @@ impl TimestampingService for Rfc3161TimestampingService {
             );
         }
 
-        let response =
+        let mut response =
             builder
                 .send()
                 .await
@@ -150,14 +155,22 @@ impl TimestampingService for Rfc3161TimestampingService {
                 code: format!("rfc3161_http_status_{}", status.as_u16()),
             });
         }
-        let response_bytes =
+        let mut response_bytes = Vec::new();
+        while let Some(chunk) =
             response
-                .bytes()
+                .chunk()
                 .await
                 .map_err(|_| TimestampingServiceError::BackendFailed {
                     code: "rfc3161_response_read_failed".to_owned(),
-                })?;
-
+                })?
+        {
+            if chunk.len() > TIMESTAMPING_TOKEN_MAX_LENGTH - response_bytes.len() {
+                return Err(TimestampingServiceError::InvalidResponse {
+                    reason: "timestamping token exceeds maximum allowed length",
+                });
+            }
+            response_bytes.extend_from_slice(&chunk);
+        }
         // 取得直後の整合性: PKIStatus granted・imprint 一致・nonce echo を確認する。
         let parsed = match parse_timestamp_response(&response_bytes) {
             ParseOutcome::Granted(parsed) => parsed,
@@ -186,7 +199,12 @@ impl TimestampingService for Rfc3161TimestampingService {
             }
         }
 
-        TimestampingToken::new(response_bytes.to_vec())
+        if !parsed.verify_signature(&self.trust) {
+            return Err(TimestampingServiceError::InvalidResponse {
+                reason: "TSA signature or certificate validation failed",
+            });
+        }
+        TimestampingToken::new(response_bytes)
     }
 
     async fn verify_timestamp(
@@ -194,7 +212,7 @@ impl TimestampingService for Rfc3161TimestampingService {
         token: &TimestampingToken,
         expected_hash: &DigestHash,
     ) -> Result<TimestampVerification, TimestampingServiceError> {
-        Ok(verify_token_against_hash(token, expected_hash))
+        Ok(verify_token_against_hash(token, expected_hash, &self.trust))
     }
 
     fn provider_kind(&self) -> TimestampingProviderKind {
@@ -240,15 +258,11 @@ fn build_timestamp_request(
         })
 }
 
-/// 保管済み token（RFC 3161 `TimeStampResp` の DER）を `expected_hash` に対して
-/// bounded 検証する。
-///
-/// v0.2.0 の検証範囲: PKIStatus granted / TSTInfo 解析 / MessageImprint の
-/// algorithm + value 一致まで。TSA 署名の暗号検証は本関数では行わない
-/// （`known-limitations-v0.2.0.md` 参照）。
+/// 保存済み token を digest および独立設定の TSA 信頼アンカーと照合する。
 fn verify_token_against_hash(
     token: &TimestampingToken,
     expected_hash: &DigestHash,
+    trust: &TsaTrustStore,
 ) -> TimestampVerification {
     let parsed = match parse_timestamp_response(token.as_bytes()) {
         ParseOutcome::Granted(parsed) => parsed,
@@ -268,6 +282,20 @@ fn verify_token_against_hash(
             failure_kind: TimestampVerificationFailureKind::ImprintMismatch,
         };
     }
+    if parsed
+        .nonce
+        .as_deref()
+        .is_none_or(|nonce| nonce.len() != NONCE_LENGTH || nonce[0] == 0 || nonce[0] >= 0x80)
+    {
+        return TimestampVerification::Invalid {
+            failure_kind: TimestampVerificationFailureKind::Malformed,
+        };
+    }
+    if !parsed.verify_signature(trust) {
+        return TimestampVerification::Invalid {
+            failure_kind: TimestampVerificationFailureKind::SignatureInvalid,
+        };
+    }
     TimestampVerification::Valid(VerifiedTimestamp {
         tsa_serial_hex: parsed.serial_hex,
         gen_time: Some(parsed.gen_time),
@@ -277,7 +305,7 @@ fn verify_token_against_hash(
 /// `parse_timestamp_response` の結果。
 enum ParseOutcome {
     /// PKIStatus granted で TST を解析できた。
-    Granted(ParsedTst),
+    Granted(Box<ParsedTst>),
     /// PKIStatus が granted / grantedWithMods でない。
     NotGranted,
     /// 応答が RFC 3161 token として解析不能。
@@ -291,6 +319,21 @@ struct ParsedTst {
     nonce: Option<Vec<u8>>,
     serial_hex: String,
     gen_time: String,
+    signed_data: SignedData,
+    tst_der: OctetString,
+    tst_info: TstInfo,
+}
+
+impl ParsedTst {
+    fn verify_signature(&self, trust: &TsaTrustStore) -> bool {
+        verify_signed_tst(
+            &self.signed_data,
+            self.tst_der.as_bytes(),
+            &self.tst_info,
+            trust,
+        )
+        .is_some()
+    }
 }
 
 /// RFC 3161 `TimeStampResp` の DER から TST メタデータを取り出す。
@@ -311,7 +354,9 @@ fn parse_timestamp_response(der_bytes: &[u8]) -> ParseOutcome {
     let Some(token) = response.time_stamp_token else {
         return ParseOutcome::Malformed;
     };
-    parse_timestamp_token(token).map_or(ParseOutcome::Malformed, ParseOutcome::Granted)
+    parse_timestamp_token(token).map_or(ParseOutcome::Malformed, |parsed| {
+        ParseOutcome::Granted(Box::new(parsed))
+    })
 }
 
 /// TimeStampToken（CMS `ContentInfo`）から TSTInfo メタデータを抽出する。
@@ -320,12 +365,21 @@ fn parse_timestamp_token(token: ContentInfo) -> Option<ParsedTst> {
         return None;
     }
     let signed_data: SignedData = token.content.decode_as().ok()?;
+    // Re-encoding detects noncanonical SET OF order and other malformed DER.
+    if signed_data.to_der().ok()? != token.content.to_der().ok()? {
+        return None;
+    }
     if signed_data.encap_content_info.econtent_type != ID_CT_TST_INFO {
         return None;
     }
-    let econtent = signed_data.encap_content_info.econtent?;
+    let econtent = signed_data.encap_content_info.econtent.as_ref()?;
     let tst_info_octets: OctetString = econtent.decode_as().ok()?;
     let tst_info = TstInfo::from_der(tst_info_octets.as_bytes()).ok()?;
+    if tst_info.to_der().ok()?.as_slice() != tst_info_octets.as_bytes()
+        || tst_info.message_imprint.hash_algorithm.parameters.is_some()
+    {
+        return None;
+    }
 
     Some(ParsedTst {
         imprint_oid: tst_info.message_imprint.hash_algorithm.oid,
@@ -333,6 +387,9 @@ fn parse_timestamp_token(token: ContentInfo) -> Option<ParsedTst> {
         nonce: tst_info.nonce.as_ref().map(|n| n.as_bytes().to_vec()),
         serial_hex: hex::encode(tst_info.serial_number.as_bytes()),
         gen_time: tst_info.gen_time.to_date_time().to_string(),
+        signed_data,
+        tst_der: tst_info_octets,
+        tst_info,
     })
 }
 

@@ -36,6 +36,8 @@ cms = { version = "0.2", default-features = false, features = ["alloc", "std"] }
 der = { version = "0.7", features = ["alloc", "oid"] }
 cmpv2 = "0.2"
 spki = "0.7"
+rustls-pki-types = "=1.15.1"
+webpki = { package = "rustls-webpki", version = "=0.103.16", features = ["aws-lc-rs"] }
 
 [dev-dependencies]
 aws-lc-rs = "=1.19.0"
