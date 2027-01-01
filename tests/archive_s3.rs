@@ -420,6 +420,23 @@ async fn put_object_sends_signed_request_with_object_lock_headers()
         Some(body_hex_hash.as_str())
     );
 
+    // Object Lock explicitly supplies the standard Base64 checksum of the exact body.
+    let body_checksum = {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use sha2::{Digest, Sha256};
+        STANDARD.encode(Sha256::digest(&request.body))
+    };
+    assert_eq!(
+        request.header("x-amz-sdk-checksum-algorithm"),
+        Some("SHA256")
+    );
+    assert_eq!(
+        request.header("x-amz-checksum-sha256"),
+        Some(body_checksum.as_str())
+    );
+    assert!(authorization.contains("x-amz-checksum-sha256;"));
+    assert!(authorization.contains("x-amz-sdk-checksum-algorithm"));
+
     // 7. No secret material anywhere in the wire payload
     let body_text = String::from_utf8_lossy(&request.body).into_owned();
     assert_no_secrets(&body_text);
@@ -721,5 +738,22 @@ async fn verify_object_returns_not_found_on_404() -> Result<(), Box<dyn std::err
     assert_eq!(outcome, ArchiveVerifyOutcome::NotFound);
 
     let _ = drain_requests(server)?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn verify_object_does_not_treat_403_as_missing() -> Result<(), Box<dyn std::error::Error>> {
+    let server = spawn_mock_s3(vec![FORBIDDEN])?;
+    let backend = make_backend(make_config(server.base_url.clone()));
+    let result = backend.verify_object(&make_key(), &make_package()).await;
+    match result {
+        Err(ArchiveBackendError::BackendFailed { code }) => {
+            assert_eq!(code, "archive_export_unauthenticated");
+        }
+        other => panic!("expected permission failure, got {other:?}"),
+    }
+    let requests = drain_requests(server)?;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "GET");
     Ok(())
 }

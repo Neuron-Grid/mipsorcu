@@ -6,6 +6,7 @@
 //! セキュリティ: response body 全文・`Authorization` ヘッダ値・credentials は
 //! ログ出力しない。
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use reqwest::Method;
 use sha2::Digest;
 use time::OffsetDateTime;
@@ -24,6 +25,8 @@ const DATE_STAMP_FORMAT: &[FormatItem<'static>] = format_description!("[year][mo
 const HEADER_HOST: &str = "host";
 const HEADER_X_AMZ_DATE: &str = "x-amz-date";
 const HEADER_X_AMZ_CONTENT_SHA256: &str = "x-amz-content-sha256";
+const HEADER_X_AMZ_SDK_CHECKSUM_ALGORITHM: &str = "x-amz-sdk-checksum-algorithm";
+const HEADER_X_AMZ_CHECKSUM_SHA256: &str = "x-amz-checksum-sha256";
 const HEADER_X_AMZ_SECURITY_TOKEN: &str = "x-amz-security-token";
 const HEADER_X_AMZ_OBJECT_LOCK_MODE: &str = "x-amz-object-lock-mode";
 const HEADER_X_AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE: &str = "x-amz-object-lock-retain-until-date";
@@ -68,12 +71,21 @@ impl<'a> S3HttpClient<'a> {
         let amz_date = format_amz_date(now)?;
         let date_stamp = format_date_stamp(now)?;
         let retain_until = retain_until_date(now, self.config.retention_days())?;
-        let payload_hash = hex::encode(sha2::Sha256::digest(&body));
+        let checksum = sha2::Sha256::digest(&body);
+        let payload_hash = hex::encode(checksum.as_slice());
+        // Object Lock requires a checksum separate from the SigV4 payload hash.
+        // Both are encoded from the same digest of the exact upload body.
+        let object_checksum = STANDARD.encode(checksum.as_slice());
 
         let mut headers: Vec<(String, String)> = vec![
             (HEADER_HOST.to_owned(), host),
             (HEADER_X_AMZ_DATE.to_owned(), amz_date.clone()),
             (HEADER_X_AMZ_CONTENT_SHA256.to_owned(), payload_hash),
+            (
+                HEADER_X_AMZ_SDK_CHECKSUM_ALGORITHM.to_owned(),
+                "SHA256".to_owned(),
+            ),
+            (HEADER_X_AMZ_CHECKSUM_SHA256.to_owned(), object_checksum),
             (HEADER_CONTENT_TYPE.to_owned(), CONTENT_TYPE_JSON.to_owned()),
             (
                 HEADER_X_AMZ_OBJECT_LOCK_MODE.to_owned(),
