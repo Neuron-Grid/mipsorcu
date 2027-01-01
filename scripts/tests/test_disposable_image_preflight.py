@@ -1,5 +1,8 @@
 """Validate the one-time pinned image preparation without Docker or credentials."""
 import importlib.util
+import contextlib
+import io
+import json
 import hashlib
 import re
 import subprocess
@@ -68,6 +71,90 @@ class ImagePreflightTest(unittest.TestCase):
                  patch.object(DISPOSABLE.secrets, "token_hex", side_effect=AssertionError("unexpected auth or setup")):
                 DISPOSABLE.run(binary, True, "_prepare_images_only")
             prepare.assert_called_once_with(DOCKER, True)
+
+
+class DisposableClientTest(unittest.TestCase):
+    """Check the test harness itself without credentials, Docker or networking."""
+
+    spec = importlib.util.spec_from_file_location(
+        "mipsorcu_disposable_cli", ROOT / "e2e" / "disposable_cli.py"
+    )
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+
+    def test_client_is_only_accepted_for_suite_and_must_be_distinct_elf(self):
+        with tempfile.TemporaryDirectory() as folder:
+            binary = pathlib.Path(folder) / "server"
+            client = pathlib.Path(folder) / "client"
+            binary.write_bytes(b"\x7fELF")
+            client.write_bytes(b"not-elf")
+            with patch.object(DISPOSABLE, "local_docker") as docker:
+                for candidate, stage in (
+                    (client, "_suite"), (binary, "_suite"),
+                    (binary, "_prepare_images_only"), (binary, "_failure_injection_auth")
+                ):
+                    with self.subTest(candidate=candidate.name, stage=stage):
+                        with self.assertRaises(RuntimeError):
+                            DISPOSABLE.run(binary, False, stage, candidate)
+                docker.assert_not_called()
+
+    def test_lifecycle_requires_all_results_and_only_client_environment(self):
+        ident = "11111111-1111-4111-8111-111111111111"
+        v1 = "22222222-2222-4222-8222-222222222222"
+        v2 = "33333333-3333-4333-8333-333333333333"
+        aid = "44444444-4444-4444-8444-444444444444"
+        initial = b"fixture-binary"
+        rotated = b"disposable-cli-rotated\n"
+        alias = "cli-" + "ab" * 12
+        def result(value=b"", code=0):
+            return subprocess.CompletedProcess([], code, stdout=value, stderr=b"")
+        def obj(value):
+            return result(json.dumps(value).encode())
+        outputs = [
+            obj({"status": "ready"}), result(b"authenticated\n"), result(code=2),
+            obj({"secret_id": ident, "version": 1, "secret_version_id": v1}),
+            result(initial), result(code=2),
+            obj({"secret_alias_id": aid, "secret_id": ident}), result(initial),
+            obj({"secret_id": ident, "version": 2, "secret_version_id": v2}),
+            result(rotated), obj({"secret_alias_id": aid}),
+            obj({"aliases": [{"secret_alias_id": aid, "secret_id": ident, "alias": alias + "-renamed"}]}),
+            result(code=2), result(), result(code=2), result(code=2), result(rotated),
+            result(), result(code=2), result(rotated),
+        ]
+        parent = {"PATH": "/inputs:/usr/bin:/bin", "HOME": "/test", "TMPDIR": "/test",
+                  "MIPSORCU_SUPABASE_SERVICE_ROLE_KEY": "synthetic-not-for-client"}
+        with patch.object(self.cli.secrets, "token_bytes", return_value=initial), \
+             patch.object(self.cli.secrets, "token_hex", return_value="ab" * 12), \
+             patch.object(self.cli.subprocess, "run", side_effect=outputs) as run, \
+             contextlib.redirect_stdout(io.StringIO()) as stdout:
+            self.assertEqual(self.cli.run_cli_suite(parent, "synthetic-owner", "synthetic-auditor"), ident)
+        self.assertEqual(run.call_count, len(outputs))
+        self.assertIn("Passed disposable user CLI lifecycle", stdout.getvalue())
+        self.assertNotIn("fixture-binary", stdout.getvalue())
+        calls = run.call_args_list
+        self.assertEqual(calls[0].args[0], ["/inputs/mipsorcu-cli", "status"])
+        self.assertEqual(calls[3].kwargs["input"], initial)
+        self.assertEqual(calls[8].kwargs["input"], rotated)
+        self.assertEqual(calls[5].kwargs["env"]["MIPSORCU_USER_JWT"], "synthetic-auditor")
+        for call in calls:
+            self.assertEqual(call.args[0][0], "/inputs/mipsorcu-cli")
+            self.assertEqual(call.kwargs["env"]["MIPSORCU_SERVER_URL"], "http://127.0.0.1:3000")
+            self.assertNotIn("MIPSORCU_SUPABASE_SERVICE_ROLE_KEY", call.kwargs["env"])
+            self.assertEqual(call.kwargs["timeout"], 15)
+        self.assertNotIn("MIPSORCU_USER_JWT", calls[0].kwargs["env"])
+
+    def test_failure_does_not_disclose_output(self):
+        bad = subprocess.CompletedProcess([], 2, stdout=b"synthetic-unexpected", stderr=b"synthetic-error")
+        with patch.object(self.cli.subprocess, "run", return_value=bad), \
+             contextlib.redirect_stdout(io.StringIO()) as stdout, \
+             contextlib.redirect_stderr(io.StringIO()) as stderr:
+            with self.assertRaisesRegex(RuntimeError, "^disposable CLI fixture failed$"):
+                self.cli.call({}, "fixture", "status")
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(stderr.getvalue(), "")
+        with patch.object(self.cli.subprocess, "run", return_value=bad):
+            with self.assertRaises(RuntimeError):
+                self.cli.call({}, "fixture", "auth", "check", expected=2)
 
 
 class OfflineSourceInputTest(unittest.TestCase):

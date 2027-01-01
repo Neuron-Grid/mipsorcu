@@ -390,15 +390,26 @@ def prepare_test_images(docker, pull):
             raise RuntimeError(f"pinned test image {image} identity is invalid")
 
 
-def run(binary, pull, stage_command):
-    docker = local_docker()
-    source = Path(__file__).resolve().parent
+def linux_elf(binary, label):
     binary = binary.resolve(strict=True)
     if not binary.is_file():
-        raise RuntimeError("a Linux mipsorcu ELF binary is required")
+        raise RuntimeError(f"a Linux {label} ELF binary is required")
     with binary.open("rb") as executable:
         if executable.read(4) != b"\x7fELF":
-            raise RuntimeError("a Linux mipsorcu ELF binary is required")
+            raise RuntimeError(f"a Linux {label} ELF binary is required")
+    return binary
+
+
+def run(binary, pull, stage_command, cli_binary=None):
+    source = Path(__file__).resolve().parent
+    binary = linux_elf(binary, "mipsorcu")
+    if cli_binary is not None:
+        if stage_command != "_suite":
+            raise RuntimeError("the client test belongs only to the product E2E suite")
+        cli_binary = linux_elf(cli_binary, "mipsorcu-cli")
+        if cli_binary.samefile(binary):
+            raise RuntimeError("the client and server test binaries must be distinct")
+    docker = local_docker()
     prepare_test_images(docker, pull)
     if stage_command == "_prepare_images_only":
         print("Pinned disposable test images are locally available")
@@ -433,6 +444,7 @@ def run(binary, pull, stage_command):
         },
         "owner": tokens["owner"],
         "auditor": tokens["auditor"],
+        "test_cli": cli_binary is not None,
     }
     if stage_command == "_failure_injection_auth":
         config["other_user"] = tokens["other_user"]
@@ -448,6 +460,8 @@ def run(binary, pull, stage_command):
     ):
         shutil.copy2(binary, Path(stage) / "mipsorcu")
         shutil.copy2(source / "disposable.py", stage)
+        if cli_binary is not None:
+            shutil.copy2(cli_binary, Path(stage) / "mipsorcu-cli")
         if stage_command == "_failure_injection_auth":
             test_source = source.parent / "failure-injection"
             test_stage = Path(stage) / "failure-injection"
@@ -469,6 +483,7 @@ def run(binary, pull, stage_command):
                     *(file.name for file in source.glob("0[0-7]-*.sh")),
                     "lib.sh",
                     "run-all.sh",
+                    *(("disposable_cli.py",) if cli_binary is not None else ()),
                 ),
             }[stage_command]
         for path in paths:
@@ -1348,20 +1363,32 @@ def suite(stage):
                             flush=True,
                         )
                 else:
+                    scenario_env = app_env | {
+                        "MIPSORCU_BASE_URL": url,
+                        "MIPSORCU_E2E_MODE": "host",
+                        "MIPSORCU_E2E_STATE_DIR": f"{scratch}/state",
+                        "MIPSORCU_JWT": config["owner"],
+                        "MIPSORCU_AUDITOR_JWT": config["auditor"],
+                    }
                     checked(
                         "run existing product E2E scenarios",
                         ["bash", "/inputs/run-all.sh"],
-                        env=app_env
-                        | {
-                            "MIPSORCU_BASE_URL": url,
-                            "MIPSORCU_E2E_MODE": "host",
-                            "MIPSORCU_E2E_STATE_DIR": f"{scratch}/state",
-                            "MIPSORCU_JWT": config["owner"],
-                            "MIPSORCU_AUDITOR_JWT": config["auditor"],
-                        },
+                        env=scenario_env,
                         timeout=300,
                         visible=True,
                     )
+                    if config["test_cli"]:
+                        from disposable_cli import run_cli_suite
+
+                        cli_secret = run_cli_suite(env, config["owner"], config["auditor"])
+                        # Reuse the existing independent checks against the secret
+                        # created by the client, not the earlier API fixture.
+                        (Path(scratch) / "state" / "secret_id").write_text(cli_secret + "\n")
+                        for name in ("05-verify-audit.sh", "06-verify-ledger.sh", "07-auditor-verify.sh"):
+                            checked(f"verify client lifecycle: {name}",
+                                    ["bash", str(INPUTS / name)],
+                                    env=scenario_env, timeout=30)
+                        print("Passed independent audit and ledger verification for the user CLI", flush=True)
             finally:
                 server.terminate()
                 try:
@@ -1406,6 +1433,10 @@ def main():
         return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument(
+        "--cli-binary", type=Path,
+        help="also test the separate Linux client against the disposable stack",
+    )
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument(
         "--prepare-images-only",
@@ -1472,7 +1503,7 @@ def main():
     args = parser.parse_args()
     if os.getuid() == 0:
         raise RuntimeError("refusing to run disposable E2E as host root")
-    run(args.binary, args.pull_images, args.stage_command)
+    run(args.binary, args.pull_images, args.stage_command, args.cli_binary)
 
 
 def interrupted(_signum, _frame):

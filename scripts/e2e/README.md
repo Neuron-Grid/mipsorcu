@@ -58,8 +58,11 @@ API と CLI の仕様は docs repo の `reference/http-api.md` と `reference/cl
 
 ```sh
 cargo build --locked --bin mipsorcu
-python3 -B "scripts/e2e/disposable.py" --binary "target/debug/mipsorcu" --pull-images
+cargo build --locked -p mipsorcu-cli
+python3 -B "scripts/e2e/disposable.py" --binary "target/debug/mipsorcu" --cli-binary "target/debug/mipsorcu-cli" --pull-images
 ```
+
+CI と同じ `--cli-binary` 指定では、既存の API E2E の後に実クライアントの認証・登録・取得・更新・alias 操作・環境変数の受け渡しを同じ隔離環境で検証し、CLI が作成した secret の監査・署名台帳も既存スクリプトで再検証します。指定しない場合は従来の API E2E のみです。合成資格情報とテスト用平文はログに出力しません。
 
 必要なのは Linux ELF をビルドできる Rust toolchain、Python 3.10 以降、OpenSSL、Docker CLI と、ローカル Unix socket で接続する Docker Engine です。リモート Docker context や `DOCKER_HOST` などの接続 override がある環境では実行できません。
 

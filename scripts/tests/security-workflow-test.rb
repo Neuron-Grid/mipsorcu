@@ -84,8 +84,8 @@ class SecurityWorkflowTest < Minitest::Test
     jobs = workflow
     steps = jobs.fetch('e2e').fetch('steps')
     assert_equal false, steps.first.fetch('with').fetch('persist-credentials')
-    assert_equal 'cargo build --locked --bin mipsorcu', steps[-2].fetch('run')
-    assert_equal 'python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --pull-images',
+    assert_equal 'cargo build --locked --bin mipsorcu && cargo build --locked -p mipsorcu-cli', steps[-2].fetch('run')
+    assert_equal 'python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --cli-binary target/debug/mipsorcu-cli --pull-images',
                  steps.last.fetch('run')
     refute steps.last.key?('if')
   end
