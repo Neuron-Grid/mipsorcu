@@ -1492,6 +1492,16 @@ fn rust_allowlist_for_action_result(action: AuditAction, result: AuditResult) ->
         }
         AuditAction::SchedulerJobCompleted => {
             vec![
+                "archive_audit_event_id",
+                "archive_destination_binding",
+                "archive_key",
+                "archive_ledger_entry_hash",
+                "archive_ledger_entry_id",
+                "archive_ledger_sequence_no",
+                "archive_package_binding",
+                "archive_request_id",
+                "archive_retain_until",
+                "archive_version_binding",
                 "completed_at",
                 "duration_ms",
                 "completion_ack_binding",
@@ -1512,6 +1522,16 @@ fn rust_allowlist_for_action_result(action: AuditAction, result: AuditResult) ->
             ]
         }
         AuditAction::SchedulerJobReconciled => vec![
+            "archive_audit_event_id",
+            "archive_destination_binding",
+            "archive_key",
+            "archive_ledger_entry_hash",
+            "archive_ledger_entry_id",
+            "archive_ledger_sequence_no",
+            "archive_package_binding",
+            "archive_request_id",
+            "archive_retain_until",
+            "archive_version_binding",
             "completion_ack_binding",
             "digest_audit_event_id",
             "digest_hash",

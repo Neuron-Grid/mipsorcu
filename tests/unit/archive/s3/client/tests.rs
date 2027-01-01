@@ -151,3 +151,108 @@ fn parse_endpoint_handles_port() {
     let parsed = parse_endpoint("http://localhost:9000").unwrap();
     assert_eq!(parsed.host, "localhost:9000");
 }
+
+#[tokio::test]
+async fn recovery_get_requires_signed_owner_and_exact_qualified_object_response() {
+    use crate::archive::ArchiveObjectKey;
+    use crate::archive::s3::recovery::AwsRecoveryTarget;
+    use time::macros::datetime;
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{header, method, path},
+    };
+    let server = MockServer::start().await;
+    let config = S3ArchiveBackendConfig::new(
+        "https://s3.ap-northeast-1.amazonaws.com".into(),
+        "ap-northeast-1".into(),
+        "archive-test".into(),
+        "synthetic-id".into(),
+        "synthetic-key".into(),
+        None,
+        crate::archive::s3::S3ObjectLockMode::Compliance,
+        30,
+    )
+    .unwrap()
+    .with_recovery_expected_bucket_owner("123456789012");
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let client = S3HttpClient {
+        config: &config,
+        http: &http,
+    };
+    let key = ArchiveObjectKey::new("digests/2026-12/digest.json").unwrap();
+    let expected = b"synthetic package";
+    let headers = |response: ResponseTemplate| {
+        response
+            .insert_header("x-amz-version-id", "version-1")
+            .insert_header("x-amz-object-lock-mode", "COMPLIANCE")
+            .insert_header(
+                "x-amz-object-lock-retain-until-date",
+                "2027-02-01T00:00:00Z",
+            )
+    };
+    Mock::given(method("GET"))
+        .and(path("/archive-test/digests/2026-12/digest.json"))
+        .and(header("x-amz-expected-bucket-owner", "123456789012"))
+        .respond_with(headers(
+            ResponseTemplate::new(200).set_body_bytes(expected.to_vec()),
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let plan = |url: String| super::RecoveryGetPlan {
+        url,
+        host: "s3.ap-northeast-1.amazonaws.com".into(),
+        canonical_uri: "/archive-test/digests/2026-12/digest.json".into(),
+        target: AwsRecoveryTarget::from_config(&config, &key).unwrap(),
+        expected,
+        now: datetime!(2027-01-01 00:00 UTC),
+    };
+    let request_url = format!("{}/archive-test/digests/2026-12/digest.json", server.uri());
+    assert!(
+        client
+            .send_recovery_get(&http, plan(request_url))
+            .await
+            .is_some()
+    );
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    let authorization = requests[0]
+        .headers
+        .get("authorization")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(authorization.contains("x-amz-expected-bucket-owner"));
+    Mock::given(method("GET"))
+        .and(path("/redirect"))
+        .respond_with(
+            ResponseTemplate::new(302).insert_header("location", "https://example.invalid/"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert!(
+        client
+            .send_recovery_get(&http, plan(format!("{}/redirect", server.uri())))
+            .await
+            .is_none()
+    );
+    Mock::given(method("GET"))
+        .and(path("/oversize"))
+        .respond_with(headers(
+            ResponseTemplate::new(200).set_body_bytes(vec![0; expected.len() + 1]),
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert!(
+        client
+            .send_recovery_get(&http, plan(format!("{}/oversize", server.uri())))
+            .await
+            .is_none()
+    );
+}

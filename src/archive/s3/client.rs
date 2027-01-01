@@ -16,6 +16,7 @@ use time::macros::format_description;
 use super::config::S3ArchiveBackendConfig;
 use super::error::S3BackendError;
 use super::object_lock::retain_until_date;
+use super::recovery::{AwsArchiveRecoveryEvidence, AwsRecoveryTarget, MAX_RECOVERY_PACKAGE_BYTES};
 use super::sigv4::{SignRequestInput, percent_encode_path_segment, sign};
 
 const AMZ_DATE_FORMAT: &[FormatItem<'static>] =
@@ -28,6 +29,7 @@ const HEADER_X_AMZ_CONTENT_SHA256: &str = "x-amz-content-sha256";
 const HEADER_X_AMZ_SDK_CHECKSUM_ALGORITHM: &str = "x-amz-sdk-checksum-algorithm";
 const HEADER_X_AMZ_CHECKSUM_SHA256: &str = "x-amz-checksum-sha256";
 const HEADER_X_AMZ_SECURITY_TOKEN: &str = "x-amz-security-token";
+const HEADER_X_AMZ_EXPECTED_BUCKET_OWNER: &str = "x-amz-expected-bucket-owner";
 const HEADER_X_AMZ_OBJECT_LOCK_MODE: &str = "x-amz-object-lock-mode";
 const HEADER_X_AMZ_OBJECT_LOCK_RETAIN_UNTIL_DATE: &str = "x-amz-object-lock-retain-until-date";
 const HEADER_CONTENT_TYPE: &str = "content-type";
@@ -59,7 +61,124 @@ pub(super) struct S3HttpClient<'a> {
     pub http: &'a reqwest::Client,
 }
 
+struct RecoveryGetPlan<'a> {
+    url: String,
+    host: String,
+    canonical_uri: String,
+    target: AwsRecoveryTarget<'a>,
+    expected: &'a [u8],
+    now: OffsetDateTime,
+}
+
 impl<'a> S3HttpClient<'a> {
+    /// A distinct, bounded read-only evidence path. No fallback, PUT, HEAD
+    /// mutation, redirects, retry or arbitrary object URL is accepted. The
+    /// existing archive upload/verification implementation is unchanged.
+    pub(super) async fn observe_recovery_object(
+        &self,
+        key: &crate::archive::ArchiveObjectKey,
+        expected: &[u8],
+        now: OffsetDateTime,
+    ) -> Option<AwsArchiveRecoveryEvidence> {
+        let target = AwsRecoveryTarget::from_config(self.config, key)?;
+        let (url, host) = self.build_url_and_host(key.as_str()).ok()?;
+        let proof_http = reqwest::Client::builder()
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_secs(3))
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .ok()?;
+        self.send_recovery_get(
+            &proof_http,
+            RecoveryGetPlan {
+                url,
+                host,
+                canonical_uri: self.canonical_uri(key.as_str()),
+                target,
+                expected,
+                now,
+            },
+        )
+        .await
+    }
+
+    async fn send_recovery_get(
+        &self,
+        http: &reqwest::Client,
+        plan: RecoveryGetPlan<'_>,
+    ) -> Option<AwsArchiveRecoveryEvidence> {
+        if plan.expected.is_empty() || plan.expected.len() > MAX_RECOVERY_PACKAGE_BYTES {
+            return None;
+        }
+        let amz_date = format_amz_date(plan.now).ok()?;
+        let date_stamp = format_date_stamp(plan.now).ok()?;
+        let mut headers = vec![
+            (HEADER_HOST.to_owned(), plan.host),
+            (HEADER_X_AMZ_DATE.to_owned(), amz_date.clone()),
+            (
+                HEADER_X_AMZ_CONTENT_SHA256.to_owned(),
+                hex::encode(sha2::Sha256::digest([])),
+            ),
+            (
+                HEADER_X_AMZ_EXPECTED_BUCKET_OWNER.to_owned(),
+                plan.target.expected_bucket_owner().to_owned(),
+            ),
+        ];
+        if let Some(token) = self.config.session_token() {
+            headers.push((
+                HEADER_X_AMZ_SECURITY_TOKEN.to_owned(),
+                token.expose().to_owned(),
+            ));
+        }
+        let signed = sign(SignRequestInput {
+            method: "GET",
+            canonical_uri: &plan.canonical_uri,
+            canonical_query_string: "",
+            headers: &headers,
+            payload: &[],
+            region: self.config.region(),
+            access_key_id: self.config.access_key_id(),
+            secret_access_key: self.config.secret_access_key().expose(),
+            amz_date: &amz_date,
+            date_stamp: &date_stamp,
+        })
+        .ok()?;
+        let url = reqwest::Url::parse(&plan.url).ok()?;
+        let mut request = http.request(Method::GET, url.clone());
+        for (name, value) in &headers {
+            request = request.header(name.as_str(), value.as_str());
+        }
+        let mut response = request
+            .header("Authorization", signed.authorization_header)
+            .send()
+            .await
+            .ok()?;
+        if response.status() != reqwest::StatusCode::OK
+            || response.url() != &url
+            || response
+                .content_length()
+                .is_some_and(|n| n != plan.expected.len() as u64)
+        {
+            return None;
+        }
+        let response_headers = response.headers().clone();
+        let mut body = Vec::with_capacity(plan.expected.len());
+        while let Some(chunk) = response.chunk().await.ok()? {
+            if body.len().checked_add(chunk.len())? > plan.expected.len() {
+                return None;
+            }
+            body.extend_from_slice(&chunk);
+        }
+        AwsArchiveRecoveryEvidence::from_observed_parts(
+            &plan.target,
+            &response_headers,
+            plan.expected,
+            &body,
+            plan.now,
+        )
+    }
+
     pub async fn put_object(
         &self,
         object_key: &str,

@@ -619,7 +619,12 @@ mod unix {
                 recovered.owner("monthly_hash_chain_verify", slot).unwrap(),
                 owner
             );
-            assert!(recovered.owner("monthly_archive_upload", slot).is_err());
+            assert!(recovered.owner("monthly_archive_upload", slot).is_ok());
+            assert!(
+                recovered
+                    .owner("monthly_timestamping_obtain", slot)
+                    .is_err()
+            );
             let renamed = root.join("old");
             std::fs::rename(&path, &renamed).unwrap();
             assert!(recovered.recheck().is_err());

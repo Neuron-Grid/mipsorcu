@@ -48,10 +48,20 @@ use crate::types::SourceEventAt;
 use super::SchedulerConfig;
 use super::catalog::{ScheduledJobName, ScheduledJobSpec};
 
+/// The already successful business operation's exact request and selected
+/// backend, carried forward without any additional I/O inside the job body.
+pub(crate) struct ArchiveRecoveryContext {
+    pub(crate) backend: crate::archive::s3::S3ImmutableArchiveBackend,
+    pub(crate) digest: SignedMonthlyDigest,
+    pub(crate) request_id: RequestId,
+    pub(crate) key: ArchiveObjectKey,
+}
+
 pub(crate) struct JobExecutionSummary {
     pub(crate) result_summary: Value,
     pub(crate) target_year_month: Option<MonthlyDigestPeriod>,
     pub(crate) duration_ms: u64,
+    pub(crate) archive_context: Option<ArchiveRecoveryContext>,
 }
 
 impl JobExecutionSummary {
@@ -64,6 +74,7 @@ impl JobExecutionSummary {
             result_summary,
             target_year_month,
             duration_ms: elapsed_ms(started),
+            archive_context: None,
         }
     }
 }
@@ -157,8 +168,18 @@ async fn run_monthly_archive_scheduler_job(
         ScheduledJobName::MonthlyArchiveUpload.as_str(),
     )
     .await?;
-    run_archive_export_job(state, config, digest).await?;
-    Ok(monthly_archive_summary(period, started))
+    let (request_id, key) = run_archive_export_job_with_reference(state, config, &digest).await?;
+    let mut summary = monthly_archive_summary(period, started);
+    if let Some(crate::archive::AnyArchiveBackend::S3(backend)) = config.archive_backend.as_deref()
+    {
+        summary.archive_context = Some(ArchiveRecoveryContext {
+            backend: backend.as_ref().clone(),
+            digest,
+            request_id,
+            key,
+        });
+    }
+    Ok(summary)
 }
 
 async fn run_monthly_timestamping_scheduler_job(
@@ -438,11 +459,22 @@ pub(crate) async fn run_monthly_digest_generate_job(
     Ok(signed_digest)
 }
 
+#[cfg(test)]
 pub(crate) async fn run_archive_export_job(
     state: &AppState,
     config: &SchedulerConfig,
     signed_digest: SignedMonthlyDigest,
 ) -> Result<(), &'static str> {
+    run_archive_export_job_with_reference(state, config, &signed_digest)
+        .await
+        .map(|_| ())
+}
+
+async fn run_archive_export_job_with_reference(
+    state: &AppState,
+    config: &SchedulerConfig,
+    signed_digest: &SignedMonthlyDigest,
+) -> Result<(RequestId, ArchiveObjectKey), &'static str> {
     let archive_request_id = RequestId::generate().map_err(|_| "scheduler_request_id_failed")?;
     let archived_at = SourceEventAt::now_utc().map_err(|_| "scheduler_source_event_at_failed")?;
     let export_result = if let Some(archive_backend) = config.archive_backend.as_deref() {
@@ -451,8 +483,8 @@ pub(crate) async fn run_archive_export_job(
             &state.audit_recorder,
             &state.ledger_appender,
             state.incident_recorder.as_ref(),
-            &signed_digest,
-            archive_request_id,
+            signed_digest,
+            archive_request_id.clone(),
             archived_at,
         )
         .await
@@ -463,17 +495,17 @@ pub(crate) async fn run_archive_export_job(
             &state.audit_recorder,
             &state.ledger_appender,
             state.incident_recorder.as_ref(),
-            &signed_digest,
-            archive_request_id,
+            signed_digest,
+            archive_request_id.clone(),
             archived_at,
         )
         .await
     };
 
     match export_result {
-        Ok(_) => {
+        Ok(key) => {
             state.incident_detector.clear_archive_failure();
-            Ok(())
+            Ok((archive_request_id, key))
         }
         Err(error) => {
             record_archive_persistent_incident(state, error.as_error_code()).await;

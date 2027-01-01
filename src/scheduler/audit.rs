@@ -41,6 +41,54 @@ pub(crate) async fn record_scheduler_started(
     .map(|_| ())
 }
 
+/// Evidence is optional and observed once, after the normal archive job has
+/// successfully stored/verified the package and its business audit/ledger.
+async fn prepare_archive_recovery_reference(
+    state: &AppState,
+    context: &super::jobs::ArchiveRecoveryContext,
+) -> Option<(
+    crate::types::SchedulerDigestReference,
+    crate::types::SchedulerArchiveReference,
+)> {
+    if !context.backend.recovery_qualified_key(&context.key) {
+        return None;
+    }
+    let period = context.digest.period.as_str();
+    let digest_hash = context.digest.digest_hash.to_hex();
+    let digest = state
+        .supabase_client
+        .scheduler_digest_reference(period)
+        .await
+        .ok()
+        .flatten()?;
+    let business = state
+        .supabase_client
+        .scheduler_archive_reference(&context.request_id)
+        .await
+        .ok()
+        .flatten()?;
+    if digest.digest_hash != digest_hash
+        || business.digest_hash != digest_hash
+        || business.target_year_month != period
+        || business.archive_key != context.key.as_str()
+        || business.archive_ledger_sequence_no <= digest.digest_ledger_sequence_no
+    {
+        return None;
+    }
+    let package = crate::archive::ArchiveExportPackage::from_digest(&context.digest).ok()?;
+    let observation = context
+        .backend
+        .observe_recovery_package(&context.key, &package)
+        .await?;
+    Some((
+        digest,
+        crate::types::SchedulerArchiveReference {
+            business,
+            observation,
+        },
+    ))
+}
+
 pub(crate) async fn record_scheduler_completed(
     state: &AppState,
     spec: ScheduledJobSpec,
@@ -55,7 +103,7 @@ pub(crate) async fn record_scheduler_completed(
     // This optional read executes *after* the business job has returned and
     // renewed its lease. It has its own short deadline, so an unavailable
     // recovery reference cannot turn the successful job body into a timeout.
-    let digest_reference =
+    let mut digest_reference =
         if spec.name == ScheduledJobName::MonthlyDigestGenerate && lease.is_some() {
             match (
                 summary.target_year_month.as_ref(),
@@ -85,9 +133,49 @@ pub(crate) async fn record_scheduler_completed(
             "monthly digest recovery reference unavailable; normal completion may not be reconcilable"
         );
     }
+    // No extra provider request when no eligible persistent recovery scope is
+    // configured (including the non-Unix path) or the lease has another owner.
+    let archive_scope_bound = lease.is_some_and(|lease| {
+        spec.name == ScheduledJobName::MonthlyArchiveUpload
+            && super::recovery_scope::server_owner(spec.name.as_str(), lease.scheduled_at)
+                .ok()
+                .flatten()
+                == Some(lease.owner_id)
+    });
+    let archive_reference = if archive_scope_bound {
+        let proof = match summary.archive_context.as_ref() {
+            Some(context) => tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                prepare_archive_recovery_reference(state, context),
+            )
+            .await
+            .ok()
+            .flatten(),
+            None => None,
+        };
+        match proof {
+            Some((digest, archive)) => {
+                digest_reference = Some(digest);
+                Some(archive)
+            }
+            None => {
+                tracing::warn!(
+                    "archive recovery evidence unavailable; normal completion may not be reconcilable"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
     #[cfg(unix)]
-    let has_recovery_proof =
-        spec.name != ScheduledJobName::MonthlyDigestGenerate || digest_reference.is_some();
+    let has_recovery_proof = match spec.name {
+        ScheduledJobName::MonthlyDigestGenerate => digest_reference.is_some(),
+        ScheduledJobName::MonthlyArchiveUpload => {
+            archive_reference.is_some() && digest_reference.is_some()
+        }
+        _ => true,
+    };
     #[cfg(unix)]
     let ack = if let Some(lease) = lease
         && has_recovery_proof
@@ -125,6 +213,9 @@ pub(crate) async fn record_scheduler_completed(
     if let Some(reference) = digest_reference.as_ref() {
         reference.insert_into(&mut metadata_value);
     }
+    if let Some(reference) = archive_reference.as_ref() {
+        reference.insert_into(&mut metadata_value);
+    }
     let metadata =
         AuditMetadata::new(metadata_value).map_err(|_| "scheduler_metadata_build_failed")?;
     let request_id = RequestId::generate().map_err(|_| "scheduler_request_id_failed")?;
@@ -146,6 +237,7 @@ pub(crate) async fn record_scheduler_completed(
         summary,
         ack_binding,
         digest_reference.as_ref(),
+        archive_reference.as_ref(),
     )?;
     let (receipt, signed_entry) = state
         .ledger_appender
@@ -309,6 +401,7 @@ fn build_scheduler_ledger_draft(
     summary: &JobExecutionSummary,
     ack_binding: Option<&str>,
     digest_reference: Option<&crate::types::SchedulerDigestReference>,
+    archive_reference: Option<&crate::types::SchedulerArchiveReference>,
 ) -> Result<LedgerAppendDraft, &'static str> {
     let entry_type = LedgerEntryType::SchedulerJobCompleted;
     let mut payload_value = serde_json::json!({
@@ -329,6 +422,9 @@ fn build_scheduler_ledger_draft(
         payload_value["completion_ack_binding"] = json!(binding);
     }
     if let Some(reference) = digest_reference {
+        reference.insert_into(&mut payload_value);
+    }
+    if let Some(reference) = archive_reference {
         reference.insert_into(&mut payload_value);
     }
     let payload = LedgerPayload::new(entry_type, with_run_identity(payload_value, lease)?)

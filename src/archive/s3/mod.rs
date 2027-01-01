@@ -18,6 +18,7 @@ pub mod config;
 pub mod error;
 pub mod object_lock;
 pub mod queue;
+pub(crate) mod recovery;
 pub mod retry;
 pub mod sigv4;
 

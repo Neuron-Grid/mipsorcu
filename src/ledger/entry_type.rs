@@ -172,6 +172,16 @@ impl LedgerEntryType {
                 &["digest_hash", "target_year_month", "timestamp_token_hash"]
             }
             Self::SchedulerJobCompleted => &[
+                "archive_audit_event_id",
+                "archive_destination_binding",
+                "archive_key",
+                "archive_ledger_entry_hash",
+                "archive_ledger_entry_id",
+                "archive_ledger_sequence_no",
+                "archive_package_binding",
+                "archive_request_id",
+                "archive_retain_until",
+                "archive_version_binding",
                 "completion_ack_binding",
                 "digest_audit_event_id",
                 "digest_hash",
@@ -188,6 +198,16 @@ impl LedgerEntryType {
                 "trigger",
             ],
             Self::SchedulerJobReconciled => &[
+                "archive_audit_event_id",
+                "archive_destination_binding",
+                "archive_key",
+                "archive_ledger_entry_hash",
+                "archive_ledger_entry_id",
+                "archive_ledger_sequence_no",
+                "archive_package_binding",
+                "archive_request_id",
+                "archive_retain_until",
+                "archive_version_binding",
                 "completion_ack_binding",
                 "digest_audit_event_id",
                 "digest_hash",

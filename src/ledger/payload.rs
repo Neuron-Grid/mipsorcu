@@ -176,6 +176,18 @@ fn validate_payload_object(
             expected: "complete scheduler digest reference",
         });
     }
+    if matches!(
+        entry_type,
+        LedgerEntryType::SchedulerJobCompleted | LedgerEntryType::SchedulerJobReconciled
+    ) && !crate::types::scheduler_archive_reference_is_valid(
+        object,
+        entry_type == LedgerEntryType::SchedulerJobReconciled,
+    ) {
+        return Err(LedgerError::InvalidPayloadField {
+            key: "archive_key".into(),
+            expected: "exact archive business and external reference",
+        });
+    }
     validate_old_new_key_versions(object)
 }
 
@@ -235,12 +247,16 @@ fn validate_payload_field(
         | "public_key_fingerprint"
         | "reconciled_entry_hash"
         | "digest_ledger_entry_hash"
+        | "archive_ledger_entry_hash"
+        | "archive_destination_binding"
+        | "archive_version_binding"
+        | "archive_package_binding"
         | "completion_ack_binding" => validate_digest_hash_value(key, value),
         "sbc_signature" => validate_signature_hex_value(key, value),
-        "created_at" | "activated_at" | "retired_at" | "scheduled_at" => {
+        "created_at" | "activated_at" | "retired_at" | "scheduled_at" | "archive_retain_until" => {
             validate_source_event_at_value(key, value)
         }
-        "scheduler_generation" | "digest_ledger_sequence_no" => {
+        "scheduler_generation" | "digest_ledger_sequence_no" | "archive_ledger_sequence_no" => {
             require_positive_json_u64(key, value).map(|_| ())
         }
         "scheduler_owner_id"
@@ -248,6 +264,9 @@ fn validate_payload_field(
         | "digest_ledger_entry_id"
         | "digest_audit_event_id"
         | "digest_request_id"
+        | "archive_ledger_entry_id"
+        | "archive_audit_event_id"
+        | "archive_request_id"
             if crate::types::scheduler_owner_is_canonical(value) =>
         {
             Ok(())
@@ -256,7 +275,10 @@ fn validate_payload_field(
         | "start_audit_event_id"
         | "digest_ledger_entry_id"
         | "digest_audit_event_id"
-        | "digest_request_id" => Err(LedgerError::InvalidPayloadField {
+        | "digest_request_id"
+        | "archive_ledger_entry_id"
+        | "archive_audit_event_id"
+        | "archive_request_id" => Err(LedgerError::InvalidPayloadField {
             key: key.to_owned(),
             expected: "a canonical lower-case UUID",
         }),

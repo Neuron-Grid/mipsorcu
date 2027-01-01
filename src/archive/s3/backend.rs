@@ -62,6 +62,25 @@ impl S3ImmutableArchiveBackend {
         &self.config
     }
 
+    /// Pure qualification check; incompatible/dummy/unpinned configurations
+    /// do not perform even the additional recovery lookup.
+    pub(crate) fn recovery_qualified_key(&self, key: &ArchiveObjectKey) -> bool {
+        super::recovery::AwsRecoveryTarget::from_config(&self.config, key).is_some()
+    }
+
+    /// Read-only recovery observation; ordinary export and provider settings
+    /// are not changed when this additional evidence is unavailable.
+    pub(crate) async fn observe_recovery_package(
+        &self,
+        key: &ArchiveObjectKey,
+        package: &ArchiveExportPackage,
+    ) -> Option<super::recovery::AwsArchiveRecoveryEvidence> {
+        let expected = package.to_json_bytes().ok()?;
+        self.http_client()
+            .observe_recovery_object(key, &expected, (self.now)())
+            .await
+    }
+
     fn http_client(&self) -> S3HttpClient<'_> {
         S3HttpClient {
             config: &self.config,

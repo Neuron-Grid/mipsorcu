@@ -20,6 +20,35 @@ pub(crate) enum SchedulerRunOutcome {
 }
 
 impl SupabaseClient {
+    pub(crate) async fn scheduler_archive_reference(
+        &self,
+        request_id: &crate::audit::RequestId,
+    ) -> Result<Option<crate::types::ArchiveBusinessReference>, SupabaseRpcError> {
+        let response = self
+            .post_rpc(
+                "rpc_scheduler_archive_reference",
+                &serde_json::json!({"p_request_id":request_id.as_canonical_string()}),
+            )
+            .await?;
+        let rows: Vec<crate::types::ArchiveBusinessReference> = ensure_success(response)
+            .await?
+            .json()
+            .await
+            .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?;
+        match rows.as_slice() {
+            [] => Ok(None),
+            [reference]
+                if reference.checked()
+                    && reference.archive_request_id == request_id.as_canonical_string() =>
+            {
+                Ok(Some(reference.clone()))
+            }
+            _ => Err(SupabaseRpcError::InvalidResponse(
+                "invalid archive recovery business reference".into(),
+            )),
+        }
+    }
+
     /// Exact non-secret identity of a unique signed digest and its business audit.
     pub(crate) async fn scheduler_digest_reference(
         &self,

@@ -1,4 +1,5 @@
 mod ids;
+mod scheduler_archive;
 mod scheduler_identity;
 mod secret_material;
 mod secret_string;
@@ -18,6 +19,9 @@ pub use secret_material::{
 pub use secret_string::{SecretString, SecretStringError};
 pub use time::{CreatedAt, SourceEventAt};
 
+pub(crate) use scheduler_archive::{
+    ArchiveBusinessReference, SchedulerArchiveReference, scheduler_archive_reference_is_valid,
+};
 pub(crate) use scheduler_identity::scheduler_owner_is_canonical;
 pub(crate) use scheduler_identity::scheduler_success_recovery_job_allowed;
 pub(crate) use scheduler_identity::{

@@ -121,7 +121,7 @@ SBC 管理用の `mipsorcu scheduler recovery-status --job <job_name> --format j
 
 ### 監査付き保留解除 (単一 SBC / Unix)
 
-`monthly_hash_chain_verify`、`monthly_signature_verify`、`quarterly_signing_key_review_reminder`、`quarterly_auditor_privilege_review_reminder` の成功記録と、以下の追加条件を満たす `monthly_digest_generate` のみが対象です。四半期の2 reminder は監査のみを行い、鍵や権限を変更せず、自動補完も行いません。その他の job は外部副作用を独立確認できないため保留を維持します。従来のランダム owner の run も解除できません。
+`monthly_hash_chain_verify`、`monthly_signature_verify`、`quarterly_signing_key_review_reminder`、`quarterly_auditor_privilege_review_reminder` の成功記録と、以下の追加条件を満たす `monthly_digest_generate` と `monthly_archive_upload` のみが対象です。四半期の2 reminder は監査のみを行い、鍵や権限を変更せず、自動補完も行いません。その他の job は外部副作用を独立確認できないため保留を維持します。従来のランダム owner の run も解除できません。
 
 管理者は、SBC 上の排他ロックが有効な永続ローカルファイルシステム（NFS 等の共有 FS は対象外）の専用 0700 ディレクトリ下の絶対パスを `MIPSORCU_SCHEDULER_RECOVERY_SCOPE` に固定し、server と管理 CLI に同じ環境変数を渡します。server の初回起動時には 0600 の32バイト乱数ファイルを作成して同期し、以後は同一ファイルに排他ロックを保持して実行します。ファイルの内容・実体・権限を検査し、job・UTC slot と結び付けて owner を導出します。内容を出力しません。このファイルをコピー・削除・交換してはならず、ディレクトリの所有者・祖先・ファイルシステムを信頼できるホスト管理者が維持することが前提です。異なるホスト、異なる scope、旧 owner、破損したファイルからの保留解除はできません。scope 未設定なら従来の通常実行のみです。
 
@@ -129,7 +129,9 @@ server を停止した状態で `mipsorcu scheduler recovery-settle --job <job_n
 
 矛盾する失敗監査は DB 上の監査正本を確認します。さらに migration 1590 では、同じ scope の専用ディレクトリ内で実行ごとの 0600 の2ファイルを新規確保し、その実体と実行識別子を結合する ACK binding を完了台帳と監査に署名付きで記録します。正常な新規 append の受領証明が検証できた場合に限り、受領内容を同期して commit marker を同期します。この地点以後は run 状態の更新が失敗しても同じ run の失敗監査を生成しません。応答喪失や誤った受領証明では marker を確定せず、DB に成功記録が存在しても保留が続きます。marker の準備・同期に失敗しても通常実行の成功を妨げませんが、後の保留解除はできません。旧署名記録の読み取りは維持し、ACK binding のない旧 run/旧 writer は新規解除対象外です。scope ファイルと同様、marker をコピー・削除・交換しないでください。ホスト管理者と専用ローカルファイルシステムを信頼する前提です。本番運用資格は別途確認が必要です。
 
-`monthly_digest_generate` は migration 1640 以後、対象月の唯一の署名済み digest が確認でき、完了受領の ACK と業務監査・台帳の正規参照が一致する run に限って追加の保留解除対象になります。既存 digest の再利用を「その run が digest を生成した」とは扱いません。再検証では read-only の月次 digest 全範囲検証・global 台帳・業務監査参照を照合し、DB の同一 transaction でその唯一性と対象月の範囲・識別子を再確認します。外部保全・TSA・移行・復元試験・SIEM は引き続き対象外で、旧 run や ACK/参照が不足する場合も保留を維持します。
+`monthly_digest_generate` は migration 1640 以後、対象月の唯一の署名済み digest が確認でき、完了受領の ACK と業務監査・台帳の正規参照が一致する run に限って追加の保留解除対象になります。既存 digest の再利用を「その run が digest を生成した」とは扱いません。再検証では read-only の月次 digest 全範囲検証・global 台帳・業務監査参照を照合し、DB の同一 transaction でその唯一性と対象月の範囲・識別子を再確認します。TSA・移行・復元試験・SIEM は引き続き対象外で、旧 run や ACK/参照が不足する場合も保留を維持します。
+
+`monthly_archive_upload` は migration 1660 以後、AWS general-purpose S3 の標準 HTTPS endpoint、COMPLIANCE、有効な保持期限、上書き禁止、運用者が独立確認した12桁AWS bucket owner ID（`MIPSORCU_ARCHIVE_S3_RECOVERY_EXPECTED_BUCKET_OWNER`）をすべて満たす限定経路を追加します。この設定は保留解除証跡専用で、未設定・非対応S3互換・GOVERNANCE・local_dummy・権限不足の場合も通常のarchive動作は変更しませんが、ACKは出さず保留解除対象外です。既存の保存先受領を確認するため、成功監査と署名済業務台帳のexact request/ledger ID、対象月、digest hash、決定的object key、同一保存先/VersionId/packageのhash、保持期限を完了署名とACKに結び付けます。復旧CLIは同じbucket ownerを署名したread-only GETで、現在の同一versionの正確なpackageと元のCOMPLIANCE保持期間が有効であることを確認し、署名済global chain・DB照合を経て解除します。PUT・再送・旧slot実行はしません。VersionIdやowner IDそのもの、資格情報は台帳に保存しません。追加確認に必要な `s3:GetObjectRetention` は運用者が別途判断してください。S3互換一般の復旧資格と実際のAWS本番接続は未検証です。これは受領済みversionの事実を検証するもので、将来の最新versionやprovider障害の不在を永続保証するものではありません。
 
 ## テスト
 

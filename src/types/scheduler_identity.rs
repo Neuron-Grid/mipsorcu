@@ -5,8 +5,9 @@ use uuid::Uuid;
 
 use super::SourceEventAt;
 
-/// Only jobs with no external effects and independently verifiable internal
-/// postconditions may use scope-backed manual success reconciliation.
+/// Job eligibility is not authorization: every recovery still requires exact
+/// run/scope, ACK, signed business postconditions and, where applicable, an
+/// independent external observation before any mutation.
 pub(crate) fn scheduler_success_recovery_job_allowed(job: &str) -> bool {
     matches!(
         job,
@@ -15,6 +16,7 @@ pub(crate) fn scheduler_success_recovery_job_allowed(job: &str) -> bool {
             | "quarterly_signing_key_review_reminder"
             | "quarterly_auditor_privilege_review_reminder"
             | "monthly_digest_generate"
+            | "monthly_archive_upload"
     )
 }
 
@@ -80,8 +82,10 @@ pub(crate) fn scheduler_digest_reference_is_valid(
     object: &Map<String, Value>,
     reconciled: bool,
 ) -> bool {
-    let is_digest =
-        object.get("job_name").and_then(Value::as_str) == Some("monthly_digest_generate");
+    let is_digest = matches!(
+        object.get("job_name").and_then(Value::as_str),
+        Some("monthly_digest_generate" | "monthly_archive_upload")
+    );
     let has_reference = DIGEST_REFERENCE_KEYS
         .iter()
         .any(|key| object.contains_key(*key));
@@ -203,7 +207,7 @@ mod tests {
             ("target_year_month", json!("2026-06")),
             ("digest_hash", json!("AB".repeat(32))),
             ("digest_ledger_sequence_no", json!(0)),
-            ("job_name", json!("monthly_archive_upload")),
+            ("job_name", json!("monthly_timestamping_obtain")),
         ] {
             let mut wrong = object.clone();
             wrong.insert(k.into(), v);
