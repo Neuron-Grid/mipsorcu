@@ -101,6 +101,8 @@ nonce、AAD、version ID は変更しません。更新対象の元の wrapped D
 
 独立した `mipsorcu-cli` は利用者 JWT と既存 HTTP API だけを使います。現時点では current secret の取得（UUID または alias）、標準入力からの登録・更新、Unixでの明示的な環境変数注入によるアプリ起動、エイリアスの一覧・作成・名前変更・削除、接続先の readiness 確認、既存の利用者 JWT が所有者スコープの API で受け入れられることの確認を提供します。使用方法と制約は [CLI の README](cli/README.md) を参照してください。
 
+新規 alias の登録・名前変更では、UUID と解釈できる名前をサーバー側でも拒否します。既存の alias は API の一覧・明示的な alias 解決と ID 指定による名前変更・削除で扱えます。
+
 ## テスト
 
 CI と同じ Rust 1.95.0 を使用し、リポジトリのルートで実行します。Rust の検証は `Cargo.lock` を維持したまま実行します。

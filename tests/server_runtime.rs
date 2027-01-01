@@ -3077,6 +3077,48 @@ async fn create_alias_endpoint_rejects_invalid_alias_without_upstream_call()
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn alias_mutations_reject_uuid_names_without_upstream_call()
+-> Result<(), Box<dyn std::error::Error>> {
+    let id = "550e8400-e29b-41d4-a716-446655440000";
+    let (supabase_url, receiver, server_thread) =
+        spawn_capture_server_until_idle(Duration::from_secs(2))?;
+    let state = test_app_state(&supabase_url, temp_path("alias-uuid-name"))?;
+    let token = valid_token()?;
+    let (app_url, app_task) = spawn_app(state).await?;
+    let client = reqwest::Client::new();
+
+    for alias in [
+        "123e4567-e89b-42d3-a456-426614174001",
+        "  123E4567-E89B-42D3-A456-426614174001  ",
+        "123e4567e89b42d3a456426614174001",
+        "00000000-0000-0000-0000-000000000000",
+    ] {
+        for request in [
+            client.post(format!("{app_url}/v1/secrets/{id}/aliases")),
+            client.put(format!("{app_url}/v1/aliases/{id}")),
+        ] {
+            let response = request
+                .bearer_auth(&token)
+                .json(&json!({ "alias": alias }))
+                .send()
+                .await?;
+            assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+            let body: Value = response.json().await?;
+            assert_eq!(body["code"], "bad_request");
+            assert!(!body.to_string().contains(alias.trim()));
+        }
+    }
+
+    app_task.abort();
+    let _ = app_task.await;
+    server_thread
+        .join()
+        .map_err(|_| std::io::Error::other("capture server thread panicked"))??;
+    assert!(receiver.recv_timeout(Duration::from_millis(100)).is_err());
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn create_alias_endpoint_rejects_non_uuid_secret_id_path_without_upstream_call()
 -> Result<(), Box<dyn std::error::Error>> {
     let secret_ref = "Prod_API-Path";

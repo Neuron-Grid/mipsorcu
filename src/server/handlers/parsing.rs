@@ -53,7 +53,7 @@ pub(super) fn parse_create_secret_alias_request(
     body: CreateSecretAliasRequest,
 ) -> Result<ParsedCreateSecretAliasRequest, ApiError> {
     Ok(ParsedCreateSecretAliasRequest {
-        alias: parse_secret_alias(&body.alias)?,
+        alias: parse_new_secret_alias(&body.alias)?,
     })
 }
 
@@ -79,6 +79,15 @@ fn parse_device_id(value: &str) -> Result<DeviceId, ApiError> {
 
 pub(super) fn parse_secret_alias(value: &str) -> Result<NormalizedAlias, ApiError> {
     NormalizedAlias::parse(value).map_err(|error| ApiError::BadRequest(error.to_string()))
+}
+
+// Reject ambiguous new names without making existing encrypted aliases unreadable.
+pub(super) fn parse_new_secret_alias(value: &str) -> Result<NormalizedAlias, ApiError> {
+    let alias = parse_secret_alias(value)?;
+    if uuid::Uuid::parse_str(alias.as_str()).is_ok() {
+        return Err(ApiError::BadRequest("alias must not be a UUID".to_owned()));
+    }
+    Ok(alias)
 }
 
 fn parse_hex_plaintext(value: &str) -> Result<Plaintext, ApiError> {
@@ -116,9 +125,18 @@ fn write_timestamp(now: OffsetDateTime) -> Result<CreatedAt, ApiError> {
 
 #[cfg(test)]
 mod tests {
-    use super::write_timestamp;
+    use super::{parse_new_secret_alias, parse_secret_alias, write_timestamp};
     use crate::aad::AadV1;
     use time::OffsetDateTime;
+
+    #[test]
+    fn legacy_alias_remains_readable_but_cannot_be_registered_again() {
+        let name = "123e4567-e89b-42d3-a456-426614174001";
+        assert!(parse_secret_alias(name).is_ok());
+        assert!(parse_new_secret_alias(name).is_err());
+        let ordinary = parse_new_secret_alias("  Prod_API-1  ").expect("valid alias");
+        assert_eq!(ordinary.as_str(), "Prod_API-1");
+    }
 
     fn fixed_timestamp(value: &str) -> OffsetDateTime {
         OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
