@@ -1,5 +1,5 @@
 //! Independent canonical signatures. No database writes or authorization.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 use sha3::{Digest, Sha3_256};
@@ -22,6 +22,7 @@ pub enum AuxiliaryError {
     InvalidChainHead,
     InvalidSignature,
     IncompleteHistory,
+    DuplicateGlobalEntryId,
 }
 
 impl From<LedgerError> for AuxiliaryError {
@@ -290,7 +291,11 @@ pub fn verify_auxiliary_history(
     }
 
     let mut observed_heads = HashMap::<AuxiliaryChainId, LedgerChainHead>::new();
+    let mut seen_ids = HashSet::with_capacity(global_entries.len());
     for (entry, record) in global_entries.iter().zip(records) {
+        if !seen_ids.insert(entry.ledger_entry_id()) {
+            return Err(AuxiliaryError::DuplicateGlobalEntryId);
+        }
         let key = verification_keys
             .iter()
             .find(|key| key.key_version() == entry.signature_key_version())
@@ -333,10 +338,14 @@ mod tests {
     use zeroize::Zeroize;
 
     fn key() -> LedgerSigningKey {
+        key_with_version(1)
+    }
+
+    fn key_with_version(version: u32) -> LedgerSigningKey {
         let mut bytes = [0; 32];
         getrandom::fill(&mut bytes).unwrap();
         let key = LedgerSigningKey::from_secret_key_bytes(
-            LedgerSignatureKeyVersion::new(1).unwrap(),
+            LedgerSignatureKeyVersion::new(version).unwrap(),
             &bytes,
         )
         .unwrap();
@@ -349,9 +358,18 @@ mod tests {
         secret: &SecretId,
         key: &LedgerSigningKey,
     ) -> SignedLedgerEntry {
+        entry_with_id(head, secret, key, LedgerEntryId::generate().unwrap())
+    }
+
+    fn entry_with_id(
+        head: LedgerChainHead,
+        secret: &SecretId,
+        key: &LedgerSigningKey,
+        id: LedgerEntryId,
+    ) -> SignedLedgerEntry {
         let entry_type = LedgerEntryType::SecretCreated;
         LedgerEntryDraft::new(LedgerEntryDraftParts {
-            ledger_entry_id: LedgerEntryId::generate().unwrap(),
+            ledger_entry_id: id,
             sequence_no: head.next_sequence_no().unwrap(),
             entry_type,
             source_event_at: SourceEventAt::now_utc().unwrap(),
@@ -370,6 +388,38 @@ mod tests {
                     "classification": "standard",
                     "key_version": 1,
                     "version": 1
+                }),
+            )
+            .unwrap(),
+            previous_entry_hash: head.last_entry_hash(),
+            signature_key_version: key.key_version(),
+        })
+        .unwrap()
+        .sign(key)
+        .unwrap()
+    }
+
+    fn empty_membership_entry(head: LedgerChainHead, key: &LedgerSigningKey) -> SignedLedgerEntry {
+        let entry_type = LedgerEntryType::AuditFallbackResent;
+        LedgerEntryDraft::new(LedgerEntryDraftParts {
+            ledger_entry_id: LedgerEntryId::generate().unwrap(),
+            sequence_no: head.next_sequence_no().unwrap(),
+            entry_type,
+            source_event_at: SourceEventAt::now_utc().unwrap(),
+            request_id: RequestId::generate().unwrap(),
+            source_event_id: None,
+            target_secret_id: None,
+            target_secret_version_id: None,
+            actor_user_id: None,
+            actor_device_id: None,
+            result: LedgerResult::Success,
+            error_code: None,
+            payload: LedgerPayload::new(
+                entry_type,
+                serde_json::json!({
+                    "duration_ms": 1,
+                    "failed_count": 0,
+                    "resent_count": 1
                 }),
             )
             .unwrap(),
@@ -498,5 +548,133 @@ mod tests {
             corrupted.verify(signed.digest().unwrap(), genesis, &wrong_key),
             Err(AuxiliaryError::InvalidSignature)
         ));
+    }
+    #[test]
+    fn duplicate_global_id_is_rejected_even_with_individually_valid_signatures() {
+        let signing_key = key();
+        let public = signing_key.verification_key();
+        let genesis = LedgerChainHead::genesis();
+        let signed_activation = AuxiliaryActivation::sign(genesis, &signing_key).unwrap();
+        let activation = signed_activation
+            .verify(signed_activation.digest().unwrap(), genesis, &public)
+            .unwrap();
+        let secret = SecretId::generate().unwrap();
+        let first = entry(genesis, &secret, &signing_key);
+        let first_head = LedgerChainHead::new(1, first.entry_hash()).unwrap();
+        let second = entry_with_id(
+            first_head,
+            &secret,
+            &signing_key,
+            first.ledger_entry_id().clone(),
+        );
+        let final_head = LedgerChainHead::new(2, second.entry_hash()).unwrap();
+        let first_links =
+            SignedAuxiliaryLinks::sign(&activation, &first, &heads(&first, genesis), &signing_key)
+                .unwrap();
+        let second_links = SignedAuxiliaryLinks::sign(
+            &activation,
+            &second,
+            &heads(&second, first_head),
+            &signing_key,
+        )
+        .unwrap();
+        assert!(
+            first_links
+                .verify_against_entry(&activation, &first, &heads(&first, genesis), &public)
+                .is_ok()
+        );
+        assert!(
+            second_links
+                .verify_against_entry(&activation, &second, &heads(&second, first_head), &public)
+                .is_ok()
+        );
+        assert_eq!(
+            verify_auxiliary_history(
+                &activation,
+                &[first, second],
+                &[first_links, second_links],
+                final_head,
+                &[public]
+            ),
+            Err(AuxiliaryError::DuplicateGlobalEntryId)
+        );
+    }
+
+    #[test]
+    fn non_genesis_boundary_empty_membership_and_key_rotation() {
+        let first_key = key();
+        let first_public = first_key.verification_key();
+        let rotated_key = key_with_version(2);
+        let rotated_public = rotated_key.verification_key();
+        let genesis = LedgerChainHead::genesis();
+        let secret = SecretId::generate().unwrap();
+        let old = entry(genesis, &secret, &first_key);
+        let prior = LedgerChainHead::new(1, old.entry_hash()).unwrap();
+        let signed_activation = AuxiliaryActivation::sign(prior, &first_key).unwrap();
+        let activation = signed_activation
+            .verify(signed_activation.digest().unwrap(), prior, &first_public)
+            .unwrap();
+        assert!(matches!(
+            SignedAuxiliaryLinks::sign(&activation, &old, &heads(&old, genesis), &first_key),
+            Err(AuxiliaryError::OutsideActivation)
+        ));
+
+        let first = empty_membership_entry(prior, &first_key);
+        let first_head = LedgerChainHead::new(2, first.entry_hash()).unwrap();
+        let second = entry(first_head, &secret, &rotated_key);
+        let final_head = LedgerChainHead::new(3, second.entry_hash()).unwrap();
+        let empty_links = SignedAuxiliaryLinks::sign(&activation, &first, &[], &first_key).unwrap();
+        assert!(empty_links.links().is_empty());
+        let second_links = SignedAuxiliaryLinks::sign(
+            &activation,
+            &second,
+            &heads(&second, genesis),
+            &rotated_key,
+        )
+        .unwrap();
+        let keys = [first_public.clone(), rotated_public.clone()];
+        assert_eq!(
+            verify_auxiliary_history(
+                &activation,
+                &[first.clone(), second.clone()],
+                &[empty_links.clone(), second_links.clone()],
+                final_head,
+                &keys
+            ),
+            Ok(())
+        );
+
+        let different = AuxiliaryActivation::sign(genesis, &first_key).unwrap();
+        let different = different
+            .verify(different.digest().unwrap(), genesis, &first_public)
+            .unwrap();
+        assert_eq!(
+            empty_links.verify_against_entry(&different, &first, &[], &first_public),
+            Err(AuxiliaryError::InvalidSignature)
+        );
+        assert_eq!(
+            second_links.verify_against_entry(
+                &activation,
+                &second,
+                &heads(&second, genesis),
+                &first_public
+            ),
+            Err(AuxiliaryError::InvalidSignature)
+        );
+        let mismatched_keys = [
+            first_public,
+            rotated_public,
+            key_with_version(2).verification_key(),
+        ];
+        assert!(
+            verify_auxiliary_history(
+                &activation,
+                &[first, second],
+                &[empty_links, second_links],
+                final_head,
+                &mismatched_keys
+            )
+            .is_err()
+        );
     }
 }
