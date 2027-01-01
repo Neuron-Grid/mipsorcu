@@ -1,11 +1,14 @@
-//! Pure observations of the private chrony command directory.
+//! Pure contract for observations of the private chrony command directory.
 //!
 //! This is only a shape/identity contract for a future trusted observer.
-//! No path is opened here, no socket is contacted, and no launch or stop
+//! The pure contract opens no path; the separate observer holds read-only
+//! pathname handles. Neither contacts a socket, and no launch or stop
 //! proof is minted. A live supervisor must separately prove the namespace,
 //! held dirfd, complete entries, owning process/socket, mount and FD state,
 //! the absence (or independently proven stop) of every other process, and
 //! the exact pinned chronyc binary and request before accepting any report.
+
+pub mod observer;
 
 use std::fmt;
 
@@ -22,6 +25,7 @@ const COMMAND_NAME: &str = "chronyd.sock";
 pub struct NtsCommandNode {
     pub device: u64,
     pub inode: u64,
+    /// The live observer requires STATX_MNT_ID_UNIQUE, never a legacy ID.
     pub mount_id: u64,
     pub uid: u32,
     pub gid: u32,
@@ -169,6 +173,11 @@ impl EmptyCommandDirectory {
 }
 
 impl IdleCommandDirectory {
+    /// Only the observed pathname node, not the AF_UNIX socket inode.
+    pub(crate) fn pathname_node(&self) -> NtsCommandNode {
+        self.socket
+    }
+
     /// Recheck after each independently stopped chronyc invocation and before
     /// the next. Reject replacements and any surviving chronyc subtree.
     pub fn recheck(

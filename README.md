@@ -117,6 +117,14 @@ bash scripts/check-core.sh db
 
 E2E は [scripts/e2e/README.md](scripts/e2e/README.md)、その他のテストは [テスト](docs/development/testing.md) を参照してください。
 
+## Orchestrator の開発状態
+
+`orchestrator/` は開発中の自動化のための別 crate です。本体の運用状態とは区別します。
+
+- `run` / `resume` は現時点では本番実行に接続していません。現行の [preflight](orchestrator/src/run_preflight.rs) は資格情報、DB、GitHub、provider へのアクセス前に実行を拒否します。
+- NTS 収集器の検査は [観測・検証契約](orchestrator/vendor/chrony/socket-identity.md) に記載しています。ソースや合成データの検査に成功しても、実機資格の取得・時刻の信頼・実行認可を意味しません。
+- 開発環境での CI と、対象 Linux ホストでの実機資格・実モデル検証は別の段階です。CI の合格だけでは本番で実行可能と判断しません。
+
 ## ドキュメント
 
 `docs/` は独立した Git repository です。source repo の clone には含まれません。

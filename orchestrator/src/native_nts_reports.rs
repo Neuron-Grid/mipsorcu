@@ -3,6 +3,8 @@
 //! independent packet-authentication evidence. No clock is read, no
 //! process is started, and no UTC or execution authority is produced.
 
+pub mod live;
+
 use std::net::{IpAddr, SocketAddr};
 
 use crate::{
@@ -600,6 +602,238 @@ impl ConditionalNtsInterval {
     }
 }
 
+/// Captured stdout from the exact fixed eight-command chronyc -m invocation.
+/// The live runner must independently establish the executable, arguments,
+/// child identity and stop, deadline, complete streams and original socket.
+/// This pure data type proves none of those facts.
+#[derive(Clone, Copy)]
+pub struct NtsBatchOutput<'a> {
+    pub outcome: NtsMonitorOutcome,
+    pub streams_complete: bool,
+    pub stdout: &'a [u8],
+    pub stderr: &'a [u8],
+}
+
+/// Independently observed pipe channel. The exec-status pipe must be
+/// CLOEXEC in the child and have no bytes on a successful exec; any data
+/// on stderr or the exec-status pipe is a failed collection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NtsCaptureChannel {
+    Stdout,
+    Stderr,
+    ExecStatus,
+}
+
+impl NtsCaptureChannel {
+    fn index(self) -> usize {
+        match self {
+            Self::Stdout => 0,
+            Self::Stderr => 1,
+            Self::ExecStatus => 2,
+        }
+    }
+}
+
+/// Bounded capture state for the future trusted monitor. It does not read
+/// clocks, pipes or a pidfd itself. The caller must independently prove the
+/// actual child, exact pipe endpoints, actual blocking/EOF/error outcomes,
+/// deadline clock namespace, full stop and idle socket before adoption.
+pub struct NtsMonitorCapture {
+    last_ns: u64,
+    deadline_ns: u64,
+    eof: [bool; 3],
+    reaped: bool,
+    failed: bool,
+    stdout: Vec<u8>,
+}
+
+/// A complete, framed capture of the supplied observations, not a live
+/// execution, UTC or stop authorization. No partial output is exposed.
+pub struct NtsOwnedBatch {
+    stdout: Vec<u8>,
+}
+impl NtsOwnedBatch {
+    pub fn as_output(&self) -> NtsBatchOutput<'_> {
+        NtsBatchOutput {
+            outcome: NtsMonitorOutcome::Exited(0),
+            streams_complete: true,
+            stdout: &self.stdout,
+            stderr: b"",
+        }
+    }
+}
+
+impl NtsMonitorCapture {
+    pub fn new(start_ns: u64, deadline_ns: u64) -> Result<Self, InvalidNtsReport> {
+        let span = deadline_ns.checked_sub(start_ns).ok_or(InvalidNtsReport)?;
+        if start_ns == 0 || span == 0 || span > MAX_BRACKET_NS {
+            return Err(InvalidNtsReport);
+        }
+        Ok(Self {
+            last_ns: start_ns,
+            deadline_ns,
+            eof: [false; 3],
+            reaped: false,
+            failed: false,
+            stdout: Vec::new(),
+        })
+    }
+
+    fn reject<T>(&mut self) -> Result<T, InvalidNtsReport> {
+        self.failed = true;
+        self.stdout.clear();
+        Err(InvalidNtsReport)
+    }
+
+    /// An explicit timeout, read error, signal/cancellation or uncertainty
+    /// is irreversible, even if a later exit status happens to be zero.
+    pub fn abort(&mut self) {
+        self.failed = true;
+        self.stdout.clear();
+    }
+
+    fn observe_time(&mut self, now_ns: u64) -> Result<(), InvalidNtsReport> {
+        if self.failed || now_ns < self.last_ns || now_ns >= self.deadline_ns {
+            return self.reject();
+        }
+        self.last_ns = now_ns;
+        Ok(())
+    }
+
+    /// Feed one positive read, not a zero-length EOF or transient EAGAIN.
+    /// A real runner must independently apply the same deadline to polling
+    /// and all reads; callers cannot use this checker as a timer.
+    pub fn read(
+        &mut self,
+        now_ns: u64,
+        channel: NtsCaptureChannel,
+        data: &[u8],
+    ) -> Result<(), InvalidNtsReport> {
+        self.observe_time(now_ns)?;
+        if self.eof[channel.index()]
+            || data.is_empty()
+            || channel != NtsCaptureChannel::Stdout
+            || data.len() > MAX_REPORT_BYTES.saturating_sub(self.stdout.len())
+        {
+            return self.reject();
+        }
+        self.stdout.extend_from_slice(data);
+        Ok(())
+    }
+
+    /// Only an actual zero-length pipe read counts as EOF. Poll HUP, child
+    /// exit, descriptor close and an interrupted read are not EOF.
+    pub fn eof(&mut self, now_ns: u64, channel: NtsCaptureChannel) -> Result<(), InvalidNtsReport> {
+        self.observe_time(now_ns)?;
+        if self.eof[channel.index()] {
+            return self.reject();
+        }
+        self.eof[channel.index()] = true;
+        Ok(())
+    }
+
+    /// A trusted runner must call this only after reaping the original
+    /// child via its held pidfd; exit notification alone is insufficient.
+    pub fn reaped(
+        &mut self,
+        now_ns: u64,
+        outcome: NtsMonitorOutcome,
+    ) -> Result<(), InvalidNtsReport> {
+        self.observe_time(now_ns)?;
+        if self.reaped || outcome != NtsMonitorOutcome::Exited(0) {
+            return self.reject();
+        }
+        self.reaped = true;
+        Ok(())
+    }
+
+    pub fn finish(mut self, now_ns: u64) -> Result<NtsOwnedBatch, InvalidNtsReport> {
+        self.observe_time(now_ns)?;
+        if !self.reaped || self.eof != [true; 3] {
+            return self.reject();
+        }
+        let owned = NtsOwnedBatch {
+            stdout: self.stdout,
+        };
+        // Framing is checked before exposing even the complete capture.
+        // Actual report semantics and interval still require the parser.
+        split_batch(owned.as_output())?;
+        Ok(owned)
+    }
+}
+
+fn split_batch(batch: NtsBatchOutput<'_>) -> Result<[&[u8]; 8], InvalidNtsReport> {
+    if batch.outcome != NtsMonitorOutcome::Exited(0)
+        || !batch.streams_complete
+        || !batch.stderr.is_empty()
+        || batch.stdout.is_empty()
+        || batch.stdout.len() > MAX_REPORT_BYTES
+        || batch.stdout.last() != Some(&b'\n')
+    {
+        return Err(InvalidNtsReport);
+    }
+    // chrony 4.9 CSV emits no per-command delimiters. Exactly three rows
+    // per peer report and one per tracking report, no extra/partial row.
+    let mut remaining = batch.stdout;
+    let mut groups = [b"".as_slice(); 8];
+    for (index, count) in [1usize, 3, 3, 3, 3, 3, 3, 1].into_iter().enumerate() {
+        let mut end = 0usize;
+        for _ in 0..count {
+            let tail = remaining.get(end..).ok_or(InvalidNtsReport)?;
+            let line = tail
+                .iter()
+                .position(|&b| b == b'\n')
+                .ok_or(InvalidNtsReport)?;
+            if line == 0 || !tail[..line].iter().all(|b| (0x20..=0x7e).contains(b)) {
+                return Err(InvalidNtsReport);
+            }
+            end = end.checked_add(line + 1).ok_or(InvalidNtsReport)?;
+        }
+        (groups[index], remaining) = remaining.split_at(end);
+    }
+    if !remaining.is_empty() {
+        return Err(InvalidNtsReport);
+    }
+    Ok(groups)
+}
+
+/// Decode one complete batch in the fixed command order and independently
+/// validate each report with the existing strict conditional interval parser.
+/// A successful early command followed by quit can make chronyc -m exit 0;
+/// exact count, schema, peer identity and coherence checks still reject.
+/// No live authority or time-source authentication is issued.
+pub fn check_conditional_batch(
+    authority: &PinnedNtsCollector,
+    first_clock: NtsClockObservation,
+    last_clock: NtsClockObservation,
+    batch: NtsBatchOutput<'_>,
+) -> Result<ConditionalNtsInterval, InvalidNtsReport> {
+    let groups = split_batch(batch)?;
+    let output = |index: usize, query| NtsCommandOutput {
+        query,
+        outcome: batch.outcome,
+        streams_complete: batch.streams_complete,
+        stdout: groups[index],
+        stderr: batch.stderr,
+    };
+    let reports = |start| NtsReportBytes {
+        ntpdata: output(start, NtsMonitorQuery::NtpData),
+        authdata: output(start + 1, NtsMonitorQuery::AuthData),
+        sources: output(start + 2, NtsMonitorQuery::Sources),
+    };
+    check_conditional_interval(
+        authority,
+        NtsIntervalEvidence {
+            first_clock,
+            first_tracking: output(0, NtsMonitorQuery::Tracking),
+            first_reports: reports(1),
+            last_reports: reports(4),
+            last_tracking: output(7, NtsMonitorQuery::Tracking),
+            last_clock,
+        },
+    )
+}
+
 fn ceil_ratio(n: u128, d: u128) -> Result<u64, InvalidNtsReport> {
     u64::try_from(n.div_ceil(d)).map_err(|_| InvalidNtsReport)
 }
@@ -1132,6 +1366,182 @@ mod tests {
         assert!(interval(&a, &f, TRACK, TRACK, other).is_err());
         assert!(interval(&a, &f, TRACK, TRACK, clock(NANO + 50_000_000, WALL + NANO)).is_err());
         assert!(interval(&a, &f, TRACK, TRACK, clock(5 * NANO, WALL + 4 * NANO)).is_err());
+    }
+
+    #[test]
+    fn capture_requires_real_eof_reap_and_irreversible_deadline_failure() {
+        let f = Fixture::new();
+        let good = format!(
+            "{TRACK}{}{}{}{}{}{}{TRACK}",
+            f.ntpdata, f.authdata, f.sources, f.ntpdata, f.authdata, f.sources
+        );
+        let start = 100;
+        let deadline = start + MAX_BRACKET_NS;
+        let new = || NtsMonitorCapture::new(start, deadline).unwrap();
+        let mut capture = new();
+        capture.eof(start, NtsCaptureChannel::ExecStatus).unwrap();
+        capture
+            .read(start + 1, NtsCaptureChannel::Stdout, &good.as_bytes()[..7])
+            .unwrap();
+        // A reaped child may still have buffered data; require actual EOF.
+        capture
+            .reaped(start + 2, NtsMonitorOutcome::Exited(0))
+            .unwrap();
+        capture
+            .read(start + 3, NtsCaptureChannel::Stdout, &good.as_bytes()[7..])
+            .unwrap();
+        capture.eof(start + 4, NtsCaptureChannel::Stdout).unwrap();
+        capture.eof(start + 5, NtsCaptureChannel::Stderr).unwrap();
+        assert_eq!(
+            capture.finish(start + 6).unwrap().as_output().stdout,
+            good.as_bytes()
+        );
+
+        for missing in 0..4 {
+            let mut capture = new();
+            capture
+                .read(start, NtsCaptureChannel::Stdout, good.as_bytes())
+                .unwrap();
+            for (i, channel) in [
+                NtsCaptureChannel::Stdout,
+                NtsCaptureChannel::Stderr,
+                NtsCaptureChannel::ExecStatus,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if i != missing {
+                    capture.eof(start, channel).unwrap();
+                }
+            }
+            if missing != 3 {
+                capture.reaped(start, NtsMonitorOutcome::Exited(0)).unwrap();
+            }
+            assert!(capture.finish(start).is_err());
+        }
+
+        let mut capture = new();
+        assert!(
+            capture
+                .read(start, NtsCaptureChannel::ExecStatus, b"exec error")
+                .is_err()
+        );
+        assert!(
+            capture
+                .reaped(start + 1, NtsMonitorOutcome::Exited(0))
+                .is_err()
+        );
+        let mut capture = new();
+        assert!(
+            capture
+                .read(start, NtsCaptureChannel::Stderr, b"error")
+                .is_err()
+        );
+        assert!(capture.finish(start + 1).is_err());
+        let mut capture = new();
+        capture.eof(start, NtsCaptureChannel::Stdout).unwrap();
+        assert!(
+            capture
+                .read(start, NtsCaptureChannel::Stdout, b"late")
+                .is_err()
+        );
+        let mut capture = new();
+        assert!(
+            capture
+                .read(deadline, NtsCaptureChannel::Stdout, good.as_bytes())
+                .is_err()
+        );
+        assert!(
+            capture
+                .reaped(deadline + 1, NtsMonitorOutcome::Exited(0))
+                .is_err()
+        );
+        let mut capture = new();
+        capture
+            .read(start + 1, NtsCaptureChannel::Stdout, b"partial")
+            .unwrap();
+        assert!(capture.eof(start, NtsCaptureChannel::Stdout).is_err());
+        let mut capture = new();
+        assert!(
+            capture
+                .read(
+                    start,
+                    NtsCaptureChannel::Stdout,
+                    &vec![0u8; MAX_REPORT_BYTES + 1]
+                )
+                .is_err()
+        );
+        let mut capture = new();
+        capture.abort();
+        assert!(capture.reaped(start, NtsMonitorOutcome::Exited(0)).is_err());
+        assert!(NtsMonitorCapture::new(0, 1).is_err());
+        assert!(NtsMonitorCapture::new(start, start).is_err());
+        assert!(NtsMonitorCapture::new(start, deadline + 1).is_err());
+    }
+
+    #[test]
+    fn multi_batch_requires_all_twenty_rows_exact_order_and_clean_exit() {
+        let a = authority();
+        let f = Fixture::new();
+        let first = clock(NANO, WALL);
+        let last = clock(NANO + 50_000_000, WALL + 50_000_000);
+        let good = format!(
+            "{TRACK}{}{}{}{}{}{}{TRACK}",
+            f.ntpdata, f.authdata, f.sources, f.ntpdata, f.authdata, f.sources
+        );
+        let run = |bytes: &[u8], outcome, complete, stderr: &[u8]| {
+            check_conditional_batch(
+                &a,
+                first,
+                last,
+                NtsBatchOutput {
+                    outcome,
+                    streams_complete: complete,
+                    stdout: bytes,
+                    stderr,
+                },
+            )
+        };
+        assert_eq!(good.lines().count(), 20);
+        let expected = interval(&a, &f, TRACK, TRACK, last).unwrap();
+        assert_eq!(
+            run(good.as_bytes(), NtsMonitorOutcome::Exited(0), true, b"").unwrap(),
+            expected
+        );
+        for outcome in [
+            NtsMonitorOutcome::Exited(1),
+            NtsMonitorOutcome::Signalled(15),
+            NtsMonitorOutcome::Aborted,
+            NtsMonitorOutcome::Unknown,
+        ] {
+            assert!(run(good.as_bytes(), outcome, true, b"").is_err());
+        }
+        assert!(run(good.as_bytes(), NtsMonitorOutcome::Exited(0), false, b"").is_err());
+        assert!(
+            run(
+                good.as_bytes(),
+                NtsMonitorOutcome::Exited(0),
+                true,
+                b"warning"
+            )
+            .is_err()
+        );
+        for bad in [
+            TRACK.to_owned(),
+            good.trim_end().to_owned(),
+            format!("{good}\n"),
+            format!("{good}506 Cannot talk to daemon\n"),
+            good.replacen(TRACK, "506 Cannot talk to daemon\n", 1),
+            good.replacen(&f.ntpdata, &f.authdata, 1),
+            format!(
+                "{TRACK}{}{}{}{}{}{}{TRACK}",
+                f.ntpdata, f.sources, f.authdata, f.ntpdata, f.authdata, f.sources
+            ),
+        ] {
+            assert!(run(bad.as_bytes(), NtsMonitorOutcome::Exited(0), true, b"").is_err());
+        }
+        let oversized = vec![b'a'; MAX_REPORT_BYTES + 1];
+        assert!(run(&oversized, NtsMonitorOutcome::Exited(0), true, b"").is_err());
     }
 
     #[test]
