@@ -73,6 +73,112 @@ class ImagePreflightTest(unittest.TestCase):
             prepare.assert_called_once_with(DOCKER, True)
 
 
+class DisposableKekRotationTest(unittest.TestCase):
+    def fixture(self):
+        return [
+            {"id": str(i), "secret_id": "fixture", "version": i,
+             "dek_wrap_algorithm": "envvar-xchacha-v2",
+             "encrypted_data_key": None, "key_version": 1, "kek_version": 1,
+             "wrapped_dek": "\\x" + "ab" * 72, "ciphertext": "synthetic",
+             "aad_context": {"version": i}}
+            for i in (1, 2)
+        ]
+
+    def test_rotation_only_changes_wrapped_dek_and_key_versions(self):
+        before = self.fixture()
+        after = [row | {"key_version": 2, "kek_version": 2,
+                        "wrapped_dek": "\\x" + "cd" * 72} for row in before]
+        DISPOSABLE.check_rotation_rows(before, after)
+        for changes in (
+            {"id": "different"}, {"ciphertext": "different"},
+            {"aad_context": {}}, {"kek_version": 1},
+            {"wrapped_dek": before[0]["wrapped_dek"]}, {"wrapped_dek": "invalid"},
+            {"encrypted_data_key": "unexpected"},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(RuntimeError):
+                DISPOSABLE.check_rotation_rows(before, [after[0] | changes, after[1]])
+        with self.assertRaises(RuntimeError):
+            DISPOSABLE.check_rotation_rows(before, after[:1])
+
+    def test_bounded_rotation_and_new_only_keyring(self):
+        def status(count):
+            return json.dumps({"key_rotation": {"key_version": 1,
+                                                 "remaining_count": count}}).encode()
+        def batch(processed, remaining):
+            return (f"key_rotation_rewrap_v02 request_id={'a' * 36} "
+                    f"processed_count={processed} remaining_count={remaining} "
+                    "old_key_version=1 new_key_version=2\n").encode()
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(DISPOSABLE, "checked", side_effect=[
+                    status(3), b"start", batch(2, 1), status(1),
+                    batch(1, 0), status(0), b"complete", status(0),
+                    b'{"valid":true,"checked_count":9,"first_sequence_no":1,"last_sequence_no":9}'
+                ]) as checked:
+            env = {"MIPSORCU_MASTER_KEY": "aa" * 32, "MIPSORCU_KEY_VERSION": "1"}
+            DISPOSABLE.prepare_rotated_keyring(env, folder,
+                                              {"original_count": 3, "ledger_end": 9})
+            self.assertEqual(set(env), {"MIPSORCU_MASTER_KEY_DIR",
+                                        "MIPSORCU_ACTIVE_KEY_VERSION"})
+            self.assertEqual(env["MIPSORCU_ACTIVE_KEY_VERSION"], "2")
+            self.assertEqual([path.name for path in pathlib.Path(env["MIPSORCU_MASTER_KEY_DIR"]).iterdir()],
+                             ["2.key"])
+            commands = [call.args[1] for call in checked.call_args_list]
+            self.assertEqual(len([cmd for cmd in commands if "rewrap-v02" in cmd]), 2)
+            self.assertEqual(commands[-1][-4:], ["--to-sequence", "9", "--format", "json"])
+
+    def test_disposable_host_evidence_requires_all_rows_and_records(self):
+        before = self.fixture()
+        before[1]["created_by_device_id"] = "e2e-cli"
+        before[1]["secret_id"] = "12345678-1234-4234-8234-123456789abc"
+        after = [row | {"key_version": 2, "kek_version": 2,
+                        "wrapped_dek": "\\x" + "cd" * 72} for row in before]
+        versions = {"old_key_version": 1, "new_key_version": 2}
+        evidence = [
+            {"action": action, "type": kind, "metadata": payload, "payload": payload}
+            for action, kind, payload in (
+                ("key_rotation_start", "key_rotation_started", versions),
+                ("key_rotation_reencrypt", "key_rotation_reencrypted",
+                 versions | {"batch_size": 2, "processed_count": 2, "remaining_count": 0}),
+                ("key_rotation_complete", "key_rotation_completed",
+                 versions | {"remaining_count": 0}),
+            )
+        ]
+        for records, counts, succeeds in (
+            (evidence, b"0:3:3", True),
+            (evidence[:-1], b"0:3:3", False),
+            (evidence, b"1:3:3", False),
+            (evidence, b"0:4:3", False),
+        ):
+            with self.subTest(succeeds=succeeds, counts=counts), \
+                    patch.object(DISPOSABLE, "checked", side_effect=[
+                        json.dumps(before).encode(), b"10", None,
+                        json.dumps(after).encode(), json.dumps(records).encode(),
+                        counts
+                    ]) as checked, contextlib.redirect_stdout(io.StringIO()):
+                if succeeds:
+                    DISPOSABLE.run_disposable_kek_rotation(DOCKER, "runner", ["psql"], {})
+                    config = json.loads(checked.call_args_list[2].kwargs["data"])
+                    self.assertEqual(config["rotation"], {
+                        "original_count": 2, "secret_id": before[1]["secret_id"], "ledger_end": 13,
+                    })
+                else:
+                    with self.assertRaises(RuntimeError):
+                        DISPOSABLE.run_disposable_kek_rotation(DOCKER, "runner", ["psql"], {})
+
+    def test_unexpected_batch_result_never_completes(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(DISPOSABLE, "checked", side_effect=[
+                    b'{"key_rotation":{"key_version":1,"remaining_count":2}}',
+                    b"start", b"unexpected"
+                ]) as checked:
+            env = {"MIPSORCU_MASTER_KEY": "aa" * 32, "MIPSORCU_KEY_VERSION": "1"}
+            with self.assertRaises(RuntimeError):
+                DISPOSABLE.prepare_rotated_keyring(env, folder,
+                                                  {"original_count": 2, "ledger_end": 3})
+            self.assertEqual(checked.call_count, 3)
+            self.assertTrue((pathlib.Path(folder) / "rotation-keys" / "1.key").is_file())
+
+
 class DisposableClientTest(unittest.TestCase):
     """Check the test harness itself without credentials, Docker or networking."""
 

@@ -345,6 +345,116 @@ WHERE key_version = 1;""",
     print("Passed disposable signing-key bootstrap, operator boundary and repeat rejection", flush=True)
 
 
+def rotation_snapshot(psql):
+    # Only query the freshly created, owned disposable database. The ciphertext
+    # and wrapped envelopes remain in memory for comparison, never in logs.
+    raw = checked(
+        "snapshot disposable encrypted rows",
+        [*psql, "-c", "SELECT coalesce(jsonb_agg(to_jsonb(sv) ORDER BY id), '[]') "
+         "FROM public.secret_versions sv"],
+    )
+    rows = json.loads(raw)
+    if not isinstance(rows, list) or not 2 <= len(rows) <= 100:
+        raise RuntimeError("unexpected disposable rotation fixture size")
+    return rows
+
+
+def check_rotation_rows(before, after):
+    if not 2 <= len(before) <= 100 or len(before) != len(after):
+        raise RuntimeError("disposable rotation row count changed")
+    mutable = {"wrapped_dek", "key_version", "kek_version"}
+    for old, new in zip(before, after):
+        if (
+            old.get("dek_wrap_algorithm") != "envvar-xchacha-v2"
+            or old.get("encrypted_data_key") is not None
+            or old.get("key_version") != 1 or old.get("kek_version") != 1
+            or new.get("key_version") != 2 or new.get("kek_version") != 2
+            or not isinstance(old.get("wrapped_dek"), str)
+            or not isinstance(new.get("wrapped_dek"), str)
+            or not re.fullmatch(r"\\x[0-9a-f]{144}", old["wrapped_dek"])
+            or not re.fullmatch(r"\\x[0-9a-f]{144}", new["wrapped_dek"])
+            or old["wrapped_dek"] == new["wrapped_dek"]
+            or {k: v for k, v in old.items() if k not in mutable}
+                != {k: v for k, v in new.items() if k not in mutable}
+        ):
+            raise RuntimeError("disposable KEK rotation changed an unexpected field")
+
+
+def run_disposable_kek_rotation(docker, runner, psql, config):
+    before = rotation_snapshot(psql)
+    candidates = [row for row in before
+                  if row.get("created_by_device_id") == "e2e-cli"
+                  and row.get("version") == 2]
+    if len(candidates) != 1 or any(
+        row.get("dek_wrap_algorithm") != "envvar-xchacha-v2"
+        or row.get("key_version") != 1 or row.get("kek_version") != 1
+        for row in before
+    ):
+        raise RuntimeError("unexpected disposable old-key fixture")
+    ident = str(uuid.UUID(candidates[0]["secret_id"]))
+    last = int(checked("read disposable ledger boundary", [*psql, "-c",
+        "SELECT coalesce(max(sequence_no), 0) FROM public.ledger_entries"]).strip())
+    if last <= 0:
+        raise RuntimeError("missing disposable ledger history")
+    size = len(before)
+    batch_count = (size + 1) // 2
+    rotation = {"original_count": size, "secret_id": ident,
+                "ledger_end": last + batch_count + 2}
+    checked(
+        "execute disposable administrative KEK lifecycle",
+        runner_command(docker, runner, "_kek_rotation"),
+        data=json.dumps(config | {"rotation": rotation}).encode(),
+        timeout=120,
+        visible=True,
+    )
+    after = rotation_snapshot(psql)
+    check_rotation_rows(before, after)
+    # Each rotation audit event must bind to its own successful signed ledger
+    # event, with the same request ID and the expected version/count payload.
+    evidence = json.loads(checked(
+        "verify disposable rotation audit and ledger bindings",
+        [*psql, "-c", """
+SELECT coalesce(jsonb_agg(jsonb_build_object(
+  'action', a.action, 'type', l.entry_type,
+  'metadata', a.metadata_json - 'source_event_at', 'payload', l.payload
+) ORDER BY l.sequence_no), '[]')
+FROM public.audit_events a
+JOIN public.ledger_entries l ON l.source_event_id = a.id
+  AND l.request_id = a.request_id
+WHERE a.action IN ('key_rotation_start', 'key_rotation_reencrypt', 'key_rotation_complete')
+  AND a.result = 'success' AND l.result = 'success'
+  AND a.key_version = 2 AND l.signature_algorithm = 'ed25519'
+  AND octet_length(l.signature) = 64 AND l.signature_key_version = 1
+"""],
+    ))
+    expected = []
+    versions = {"old_key_version": 1, "new_key_version": 2}
+    expected.append(("key_rotation_start", "key_rotation_started", versions))
+    remaining = size
+    while remaining:
+        processed = min(2, remaining)
+        remaining -= processed
+        expected.append(("key_rotation_reencrypt", "key_rotation_reencrypted",
+                         versions | {"batch_size": processed,
+                                     "processed_count": processed,
+                                     "remaining_count": remaining}))
+    expected.append(("key_rotation_complete", "key_rotation_completed",
+                     versions | {"remaining_count": 0}))
+    if evidence != [{"action": action, "type": kind, "metadata": data, "payload": data}
+                    for action, kind, data in expected]:
+        raise RuntimeError("disposable KEK audit/ledger evidence mismatch")
+    counts = checked("verify global old-key retirement and event counts", [*psql, "-c", """
+SELECT (SELECT count(*) FROM public.secret_versions WHERE key_version = 1 OR kek_version = 1)
+ || ':' || (SELECT count(*) FROM public.audit_events
+    WHERE action IN ('key_rotation_start', 'key_rotation_reencrypt', 'key_rotation_complete'))
+ || ':' || (SELECT count(*) FROM public.ledger_entries
+    WHERE entry_type IN ('key_rotation_started', 'key_rotation_reencrypted', 'key_rotation_completed'))
+"""])
+    if counts.strip() != f"0:{len(expected)}:{len(expected)}".encode():
+        raise RuntimeError("disposable key retirement or event count mismatch")
+    print("Passed disposable KEK rotation, immutable rows and bound audit/ledger evidence", flush=True)
+
+
 def run_outage_scenario(docker, runner, postgres, postgrest, run_id, config):
     expected_identity = [
         postgrest,
@@ -794,6 +904,9 @@ FROM public.rpc_register_ledger_signing_public_key(1, decode(:'public_key', 'hex
                 timeout=420,
                 visible=True,
             )
+            if cli_binary is not None:
+                # The original suite has returned only after stopping its writer.
+                run_disposable_kek_rotation(docker, runner, psql, config)
     print("Disposable E2E resources removed.")
 
 
@@ -1250,6 +1363,64 @@ def outage_probe(phase):
         print(uuid.UUID(result["secret_id"]))
 
 
+def prepare_rotated_keyring(app_env, scratch, rotation):
+    # No live key material: version 1 exists only in the test configuration,
+    # and version 2 is generated in this disposable runner.
+    keyring = Path(scratch) / "rotation-keys"
+    keyring.mkdir(mode=0o700)
+    old = app_env.pop("MIPSORCU_MASTER_KEY")
+    app_env.pop("MIPSORCU_KEY_VERSION")
+    new = secrets.token_hex(32)
+    if new == old:
+        raise RuntimeError("disposable KEK fixture collision")
+    (keyring / "1.key").write_text(old)
+    (keyring / "2.key").write_text(new)
+    app_env["MIPSORCU_MASTER_KEY_DIR"] = str(keyring)
+    app_env["MIPSORCU_ACTIVE_KEY_VERSION"] = "2"
+
+    def command(label, *args):
+        return checked(label, ["mipsorcu", "key-rotation", *args], env=app_env)
+
+    def remaining():
+        status = json.loads(command("disposable rotation status", "status",
+                                    "--key-version", "1", "--format", "json"))
+        value = status.get("key_rotation", {})
+        if value.get("key_version") != 1 or type(value.get("remaining_count")) is not int:
+            raise RuntimeError("invalid disposable rotation status")
+        return value["remaining_count"]
+
+    count = rotation["original_count"]
+    if type(count) is not int or not 2 <= count <= 100 or remaining() != count:
+        raise RuntimeError("invalid disposable rotation count")
+    versions = ("--old-key-version", "1", "--new-key-version", "2")
+    command("disposable rotation start", "start", *versions)
+    while count:
+        expected = min(count, 2)
+        result = command("disposable bounded rewrap", "rewrap-v02", *versions,
+                         "--batch-limit", "2")
+        count -= expected
+        if not re.fullmatch(
+            rb"key_rotation_rewrap_v02 request_id=[0-9a-f-]{36} processed_count="
+            + str(expected).encode() + rb" remaining_count=" + str(count).encode()
+            + rb" old_key_version=1 new_key_version=2\n", result
+        ) or remaining() != count:
+            raise RuntimeError("disposable rotation result mismatch")
+    command("disposable rotation complete", "complete", *versions)
+    if remaining() != 0:
+        raise RuntimeError("disposable rotation did not finish")
+    # Exclude the old key before launching any writer again.
+    (keyring / "1.key").unlink()
+    end = rotation["ledger_end"]
+    if type(end) is not int or end <= 0:
+        raise RuntimeError("invalid disposable ledger boundary")
+    evidence = json.loads(checked("verify rotation ledger signatures",
+        ["mipsorcu", "auditor", "verify", "--from-sequence", "1", "--to-sequence",
+         str(end), "--format", "json"], env=app_env))
+    if (evidence.get("valid") is not True or evidence.get("checked_count") != end
+        or evidence.get("first_sequence_no") != 1 or evidence.get("last_sequence_no") != end):
+        raise RuntimeError("disposable rotation ledger verification failed")
+
+
 def suite(stage):
     require_isolated_runner()
     config = (
@@ -1346,6 +1517,10 @@ def suite(stage):
             threading.Thread(target=gateway.serve_forever, daemon=True).start()
             if stage == "_failure_injection_inactive_key":
                 assert_inactive_key_startup(app_env)
+            if stage == "_kek_rotation":
+                if config.get("test_cli") is not True:
+                    raise RuntimeError("KEK rotation requires the disposable CLI fixture")
+                prepare_rotated_keyring(app_env, scratch, config["rotation"])
             server = subprocess.Popen(
                 ["mipsorcu", "server"],
                 env=app_env,
@@ -1380,7 +1555,17 @@ def suite(stage):
                         == "ready"
                     ),
                 )
-                if stage == "_outage_server":
+                if stage == "_kek_rotation":
+                    from disposable_cli import call
+
+                    # New-only server must return the known synthetic latest value.
+                    user = env | {"MIPSORCU_SERVER_URL": url,
+                                  "MIPSORCU_USER_JWT": config["owner"]}
+                    if call(user, "new-only KEK read", "get",
+                            config["rotation"]["secret_id"]) != b"disposable-cli-rotated\n":
+                        raise RuntimeError("disposable new-only KEK read failed")
+                    print("Passed new-key-only client read and rotation ledger verification", flush=True)
+                elif stage == "_outage_server":
                     if sys.stdin.buffer.read(1):
                         raise RuntimeError(
                             "unexpected data on outage test server input"
@@ -1507,6 +1692,7 @@ def main():
     if sys.argv[1:] in (
         ["_public_key"],
         ["_bootstrap_plan"],
+        ["_kek_rotation"],
         ["_suite"],
         ["_failure_injection_auth"],
         ["_failure_injection_auditor_boundary"],

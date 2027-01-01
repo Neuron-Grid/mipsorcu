@@ -72,6 +72,8 @@ CI と同じ `--cli-binary` 指定では、既存の API E2E の後に実クラ�
 
 使い捨て DB には Supabase Auth のマイグレーションを適用し、PostgREST が渡す JWT の claims を `auth.uid()` で参照できるようにします。認証にはテスト内で生成した JWT と JWKS を使います。最初の ledger 公開鍵は製品バイナリで導出します。CI と同じ `--cli-binary` 指定では、製品の `signature-key bootstrap-plan --format sql` が生成した公開鍵のみの SQL を新規の使い捨て DB に適用し、service role による拒否、owner role による登録、同じ SQL の再実行拒否、公開鍵・有効状態と空の台帳を独立に照合した後で API と CLI を検証します。CLI を指定しない従来の API E2E と障害注入では、既存の owner role による登録方法を維持します。本番 DB に SQL を適用する検査ではありません。
 
+同じ CLI 指定では、既存の書き込みサーバーを停止した後に、テスト内で生成した旧・新 KEK で管理 CLI の start → 最大2件ずつの rewrap-v02 → complete を実行します。DB の全 version 行を前後で比較し、wrapped_dek と2つの鍵 version 以外が不変であること、旧鍵の残存0件、監査・署名台帳の対応と全チェーンの検証、および新鍵だけのサーバーからの合成値の復号を確認します。実運用の鍵や DB は使用しません。
+
 `secret_versions` と `secrets` は二つの外部キーで結ばれています。読み取り時に `secret_versions_secret_id_fkey` を指定し、PostgREST の結合先を固定します。所有者による復号まで確認してください。結合が正しくても、暗号化に使った作成時刻と DB から取得した時刻が異なると、復号時の AAD 認証に失敗します。
 
 ## 使い捨て環境での障害注入
