@@ -55,6 +55,7 @@ pub(crate) struct ArchiveRecoveryContext {
     pub(crate) digest: SignedMonthlyDigest,
     pub(crate) request_id: RequestId,
     pub(crate) key: ArchiveObjectKey,
+    pub(crate) observation: crate::archive::s3::recovery::AwsArchiveRecoveryEvidence,
 }
 
 pub(crate) struct TimestampRecoveryContext {
@@ -123,7 +124,7 @@ pub(crate) async fn run_job_body_for_lease(
             run_monthly_digest_scheduler_job(state, scheduled_at, started).await
         }
         ScheduledJobName::MonthlyArchiveUpload => {
-            run_monthly_archive_scheduler_job(state, config, scheduled_at, started).await
+            run_monthly_archive_scheduler_job(state, config, scheduled_at, started, lease).await
         }
         ScheduledJobName::MonthlyTimestampingObtain => {
             run_monthly_timestamping_scheduler_job(state, config, scheduled_at, started).await
@@ -190,6 +191,7 @@ async fn run_monthly_archive_scheduler_job(
     config: &SchedulerConfig,
     scheduled_at: OffsetDateTime,
     started: Instant,
+    lease: Option<crate::server::supabase::SchedulerLease>,
 ) -> Result<JobExecutionSummary, &'static str> {
     let period = previous_month_period_from_slot(scheduled_at)?;
     let digest = fetch_required_verified_signed_digest(
@@ -198,15 +200,57 @@ async fn run_monthly_archive_scheduler_job(
         ScheduledJobName::MonthlyArchiveUpload.as_str(),
     )
     .await?;
-    let (request_id, key) = run_archive_export_job_with_reference(state, config, &digest).await?;
+    let (request_id, key, storage_proof) = if let Some(crate::archive::AnyArchiveBackend::S3(
+        backend,
+    )) = config.archive_backend.as_deref()
+    {
+        #[cfg(unix)]
+        {
+            let request_id = RequestId::generate().map_err(|_| "scheduler_request_id_failed")?;
+            let archived_at =
+                SourceEventAt::now_utc().map_err(|_| "scheduler_source_event_at_failed")?;
+            let saved = super::archive_queue::run(
+                state,
+                backend,
+                &digest,
+                scheduled_at,
+                lease,
+                &request_id,
+            )
+            .await;
+            let proof = saved.as_ref().ok().cloned();
+            let result = crate::server::use_cases::export_digest_to_archive::finish_queued_archive_export_with_incident(&state.audit_recorder, &state.ledger_appender, state.incident_recorder.as_ref(), &digest, request_id.clone(), archived_at, saved).await;
+            match result {
+                Ok(key) => {
+                    state.incident_detector.clear_archive_failure();
+                    (request_id, key, proof)
+                }
+                Err(error) => {
+                    record_archive_persistent_incident(state, error.as_error_code()).await;
+                    return Err("archive_export_failed");
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (backend, lease);
+            return Err("archive_export_queue_unsupported");
+        }
+    } else {
+        let (request_id, key) =
+            run_archive_export_job_with_reference(state, config, &digest).await?;
+        (request_id, key, None)
+    };
     let mut summary = monthly_archive_summary(period, started);
-    if let Some(crate::archive::AnyArchiveBackend::S3(backend)) = config.archive_backend.as_deref()
+    if let (Some(crate::archive::AnyArchiveBackend::S3(backend)), Some(observation)) =
+        (config.archive_backend.as_deref(), storage_proof)
     {
         summary.archive_context = Some(ArchiveRecoveryContext {
             backend: backend.as_ref().clone(),
             digest,
             request_id,
             key,
+            observation,
         });
     }
     Ok(summary)

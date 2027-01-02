@@ -36,7 +36,7 @@ use crate::types::SourceEventAt;
 /// archive 保全自体が成功していることに注意。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExportDigestToArchiveError {
-    /// archive PUT が失敗した（主要エラー。archive 未保存）。
+    /// 保存または受領の検証が成立しなかった（送信結果不明なら保存済みの可能性あり）。
     BackendFailed { code: String },
     /// archive は保存済みだが ledger への追記が失敗した（付随的失敗）。
     LedgerAppendFailed { code: &'static str },
@@ -89,8 +89,6 @@ pub async fn export_digest_to_archive<B: ArchiveBackend>(
             code: error.to_string(),
         }
     })?;
-    let digest_hash_hex = digest.digest_hash.to_hex();
-
     // 既存オブジェクトを上書きせず再利用する。未保存の場合だけ PUT し、再照合する。
     // 競合時の原子的な上書き拒否は本番 S3 の条件付き PUT に依存する。
     let saved = match backend.verify_object(&key, &package).await {
@@ -104,6 +102,30 @@ pub async fn export_digest_to_archive<B: ArchiveBackend>(
         }
         Err(error) => Err(backend_error_code(&error)),
     };
+    finish_archive_export(
+        audit_recorder,
+        ledger_appender,
+        digest,
+        request_id,
+        exported_at,
+        key,
+        saved,
+    )
+    .await
+}
+
+/// Shared audit/ledger completion boundary for both storage paths.
+async fn finish_archive_export(
+    audit_recorder: &Arc<AuditRecorder<SupabaseAuditAppender>>,
+    ledger_appender: &Arc<LedgerAppender>,
+    digest: &SignedMonthlyDigest,
+    request_id: RequestId,
+    exported_at: SourceEventAt,
+    key: ArchiveObjectKey,
+    saved: Result<(), String>,
+) -> Result<ArchiveObjectKey, ExportDigestToArchiveError> {
+    let period = &digest.period;
+    let digest_hash_hex = digest.digest_hash.to_hex();
     if let Err(error_code) = saved {
         tracing::error!(
             request_id = %request_id.as_canonical_string(),
@@ -259,7 +281,48 @@ where
     )
     .await;
 
-    if let Err(error) = &result {
+    report_archive_export_incident(incident_recorder, digest, &result).await;
+
+    result
+}
+
+/// The qualified scheduler storage path is the sole caller of this helper.
+/// Only independently verified readback can provide its successful receipt.
+#[cfg(unix)]
+pub(crate) async fn finish_queued_archive_export_with_incident(
+    audit_recorder: &Arc<AuditRecorder<SupabaseAuditAppender>>,
+    ledger_appender: &Arc<LedgerAppender>,
+    incident_recorder: &IncidentRecorder,
+    digest: &SignedMonthlyDigest,
+    request_id: RequestId,
+    exported_at: SourceEventAt,
+    saved: Result<crate::archive::s3::recovery::AwsArchiveRecoveryEvidence, &'static str>,
+) -> Result<ArchiveObjectKey, ExportDigestToArchiveError> {
+    let key = ArchiveObjectKey::for_monthly_digest(&digest.period).map_err(|error| {
+        ExportDigestToArchiveError::BackendFailed {
+            code: error.to_string(),
+        }
+    })?;
+    let result = finish_archive_export(
+        audit_recorder,
+        ledger_appender,
+        digest,
+        request_id,
+        exported_at,
+        key,
+        saved.map(|_| ()).map_err(str::to_owned),
+    )
+    .await;
+    report_archive_export_incident(incident_recorder, digest, &result).await;
+    result
+}
+
+async fn report_archive_export_incident(
+    incident_recorder: &IncidentRecorder,
+    digest: &SignedMonthlyDigest,
+    result: &Result<ArchiveObjectKey, ExportDigestToArchiveError>,
+) {
+    if let Err(error) = result {
         let error_code = error.as_error_code();
         if let Some(input) =
             archive_incident_input("archive_export_verify", error_code, &digest.period)
@@ -273,8 +336,6 @@ where
             );
         }
     }
-
-    result
 }
 
 /// `ArchiveBackendError` を `audit_events.metadata_json.error_code` 用の

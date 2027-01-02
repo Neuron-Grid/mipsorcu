@@ -1217,3 +1217,66 @@ async fn migration_body_explicit_zero_receipts_is_distinct_from_all_legacy_migra
     assert_eq!(outcome.recovery_receipts, Some(vec![]));
     assert_eq!(mock.received_requests().await.unwrap().len(), 2);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn monthly_s3_missing_lease_holds_without_legacy_or_local_fallback()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::archive::s3::{S3ArchiveBackendConfig, S3ImmutableArchiveBackend, S3ObjectLockMode};
+    let server = mock_scheduler_with_digest().await;
+    let storage = MockServer::start().await;
+    let config = S3ArchiveBackendConfig::new(
+        storage.uri(),
+        "us-east-1".into(),
+        "archive-test".into(),
+        "synthetic-id".into(),
+        "synthetic-test-key".into(),
+        None,
+        S3ObjectLockMode::Compliance,
+        30,
+    )?;
+    let root = unique_temp_path("archive-queue-hold");
+    let state = test_app_state(&server.uri(), root.join("audit.jsonl"))?;
+    let runtime = test_scheduler_config(
+        root.join("local-fallback"),
+        Some(Arc::new(AnyArchiveBackend::S3(Box::new(
+            S3ImmutableArchiveBackend::new(config, reqwest::Client::new()),
+        )))),
+        None,
+    );
+    let spec = SCHEDULED_JOB_SPECS
+        .iter()
+        .copied()
+        .find(|spec| spec.name == ScheduledJobName::MonthlyArchiveUpload)
+        .unwrap();
+    assert!(matches!(
+        run_job_body_for_slot(&state, &runtime, spec, dt(2026, Month::June, 1, 3)).await,
+        Err("archive_export_failed")
+    ));
+    let slot = dt(2026, Month::June, 1, 3);
+    // Even a syntactically valid lease without the independent server-held
+    // persistent scope (or with an unrelated owner) cannot send.
+    let lease = crate::server::supabase::SchedulerLease {
+        owner_id: uuid::Uuid::parse_str("00000000-0000-4000-8000-000000000001")?,
+        fencing_token: 1,
+        scheduled_at: slot,
+    };
+    assert!(matches!(
+        super::jobs::run_job_body_for_lease(&state, &runtime, spec, slot, Some(lease)).await,
+        Err("archive_export_failed")
+    ));
+    assert!(!root.join("local-fallback").exists());
+    assert!(storage.received_requests().await.unwrap().is_empty());
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        requests
+            .iter()
+            .all(|r| !r.url.path().ends_with("rpc_append_audit_event_with_ledger"))
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|r| r.url.path().ends_with("rpc_append_audit_event"))
+    );
+    Ok(())
+}

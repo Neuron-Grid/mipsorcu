@@ -565,6 +565,57 @@ mod unix {
         Ok(())
     }
 
+    /// The existing locked 0700 scope is the only permitted journal root.
+    pub(crate) fn server_archive_scope(
+        lease: SchedulerLease,
+    ) -> Result<&'static RecoveryScope, &'static str> {
+        let scope = SERVER_SCOPE
+            .get()
+            .ok_or("archive_export_queue_scope_required")?;
+        scope.check_archive_lease(lease)?;
+        Ok(scope)
+    }
+
+    impl RecoveryScope {
+        pub(crate) fn check_archive_lease(
+            &self,
+            lease: SchedulerLease,
+        ) -> Result<(), &'static str> {
+            if lease.fencing_token <= 0
+                || self.owner("monthly_archive_upload", lease.scheduled_at)? != lease.owner_id
+            {
+                return Err("archive_export_queue_scope_mismatch");
+            }
+            Ok(())
+        }
+
+        pub(crate) fn prepare_archive_journal(
+            &self,
+            lease: SchedulerLease,
+            identity: &crate::archive::s3::durable_queue::ArchiveQueueIdentity,
+            digest: &crate::ledger::SignedMonthlyDigest,
+        ) -> Result<crate::archive::s3::durable_queue::ArchivePreparedJournal, &'static str>
+        {
+            self.check_archive_lease(lease)?;
+            if identity.scheduled_at != lease.scheduled_at
+                || identity.owner_id != lease.owner_id
+                || identity.fencing_token != lease.fencing_token
+            {
+                return Err("archive_export_queue_scope_mismatch");
+            }
+            let parent = self
+                .path
+                .parent()
+                .ok_or("archive_export_queue_scope_required")?;
+            let journal = crate::archive::s3::durable_queue::ArchivePreparedJournal::prepare(
+                parent, identity, digest,
+            )
+            .map_err(|_| "archive_export_queue_journal_held")?;
+            self.recheck()?;
+            Ok(journal)
+        }
+    }
+
     pub(crate) fn server_owner(
         job: &str,
         slot: OffsetDateTime,
@@ -646,7 +697,7 @@ pub(crate) fn eligible(job: &str) -> bool {
 #[cfg(unix)]
 pub(crate) use unix::{
     CompletionAckReceipt, RecoveryScope, init_server_scope, prepare_completion_ack, recovery_scope,
-    server_owner,
+    server_archive_scope, server_owner,
 };
 
 #[cfg(not(unix))]

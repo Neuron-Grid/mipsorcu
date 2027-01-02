@@ -389,7 +389,7 @@ async fn mark_job_started(
     record_scheduler_started(state, spec, lease, started_at).await
 }
 
-async fn renew_lease(
+pub(super) async fn renew_lease(
     state: &AppState,
     spec: ScheduledJobSpec,
     lease: SchedulerLease,

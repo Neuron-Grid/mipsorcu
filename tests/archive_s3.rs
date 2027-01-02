@@ -757,3 +757,165 @@ async fn verify_object_does_not_treat_403_as_missing() -> Result<(), Box<dyn std
     assert_eq!(requests[0].method, "GET");
     Ok(())
 }
+
+// The journal alone grants no transport or scheduler release authority.
+#[cfg(unix)]
+mod durable_journal_tests {
+    use super::*;
+    use mipsorcu::RequestId;
+    use mipsorcu::archive::s3::durable_queue::{
+        ArchiveJournalError, ArchivePreparedJournal, ArchiveQueueIdentity,
+    };
+    use std::fs::{self, DirBuilder};
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+    use time::format_description::well_known::Rfc3339;
+    use uuid::Uuid;
+
+    struct OwnedDir(PathBuf);
+    impl OwnedDir {
+        fn new() -> Result<Self, Box<dyn std::error::Error>> {
+            let path = std::env::temp_dir().join(format!(
+                "archive-journal-test-{}",
+                RequestId::generate()?.as_canonical_string()
+            ));
+            DirBuilder::new().mode(0o700).create(&path)?;
+            Ok(Self(path.canonicalize()?))
+        }
+        fn journal(&self) -> PathBuf {
+            self.0.join("archive-queue-v2-2026-05.jsonl")
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for OwnedDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    fn identity() -> Result<ArchiveQueueIdentity, Box<dyn std::error::Error>> {
+        Ok(ArchiveQueueIdentity {
+            scheduled_at: OffsetDateTime::parse("2026-06-01T03:30:00Z", &Rfc3339)?,
+            owner_id: Uuid::parse_str("00000000-0000-4000-8000-000000000001")?,
+            fencing_token: 1,
+            request_id: RequestId::generate()?,
+            destination_binding: [2; 32],
+        })
+    }
+
+    #[test]
+    fn exact_package_and_single_intent_are_durable_and_never_reopened()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sha3::{Digest, Sha3_256};
+        let dir = OwnedDir::new()?;
+        let id = identity()?;
+        let digest = make_test_digest();
+        let mut journal = ArchivePreparedJournal::prepare(dir.path(), &id, &digest).unwrap();
+        let prepared = fs::read(dir.journal())?;
+        let record: serde_json::Value = serde_json::from_slice(&prepared)?;
+        let package = ArchiveExportPackage::from_digest(&digest)?.to_json_bytes()?;
+        assert_eq!(record["package_hex"], hex::encode(&package));
+        assert_eq!(
+            record["package_sha3"],
+            hex::encode(Sha3_256::digest(&package))
+        );
+        assert_eq!(record["object_key"], make_key().as_str());
+        assert_eq!(record["request_id"], id.request_id.as_canonical_string());
+        assert_eq!(record["fencing_token"], 1);
+        assert_eq!(record["state"], "prepared");
+        assert_eq!(
+            fs::metadata(dir.journal())?.permissions().mode() & 0o7777,
+            0o600
+        );
+        let mut other = identity()?;
+        other.fencing_token = 2;
+        other.destination_binding = [3; 32];
+        assert!(matches!(
+            ArchivePreparedJournal::prepare(dir.path(), &other, &digest),
+            Err(ArchiveJournalError::AlreadyHeld)
+        ));
+        assert_eq!(journal.record_attempt_intent(), Ok(()));
+        let bytes = fs::read(dir.journal())?;
+        assert!(bytes.starts_with(&prepared));
+        let marker: serde_json::Value = serde_json::from_slice(&bytes[prepared.len()..])?;
+        let mut hash = Sha3_256::new();
+        hash.update(b"mipsorcu.archive.scheduler-journal-prepared.v2\0");
+        hash.update(&prepared);
+        assert_eq!(marker["state"], "attempt_intent");
+        assert_eq!(marker["prepared_sha3"], hex::encode(hash.finalize()));
+        assert_eq!(
+            journal.record_attempt_intent(),
+            Err(ArchiveJournalError::AlreadyAttempted)
+        );
+        drop(journal);
+        assert!(matches!(
+            ArchivePreparedJournal::prepare(dir.path(), &id, &digest),
+            Err(ArchiveJournalError::AlreadyHeld)
+        ));
+        assert_eq!(fs::read(dir.journal())?, bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn prepared_only_and_modified_files_hold_without_recovery_or_attempt()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = OwnedDir::new()?;
+        let id = identity()?;
+        let digest = make_test_digest();
+        let mut journal = ArchivePreparedJournal::prepare(dir.path(), &id, &digest).unwrap();
+        let original = fs::read(dir.journal())?;
+        let mut modified = original.clone();
+        modified[0] = b'X';
+        fs::write(dir.journal(), &modified)?;
+        assert_eq!(
+            journal.record_attempt_intent(),
+            Err(ArchiveJournalError::IdentityChanged)
+        );
+        fs::write(dir.journal(), &original)?;
+        assert_eq!(
+            journal.record_attempt_intent(),
+            Err(ArchiveJournalError::AlreadyAttempted)
+        );
+        drop(journal);
+        assert!(matches!(
+            ArchivePreparedJournal::prepare(dir.path(), &id, &digest),
+            Err(ArchiveJournalError::AlreadyHeld)
+        ));
+        assert_eq!(fs::read(dir.journal())?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn wrong_period_binding_fence_and_untrusted_directory_rejected()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = OwnedDir::new()?;
+        let digest = make_test_digest();
+        let mut id = identity()?;
+        id.fencing_token = 0;
+        assert!(matches!(
+            ArchivePreparedJournal::prepare(dir.path(), &id, &digest),
+            Err(ArchiveJournalError::InvalidInput)
+        ));
+        id = identity()?;
+        id.destination_binding = [0; 32];
+        assert!(matches!(
+            ArchivePreparedJournal::prepare(dir.path(), &id, &digest),
+            Err(ArchiveJournalError::InvalidInput)
+        ));
+        id = identity()?;
+        id.scheduled_at = OffsetDateTime::parse("2026-07-01T03:30:00Z", &Rfc3339)?;
+        assert!(matches!(
+            ArchivePreparedJournal::prepare(dir.path(), &id, &digest),
+            Err(ArchiveJournalError::InvalidInput)
+        ));
+        id = identity()?;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755))?;
+        assert!(matches!(
+            ArchivePreparedJournal::prepare(dir.path(), &id, &digest),
+            Err(ArchiveJournalError::InvalidDirectory)
+        ));
+        assert!(!dir.journal().exists());
+        Ok(())
+    }
+}

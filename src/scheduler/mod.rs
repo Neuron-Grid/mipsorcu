@@ -1,3 +1,5 @@
+#[cfg(unix)]
+mod archive_queue;
 mod audit;
 mod catalog;
 mod engine;

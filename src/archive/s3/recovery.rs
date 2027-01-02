@@ -77,6 +77,11 @@ impl<'a> AwsRecoveryTarget<'a> {
             expected_bucket_owner: owner,
         })
     }
+    #[cfg(unix)]
+    pub(super) fn destination_binding(&self) -> Option<[u8; 32]> {
+        hex::decode(&self.destination_binding).ok()?.try_into().ok()
+    }
+
     pub(super) fn expected_bucket_owner(&self) -> &str {
         self.expected_bucket_owner
     }

@@ -80,6 +80,12 @@ async fn prepare_archive_recovery_reference(
         .backend
         .observe_recovery_package(&context.key, &package)
         .await?;
+    if !context
+        .observation
+        .matches_retained_postcondition(&observation, time::OffsetDateTime::now_utc())
+    {
+        return None;
+    }
     Some((
         digest,
         crate::types::SchedulerArchiveReference {

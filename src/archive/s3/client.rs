@@ -19,6 +19,9 @@ use super::object_lock::retain_until_date;
 use super::recovery::{AwsArchiveRecoveryEvidence, AwsRecoveryTarget, MAX_RECOVERY_PACKAGE_BYTES};
 use super::sigv4::{SignRequestInput, percent_encode_path_segment, sign};
 
+#[cfg(unix)]
+pub(crate) mod qualified_queue;
+
 const AMZ_DATE_FORMAT: &[FormatItem<'static>] =
     format_description!("[year][month][day]T[hour][minute][second]Z");
 const DATE_STAMP_FORMAT: &[FormatItem<'static>] = format_description!("[year][month][day]");
