@@ -251,26 +251,10 @@ impl<'a> QualifiedArchiveTransfer<'a> {
         identity: &ArchiveQueueIdentity,
         authorize: impl Future<Output = bool>,
     ) -> QueuePutObservation {
-        if !self.absent || self.attempted {
-            return QueuePutObservation::Held;
-        }
-        self.attempted = true;
-        self.absent = false;
-        if self.destination_binding() != Some(identity.destination_binding)
-            || journal
-                .record_bound_attempt_intent(&self.key, &self.exact_package, identity)
-                .is_err()
-        {
-            return QueuePutObservation::Held;
-        }
-        let check_started = std::time::Instant::now();
-        if !authorize.await
-            || journal.verify_attempt_intent().is_err()
-            || check_started.elapsed() >= Duration::from_secs(30)
-        {
-            return QueuePutObservation::Held;
-        }
-        let Some(request) = self.request(Method::PUT, OffsetDateTime::now_utc()) else {
+        let Some(request) = self
+            .prepare_authorized_put(journal, identity, authorize)
+            .await
+        else {
             return QueuePutObservation::Held;
         };
         let url = request.url().clone();
@@ -280,6 +264,37 @@ impl<'a> QualifiedArchiveTransfer<'a> {
         };
         self.readback_allowed = outcome == QueuePutObservation::ReadBackRequired;
         outcome
+    }
+
+    // Keep the durable authorization boundary independently testable without
+    // executing the resulting signed request. Production calls it only above
+    // and sends immediately with the same private fixed HTTPS transport.
+    async fn prepare_authorized_put(
+        &mut self,
+        journal: &mut ArchivePreparedJournal,
+        identity: &ArchiveQueueIdentity,
+        authorize: impl Future<Output = bool>,
+    ) -> Option<Request> {
+        if !self.absent || self.attempted {
+            return None;
+        }
+        self.attempted = true;
+        self.absent = false;
+        if self.destination_binding() != Some(identity.destination_binding)
+            || journal
+                .record_bound_attempt_intent(&self.key, &self.exact_package, identity)
+                .is_err()
+        {
+            return None;
+        }
+        let check_started = std::time::Instant::now();
+        if !authorize.await
+            || journal.verify_attempt_intent().is_err()
+            || check_started.elapsed() >= Duration::from_secs(30)
+        {
+            return None;
+        }
+        self.request(Method::PUT, OffsetDateTime::now_utc())
     }
 }
 
@@ -642,6 +657,79 @@ mod tests {
         assert!(matches!(
             ArchivePreparedJournal::prepare(&dirname.canonicalize()?, &identity, &digest),
             Err(crate::archive::s3::durable_queue::ArchiveJournalError::AlreadyHeld)
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn authorized_exact_durable_intent_prepares_one_put_without_network()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::audit::RequestId;
+        use std::os::unix::fs::DirBuilderExt;
+        let dirname = std::env::temp_dir().join(format!(
+            "archive-transport-positive-test-{}",
+            RequestId::generate()?.as_canonical_string()
+        ));
+        std::fs::DirBuilder::new().mode(0o700).create(&dirname)?;
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = Cleanup(dirname.clone());
+        let config = config();
+        let digest = make_test_digest();
+        let mut transfer = QualifiedArchiveTransfer::new(&config, &digest).unwrap();
+        let identity = ArchiveQueueIdentity {
+            scheduled_at: datetime!(2026-06-01 0:00 UTC),
+            owner_id: uuid::Uuid::parse_str("00000000-0000-4000-8000-000000000001")?,
+            fencing_token: 1,
+            request_id: RequestId::generate()?,
+            destination_binding: transfer.destination_binding().unwrap(),
+        };
+        let path = dirname.join("archive-queue-v2-2026-05.jsonl");
+        let mut journal =
+            ArchivePreparedJournal::prepare(&dirname.canonicalize()?, &identity, &digest).unwrap();
+        // Synthetic NoSuchKey state; never call execute() in this test.
+        transfer.absent = true;
+        let request = transfer
+            .prepare_authorized_put(&mut journal, &identity, async {
+                let contents = std::fs::read_to_string(&path).unwrap();
+                let records: Vec<serde_json::Value> = contents
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                assert_eq!(records.len(), 2);
+                assert_eq!(records[1]["state"], "attempt_intent");
+                true
+            })
+            .await
+            .expect("durable exact authorized request");
+        assert_eq!(request.method(), Method::PUT);
+        assert_eq!(
+            request.headers()[HEADER_X_AMZ_EXPECTED_BUCKET_OWNER],
+            "123456789012"
+        );
+        assert_eq!(request.headers()[HEADER_IF_NONE_MATCH], "*");
+        assert_eq!(
+            request.body().and_then(reqwest::Body::as_bytes),
+            Some(transfer.exact_package.as_slice())
+        );
+        assert!(journal.verify_attempt_intent().is_ok());
+        assert!(
+            transfer
+                .prepare_authorized_put(&mut journal, &identity, async {
+                    panic!("must not poll second authorization")
+                })
+                .await
+                .is_none()
+        );
+        // A prepared request is not a successful receipt. No HTTP is sent.
+        drop(request);
+        assert!(matches!(
+            transfer.read(identity.scheduled_at).await,
+            QueueReadObservation::Held
         ));
         Ok(())
     }
