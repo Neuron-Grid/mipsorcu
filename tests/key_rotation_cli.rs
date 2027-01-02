@@ -2240,7 +2240,7 @@ async fn key_rotation_v02_cli_empty_batch_reports_global_remaining_count()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn signature_key_bootstrap_plan_is_public_only_and_offline()
+async fn signature_key_bootstrap_plan_is_retired_and_offline()
 -> Result<(), Box<dyn std::error::Error>> {
     let server = wiremock::MockServer::start().await;
     let url = server.uri();
@@ -2253,34 +2253,9 @@ async fn signature_key_bootstrap_plan_is_public_only_and_offline()
         .expect("test CLI")
     })
     .await?;
-    assert!(run.output.status.success());
-    assert!(run.output.stderr.is_empty());
-    let output = String::from_utf8(run.output.stdout)?;
-    let expected = LedgerSigningKey::from_secret_key_bytes(
-        LedgerSignatureKeyVersion::new(1)?,
-        &LEDGER_SIGNING_KEY_BYTES,
-    )?
-    .verification_key();
-    assert!(output.contains(&format!(
-        "expected_version integer := {}",
-        expected.key_version().get()
-    )));
-    assert!(output.contains(&hex::encode(expected.as_bytes())));
-    assert!(output.contains(&expected.fingerprint_hex()));
-    assert!(output.contains("ledger_bootstrap_not_empty"));
-    assert!(output.contains("ledger_bootstrap_inconsistent_receipt"));
-    assert!(output.contains("IN SHARE ROW EXCLUSIVE MODE NOWAIT"));
-    assert!(output.contains("public.rpc_register_ledger_signing_public_key"));
-    for secret in [
-        hex::encode(LEDGER_SIGNING_KEY_BYTES),
-        hex::encode(OLD_MASTER_KEY_BYTES),
-        hex::encode(NEW_MASTER_KEY_BYTES),
-        SERVICE_ROLE_KEY.to_owned(),
-        PUBLISHABLE_KEY.to_owned(),
-    ] {
-        assert!(!output.contains(&secret));
-    }
-    assert!(!output.contains("GRANT "));
+    assert_eq!(run.output.status.code(), Some(2));
+    assert!(run.output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&run.output.stderr).contains("bootstrap-plan"));
     assert!(
         server
             .received_requests()
@@ -2290,6 +2265,121 @@ async fn signature_key_bootstrap_plan_is_public_only_and_offline()
     );
     assert!(!run.fallback_path.exists());
     fs::remove_dir_all(run.temp_dir)?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signature_key_bootstrap_requires_both_bound_receipts()
+-> Result<(), Box<dyn std::error::Error>> {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+    for case in [
+        "success",
+        "wrong_second_hash",
+        "duplicate_rows",
+        "unavailable",
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(
+                "/rest/v1/rpc/rpc_bootstrap_ledger_signing_public_key_with_ledger",
+            ))
+            .respond_with(move |request: &Request| {
+                if case == "unavailable" {
+                    return ResponseTemplate::new(503);
+                }
+                let value: Value = serde_json::from_slice(&request.body).expect("request JSON");
+                let receipt = |v: &Value| {
+                    json!({
+                        "ledger_entry_id":v["p_ledger_entry_id"],
+                        "sequence_no":v["p_sequence_no"],
+                        "entry_hash":v["p_entry_hash"],
+                        "chain_last_sequence_no":v["p_sequence_no"],
+                        "chain_last_entry_hash":v["p_entry_hash"],
+                        "replayed":false, "auxiliary_receipt":null,
+                    })
+                };
+                let mut row = json!({
+                    "out_key_version":value["p_key_version"],
+                    "out_public_key":value["p_public_key"],
+                    "created_entry":receipt(&value["p_created"]),
+                    "activated_entry":receipt(&value["p_activated"]),
+                    "replayed":false,
+                });
+                if case == "wrong_second_hash" {
+                    row["activated_entry"]["entry_hash"] = json!(format!("\\x{}", "ff".repeat(32)));
+                }
+                ResponseTemplate::new(200).set_body_json(if case == "duplicate_rows" {
+                    json!([row.clone(), row])
+                } else {
+                    json!([row])
+                })
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        let url = server.uri();
+        let run = tokio::task::spawn_blocking(move || {
+            run_key_rotation_with_args(
+                &url,
+                case,
+                &["signature-key", "bootstrap", "--key-version", "1"],
+            )
+            .expect("test CLI")
+        })
+        .await?;
+        assert_eq!(run.output.status.success(), case == "success");
+        if case != "success" {
+            assert!(run.output.stdout.is_empty());
+        }
+        let requests = server.received_requests().await.expect("captured requests");
+        assert_eq!(
+            requests.len(),
+            1,
+            "no active-key lookup, head query or retry"
+        );
+        let captured: Value = serde_json::from_slice(&requests[0].body)?;
+        assert_eq!(captured.as_object().expect("RPC object").len(), 4);
+        let key = LedgerSigningKey::from_secret_key_bytes(
+            LedgerSignatureKeyVersion::new(1)?,
+            &LEDGER_SIGNING_KEY_BYTES,
+        )?
+        .verification_key();
+        assert_eq!(
+            captured["p_public_key"],
+            json!(format!("\\x{}", hex::encode(key.as_bytes())))
+        );
+        assert_eq!(captured["p_key_version"], 1);
+        let first = &captured["p_created"];
+        let second = &captured["p_activated"];
+        assert_eq!(first["p_entry_type"], "signature_key_created");
+        assert_eq!(second["p_entry_type"], "signature_key_activated");
+        assert_eq!(first["p_sequence_no"], 1);
+        assert_eq!(second["p_sequence_no"], 2);
+        assert_eq!(
+            first["p_previous_entry_hash"],
+            json!(format!("\\x{}", "00".repeat(32)))
+        );
+        assert_eq!(second["p_previous_entry_hash"], first["p_entry_hash"]);
+        for record in [first, second] {
+            assert_eq!(record["p_source_event_id"], record["p_audit_event_id"]);
+            assert_eq!(record["p_signature_key_version"], 1);
+            assert_eq!(
+                record["p_payload"]["public_key_fingerprint"],
+                key.fingerprint_hex()
+            );
+            assert_eq!(record["p_result"], "success");
+            assert!(record["p_actor_user_id"].is_null());
+            assert_eq!(
+                record["p_signature"].as_str().expect("signature").len(),
+                130
+            );
+        }
+        let raw = String::from_utf8(requests[0].body.clone())?;
+        assert!(!raw.contains(&hex::encode(LEDGER_SIGNING_KEY_BYTES)));
+        assert!(!run.fallback_path.exists());
+        fs::remove_dir_all(run.temp_dir)?;
+    }
     Ok(())
 }
 

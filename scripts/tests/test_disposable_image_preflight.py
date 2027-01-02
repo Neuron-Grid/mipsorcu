@@ -269,91 +269,50 @@ class DisposableClientTest(unittest.TestCase):
 class DisposableBootstrapTest(unittest.TestCase):
     """Exercise the bootstrap harness with synthetic output only."""
     key = "a" * 64
-    plan = (
-        b"-- INITIAL LEDGER KEY ONLY.\n"
-        b"expected_version integer := 1;\n"
-        + key.encode() + b"\n$mipsorcu_bootstrap$;\n"
-    )
-    empty = b"0\n1\n1\n0"
-    active = b"0\n1\n1\n1\n1|" + key.encode() + b"|ed25519|active|t|t|t"
+    empty = b"0\n1\n1\n0\n0\n0\n0"
+    active = b"2\n1\n0\n1\n1|" + key.encode() + b"|ed25519|active|t|t|t\n2\n2\n1"
     psql = DOCKER + ["exec", "-i", "owned-fixture", "psql", "-X", "-d", "postgres",
                      "-v", "ON_ERROR_STOP=1", "-qAt", "-U", "postgres"]
-    config = {"environment": {
-        name: f"synthetic-private-{name}" for name in (
-            "MIPSORCU_LEDGER_SIGNING_KEY", "MIPSORCU_MASTER_KEY",
-            "MIPSORCU_ALIAS_ENCRYPTION_KEY", "MIPSORCU_ALIAS_FINGERPRINT_KEY",
-            "MIPSORCU_SUPABASE_SERVICE_ROLE_KEY", "MIPSORCU_SUPABASE_PUBLISHABLE_KEY",
-        )
-    }}
+    config = {"environment": {"synthetic": "test-only"}}
+    receipt = ("signature_key_bootstrapped key_version=1 public_key_fingerprint="
+               + __import__("hashlib").sha256(bytes.fromhex(key)).hexdigest() + "\n").encode()
+    verified = b'{"valid":true,"checked_count":2,"first_sequence_no":1,"last_sequence_no":2}'
 
-    def rejected(self, diagnostic):
-        return subprocess.CompletedProcess(
-            [], 3, stdout=b"", stderr=b"ERROR:  " + diagnostic + b"\n"
-        )
+    snapshot = b'{"registry":[{"id":1}],"audit":[{"id":1},{"id":2}],"ledger":[{"id":1},{"id":2}],"head":[{"seq":2}]}'
 
     def invoke(self):
         DISPOSABLE.bootstrap_disposable_signing_key(
-            DOCKER, "owned-runner", self.psql, self.config, self.key,
-        )
+            DOCKER, "owned-runner", self.psql, self.config, self.key)
 
-    def test_actual_plan_requires_genesis_operator_and_nonreplay(self):
-        times = b"2027-01-01 00:00:00+00|2027-01-01 00:00:00+00"
-        checked_results = [self.plan, self.empty, self.empty, b"", self.active, times,
-                           self.active, times]
-        failed_results = [
-            self.rejected(b"ledger_bootstrap_operator_required"),
-            self.rejected(b"ledger_bootstrap_not_empty"),
-        ]
-        with patch.object(DISPOSABLE, "checked", side_effect=checked_results) as checked, \
-             patch.object(DISPOSABLE.subprocess, "run", side_effect=failed_results) as run, \
+    def test_actual_cli_requires_genesis_and_signed_pair(self):
+        with patch.object(DISPOSABLE, "checked",
+                          side_effect=[self.empty, self.receipt, self.active,
+                                       self.verified, self.snapshot, b"rejected\n", self.active, self.snapshot]) as checked, \
              contextlib.redirect_stdout(io.StringIO()) as stdout:
             self.invoke()
         self.assertEqual(checked.call_count, 8)
-        self.assertEqual(run.call_count, 2)
-        self.assertEqual(checked.call_args_list[0].args[1],
-                         DISPOSABLE.runner_command(DOCKER, "owned-runner", "_bootstrap_plan"))
-        self.assertEqual(checked.call_args_list[3].kwargs["data"], self.plan)
-        self.assertEqual(run.call_args_list[0].kwargs["input"],
-                         b"SET ROLE service_role;\n" + self.plan)
-        self.assertEqual(run.call_args_list[1].kwargs["input"], self.plan)
+        for index, stage in [(1, "_bootstrap"), (3, "_bootstrap_verify"), (5, "_bootstrap_reject")]:
+            self.assertEqual(checked.call_args_list[index].args[1],
+                             DISPOSABLE.runner_command(DOCKER, "owned-runner", stage))
         self.assertIn("Passed disposable signing-key bootstrap", stdout.getvalue())
         self.assertNotIn(self.key, stdout.getvalue())
 
-    def test_malformed_or_private_plan_is_never_sent_to_psql(self):
-        secret = self.config["environment"]["MIPSORCU_LEDGER_SIGNING_KEY"].encode()
-        for plan in (
-            b"", self.plan.replace(self.key.encode(), b"b" * 64),
-            self.plan.replace(b"expected_version", secret + b"\nexpected_version"),
-            self.plan.replace(b"expected_version", b"\\echo unsafe\nexpected_version"),
-            self.plan + b"x" * 16384,
-        ):
-            with self.subTest(plan_length=len(plan)), \
-                 patch.object(DISPOSABLE, "checked", return_value=plan) as checked, \
-                 patch.object(DISPOSABLE.subprocess, "run") as run:
-                with self.assertRaises(RuntimeError):
-                    self.invoke()
-                self.assertEqual(checked.call_count, 1)
-                run.assert_not_called()
-
-    def test_bad_genesis_rejection_or_active_state_is_not_accepted(self):
-        denial = self.rejected(b"ledger_bootstrap_operator_required")
-        duplicate = self.rejected(b"ledger_bootstrap_not_empty")
-        for outputs, failures in (
-            ([self.plan, b"wrong-state"], []),
-            ([self.plan, self.empty], [self.rejected(b"different_error")]),
-            ([self.plan, self.empty, self.active], [denial]),
-            ([self.plan, self.empty, self.empty, b"", b"wrong-active"], [denial]),
-            ([self.plan, self.empty, self.empty, b"", self.active, b""], [denial]),
-            ([self.plan, self.empty, self.empty, b"", self.active, b"one|two", self.empty],
-             [denial, duplicate]),
-            ([self.plan, self.empty, self.empty, b"", self.active, b"one|two",
-              self.active, b"one|changed"], [denial, duplicate]),
+    def test_bad_genesis_receipt_or_ledger_state_is_not_accepted(self):
+        for outputs in (
+            [b"wrong-state"],
+            [self.empty, b"unexpected"],
+            [self.empty, self.receipt, b"wrong-active"],
+            [self.empty, self.receipt, self.active, b'{"valid":false}'],
+            [self.empty, self.receipt, self.active, self.verified, b"{}"],
+            [self.empty, self.receipt, self.active, self.verified, self.snapshot, b"accepted"],
+            [self.empty, self.receipt, self.active, self.verified, self.snapshot, b"rejected\n", self.empty],
+            [self.empty, self.receipt, self.active, self.verified, self.snapshot, b"rejected\n", self.active, self.snapshot.replace(b'"seq":2', b'"seq":3')],
         ):
             with self.subTest(checked_calls=len(outputs)), \
-                 patch.object(DISPOSABLE, "checked", side_effect=outputs), \
-                 patch.object(DISPOSABLE.subprocess, "run", side_effect=failures):
+                 patch.object(DISPOSABLE, "checked", side_effect=outputs) as checked:
                 with self.assertRaises(RuntimeError):
                     self.invoke()
+                self.assertEqual(checked.call_count, len(outputs))
 
 
 class OfflineSourceInputTest(unittest.TestCase):

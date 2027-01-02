@@ -57,12 +57,11 @@ supabase db reset
 cp ".env.example" ".env"
 # .env の値を実値に置き換える
 
-# 3. 新規 DB の初回署名鍵を登録するための計画を表示する（DB は変更しない）
+# 3. 新規 DB の初回署名鍵を登録する（既存 DB では実行しない）
 docker compose build
-docker compose run --rm --no-deps mipsorcu signature-key bootstrap-plan --format sql > ledger-bootstrap.sql
-# 公開鍵 fingerprint・対象 DB が初期状態であることを運用者が確認する。
-# DB 管理者の既存の psql 接続で ledger-bootstrap.sql をレビュー後に実行する。
-# ON_ERROR_STOP=1 を使用する。service role に権限を付与しない。
+docker compose run --rm --no-deps mipsorcu signature-key public-key --format json
+# 実行前に公開鍵 fingerprint・設定鍵の版・対象 DB の初期状態を運用者が確認する。
+docker compose run --rm --no-deps mipsorcu signature-key bootstrap --key-version 1
 
 # 4. 初回登録と設定の一致を確認し、server を起動する
 docker compose run --rm --no-deps mipsorcu signature-key public-key --format json
@@ -73,7 +72,7 @@ curl -fsS "http://127.0.0.1:3000/ready"
 ```
 
 - server は起動時に、設定した台帳の署名鍵が DB 上で `active` であることを確認し、満たさなければ終了します。
-- `signature-key bootstrap-plan --format sql` は設定された署名公開鍵だけから初回登録用 SQL を生成する。DB 接続・鍵の生成・実行・権限変更は行わない。運用者が新規 DB と fingerprint を確認し、既存の DB 管理者接続で実行する。空の鍵表・空の台帳・初期 chain head がそろわない場合、または競合した場合は登録せず中断する。初回以外は既存の署名鍵 lifecycle CLI を使用し、初期化 SQL を再実行しない。
+- `signature-key bootstrap --key-version <n>` は明示的な初回登録専用です。設定鍵と版が一致し、鍵表と台帳が空で global head が genesis の場合に限り、公開鍵登録・有効化、2 件の監査イベント、自己署名した global v1 台帳 2 件を一つの RPC/トランザクションで保存します。旧 `bootstrap-plan` は廃止され、SQL は生成しません。応答不明時には再実行せず、既存公開鍵と署名台帳を照合してください。通常起動時の有効鍵確認と初回以外の lifecycle CLI は維持されます。
 - `.env` の Supabase URL と JWKS URL には、container 内から到達できる値を設定してください（container 内の `127.0.0.1` はホストではありません）。
 - `.env` と `./mipsorcu-data`（永続化ディレクトリ）には秘密値が含まれます。version 管理に含めないでください。
 

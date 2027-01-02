@@ -1,5 +1,5 @@
 # Owner-approved one-run isolated qualification; never deploy.
-name: Isolated product recovery and retirement qualification
+name: Isolated initial signing-key qualification
 
 on:
   push:
@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  EXPECTED_PRODUCT_TREE: 3a6f1f3a60bd1ee720cf9a31634e2c891639cc93
+  EXPECTED_PRODUCT_TREE: 9aeb02a7e34590f5daa2c1abc63df5c7050d970b
   WORKFLOW_PATH: .github/workflows/product-qualification.yml
   CARGO_INCREMENTAL: '0'
   CARGO_PROFILE_DEV_DEBUG: '0'
@@ -115,148 +115,41 @@ jobs:
           awk 'NR == 2 { ok = ($4 >= 5242880) } END { exit !ok }' <<< "$free"
           existing="$(docker --host "$endpoint" ps -aq --filter label=mipsorcu.disposable-e2e)"
           test -z "$existing"
-      - name: Build current product and test-only fixture with fixed Rust
+      - name: Build current product with fixed Rust
         id: product
         shell: bash
         run: |
           set -euo pipefail
           rustup toolchain install 1.95.0 --profile minimal
           rustc +1.95.0 --version
-          cargo +1.95.0 --version
-          cargo +1.95.0 build --locked --bin mipsorcu --example disposable_legacy_fixture
-          cargo +1.95.0 test --locked --lib --no-run --message-format=json > "$RUNNER_TEMP/product-libtest.jsonl"
-          python3 - "$RUNNER_TEMP/product-libtest.jsonl" <<'PY'
-          import json, os, pathlib, sys
-          paths = []
-          for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
-              row = json.loads(line)
-              if (row.get('reason') == 'compiler-artifact' and row.get('profile', {}).get('test') is True
-                  and row.get('target', {}).get('name') == 'mipsorcu' and row.get('executable')):
-                  paths.append(pathlib.Path(row['executable']).resolve(strict=True))
-          assert len(paths) == 1
-          fixture = paths[0]
-          assert fixture.is_relative_to(pathlib.Path('target/debug/deps').resolve(strict=True))
-          assert fixture.is_file() and os.access(fixture, os.X_OK)
-          assert '\n' not in str(fixture) and '\r' not in str(fixture)
-          with open(os.environ['GITHUB_ENV'], 'a') as out:
-              out.write(f'SCHEDULER_FIXTURE_BINARY={fixture}\n')
-          PY
-          sha256sum target/debug/mipsorcu target/debug/examples/disposable_legacy_fixture
-          # Independently bind one ignored test; do not run it outside the isolated harness.
-          fixture=$(sed -n 's/^SCHEDULER_FIXTURE_BINARY=//p' "$GITHUB_ENV" | tail -1)
-          test -x "$fixture"
-          sha256sum "$fixture"
-          listing=$("$fixture" --list --ignored --exact scheduler::disposable_business_fixture::disposable_linked_business_runs)
-          grep -Fx 'scheduler::disposable_business_fixture::disposable_linked_business_runs: test' <<< "$listing"
-          grep -Fx '1 test, 0 benchmarks' <<< "$listing"
+          cargo +1.95.0 build --locked --bin mipsorcu
+          sha256sum target/debug/mipsorcu
           git diff --exit-code
       - name: Prepare fixed existing test images once
         id: images
         if: ${{ !cancelled() && steps.product.outcome == 'success' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --pull-images --prepare-images-only
-          df -Pk "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
-          free="$(df -Pk "$GITHUB_WORKSPACE")"
-          awk 'NR == 2 { ok = ($4 >= 3145728) } END { exit !ok }' <<< "$free"
-      - name: Actual isolated auxiliary owner activation and auditor verification
-        id: activation
+        run: python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --pull-images --prepare-images-only
+      - name: Actual isolated initial signing-key bootstrap and auditor verification
+        id: bootstrap
         if: ${{ !cancelled() && steps.images.outcome == 'success' }}
-        timeout-minutes: 8
-        run: python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --auxiliary-activation
-      - name: Check owned scope cleanup before next independent run
-        id: clean_activation
-        if: ${{ !cancelled() && steps.images.outcome == 'success' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          owned_containers="$(docker ps -aq --filter label=mipsorcu.disposable-e2e)"
-          owned_images="$(docker image ls -q --filter label=mipsorcu.disposable-e2e)"
-          test -z "$owned_containers"
-          test -z "$owned_images"
-          df -Pk "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
-          free="$(df -Pk "$GITHUB_WORKSPACE")"
-          awk 'NR == 2 { ok = ($4 >= 3145728) } END { exit !ok }' <<< "$free"
-      - name: Actual isolated mixed legacy and v0.2 rotation qualification
-        id: mixed
-        if: ${{ !cancelled() && steps.images.outcome == 'success' && steps.clean_activation.outcome == 'success' }}
-        timeout-minutes: 10
-        run: >-
-          python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu
-          --mixed-rotation --mixed-fixture-binary target/debug/examples/disposable_legacy_fixture
-      - name: Check scope cleanup after retirement run
-        id: clean_mixed
-        if: ${{ !cancelled() && steps.images.outcome == 'success' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          test -z "$(docker ps -aq --filter label=mipsorcu.disposable-e2e)"
-          test -z "$(docker image ls -q --filter label=mipsorcu.disposable-e2e)"
-          free="$(df -Pk "$GITHUB_WORKSPACE")"
-          awk 'NR == 2 { ok = ($4 >= 3145728) } END { exit !ok }' <<< "$free"
-      - name: Actual isolated linked business recovery and signed settlement
-        id: business
-        if: ${{ !cancelled() && steps.images.outcome == 'success' && steps.clean_mixed.outcome == 'success' }}
         timeout-minutes: 12
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu \
-            --scheduler-business-recovery --mixed-fixture-binary target/debug/examples/disposable_legacy_fixture \
-            --scheduler-fixture-binary "$SCHEDULER_FIXTURE_BINARY"
-      - name: Record explicit qualification outcomes and cleanup status
+        run: python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --auxiliary-activation
+      - name: Record explicit qualification results and owned cleanup
         if: ${{ always() }}
         env:
           BUILD: ${{ steps.product.outcome }}
           IMAGES: ${{ steps.images.outcome }}
-          ACTIVATION: ${{ steps.activation.outcome }}
-          BETWEEN: ${{ steps.clean_activation.outcome }}
-          MIXED: ${{ steps.mixed.outcome }}
-          BETWEEN_MIXED: ${{ steps.clean_mixed.outcome }}
-          BUSINESS: ${{ steps.business.outcome }}
+          BOOTSTRAP: ${{ steps.bootstrap.outcome }}
         shell: bash
         run: |
           set -euo pipefail
-          printf 'build=%s images=%s activation=%s between=%s mixed=%s between_mixed=%s business=%s\n' "$BUILD" "$IMAGES" "$ACTIVATION" "$BETWEEN" "$MIXED" "$BETWEEN_MIXED" "$BUSINESS"
-          owned_containers="$(docker ps -aq --filter label=mipsorcu.disposable-e2e)"
-          owned_images="$(docker image ls -q --filter label=mipsorcu.disposable-e2e)"
-          test -z "$owned_containers"
-          test -z "$owned_images"
+          printf 'build=%s images=%s bootstrap=%s\n' "$BUILD" "$IMAGES" "$BOOTSTRAP"
+          test -z "$(docker ps -aq --filter label=mipsorcu.disposable-e2e)"
+          test -z "$(docker image ls -q --filter label=mipsorcu.disposable-e2e)"
           git diff --exit-code
           test "$BUILD" = success
           test "$IMAGES" = success
-          test "$ACTIVATION" = success
-          test "$BETWEEN" = success
-          test "$MIXED" = success
-          test "$BETWEEN_MIXED" = success
-          test "$BUSINESS" = success
-
-  rust-regression:
-    needs: source
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-          fetch-depth: 1
-          ref: ${{ github.sha }}
-      - name: Full locked Rust and formatting
-        run: |
-          set -euo pipefail
-          rustup toolchain install 1.95.0 --profile minimal --component rustfmt --component clippy
-          rustup default 1.95.0
-          rustc --version
-          cargo --version
-          bash scripts/check-core.sh rust
-      - name: All disposable harness unit controls
-        run: |
-          set -euo pipefail
-          python3 -B scripts/tests/test_disposable_image_preflight.py
-          python3 -B scripts/tests/test_disposable_mixed_rotation.py
-          python3 -B scripts/tests/test_disposable_scheduler_business_recovery.py
-          git diff --exit-code
+          test "$BOOTSTRAP" = success
 
   db-regression:
     needs: source
@@ -274,7 +167,7 @@ jobs:
       - name: Start local disposable Supabase
         id: supabase_start
         run: supabase start > /dev/null
-      - name: All pgTAP including recovery and retirement SQL
+      - name: All pgTAP including initial signing-key bootstrap SQL
         run: bash scripts/check-core.sh db
       - name: Stop this local Supabase only
         if: ${{ always() && steps.supabase_start.outcome == 'success' }}

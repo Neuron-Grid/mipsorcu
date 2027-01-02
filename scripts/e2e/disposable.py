@@ -1,6 +1,7 @@
 """Run product checks inside a disposable, loopback-only Docker network namespace."""
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -15,6 +16,7 @@ import tempfile
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, suppress
 from functools import partial
 from http.client import HTTPConnection
@@ -265,84 +267,68 @@ def runner_command(docker, runner, *args):
 
 
 def bootstrap_disposable_signing_key(docker, runner, psql, config, public_key):
-    """Exercise the actual product bootstrap plan only on the owned empty test DB."""
-    plan = checked(
-        "generate disposable signing-key bootstrap plan",
-        runner_command(docker, runner, "_bootstrap_plan"),
-        data=json.dumps(config).encode(),
-    )
-    if (
-        not 0 < len(plan) <= 16384
-        or not plan.startswith(b"-- INITIAL LEDGER KEY ONLY.")
-        or not plan.endswith(b"$mipsorcu_bootstrap$;\n")
-        or b"expected_version integer := 1;" not in plan
-        or public_key.encode() not in plan
-        or any(line.lstrip().startswith(b"\\") for line in plan.splitlines())
-    ):
-        raise RuntimeError("invalid disposable signing-key bootstrap plan")
-    for name in (
-        "MIPSORCU_LEDGER_SIGNING_KEY",
-        "MIPSORCU_MASTER_KEY",
-        "MIPSORCU_ALIAS_ENCRYPTION_KEY",
-        "MIPSORCU_ALIAS_FINGERPRINT_KEY",
-        "MIPSORCU_SUPABASE_SERVICE_ROLE_KEY",
-        "MIPSORCU_SUPABASE_PUBLISHABLE_KEY",
-    ):
-        if config["environment"][name].encode() in plan:
-            raise RuntimeError("bootstrap plan contained private fixture material")
-
-    def rejected(statement, diagnostic):
-        result = subprocess.run(
-            psql, input=statement, capture_output=True, timeout=30, check=False,
-        )
-        if (
-            result.returncode != 3
-            or result.stdout.strip()
-            or b"ERROR:  " + diagnostic not in result.stderr
-        ):
-            raise RuntimeError("disposable bootstrap rejection did not match the contract")
-
-    def ledger_state():
+    """Exercise the actual initial-key command only against the owned empty DB."""
+    def state():
         return checked(
             "read disposable ledger bootstrap state", psql,
             data=b"""SELECT count(*) FROM public.ledger_entries;
 SELECT count(*) FROM public.ledger_chain_state;
-SELECT count(*) FROM public.ledger_chain_state WHERE chain_id = 'global'
-  AND last_sequence_no = 0 AND last_entry_hash = decode(repeat('00', 32), 'hex');
+SELECT count(*) FROM public.ledger_chain_state WHERE chain_id='global'
+ AND last_sequence_no=0 AND last_entry_hash=decode(repeat('00',32),'hex');
 SELECT count(*) FROM public.ledger_signing_public_keys;
-SELECT key_version, encode(public_key, 'hex'), algorithm, status,
-  created_at IS NOT NULL, activated_at IS NOT NULL, retired_at IS NULL
-FROM public.ledger_signing_public_keys ORDER BY key_version;
+SELECT key_version, encode(public_key,'hex'), algorithm, status,
+ created_at IS NOT NULL, activated_at IS NOT NULL, retired_at IS NULL
+ FROM public.ledger_signing_public_keys ORDER BY key_version;
+SELECT count(*) FROM public.audit_events WHERE action IN ('signature_key_created','signature_key_activated');
+SELECT count(*) FROM public.ledger_entries l JOIN public.audit_events a
+ ON l.source_event_id=a.id AND l.request_id=a.request_id AND l.entry_type=a.action
+ WHERE l.signature_key_version=1 AND l.result='success' AND a.result='success'
+ AND ((l.sequence_no=1 AND l.entry_type='signature_key_created'
+       AND l.previous_entry_hash=decode(repeat('00',32),'hex'))
+      OR (l.sequence_no=2 AND l.entry_type='signature_key_activated'
+          AND l.previous_entry_hash=(SELECT entry_hash FROM public.ledger_entries WHERE sequence_no=1)));
+SELECT count(*) FROM public.ledger_chain_state g JOIN public.ledger_entries l
+ ON l.sequence_no=2 AND g.last_sequence_no=l.sequence_no AND g.last_entry_hash=l.entry_hash
+ WHERE g.chain_id='global';
 """,
         ).strip()
 
-    empty = b"0\n1\n1\n0"
-    active = b"0\n1\n1\n1\n1|" + public_key.encode() + b"|ed25519|active|t|t|t"
-    if ledger_state() != empty:
-        raise RuntimeError("disposable signing-key bootstrap did not start at genesis")
-    rejected(b"SET ROLE service_role;\n" + plan, b"ledger_bootstrap_operator_required")
-    if ledger_state() != empty:
-        raise RuntimeError("unauthorized disposable bootstrap changed the ledger")
-    if checked("apply disposable bootstrap plan", psql, data=plan).strip():
-        raise RuntimeError("unexpected disposable bootstrap output")
-    if ledger_state() != active:
-        raise RuntimeError("disposable bootstrap did not register the expected public key")
-    # Capture the timestamp values as well as the public key and flags, so that
-    # a replay cannot silently replace or reactivate the existing registration.
-    def registration_times():
-        return checked(
-            "read disposable signing-key registration timestamps", psql,
-            data=b"""SELECT created_at, activated_at FROM public.ledger_signing_public_keys
-WHERE key_version = 1;""",
-        ).strip()
+    def command(stage):
+        return checked("disposable signature-key bootstrap " + stage,
+            runner_command(docker, runner, stage), data=json.dumps(config).encode())
 
-    initial_times = registration_times()
-    if len(initial_times.split(b"|")) != 2 or not all(initial_times.split(b"|")):
-        raise RuntimeError("disposable signing-key registration times are missing")
-    rejected(plan, b"ledger_bootstrap_not_empty")
-    if ledger_state() != active or registration_times() != initial_times:
-        raise RuntimeError("repeated disposable bootstrap changed the ledger")
-    print("Passed disposable signing-key bootstrap, operator boundary and repeat rejection", flush=True)
+    if state() != b"0\n1\n1\n0\n0\n0\n0":
+        raise RuntimeError("disposable signing-key bootstrap did not start at genesis")
+    fingerprint = hashlib.sha256(bytes.fromhex(public_key)).hexdigest()
+    if command("_bootstrap") != ("signature_key_bootstrapped key_version=1 public_key_fingerprint="
+                                  + fingerprint + "\n").encode():
+        raise RuntimeError("unexpected bootstrap receipt")
+    active = b"2\n1\n0\n1\n1|" + public_key.encode() + b"|ed25519|active|t|t|t\n2\n2\n1"
+    if state() != active:
+        raise RuntimeError("disposable bootstrap did not persist the exact audit and ledger pair")
+    report = json.loads(command("_bootstrap_verify"))
+    if (report.get("valid") is not True or report.get("checked_count") != 2
+        or report.get("first_sequence_no") != 1 or report.get("last_sequence_no") != 2):
+        raise RuntimeError("bootstrap self-signed ledger verification failed")
+    def snapshot():
+        # All values are public registry, audit metadata and signed ledger
+        # records from the owned fixture. Compare in memory, never log them.
+        return json.loads(checked("read exact disposable bootstrap history", psql,
+            data=b"""SELECT jsonb_build_object(
+ 'registry',(SELECT jsonb_agg(to_jsonb(k) ORDER BY key_version) FROM public.ledger_signing_public_keys k),
+ 'audit',(SELECT jsonb_agg(to_jsonb(a) ORDER BY id) FROM public.audit_events a),
+ 'ledger',(SELECT jsonb_agg(to_jsonb(l) ORDER BY sequence_no) FROM public.ledger_entries l),
+ 'head',(SELECT jsonb_agg(to_jsonb(g) ORDER BY chain_id) FROM public.ledger_chain_state g));"""))
+    initial = snapshot()
+    if (set(initial) != {"registry", "audit", "ledger", "head"}
+        or not all(isinstance(initial[k], list) for k in initial)
+        or len(initial["registry"]) != 1 or len(initial["audit"]) != 2
+        or len(initial["ledger"]) != 2 or len(initial["head"]) != 1):
+        raise RuntimeError("disposable signing-key history snapshot was invalid")
+    if (command("_bootstrap_reject") != b"rejected\n" or state() != active
+        or snapshot() != initial):
+        raise RuntimeError("repeated bootstrap changed the ledger")
+    print("Passed disposable signing-key bootstrap, signed ledger and repeat rejection", flush=True)
 
 
 def rotation_snapshot(psql):
@@ -1064,11 +1050,6 @@ BEGIN
 END
 $fixture$;
 """
-        if cli_binary is None:
-            fixture += """
-SELECT status || ':' || replayed
-FROM public.rpc_register_ledger_signing_public_key(1, decode(:'public_key', 'hex'));
-"""
         fixture += "COMMIT;\n"
         result = checked(
             "seed disposable identities and initial public key",
@@ -1081,12 +1062,8 @@ FROM public.rpc_register_ledger_signing_public_key(1, decode(:'public_key', 'hex
             ],
             data=fixture.encode(),
         )
-        if cli_binary is not None:
-            if result.strip():
-                raise RuntimeError("unexpected disposable identity fixture output")
-            bootstrap_disposable_signing_key(docker, runner, psql, config, key)
-        elif result.strip() != b"active:false":
-            raise RuntimeError("initial test signing key was not newly activated")
+        if result.strip():
+            raise RuntimeError("unexpected disposable identity fixture output")
         postgrest = create_container(
             docker,
             cleanup,
@@ -1105,6 +1082,7 @@ FROM public.rpc_register_ledger_signing_public_key(1, decode(:'public_key', 'hex
             },
             [],
         )
+        bootstrap_disposable_signing_key(docker, runner, psql, config, key)
         if stage_command == "_mixed_rotation":
             from disposable_mixed_rotation import run_mixed_e2e
 
@@ -1728,16 +1706,6 @@ def suite(stage):
             )
             return
 
-        if stage == "_bootstrap_plan":
-            sys.stdout.buffer.write(
-                checked(
-                    "product signature-key bootstrap-plan",
-                    ["mipsorcu", "signature-key", "bootstrap-plan", "--format", "sql"],
-                    env=app_env,
-                )
-            )
-            return
-
         probe = partial(checked, "check loopback health")
         eventually(
             "PostgREST",
@@ -1799,6 +1767,40 @@ def suite(stage):
             ),
         ) as gateway:
             threading.Thread(target=gateway.serve_forever, daemon=True).start()
+            if stage in ("_bootstrap", "_bootstrap_verify", "_bootstrap_reject"):
+                try:
+                    if stage == "_bootstrap_verify":
+                        output = checked("verify initial pair",
+                            ["mipsorcu", "auditor", "verify", "--from-sequence", "1",
+                             "--to-sequence", "2", "--format", "json"], env=app_env)
+                    elif stage == "_bootstrap_reject":
+                        result = subprocess.run(
+                            ["mipsorcu", "signature-key", "bootstrap", "--key-version", "1"],
+                            env=app_env, capture_output=True, timeout=30, check=False)
+                        if (result.returncode == 0 or result.stdout
+                            or b"bootstrap outcome not established" not in result.stderr):
+                            raise RuntimeError("unexpected repeat bootstrap result")
+                        output = b"rejected\n"
+                    else:
+                        # Race two actual fresh-ID invocations. One and only
+                        # one may commit; every losing response must be closed.
+                        def attempt():
+                            return subprocess.run(
+                                ["mipsorcu", "signature-key", "bootstrap", "--key-version", "1"],
+                                env=app_env, capture_output=True, timeout=30, check=False)
+                        with ThreadPoolExecutor(max_workers=2) as workers:
+                            futures = [workers.submit(attempt) for _ in range(2)]
+                            attempts = [future.result() for future in futures]
+                        winners = [result for result in attempts if result.returncode == 0]
+                        losers = [result for result in attempts if result.returncode != 0]
+                        if (len(winners) != 1 or len(losers) != 1 or losers[0].stdout
+                            or b"bootstrap outcome not established" not in losers[0].stderr):
+                            raise RuntimeError("initial bootstrap concurrency contract was not met")
+                        output = winners[0].stdout
+                    sys.stdout.buffer.write(output)
+                finally:
+                    gateway.shutdown()
+                return
             if stage in ("_mixed_attempt", "_mixed_finish", "_mixed_verify", "_mixed_ledger",
                          "_mixed_retirement_plan", "_mixed_retired_cli", "_mixed_retirement_migrate"):
                 from disposable_mixed_rotation import run_command_phase
@@ -2052,7 +2054,9 @@ def suite(stage):
 def main():
     if sys.argv[1:] in (
         ["_public_key"],
-        ["_bootstrap_plan"],
+        ["_bootstrap"],
+        ["_bootstrap_verify"],
+        ["_bootstrap_reject"],
         ["_kek_rotation"],
         ["_scheduler_recovery_status"],
         ["_scheduler_settlement"],

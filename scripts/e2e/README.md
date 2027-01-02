@@ -70,7 +70,7 @@ CI と同じ `--cli-binary` 指定では、既存の API E2E の後に実クラ�
 
 製品 E2E の container は `network none` と PostgreSQL の network namespace を使い、アプリ、PostgREST、認証 gateway を loopback にだけ bind します。実行時の外部 network route はありません。ホストの環境変数、Docker socket、production の DB やデータは test container に渡しません。入力 mount は read-only です。通常の終了経路では test 用の一時ファイル、container、image を削除します。強制終了後の cleanup は保証しません。
 
-使い捨て DB には Supabase Auth のマイグレーションを適用し、PostgREST が渡す JWT の claims を `auth.uid()` で参照できるようにします。認証にはテスト内で生成した JWT と JWKS を使います。最初の ledger 公開鍵は製品バイナリで導出します。CI と同じ `--cli-binary` 指定では、製品の `signature-key bootstrap-plan --format sql` が生成した公開鍵のみの SQL を新規の使い捨て DB に適用し、service role による拒否、owner role による登録、同じ SQL の再実行拒否、公開鍵・有効状態と空の台帳を独立に照合した後で API と CLI を検証します。CLI を指定しない従来の API E2E と障害注入では、既存の owner role による登録方法を維持します。本番 DB に SQL を適用する検査ではありません。
+使い捨て DB には Supabase Auth のマイグレーションを適用し、PostgREST が渡す JWT の claims を `auth.uid()` で参照できるようにします。認証はテスト内生成 JWT と JWKS のみです。初回台帳公開鍵は製品バイナリの `signature-key bootstrap --key-version 1` を、独立した空 DB に対して実行します。DB で鍵・監査2件・台帳2件・head 2 を照合し、製品 auditor で自己署名を検証してから API/CLI/障害注入等を実行します。fresh ID による再初期化が拒否されることも確認します。旧 owner 登録 RPC は pgTAP 用 fixture のみであり、runtime E2E は使用しません。本番 DB は検査対象外です。
 
 同じ CLI 指定では、既存の書き込みサーバーを停止した後に、テスト内で生成した旧・新 KEK で管理 CLI の start → 最大2件ずつの rewrap-v02 → complete を実行します。DB の全 version 行を前後で比較し、wrapped_dek と2つの鍵 version 以外が不変であること、旧鍵の残存0件、監査・署名台帳の対応と全チェーンの検証、および新鍵だけのサーバーからの合成値の復号を確認します。実運用の鍵や DB は使用しません。
 

@@ -56,7 +56,7 @@ class SecurityWorkflowTest < Minitest::Test
     assert_includes validation_commands, 'ruby scripts/tests/security-workflow-test.rb'
     assert_includes validation_commands, 'ruby scripts/tests/offline_container_policy_test.rb'
     assert_includes validation_commands, 'python3 -B scripts/tests/test_receive_orchestrator_artifacts.py'
-    assert_includes validation_commands, 'python3 -B scripts/tests/test_disposable_image_preflight.py'
+    assert_includes validation_commands, "python3 -B -m unittest discover -s scripts/tests -p 'test_disposable_*.py'"
   end
 
   def test_orchestrator_security_checks_are_independent_of_product_results
