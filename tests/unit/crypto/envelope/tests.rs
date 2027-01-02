@@ -92,6 +92,44 @@ fn seal_v02_round_trips_with_unwrapped_dek() {
 }
 
 #[test]
+fn rewrap_v02_changes_only_dek_envelope_and_preserves_payload() {
+    let old = EnvVarKek::single(version(1), MasterKey::from_bytes([11u8; MASTER_KEY_LENGTH]))
+        .expect("old kek should be valid");
+    let rotated = EnvVarKek::from_key_entries(
+        version(2),
+        [
+            (version(1), MasterKey::from_bytes([11u8; MASTER_KEY_LENGTH])),
+            (version(2), MasterKey::from_bytes([22u8; MASTER_KEY_LENGTH])),
+        ],
+    )
+    .expect("rotated kek should be valid");
+    let new_only = sample_kek();
+    let aad = sample_aad();
+    let output = seal_v02(&old, b"synthetic payload", &aad).expect("seal should succeed");
+    let rewrapped = rotated
+        .rewrap_dek(output.wrapped_dek(), version(1), version(2))
+        .expect("rewrap should succeed");
+
+    assert_eq!(rewrapped.kek_version(), version(2));
+    assert_ne!(rewrapped.as_bytes(), output.wrapped_dek().as_bytes());
+    let original_dek = old.unwrap_dek(output.wrapped_dek()).expect("original DEK");
+    let rotated_dek = new_only.unwrap_dek(&rewrapped).expect("rewrapped DEK");
+    assert_eq!(original_dek.as_bytes(), rotated_dek.as_bytes());
+    assert!(old.unwrap_dek(&rewrapped).is_err());
+    assert!(new_only.unwrap_dek(output.wrapped_dek()).is_err());
+    let restored_aad = AadV1::from_stored_context(output.aad_context()).expect("stored AAD");
+    let plaintext = open_v02(
+        &new_only,
+        &rewrapped,
+        output.ciphertext(),
+        output.nonce(),
+        &restored_aad,
+    )
+    .expect("unchanged ciphertext must still decrypt with the new key only");
+    assert_eq!(plaintext.as_bytes(), b"synthetic payload");
+}
+
+#[test]
 fn open_legacy_v01_round_trips_existing_format() {
     let (keyring, record, aad) = legacy_record(b"legacy envelope secret");
 

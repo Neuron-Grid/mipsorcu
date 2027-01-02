@@ -185,18 +185,22 @@ impl IntegrityCheckViolationSummary {
 }
 
 #[derive(Deserialize)]
-pub struct KeyRotationBatchRow {
+#[serde(deny_unknown_fields)]
+pub struct V02KeyRotationBatchRow {
     pub id: String,
     pub secret_id: String,
     pub version: i32,
-    pub encrypted_data_key: String,
+    pub wrapped_dek: String,
+    pub dek_wrap_algorithm: String,
     pub key_version: i32,
+    pub kek_version: i32,
 }
 
 #[derive(Clone, Serialize)]
-pub struct KeyRotationApplyRow {
+pub struct V02KeyRotationApplyRow {
     pub id: String,
-    pub encrypted_data_key: String,
+    pub old_wrapped_dek: String,
+    pub new_wrapped_dek: String,
 }
 
 #[derive(Clone, Deserialize)]
@@ -328,7 +332,7 @@ impl KeyRotationCompleteOutcome {
     }
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct LedgerEntryRpcParams {
     pub(crate) p_ledger_entry_id: String,
     pub(crate) p_sequence_no: u64,
@@ -350,9 +354,17 @@ pub struct LedgerEntryRpcParams {
     pub(crate) p_signature: String,
     pub(crate) p_signature_algorithm: String,
     pub(crate) p_signature_key_version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) p_auxiliary_bundle: Option<Value>,
 }
 
 impl LedgerEntryRpcParams {
+    pub fn from_write_entry(entry: crate::server::ledger_appender::LedgerWriteEntry<'_>) -> Self {
+        let mut params = Self::from_signed_entry(entry.entry());
+        params.p_auxiliary_bundle = entry.auxiliary_envelope().cloned();
+        params
+    }
+
     pub fn from_signed_entry(entry: &SignedLedgerEntry) -> Self {
         Self {
             p_ledger_entry_id: entry.ledger_entry_id().as_canonical_string(),
@@ -385,6 +397,7 @@ impl LedgerEntryRpcParams {
             p_signature: entry.signature().to_bytea_hex(),
             p_signature_algorithm: crate::ledger::LEDGER_SIGNATURE_ALGORITHM_ED25519.to_owned(),
             p_signature_key_version: entry.signature_key_version().get(),
+            p_auxiliary_bundle: None,
         }
     }
 }

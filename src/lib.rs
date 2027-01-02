@@ -52,13 +52,17 @@ pub use audit::{
     KeyRotationEnvelopeFailedMetadata, KeyRotationEnvelopeMigratedMetadata,
     KeyRotationReencryptMetadata, KeyRotationStartMetadata, LocalAuditFallbackStore,
     LocalAuditStoreError, MonthlyDigestGenerateMetadata, MonthlyDigestVerifyMetadata,
-    NOTIFICATION_RESULT_ALLOWLIST, NOTIFIER_KIND_ALLOWLIST, RequestId, ResendAuditSummary,
-    RestoreTestMetadata, RolloverArchive, RolloverOutcome, SchedulerJobMetadata,
-    SecretAliasCreateMetadata, SecretAliasDeleteMetadata, SecretAliasListMetadata,
-    SecretAliasUpdateMetadata, SiemBufferFlushedMetadata, SiemEventFailedMetadata,
-    SiemEventForwardedMetadata, SiemForwardFailureMetadata, SignatureKeyActivatedMetadata,
-    SignatureKeyCreatedMetadata, SignatureKeyRetiredMetadata, SweptArchive, VersionPurgeMetadata,
-    required_metadata_keys,
+    NOTIFICATION_RESULT_ALLOWLIST, NOTIFIER_KIND_ALLOWLIST, PrePrepareWriteFailureCode,
+    PrePrepareWriteFailureMetadata, RequestId, ResendAuditSummary, RestoreTestMetadata,
+    RolloverArchive, RolloverOutcome, SchedulerJobMetadata, SecretAliasCreateMetadata,
+    SecretAliasDeleteMetadata, SecretAliasListMetadata, SecretAliasUpdateMetadata,
+    SiemBufferFlushedMetadata, SiemEventFailedMetadata, SiemEventForwardedMetadata,
+    SiemForwardFailureMetadata, SignatureKeyActivatedMetadata, SignatureKeyCreatedMetadata,
+    SignatureKeyRetiredMetadata, SweptArchive, VersionPurgeMetadata,
+    WRITE_PRE_PREPARE_ATTEMPTED_ERROR_CODES, WRITE_PRE_PREPARE_CREATE_ALLOWED_KEYS,
+    WRITE_PRE_PREPARE_CREATE_ERROR_CODES, WRITE_PRE_PREPARE_ERROR_CODES, WRITE_PRE_PREPARE_PHASE,
+    WRITE_PRE_PREPARE_REQUIRED_KEYS, WRITE_PRE_PREPARE_RESOLVED_ROTATE_ERROR_CODES,
+    WRITE_PRE_PREPARE_ROTATE_ALLOWED_KEYS, required_metadata_keys,
 };
 pub use auth::{
     Jwk, Jwks, JwksCache, JwksFetchError, JwtVerifier, JwtVerifierConfig, RawJwt,
@@ -132,7 +136,7 @@ pub use timestamping::{
     RetryingTimestampingService, Rfc3161TimestampingService, TimestampVerification,
     TimestampVerificationFailureKind, TimestampingProviderKind, TimestampingRetryPolicy,
     TimestampingService, TimestampingServiceError, TimestampingToken, TimestampingTokenHash,
-    TsaCredentials, VerifiedTimestamp,
+    TsaCredentials, TsaTrustStore, VerifiedTimestamp,
 };
 pub use types::{
     AliasEncryptionKey, AliasFingerprintKey, AliasFingerprintSchemaVersion, Ciphertext,

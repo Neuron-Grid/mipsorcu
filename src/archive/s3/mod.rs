@@ -15,9 +15,12 @@
 pub mod backend;
 pub mod client;
 pub mod config;
+#[cfg(unix)]
+pub mod durable_queue;
 pub mod error;
 pub mod object_lock;
 pub mod queue;
+pub(crate) mod recovery;
 pub mod retry;
 pub mod sigv4;
 

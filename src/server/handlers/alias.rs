@@ -14,8 +14,8 @@ use crate::server::state::AppState;
 use crate::server::use_cases::secret_alias::{self, CreateSecretAliasCommand};
 
 use super::parsing::{
-    ParsedCreateSecretAliasRequest, parse_create_secret_alias_request, parse_secret_alias,
-    parse_secret_alias_id, parse_secret_id,
+    ParsedCreateSecretAliasRequest, parse_create_secret_alias_request, parse_new_secret_alias,
+    parse_secret_alias, parse_secret_alias_id, parse_secret_id,
 };
 
 pub async fn create_secret_alias(
@@ -63,7 +63,7 @@ pub async fn update_secret_alias(
     let secret_alias_id = parse_secret_alias_id(&alias_id_path)
         .map_err(|error| error.with_request_id(&request_id))?;
     let alias =
-        parse_secret_alias(&body.alias).map_err(|error| error.with_request_id(&request_id))?;
+        parse_new_secret_alias(&body.alias).map_err(|error| error.with_request_id(&request_id))?;
     let output =
         secret_alias::update_alias(&state, &request_id, &auth.claims, secret_alias_id, alias)
             .await

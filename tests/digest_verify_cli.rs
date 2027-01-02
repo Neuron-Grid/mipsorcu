@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::mpsc;
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mipsorcu::{
     DigestHash, LEDGER_ED25519_SECRET_KEY_LENGTH, LedgerEntryDraft, LedgerEntryDraftParts,
@@ -68,12 +68,43 @@ fn temp_dir(test_name: &str) -> PathBuf {
 fn spawn_scripted_server(
     responses: Vec<(u16, String)>,
 ) -> Result<TestServerHandle, Box<dyn std::error::Error>> {
+    spawn_scripted_server_with_optional_last(responses, false)
+}
+
+/// The incident suppression query is made only on a rejected verification. Allow
+/// that last request to be absent so the same regression detects false success
+/// on the old implementation without hanging the mock server.
+fn spawn_scripted_server_with_optional_last(
+    responses: Vec<(u16, String)>,
+    optional_last: bool,
+) -> Result<TestServerHandle, Box<dyn std::error::Error>> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?;
     let (sender, receiver) = mpsc::channel();
     let thread = thread::spawn(move || {
-        for (status, body) in responses {
-            let (mut stream, _) = listener.accept()?;
+        let len = responses.len();
+        for (index, (status, body)) in responses.into_iter().enumerate() {
+            let (mut stream, _) = if optional_last && index + 1 == len {
+                listener.set_nonblocking(true)?;
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    match listener.accept() {
+                        Ok(connection) => break connection,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            if Instant::now() >= deadline {
+                                return Ok(());
+                            }
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+            } else {
+                listener.accept()?
+            };
+            stream.set_nonblocking(false)?;
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            stream.set_write_timeout(Some(Duration::from_secs(5)))?;
             let request = read_http_request(&mut stream)?;
             sender.send(request).map_err(|_| {
                 std::io::Error::new(
@@ -295,7 +326,7 @@ fn digest_materials_body_wrong_end_hash(m: &ValidTestMaterials) -> String {
         "sbc_signature": m.digest_signature_hex,
         "signature_key_version": 1i32,
         "public_key": format!("\\x{}", m.public_key_hex),
-        "start_entry_hash": format!("\\x{}", m.entry_hash_hex),
+        "start_entry_hash": format!("\\x{zero_hash}"),
         "end_entry_hash": format!("\\x{zero_hash}"),
     }])
     .to_string()
@@ -518,6 +549,193 @@ fn range_modified_after_digest_exit_2() -> Result<(), Box<dyn std::error::Error>
     assert_eq!(parsed["error"]["code"], "monthly_digest_range_modified");
 
     fs::remove_dir_all(run.temp_dir)?;
+    Ok(())
+}
+
+/// Build a valid range whose sequence span is four, but whose SQL month count
+/// is three: seq 2 belongs to the previous month. The entire chain is signed.
+fn interleaved_month_fixture() -> Result<(Value, Value, Value), Box<dyn std::error::Error>> {
+    let m = make_valid_test_materials()?;
+    let key_version = LedgerSignatureKeyVersion::new(1)?;
+    let signing_key =
+        LedgerSigningKey::from_secret_key_bytes(key_version, &LEDGER_SIGNING_KEY_BYTES)?;
+    let mut previous_hash = LedgerHash::genesis();
+    let mut hashes = Vec::new();
+    let template: Value = serde_json::from_str(&chain_export_body(&m))?;
+    let mut rows = Vec::new();
+    for (i, timestamp) in [
+        CHAIN_SOURCE_EVENT_AT,
+        "2026-03-15T12:00:00Z",
+        "2026-04-16T12:00:00Z",
+        "2026-04-17T12:00:00Z",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let sequence = u64::try_from(i + 1)?;
+        let id = format!("00000000-0000-4000-8000-{sequence:012x}");
+        let entry_type = LedgerEntryType::IntegrityCheckCompleted;
+        let draft = LedgerEntryDraft::new(LedgerEntryDraftParts {
+            ledger_entry_id: LedgerEntryId::parse(&id)?,
+            sequence_no: LedgerSequenceNo::new(sequence)?,
+            entry_type,
+            source_event_at: SourceEventAt::parse(timestamp)?,
+            request_id: RequestId::parse(&id)?,
+            source_event_id: None,
+            target_secret_id: None,
+            target_secret_version_id: None,
+            actor_user_id: None,
+            actor_device_id: None,
+            result: LedgerResult::Success,
+            error_code: None,
+            payload: LedgerPayload::empty(entry_type)?,
+            previous_entry_hash: previous_hash,
+            signature_key_version: key_version,
+        })?;
+        let entry = draft.sign(&signing_key)?;
+        let hash = entry.entry_hash();
+        let mut row = template[0].clone();
+        row["ledger_entry_id"] = json!(id);
+        row["sequence_no"] = json!(sequence);
+        row["entry_hash"] = json!(format!("\\x{}", hash.to_hex()));
+        row["previous_entry_hash"] = json!(format!("\\x{}", previous_hash.to_hex()));
+        row["signature"] = json!(format!("\\x{}", hex::encode(entry.signature().as_bytes())));
+        row["source_event_at"] = json!(timestamp);
+        row["request_id"] = json!(id);
+        hashes.push(hash);
+        rows.push(row);
+        previous_hash = hash;
+    }
+    let canonical = build_monthly_digest_canonical_form(
+        &MonthlyDigestPeriod::parse(TEST_YEAR_MONTH)?,
+        LedgerSequenceNo::new(1)?,
+        LedgerSequenceNo::new(4)?,
+        hashes[0],
+        hashes[3],
+        3,
+        &SourceEventAt::parse(DIGEST_GENERATED_AT)?,
+        key_version,
+    )?;
+    let digest_hash = DigestHash::from_canonical_bytes(&canonical).to_hex();
+    let digest_signature = signing_key.sign_raw_bytes(key_version, canonical.as_bytes())?;
+    let mut materials: Value = serde_json::from_str(&digest_materials_body(&m))?;
+    materials[0]["end_sequence_no"] = json!(4);
+    materials[0]["stored_entry_count"] = json!(3);
+    materials[0]["stored_digest_hash"] = json!(digest_hash);
+    materials[0]["sbc_signature"] = json!(hex::encode(digest_signature.as_bytes()));
+    materials[0]["start_entry_hash"] = json!(format!("\\x{}", hashes[0].to_hex()));
+    materials[0]["end_entry_hash"] = json!(format!("\\x{}", hashes[3].to_hex()));
+    let range = json!([{
+        "start_sequence_no": 1,
+        "end_sequence_no": 4,
+        "start_entry_hash": materials[0]["start_entry_hash"],
+        "end_entry_hash": materials[0]["end_entry_hash"],
+        "entry_count": 3,
+    }]);
+    Ok((materials, Value::Array(rows), range))
+}
+
+fn assert_changed_month_range_rejected(
+    field: &str,
+    value: Value,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (materials, rows, mut range) = interleaved_month_fixture()?;
+    range[0][field] = value;
+    let (url, rx, server) = spawn_scripted_server_with_optional_last(
+        vec![
+            (200, materials.to_string()),
+            (200, rows.to_string()),
+            (200, range.to_string()),
+            (200, r#""ok""#.to_owned()),
+            (200, "true".to_owned()),
+        ],
+        true,
+    )?;
+    let run = run_digest_verify(&url, field, TEST_YEAR_MONTH)?;
+    server
+        .join()
+        .map_err(|_| std::io::Error::other("server thread panicked"))??;
+    let parsed: Value = serde_json::from_slice(&run.output.stdout)?;
+    let requests: Vec<_> = rx.try_iter().collect();
+    let audit = requests[3].body.as_ref().expect("verification audit");
+    eprintln!(
+        "{field}: exit={:?}, valid={}, audit_result={}, rpc_count={}",
+        run.output.status.code(),
+        parsed["valid"],
+        audit["p_result"],
+        requests.len()
+    );
+    fs::remove_dir_all(run.temp_dir)?;
+    assert_eq!(run.output.status.code(), Some(2));
+    assert_eq!(parsed["valid"], false);
+    assert_eq!(parsed["error"]["code"], "monthly_digest_range_modified");
+    assert_eq!(audit["p_action"], "monthly_digest_verify");
+    assert_eq!(audit["p_result"], "failure");
+    assert_eq!(requests.len(), 5);
+    Ok(())
+}
+
+#[test]
+fn range_modified_lower_count_rejected() -> Result<(), Box<dyn std::error::Error>> {
+    assert_changed_month_range_rejected("entry_count", json!(2))
+}
+
+#[test]
+fn range_modified_start_sequence_rejected() -> Result<(), Box<dyn std::error::Error>> {
+    assert_changed_month_range_rejected("start_sequence_no", json!(2))
+}
+
+#[test]
+fn range_modified_lower_end_sequence_rejected() -> Result<(), Box<dyn std::error::Error>> {
+    assert_changed_month_range_rejected("end_sequence_no", json!(3))
+}
+
+#[test]
+fn range_modified_start_hash_rejected() -> Result<(), Box<dyn std::error::Error>> {
+    assert_changed_month_range_rejected(
+        "start_entry_hash",
+        json!(format!("\\x{}", "ab".repeat(32))),
+    )
+}
+
+#[test]
+fn range_modified_end_hash_rejected() -> Result<(), Box<dyn std::error::Error>> {
+    assert_changed_month_range_rejected("end_entry_hash", json!(format!("\\x{}", "cd".repeat(32))))
+}
+
+#[test]
+fn range_unchanged_with_interleaved_month_entries_is_valid()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (materials, rows, range) = interleaved_month_fixture()?;
+    let (url, rx, server) = spawn_scripted_server(vec![
+        (200, materials.to_string()),
+        (200, rows.to_string()),
+        (200, range.to_string()),
+        (200, r#""ok""#.to_owned()),
+    ])?;
+    let run = run_digest_verify(&url, "range-interleaved-valid", TEST_YEAR_MONTH)?;
+    server
+        .join()
+        .map_err(|_| std::io::Error::other("server thread panicked"))??;
+    let parsed: Value = serde_json::from_slice(&run.output.stdout)?;
+    let requests: Vec<_> = rx.try_iter().collect();
+    let audit = requests[3].body.as_ref().expect("verification audit");
+    eprintln!(
+        "interleaved: exit={:?}, valid={}, count={}, audit_result={}, rpc_count={}",
+        run.output.status.code(),
+        parsed["valid"],
+        parsed["entry_count"],
+        audit["p_result"],
+        requests.len()
+    );
+    fs::remove_dir_all(run.temp_dir)?;
+    assert_eq!(run.output.status.code(), Some(0));
+    assert_eq!(parsed["valid"], true);
+    assert_eq!(parsed["start_sequence_no"], 1);
+    assert_eq!(parsed["end_sequence_no"], 4);
+    assert_eq!(parsed["entry_count"], 3);
+    assert_eq!(audit["p_result"], "success");
+    assert_eq!(requests.len(), 4);
     Ok(())
 }
 
@@ -794,4 +1012,191 @@ fn write_http_response(
         body.len()
     );
     stream.write_all(response.as_bytes())
+}
+
+async fn assert_digest_materials_contract(
+    case: &'static str,
+    expected_error: Option<&'static str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let m = make_valid_test_materials()?;
+    let mut row = serde_json::from_str::<Value>(&digest_materials_body(&m))?[0].clone();
+    if case == "wrong_month" {
+        // All cryptographic material remains valid for TEST_YEAR_MONTH.
+        // Only the contradictory SQL target label is changed.
+        row["target_year_month"] = json!("2026-03");
+    }
+    let rows = match case {
+        "empty" => json!([]),
+        "duplicate" => json!([row.clone(), row]),
+        "conflict" => {
+            let mut second = row.clone();
+            second["target_year_month"] = json!("2026-03");
+            json!([row, second])
+        }
+        _ => json!([row]),
+    };
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(
+            "/rest/v1/rpc/rpc_fetch_monthly_digest_for_verification",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(rows))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(
+            "/rest/v1/rpc/rpc_export_ledger_verification_materials",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(chain_export_body(&m), "application/json"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_fetch_ledger_range_for_month"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(range_body(&m), "application/json"))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_append_audit_event"))
+        .respond_with(ResponseTemplate::new(200).set_body_json("ok"))
+        .mount(&server)
+        .await;
+    // Do not record a real incident or notification even if the classification changes.
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_incident_recently_seen"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(true))
+        .mount(&server)
+        .await;
+    let url = server.uri();
+    let run = tokio::task::spawn_blocking(move || {
+        run_digest_verify(&url, case, TEST_YEAR_MONTH).expect("run synthetic CLI")
+    })
+    .await?;
+    let requests = server.received_requests().await.expect("captured RPCs");
+    let count = |suffix: &str| {
+        requests
+            .iter()
+            .filter(|r| r.url.path().ends_with(suffix))
+            .count()
+    };
+    let fetch = count("/rpc_fetch_monthly_digest_for_verification");
+    let chain = count("/rpc_export_ledger_verification_materials");
+    let range = count("/rpc_fetch_ledger_range_for_month");
+    let mut audits = requests
+        .iter()
+        .filter(|r| r.url.path().ends_with("/rpc_append_audit_event"));
+    let audit: Value =
+        serde_json::from_slice(&audits.next().expect("one verification audit").body)?;
+    assert!(audits.next().is_none());
+    // CLI tracing uses JSON on stdout at ERROR level. Parse the complete
+    // stream, accepting only the expected typed trace before one result.
+    let mut output = None;
+    let mut traces = 0;
+    for record in serde_json::Deserializer::from_slice(&run.output.stdout).into_iter::<Value>() {
+        let record = record?;
+        if record["valid"].is_boolean() && record["period"].is_string() {
+            assert!(
+                output.replace(record).is_none(),
+                "exactly one machine result"
+            );
+        } else {
+            assert!(output.is_none(), "trace must precede machine result");
+            assert!(record["timestamp"].is_string());
+            assert_eq!(record["level"], "ERROR");
+            assert_eq!(
+                record["target"],
+                "mipsorcu::server::use_cases::verify_monthly_digest"
+            );
+            assert_eq!(
+                record["fields"]["error_code"],
+                "monthly_digest_verify_materials_fetch_failed"
+            );
+            assert_eq!(record["fields"]["period"], TEST_YEAR_MONTH);
+            assert_eq!(
+                record["fields"]["message"],
+                "failed to fetch monthly digest verification materials"
+            );
+            assert!(record["fields"]["error"].is_string());
+            traces += 1;
+        }
+    }
+    let output = output.expect("one machine result");
+    eprintln!(
+        "verify materials {case}: exit={:?} valid={} fetch={fetch} chain={chain} range={range} audit={} error={}",
+        run.output.status.code(),
+        output["valid"],
+        audit["p_result"],
+        output["error"]["code"]
+    );
+    fs::remove_dir_all(run.temp_dir)?;
+    assert_eq!(fetch, 1);
+    assert_eq!(audit["p_action"], "monthly_digest_verify");
+    assert_eq!(
+        audit["p_metadata_json"]["target_year_month"],
+        TEST_YEAR_MONTH
+    );
+    assert_eq!(output["period"], TEST_YEAR_MONTH);
+    assert_eq!(count("/rpc_record_incident"), 0);
+    match expected_error {
+        None => {
+            assert_eq!(run.output.status.code(), Some(0));
+            assert_eq!(output["valid"], true);
+            assert_eq!((chain, range), (1, 1));
+            assert_eq!(audit["p_result"], "success");
+        }
+        Some(code) => {
+            assert_eq!(run.output.status.code(), Some(2));
+            assert_eq!(output["valid"], false);
+            assert_eq!((chain, range), (0, 0));
+            assert_eq!(output["error"]["code"], code);
+            assert_eq!(audit["p_result"], "failure");
+            assert_eq!(audit["p_metadata_json"]["error_code"], code);
+        }
+    }
+    assert_eq!(
+        traces,
+        usize::from(expected_error == Some("monthly_digest_verify_materials_fetch_failed"))
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn digest_materials_contract_normal() -> Result<(), Box<dyn std::error::Error>> {
+    assert_digest_materials_contract("normal", None).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn digest_materials_contract_empty() -> Result<(), Box<dyn std::error::Error>> {
+    assert_digest_materials_contract("empty", Some("monthly_digest_not_found")).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn digest_materials_contract_duplicate() -> Result<(), Box<dyn std::error::Error>> {
+    assert_digest_materials_contract(
+        "duplicate",
+        Some("monthly_digest_verify_materials_fetch_failed"),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn digest_materials_contract_conflict() -> Result<(), Box<dyn std::error::Error>> {
+    assert_digest_materials_contract(
+        "conflict",
+        Some("monthly_digest_verify_materials_fetch_failed"),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn digest_materials_contract_wrong_month() -> Result<(), Box<dyn std::error::Error>> {
+    assert_digest_materials_contract(
+        "wrong_month",
+        Some("monthly_digest_verify_materials_fetch_failed"),
+    )
+    .await
 }

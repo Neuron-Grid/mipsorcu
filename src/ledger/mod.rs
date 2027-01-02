@@ -1,3 +1,6 @@
+mod auxiliary;
+mod auxiliary_canonical;
+mod auxiliary_transport;
 mod canonical;
 mod chain;
 mod constants;
@@ -12,6 +15,14 @@ mod result;
 mod signature;
 mod verification;
 
+pub use auxiliary::{AuxiliaryChainId, auxiliary_membership, entry_auxiliary_membership};
+pub use auxiliary_canonical::{
+    AuxiliaryActivation, AuxiliaryError, AuxiliaryLink, SignedAuxiliaryLinks,
+    VerifiedAuxiliaryActivation, verify_auxiliary_history,
+};
+pub use auxiliary_transport::{
+    AuxiliaryHeadRequest, AuxiliaryTransportError, ObservedAuxiliarySnapshot,
+};
 pub use canonical::LedgerCanonicalPayload;
 pub use chain::LedgerChainHead;
 pub use constants::{

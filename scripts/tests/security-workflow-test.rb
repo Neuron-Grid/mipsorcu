@@ -56,7 +56,7 @@ class SecurityWorkflowTest < Minitest::Test
     assert_includes validation_commands, 'ruby scripts/tests/security-workflow-test.rb'
     assert_includes validation_commands, 'ruby scripts/tests/offline_container_policy_test.rb'
     assert_includes validation_commands, 'python3 -B scripts/tests/test_receive_orchestrator_artifacts.py'
-    assert_includes validation_commands, 'python3 -B scripts/tests/test_disposable_image_preflight.py'
+    assert_includes validation_commands, "python3 -B -m unittest discover -s scripts/tests -p 'test_disposable_*.py'"
   end
 
   def test_orchestrator_security_checks_are_independent_of_product_results
@@ -84,8 +84,8 @@ class SecurityWorkflowTest < Minitest::Test
     jobs = workflow
     steps = jobs.fetch('e2e').fetch('steps')
     assert_equal false, steps.first.fetch('with').fetch('persist-credentials')
-    assert_equal 'cargo build --locked --bin mipsorcu', steps[-2].fetch('run')
-    assert_equal 'python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --pull-images',
+    assert_equal 'cargo build --locked --bin mipsorcu && cargo build --locked -p mipsorcu-cli', steps[-2].fetch('run')
+    assert_equal 'python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --cli-binary target/debug/mipsorcu-cli --pull-images',
                  steps.last.fetch('run')
     refute steps.last.key?('if')
   end

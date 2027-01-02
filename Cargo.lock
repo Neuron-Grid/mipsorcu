@@ -1287,7 +1287,9 @@ dependencies = [
 name = "mipsorcu"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "axum",
+ "base64 0.22.1",
  "chacha20poly1305",
  "cmpv2",
  "cms",
@@ -1301,8 +1303,11 @@ dependencies = [
  "http",
  "jsonwebtoken",
  "libc",
+ "pkcs8",
  "proptest",
  "reqwest",
+ "rustls-pki-types",
+ "rustls-webpki",
  "serde",
  "serde_json",
  "sha2",
@@ -1316,6 +1321,20 @@ dependencies = [
  "uuid",
  "wiremock",
  "x509-tsp",
+ "zeroize",
+]
+
+[[package]]
+name = "mipsorcu-cli"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+ "wiremock",
  "zeroize",
 ]
 

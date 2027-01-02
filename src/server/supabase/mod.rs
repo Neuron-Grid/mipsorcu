@@ -2,6 +2,7 @@ mod alias_rpc;
 mod audit_report_rpc;
 mod audit_rpc;
 mod audit_ui_rpc;
+mod auxiliary_verification_rpc;
 mod client;
 mod digest_rpc;
 mod error;
@@ -47,6 +48,7 @@ pub use ledger_public_key_rpc::{
     LedgerSigningPublicKeyStatus, RegisterPublicKeyError, classify_register_public_key_error,
 };
 pub use ledger_rpc::classify_append_ledger_error;
+pub(crate) use ledger_rpc::validate_append_receipt;
 pub(crate) use scheduler_rpc::{SchedulerLease, SchedulerRunOutcome};
 pub use verify_digest_rpc::{
     MonthlyDigestVerificationMaterials, VerifyDigestRpcError, classify_verify_digest_rpc_error,
@@ -56,8 +58,8 @@ pub use crate::types::supabase::{
     AppendLedgerEntryOutcome, EnvelopeMigrationApplyOutcome, EnvelopeMigrationApplyRow,
     EnvelopeMigrationBatchRow, EnvelopeMigrationFailureRow, EnvelopeMigrationStatus,
     IntegrityCheckSummary, IntegrityCheckViolationSummary, KeyRotationApplyOutcome,
-    KeyRotationApplyRow, KeyRotationBatchRow, KeyRotationCompleteOutcome, KeyRotationStatus,
-    LedgerAppendRpcFailure, LedgerEntryRpcParams, RestoreTestSampleRow, SecretAliasListRow,
-    SecretAliasResolveRow, SecretReadJoin, SecretVersionReadRow, SecretVersionRetentionSnapshot,
-    SecretVersionWriteStateRow, WriteSecretVersionOutcome, WriteSecretVersionParams,
+    KeyRotationCompleteOutcome, KeyRotationStatus, LedgerAppendRpcFailure, LedgerEntryRpcParams,
+    RestoreTestSampleRow, SecretAliasListRow, SecretAliasResolveRow, SecretReadJoin,
+    SecretVersionReadRow, SecretVersionRetentionSnapshot, SecretVersionWriteStateRow,
+    WriteSecretVersionOutcome, WriteSecretVersionParams,
 };

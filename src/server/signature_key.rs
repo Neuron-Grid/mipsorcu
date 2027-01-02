@@ -10,8 +10,8 @@ use crate::audit::{
     SignatureKeyRetiredMetadata,
 };
 use crate::ledger::{
-    LEDGER_ED25519_PUBLIC_KEY_LENGTH, LedgerEntryId, LedgerEntryType, LedgerPayload, LedgerResult,
-    LedgerSignatureKeyVersion, LedgerSigningKey, LedgerVerifyingKey, SignedLedgerEntry,
+    LEDGER_ED25519_PUBLIC_KEY_LENGTH, LedgerChainHead, LedgerEntryId, LedgerEntryType,
+    LedgerPayload, LedgerResult, LedgerSignatureKeyVersion, LedgerSigningKey, LedgerVerifyingKey,
 };
 use crate::server::audit_reporter::{OperationalAuditEvent, build_operational_audit_event};
 use crate::server::config::AppConfig;
@@ -55,6 +55,7 @@ pub fn usage() -> String {
     [
         "usage:",
         "  mipsorcu signature-key public-key --format json",
+        "  mipsorcu signature-key bootstrap --key-version <n>",
         "  mipsorcu signature-key status --key-version <n> --format json",
         "  mipsorcu signature-key create --key-version <n> [--public-key-hex <64-hex>]",
         "  mipsorcu signature-key activate --key-version <n>",
@@ -69,8 +70,34 @@ pub async fn run_cli(config: AppConfig, args: &[String]) -> Result<(), Signature
         return Err(SignatureKeyCliError::Usage(usage()));
     };
 
+    // Lifecycle writes must not ignore unknown options or resolve duplicates by
+    // taking the last value. Validate the command's option shape before any RPC.
+    let allowed: Option<&[&str]> = match command.as_str() {
+        "create" => Some(&["--key-version", "--public-key-hex"]),
+        "bootstrap" | "activate" | "retire" => Some(&["--key-version"]),
+        _ => None,
+    };
+    if let Some(allowed) = allowed {
+        let mut seen = std::collections::HashSet::new();
+        if command_args.chunks(2).any(|pair| {
+            pair.len() != 2
+                || !allowed.contains(&pair[0].as_str())
+                || pair[1].starts_with("--")
+                || !seen.insert(pair[0].as_str())
+        }) {
+            return Err(SignatureKeyCliError::Usage(format!(
+                "invalid option for signature key command\n{}",
+                usage()
+            )));
+        }
+    }
+
     match command.as_str() {
         "public-key" => public_key(&config, command_args),
+        "bootstrap" => bootstrap(&config, command_args).await,
+        "bootstrap-plan" => Err(SignatureKeyCliError::Usage(
+            "bootstrap-plan has been retired; use signature-key bootstrap --key-version <n> for a new empty ledger".to_owned(),
+        )),
         "status" => status(&config, command_args).await,
         "create" => create(&config, command_args).await,
         "activate" => activate(&config, command_args).await,
@@ -89,6 +116,83 @@ fn public_key(config: &AppConfig, args: &[String]) -> Result<(), SignatureKeyCli
         public_key_fingerprint: verification_key.fingerprint_hex(),
     };
     print_json(&output)
+}
+
+/// ADR-0054: only an explicit operator invocation can prepare the first two
+/// self-signed global records. Do not perform an ordinary active-key check
+/// before this initial transition; normal lifecycle commands retain theirs.
+async fn bootstrap(config: &AppConfig, args: &[String]) -> Result<(), SignatureKeyCliError> {
+    let key_version = parse_key_version_flag(args, "--key-version")?;
+    let verification_key = config.ledger_signing_key.verification_key();
+    if key_version != verification_key.key_version()
+        || i32::try_from(key_version.get()).is_err()
+        || config.auxiliary_runtime_pin.is_some()
+    {
+        return Err(SignatureKeyCliError::Config(
+            "bootstrap requires the exact configured key version and an inactive auxiliary ledger"
+                .to_owned(),
+        ));
+    }
+    let client = build_client(config)?;
+    let appender = LedgerAppender::new(client.clone(), config.ledger_signing_key.clone());
+    let created_at =
+        SourceEventAt::now_utc().map_err(|error| SignatureKeyCliError::Audit(error.to_string()))?;
+    // Use one clock sample for the two ordered records, avoiding clock
+    // rollback between their construction. Sequence 1/2 establishes order.
+    let activated_at = created_at.clone();
+    let fingerprint = verification_key.fingerprint_hex();
+    let created = build_signature_key_event(
+        AuditAction::SignatureKeyCreated,
+        SignatureKeyCreatedMetadata::new(key_version, fingerprint.clone(), created_at.clone())
+            .build()
+            .map_err(|error| SignatureKeyCliError::Audit(error.to_string()))?,
+    )?;
+    let activated = build_signature_key_event(
+        AuditAction::SignatureKeyActivated,
+        SignatureKeyActivatedMetadata::new(key_version, fingerprint.clone(), activated_at.clone())
+            .build()
+            .map_err(|error| SignatureKeyCliError::Audit(error.to_string()))?,
+    )?;
+    let drafts = [
+        signature_key_ledger_draft(
+            &created,
+            LedgerEntryType::SignatureKeyCreated,
+            created_at.as_str(),
+            json!({"signature_key_version":key_version.get(),
+            "public_key_fingerprint":fingerprint,"created_at":created_at.as_str()}),
+        )?,
+        signature_key_ledger_draft(
+            &activated,
+            LedgerEntryType::SignatureKeyActivated,
+            activated_at.as_str(),
+            json!({"signature_key_version":key_version.get(),
+            "public_key_fingerprint":fingerprint,"activated_at":activated_at.as_str()}),
+        )?,
+    ];
+    let entries = appender
+        .sign_entries_from_head(&drafts, LedgerChainHead::genesis())
+        .map_err(|error| SignatureKeyCliError::Ledger(error.to_string()))?;
+    let [first, second]: &[_; 2] = entries.as_slice().try_into().map_err(|_| {
+        SignatureKeyCliError::Ledger("bootstrap signing returned unexpected entry count".to_owned())
+    })?;
+    first
+        .verify_signature(&verification_key)
+        .and_then(|()| second.verify_signature(&verification_key))
+        .map_err(|error| SignatureKeyCliError::Ledger(error.to_string()))?;
+    // One RPC only. An absent/invalid response is not permission to regenerate
+    // IDs, resend, or claim success. A subsequent fresh invocation is rejected
+    // by a nonempty DB; an exact same-request replay is a server contract.
+    client.bootstrap_ledger_signing_public_key_with_ledger(
+        &verification_key, &created, first, &activated, second,
+    ).await.map_err(|_| SignatureKeyCliError::Supabase(
+        "bootstrap outcome not established; do not retry blindly; inspect the existing registry and signed ledger".to_owned()
+    ))?;
+    println!(
+        "signature_key_bootstrapped key_version={} public_key_fingerprint={}",
+        key_version.get(),
+        fingerprint
+    );
+    Ok(())
 }
 
 async fn status(config: &AppConfig, args: &[String]) -> Result<(), SignatureKeyCliError> {
@@ -295,10 +399,7 @@ fn build_client(config: &AppConfig) -> Result<Arc<SupabaseClient>, SignatureKeyC
 }
 
 fn build_ledger_appender(config: &AppConfig, client: Arc<SupabaseClient>) -> Arc<LedgerAppender> {
-    Arc::new(LedgerAppender::new(
-        client,
-        config.ledger_signing_key.clone(),
-    ))
+    config.ledger_appender(client)
 }
 
 fn build_signature_key_event(
@@ -322,18 +423,17 @@ fn build_signature_key_event(
     .map_err(|error| SignatureKeyCliError::Audit(error.to_string()))
 }
 
-async fn sign_signature_key_ledger_entry(
-    ledger_appender: &LedgerAppender,
+fn signature_key_ledger_draft(
     event: &AuditEvent,
     entry_type: LedgerEntryType,
     source_event_at: &str,
     payload_value: serde_json::Value,
-) -> Result<SignedLedgerEntry, SignatureKeyCliError> {
+) -> Result<LedgerAppendDraft, SignatureKeyCliError> {
     let payload = LedgerPayload::new(entry_type, payload_value)
         .map_err(|error| SignatureKeyCliError::Ledger(error.to_string()))?;
     let source_event_at = SourceEventAt::parse(source_event_at)
         .map_err(|error| SignatureKeyCliError::Ledger(error.to_string()))?;
-    let draft = LedgerAppendDraft::new(LedgerAppendDraftParts {
+    LedgerAppendDraft::new(LedgerAppendDraftParts {
         ledger_entry_id: LedgerEntryId::generate()
             .map_err(|error| SignatureKeyCliError::Ledger(error.to_string()))?,
         entry_type,
@@ -348,9 +448,19 @@ async fn sign_signature_key_ledger_entry(
         error_code: None,
         payload,
     })
-    .map_err(|error| SignatureKeyCliError::Ledger(error.to_string()))?;
+    .map_err(|error| SignatureKeyCliError::Ledger(error.to_string()))
+}
+
+async fn sign_signature_key_ledger_entry(
+    ledger_appender: &LedgerAppender,
+    event: &AuditEvent,
+    entry_type: LedgerEntryType,
+    source_event_at: &str,
+    payload_value: serde_json::Value,
+) -> Result<crate::server::ledger_appender::PreparedLedgerAppend, SignatureKeyCliError> {
+    let draft = signature_key_ledger_draft(event, entry_type, source_event_at, payload_value)?;
     let mut signed_entries = ledger_appender
-        .sign_entries(&[draft])
+        .prepare_entries_for_write(&[draft])
         .await
         .map_err(|error| SignatureKeyCliError::Ledger(error.to_string()))?;
 
@@ -427,7 +537,7 @@ async fn record_verify_all_result(
     })
     .map_err(|error| SignatureKeyCliError::Ledger(error.to_string()))?;
     let mut signed_entries = ledger_appender
-        .sign_entries(&[draft])
+        .prepare_entries_for_write(&[draft])
         .await
         .map_err(|error| SignatureKeyCliError::Ledger(error.to_string()))?;
     let signed_entry = signed_entries.pop().ok_or_else(|| {

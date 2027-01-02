@@ -58,8 +58,11 @@ API と CLI の仕様は docs repo の `reference/http-api.md` と `reference/cl
 
 ```sh
 cargo build --locked --bin mipsorcu
-python3 -B "scripts/e2e/disposable.py" --binary "target/debug/mipsorcu" --pull-images
+cargo build --locked -p mipsorcu-cli
+python3 -B "scripts/e2e/disposable.py" --binary "target/debug/mipsorcu" --cli-binary "target/debug/mipsorcu-cli" --pull-images
 ```
+
+CI と同じ `--cli-binary` 指定では、既存の API E2E の後に実クライアントの認証・登録・取得・更新・alias 操作・環境変数の受け渡しを同じ隔離環境で検証し、CLI が作成した secret の監査・署名台帳も既存スクリプトで再検証します。指定しない場合は従来の API E2E のみです。合成資格情報とテスト用平文はログに出力しません。
 
 必要なのは Linux ELF をビルドできる Rust toolchain、Python 3.10 以降、OpenSSL、Docker CLI と、ローカル Unix socket で接続する Docker Engine です。リモート Docker context や `DOCKER_HOST` などの接続 override がある環境では実行できません。
 
@@ -67,7 +70,22 @@ python3 -B "scripts/e2e/disposable.py" --binary "target/debug/mipsorcu" --pull-i
 
 製品 E2E の container は `network none` と PostgreSQL の network namespace を使い、アプリ、PostgREST、認証 gateway を loopback にだけ bind します。実行時の外部 network route はありません。ホストの環境変数、Docker socket、production の DB やデータは test container に渡しません。入力 mount は read-only です。通常の終了経路では test 用の一時ファイル、container、image を削除します。強制終了後の cleanup は保証しません。
 
-使い捨て DB には Supabase Auth のマイグレーションを適用し、PostgREST が渡す JWT の claims を `auth.uid()` で参照できるようにします。認証にはテスト内で生成した JWT と JWKS を使います。最初の ledger 公開鍵は製品バイナリで導出し、使い捨て DB の owner role から `rpc_register_ledger_signing_public_key` を呼び出して登録します。検証範囲は、この初期設定後の製品 API と CLI です。
+使い捨て DB には Supabase Auth のマイグレーションを適用し、PostgREST が渡す JWT の claims を `auth.uid()` で参照できるようにします。認証はテスト内生成 JWT と JWKS のみです。初回台帳公開鍵は製品バイナリの `signature-key bootstrap --key-version 1` を、独立した空 DB に対して実行します。DB で鍵・監査2件・台帳2件・head 2 を照合し、製品 auditor で自己署名を検証してから API/CLI/障害注入等を実行します。fresh ID による再初期化が拒否されることも確認します。旧 owner 登録 RPC は pgTAP 用 fixture のみであり、runtime E2E は使用しません。本番 DB は検査対象外です。
+
+同じ CLI 指定では、既存の書き込みサーバーを停止した後に、テスト内で生成した旧・新 KEK で管理 CLI の start → 最大2件ずつの rewrap-v02 → complete を実行します。DB の全 version 行を前後で比較し、wrapped_dek と2つの鍵 version 以外が不変であること、旧鍵の残存0件、監査・署名台帳の対応と全チェーンの検証、および新鍵だけのサーバーからの合成値の復号を確認します。実運用の鍵や DB は使用しません。
+
+管理用 scheduler recovery-status も同じ使い捨て PostgreSQL / PostgREST に対して実行します。実行記録なし、有効な lease、lease 解放後も started のままの3状態を観測し、元の実行世代と予定時刻の一致、一般利用者の読み取り拒否、監査・台帳・run/lease の不変、保留解除・再実行が許可されないことを確認します。
+
+管理用保留解除の実際の entry point も、必須 Disposable E2E のクライアント付き実行で同じ使い捨て DB に接続して検証します。単独で再検証する場合は以下を実行します（固定イメージを事前に用意済みなら `--pull-images` は不要です）。
+
+```bash
+cargo build --locked --bin mipsorcu
+python3 -B scripts/e2e/disposable.py --binary target/debug/mipsorcu --scheduler-settlement
+```
+
+専用のループバック Gateway においてのみ、対象の2ジョブのうち hash-chain 検証は実署名付き完了記録の後の状態確定 RPC を拒否し、signature 検証は完了監査・台帳の同時追記 RPC を拒否します。他ジョブの取得はその専用試験でのみ遮断します。実 server が生成した scope・実行所有者・世代で本物の保留を作り、server 生存中の解除拒否、停止後の署名・証明一致、証跡不足・scope 不在・確認引数不在での拒否、正しい一度だけの解除、通常 JWT の直接 RPC 拒否、旧 slot の取得拒否、実 auditor CLI による新しい台帳署名検証を確認します。最後に独立 SQL で run / audit / ledger の状態および対象外の保留維持を突合します。故障注入コードは通常の server / 本番にはありません。実機・外部通信・本番認証情報は使いません。
+
+1580 以後は実際の開始監査IDが署名済み解除 payload に結合していることも独立 SQL で突合します。四半期2 reminder のみの拡張は、現在時刻を変更せずに任意の日付で本番 server の予定枠を起動できないため、固定予定枠での Rust scheduler/署名付きRPC合成試験と実隔離DBの pgTAP を別に実行します。日付依存の実server起動資格はこれらの対照だけでは証明しません。
 
 `secret_versions` と `secrets` は二つの外部キーで結ばれています。読み取り時に `secret_versions_secret_id_fkey` を指定し、PostgREST の結合先を固定します。所有者による復号まで確認してください。結合が正しくても、暗号化に使った作成時刻と DB から取得した時刻が異なると、復号時の AAD 認証に失敗します。
 
@@ -129,3 +147,85 @@ source repo のルートで実行します。audit-ui が隣の `../mipsorcu-aud
 docker pull "docker.io/oven/bun@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb4720b407548f1d"
 MIPSORCU_FAILURE_INJECTION_ALLOWED=1 bash "scripts/failure-injection/10-audit-ui-write-guard.sh"
 ```
+
+### Explicit auxiliary ledger activation scenario
+
+The opt-in `--auxiliary-activation` mode is separate from the default E2E suite.
+Run it only with a previously built matching Linux server binary and locally
+available pinned disposable images:
+
+```sh
+python3 scripts/e2e/disposable.py --binary target/release/mipsorcu --auxiliary-activation
+```
+
+The test uses the existing owned, non-public network/container boundary and
+fresh synthetic keys/users. It creates an inactive global prefix and stops the
+writer, independently observes the expected owner DB head, obtains the real
+signed operator plan through the CLI, checks its exact public SQL and pin,
+executes it only against the owned disposable DB as its owner, rejects an
+unpinned writer of the same binary version, then exercises active user writes,
+retention purges, decrypt and an independent full auxiliary auditor CLI. The
+final owner SQL checks old history unchanged, exact post-activation coverage
+and the auditor's chain/head counts. Test resources are cleaned by the existing
+harness. This is not an authorization to execute any production activation.
+
+
+### 混在形式の旧鍵退役資格（明示 opt-in、1700 以降）
+
+既存の標準 E2E と CI では実行しません。隔離 Docker テスト環境の容量、
+固定イメージ、同一ソースの Linux バイナリを確認したうえで運用者が実行します。
+
+```sh
+cargo build --locked --release --bin mipsorcu --example disposable_legacy_fixture
+python3 scripts/e2e/disposable.py --binary target/release/mipsorcu \
+  --mixed-rotation --mixed-fixture-binary target/release/examples/disposable_legacy_fixture
+```
+
+このモードは既存の loopback-only / 非root / 固定イメージ / 専用 DB の
+境界を使用します。実資格情報・実鍵・本番データ・外部サービスは使用しません。
+Rust example は合成旧鍵で3世代の旧形式を生成し、実 API で v0.2 行を追加します。
+合成の非current行だけを一時的に破損させ、実 CLI の完了拒否、移行失敗 marker と
+残数、v0.2 rewrap、元の合成 ciphertext 復元後の明示 retry-failed、
+全世代の変換と保持、署名付き完了を照合します。
+旧鍵を渡さない新規 server process で current の復号、非current/別所有者の
+ユーザー読取り拒否、実 restore sample と integrity check、独立 ledger 署名検証を
+確認します。テスト専用 example 内でのみ生成済み4世代の既知合成値を
+新鍵でオフライン照合し、出力は照合件数だけです。ユーザーや本番の
+非current復号機能は追加しません。旧 list/apply と残る移行/v0.2 RPC の
+実効 ACL が退役前の契約と一致することを確認します。1720 以降はこの
+専用 DB に限り、独立確認した head・署名済み完了・公開鍵で読み取り計画を
+生成し、owner SQL を独立に再構成して同一専用 DB で実行します。
+両旧 RPC の実効 ACL ゼロ、他 RPC 権限・業務データ不変、同じ計画の再実行拒否、
+旧 CLI の無通信拒否、移行 dry-run の成功を照合します。標準 E2E では
+実行せず、本番退役・実鍵削除の認可にはなりません。
+
+### Explicit active business recovery (qualification only)
+
+This additional mode is not part of the default suite. Build the pinned
+Linux product and legacy example, and the separate library test executable:
+
+```sh
+cargo build --locked --release --bin mipsorcu --example disposable_legacy_fixture
+cargo test --locked --lib --no-run --message-format=json
+# Select the single compiler-artifact executable with profile.test=true and
+# target.name=mipsorcu from the JSON output (not a library or production binary).
+python3 scripts/e2e/disposable.py --binary target/release/mipsorcu \
+  --scheduler-business-recovery \
+  --mixed-fixture-binary target/release/examples/disposable_legacy_fixture \
+  --scheduler-fixture-binary /absolute/path/to/the/selected/libtest/executable
+```
+
+The owned network-none runner seeds three generated legacy rows before
+activation, uses the existing actual owner activation plan, and checks the
+exact synthetic workset before invoking one ignored Linux-only libtest.
+The test directly executes the linked daily migration and quarterly restore
+business bodies against the isolated database at explicit synthetic slots;
+it does not start or force the natural scheduler, change the clock, contact
+an external backend, or expose a production fixture command. Successful
+business receipts, completion signatures and durable ACKs are real. The
+test leaves the two runs held and exits, then the separate product CLI
+checks missing ACK refusal, exact operator settlement, ordinary-role
+denial, replay rejection and active auxiliary verification. The outer
+harness independently checks the DB workset and the canonical SHA3 manifest.
+This does not establish production scheduling, real backup restoration,
+provider delivery, or migration of any user data.

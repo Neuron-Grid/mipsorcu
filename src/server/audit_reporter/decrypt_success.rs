@@ -61,7 +61,7 @@ pub async fn record_success_audit(
     };
     let signed_entries = state
         .ledger_appender
-        .sign_entries(&[ledger_draft])
+        .prepare_entries_for_write(&[ledger_draft])
         .await
         .map_err(|error| {
             tracing::error!(
@@ -94,7 +94,7 @@ pub async fn record_success_audit(
             let _ = state.siem_forwarding.forward_audit_event(&event).await;
             let _ = state
                 .siem_forwarding
-                .forward_ledger_entry(signed_entry)
+                .forward_ledger_entry(signed_entry.entry())
                 .await;
             tracing::info!(
                 request_id = %request_id.as_canonical_string(),

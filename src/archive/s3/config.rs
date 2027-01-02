@@ -23,6 +23,10 @@ pub const ENV_S3_PATH_STYLE: &str = "MIPSORCU_ARCHIVE_S3_PATH_STYLE";
 pub const ENV_S3_FORBID_OVERWRITE: &str = "MIPSORCU_ARCHIVE_S3_FORBID_OVERWRITE";
 pub const ENV_S3_MAX_RETRIES: &str = "MIPSORCU_ARCHIVE_S3_MAX_RETRIES";
 pub const ENV_S3_RETRY_BASE_MILLIS: &str = "MIPSORCU_ARCHIVE_S3_RETRY_BASE_MILLIS";
+/// Optional operator-pinned AWS account ID, used only by read-only recovery
+/// evidence. Missing or invalid values do not affect ordinary archive use.
+pub const ENV_S3_RECOVERY_EXPECTED_BUCKET_OWNER: &str =
+    "MIPSORCU_ARCHIVE_S3_RECOVERY_EXPECTED_BUCKET_OWNER";
 
 const DEFAULT_PATH_STYLE: bool = true;
 const DEFAULT_FORBID_OVERWRITE: bool = true;
@@ -89,6 +93,7 @@ pub struct S3ArchiveBackendConfig {
     forbid_overwrite: bool,
     max_retries: u32,
     retry_base_millis: u64,
+    recovery_expected_bucket_owner: Option<String>,
 }
 
 impl S3ArchiveBackendConfig {
@@ -147,6 +152,7 @@ impl S3ArchiveBackendConfig {
             forbid_overwrite: DEFAULT_FORBID_OVERWRITE,
             max_retries: DEFAULT_MAX_RETRIES,
             retry_base_millis: DEFAULT_RETRY_BASE_MILLIS,
+            recovery_expected_bucket_owner: None,
         })
     }
 
@@ -167,6 +173,16 @@ impl S3ArchiveBackendConfig {
 
     pub fn with_retry_base_millis(mut self, retry_base_millis: u64) -> Self {
         self.retry_base_millis = retry_base_millis;
+        self
+    }
+
+    pub(crate) fn recovery_expected_bucket_owner(&self) -> Option<&str> {
+        self.recovery_expected_bucket_owner.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_recovery_expected_bucket_owner(mut self, owner: &str) -> Self {
+        self.recovery_expected_bucket_owner = checked_recovery_owner(owner.to_owned());
         self
     }
 
@@ -287,6 +303,11 @@ impl S3ArchiveBackendConfig {
             forbid_overwrite,
             max_retries,
             retry_base_millis,
+            recovery_expected_bucket_owner: optional(
+                &get_var,
+                ENV_S3_RECOVERY_EXPECTED_BUCKET_OWNER,
+            )
+            .and_then(checked_recovery_owner),
         })
     }
 }
@@ -393,6 +414,10 @@ where
             name,
             reason: "must be a u64".to_owned(),
         })
+}
+
+fn checked_recovery_owner(value: String) -> Option<String> {
+    (value.len() == 12 && value.bytes().all(|b| b.is_ascii_digit())).then_some(value)
 }
 
 fn validate_endpoint_url(endpoint_url: &str) -> Result<(), &'static str> {

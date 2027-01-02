@@ -216,3 +216,31 @@ fn new_applies_endpoint_and_bucket_validation() {
     );
     assert!(valid.is_ok());
 }
+
+#[test]
+fn optional_recovery_owner_does_not_change_normal_config_or_debug() {
+    let mut env = base_env();
+    assert!(
+        S3ArchiveBackendConfig::from_env(get_var(&env))
+            .unwrap()
+            .recovery_expected_bucket_owner()
+            .is_none()
+    );
+    env.insert(
+        ENV_S3_RECOVERY_EXPECTED_BUCKET_OWNER.into(),
+        "invalid-id".into(),
+    );
+    let config = S3ArchiveBackendConfig::from_env(get_var(&env)).unwrap();
+    assert!(config.recovery_expected_bucket_owner().is_none());
+    assert_eq!(config.endpoint_url(), "https://s3.example");
+    env.insert(
+        ENV_S3_RECOVERY_EXPECTED_BUCKET_OWNER.into(),
+        "123456789012".into(),
+    );
+    let config = S3ArchiveBackendConfig::from_env(get_var(&env)).unwrap();
+    assert_eq!(
+        config.recovery_expected_bucket_owner(),
+        Some("123456789012")
+    );
+    assert!(!format!("{config:?}").contains("123456789012"));
+}

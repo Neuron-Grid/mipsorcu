@@ -1,17 +1,36 @@
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::{Arc, RwLock};
 
 use jsonwebtoken::{Algorithm, DecodingKey};
+use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING};
 use serde::Deserialize;
 
 use crate::error::JwtVerificationError;
 
 pub(super) const SUPPORTED_JWT_ALGORITHM: Algorithm = Algorithm::RS256;
 const SUPPORTED_JWT_ALGORITHM_NAME: &str = "RS256";
+// A generous limit for a rotating RSA key set; applies to the actual body bytes
+// exposed by reqwest, not only a server-supplied Content-Length.
+const MAX_JWKS_RESPONSE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "RawJwks")]
 pub struct Jwks {
     keys: Vec<Jwk>,
+}
+
+#[derive(Deserialize)]
+struct RawJwks {
+    keys: Vec<Jwk>,
+}
+
+impl TryFrom<RawJwks> for Jwks {
+    type Error = JwtVerificationError;
+
+    fn try_from(raw: RawJwks) -> Result<Self, Self::Error> {
+        Self::new(raw.keys)
+    }
 }
 
 impl Jwks {
@@ -20,8 +39,16 @@ impl Jwks {
             return Err(JwtVerificationError::InvalidJwks);
         }
 
+        let mut key_ids = HashSet::new();
         for key in &keys {
             key.validate_for_rs256()?;
+            if !key_ids.insert(key.key_id()) {
+                return Err(JwtVerificationError::InvalidJwks);
+            }
+            // Reject malformed base64url RSA components before installing a key
+            // set. This does not replace signature verification or RSA validation
+            // by the cryptographic backend.
+            key.decoding_key()?;
         }
 
         Ok(Self { keys })
@@ -119,8 +146,9 @@ pub async fn fetch_jwks(
     http_client: &reqwest::Client,
     jwks_url: &str,
 ) -> Result<Jwks, JwksFetchError> {
-    let response = http_client
+    let mut response = http_client
         .get(jwks_url)
+        .header(ACCEPT_ENCODING, "identity")
         .send()
         .await
         .map_err(JwksFetchError::Network)?;
@@ -132,12 +160,42 @@ pub async fn fetch_jwks(
         });
     }
 
-    let jwks = response
-        .json::<Jwks>()
-        .await
-        .map_err(|error| JwksFetchError::InvalidResponse(error.to_string()))?;
+    // An unsupported encoding left intact by the HTTP client must not be
+    // mistaken for an identity-encoded JSON representation.
+    if response
+        .headers()
+        .get_all(CONTENT_ENCODING)
+        .iter()
+        .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
+    {
+        return Err(JwksFetchError::InvalidResponse(
+            "unsupported content encoding".to_owned(),
+        ));
+    }
 
-    Jwks::new(jwks.keys).map_err(JwksFetchError::InvalidJwks)
+    let too_large =
+        || JwksFetchError::InvalidResponse("JWKS response exceeds byte limit".to_owned());
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_JWKS_RESPONSE_BYTES as u64)
+    {
+        return Err(too_large());
+    }
+
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| {
+        JwksFetchError::InvalidResponse("failed to read JWKS response body".to_owned())
+    })? {
+        if chunk.len() > MAX_JWKS_RESPONSE_BYTES - body.len() {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+
+    // Do not include upstream-controlled JSON values in diagnostics.
+    let raw: RawJwks = serde_json::from_slice(&body)
+        .map_err(|_| JwksFetchError::InvalidResponse("invalid JWKS JSON".to_owned()))?;
+    Jwks::try_from(raw).map_err(JwksFetchError::InvalidJwks)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -206,14 +206,7 @@ impl LocalAuditFallbackStore {
 
         let mut states = BTreeMap::<String, LocalAuditEventState>::new();
         self.parse_existing_fallback_records_unlocked(|record| {
-            states.insert(
-                record.event_id,
-                LocalAuditEventState {
-                    event: record.event,
-                    delivery_status: record.delivery_status,
-                },
-            );
-            Ok(())
+            apply_fallback_record(&mut states, record)
         })?;
 
         Ok(states
@@ -249,13 +242,12 @@ impl LocalAuditFallbackStore {
             return Ok(None);
         }
 
-        let mut final_status_by_event_id = BTreeMap::<String, DeliveryStatus>::new();
+        let mut states = BTreeMap::<String, LocalAuditEventState>::new();
         let mut line_count = 0usize;
         let mut first_occurred_at = None;
         let mut last_occurred_at = None;
 
         self.parse_existing_fallback_records_unlocked(|record| {
-            final_status_by_event_id.insert(record.event_id, record.delivery_status);
             line_count += 1;
 
             if let Some(occurred_at) = record.occurred_at {
@@ -264,13 +256,17 @@ impl LocalAuditFallbackStore {
                 }
                 last_occurred_at = Some(occurred_at.to_owned());
             }
-            Ok(())
+            apply_fallback_record(&mut states, record)
         })?;
 
+        let all_events_sent = !states.is_empty()
+            && states
+                .values()
+                .all(|state| state.delivery_status == DeliveryStatus::Sent);
         Ok(Some(FallbackFileSnapshot {
             size_bytes: metadata.len(),
             line_count,
-            final_status_by_event_id,
+            all_events_sent,
             first_occurred_at,
             last_occurred_at,
         }))
@@ -290,6 +286,7 @@ impl LocalAuditFallbackStore {
             handle_record(ParsedFallbackRecord {
                 event,
                 event_id,
+                line_number,
                 delivery_status: record.delivery_status(),
                 occurred_at: record.non_empty_occurred_at(),
             })?;
@@ -356,27 +353,49 @@ struct LocalAuditEventState {
 struct ParsedFallbackRecord<'a> {
     event: AuditEvent,
     event_id: String,
+    line_number: usize,
     delivery_status: DeliveryStatus,
     occurred_at: Option<&'a str>,
+}
+
+fn apply_fallback_record(
+    states: &mut BTreeMap<String, LocalAuditEventState>,
+    record: ParsedFallbackRecord<'_>,
+) -> Result<(), LocalAuditStoreError> {
+    match states.entry(record.event_id) {
+        Entry::Vacant(entry) => {
+            entry.insert(LocalAuditEventState {
+                event: record.event,
+                delivery_status: record.delivery_status,
+            });
+        }
+        Entry::Occupied(mut entry) => {
+            let state = entry.get_mut();
+            // Delivery markers may change, but the audit event ID identifies
+            // immutable event content, as it does in the authoritative RPC.
+            if state.event != record.event {
+                return Err(LocalAuditStoreError::InvalidLine {
+                    line_number: record.line_number,
+                    reason: "audit_event_id has conflicting content",
+                });
+            }
+            state.delivery_status = record.delivery_status;
+        }
+    }
+    Ok(())
 }
 
 struct FallbackFileSnapshot {
     size_bytes: u64,
     line_count: usize,
-    final_status_by_event_id: BTreeMap<String, DeliveryStatus>,
+    all_events_sent: bool,
     first_occurred_at: Option<String>,
     last_occurred_at: Option<String>,
 }
 
 impl FallbackFileSnapshot {
     fn is_rollover_eligible(&self, rotate_size_bytes: u64) -> bool {
-        self.size_bytes >= rotate_size_bytes
-            && self.line_count > 0
-            && !self.final_status_by_event_id.is_empty()
-            && self
-                .final_status_by_event_id
-                .values()
-                .all(|status| *status == DeliveryStatus::Sent)
+        self.size_bytes >= rotate_size_bytes && self.line_count > 0 && self.all_events_sent
     }
 }
 

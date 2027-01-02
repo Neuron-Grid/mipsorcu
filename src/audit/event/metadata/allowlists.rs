@@ -5,9 +5,80 @@
 
 use super::{AuditAction, AuditResult, SOURCE_EVENT_AT_KEY, TRIGGER_KEY};
 
-/// action / result に対して許可されるトップレベルメタデータキーの一覧を返す。
-///
-/// 返り値は包含判定にのみ使う許可集合であり、順序に意味は持たせない。
+/// Pre-prepare write failures cannot contain an invented version identity.
+pub const WRITE_PRE_PREPARE_PHASE: &str = "pre_prepare";
+pub const WRITE_PRE_PREPARE_REQUIRED_KEYS: &[&str] = &["phase", "error_code"];
+pub const WRITE_PRE_PREPARE_CREATE_ALLOWED_KEYS: &[&str] =
+    &["phase", "error_code", SOURCE_EVENT_AT_KEY];
+pub const WRITE_PRE_PREPARE_ROTATE_ALLOWED_KEYS: &[&str] = &[
+    "phase",
+    "error_code",
+    "attempted_secret_id",
+    SOURCE_EVENT_AT_KEY,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrePrepareWriteFailureCode {
+    AuthorizationFailed,
+    SecretRefResolutionFailed,
+    CurrentStateFetchFailed,
+    CurrentStateRejected,
+    RetentionSnapshotFetchFailed,
+    PrepareFailed,
+}
+
+impl PrePrepareWriteFailureCode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AuthorizationFailed => "write_authorization_failed",
+            Self::SecretRefResolutionFailed => "write_secret_ref_resolution_failed",
+            Self::CurrentStateFetchFailed => "write_current_state_fetch_failed",
+            Self::CurrentStateRejected => "write_current_state_rejected",
+            Self::RetentionSnapshotFetchFailed => "write_retention_snapshot_fetch_failed",
+            Self::PrepareFailed => "write_prepare_failed",
+        }
+    }
+}
+
+pub const WRITE_PRE_PREPARE_ERROR_CODES: &[&str] = &[
+    PrePrepareWriteFailureCode::AuthorizationFailed.as_str(),
+    PrePrepareWriteFailureCode::SecretRefResolutionFailed.as_str(),
+    PrePrepareWriteFailureCode::CurrentStateFetchFailed.as_str(),
+    PrePrepareWriteFailureCode::CurrentStateRejected.as_str(),
+    PrePrepareWriteFailureCode::RetentionSnapshotFetchFailed.as_str(),
+    PrePrepareWriteFailureCode::PrepareFailed.as_str(),
+];
+
+/// Only these stages exist in the create use case before preparation.
+pub const WRITE_PRE_PREPARE_CREATE_ERROR_CODES: &[&str] = &[
+    PrePrepareWriteFailureCode::AuthorizationFailed.as_str(),
+    PrePrepareWriteFailureCode::PrepareFailed.as_str(),
+];
+/// A requested ID is known, but ownership/current-state validation has not completed.
+pub const WRITE_PRE_PREPARE_ATTEMPTED_ERROR_CODES: &[&str] = &[
+    PrePrepareWriteFailureCode::AuthorizationFailed.as_str(),
+    PrePrepareWriteFailureCode::CurrentStateFetchFailed.as_str(),
+    PrePrepareWriteFailureCode::CurrentStateRejected.as_str(),
+];
+/// These rotate stages occur only after verified ownership of the target.
+pub const WRITE_PRE_PREPARE_RESOLVED_ROTATE_ERROR_CODES: &[&str] = &[
+    PrePrepareWriteFailureCode::RetentionSnapshotFetchFailed.as_str(),
+    PrePrepareWriteFailureCode::PrepareFailed.as_str(),
+];
+
+pub(in crate::audit::event) fn is_pre_prepare_write_failure(
+    action: AuditAction,
+    result: AuditResult,
+    has_phase: bool,
+) -> bool {
+    matches!(
+        action,
+        AuditAction::EncryptCreate | AuditAction::EncryptRotate
+    ) && result == AuditResult::Failure
+        && has_phase
+}
+
+/// action/result に対する既存の phase-less 許可集合。
 pub(super) fn allowed_metadata_keys(
     action: AuditAction,
     result: AuditResult,
@@ -67,6 +138,11 @@ pub(super) fn allowed_metadata_keys(
             "batch_size",
             "success_count",
             "failure_count",
+            "job_name",
+            "migration_batch_ordinal",
+            "scheduled_at",
+            "scheduler_owner_id",
+            "scheduler_generation",
             SOURCE_EVENT_AT_KEY,
         ],
         AuditAction::KeyRotationEnvelopeFailed => &[
@@ -183,15 +259,114 @@ pub(super) fn allowed_metadata_keys(
         AuditAction::SchedulerJobStarted => &[
             "job_name",
             "scheduled_at",
+            "scheduler_generation",
+            "scheduler_owner_id",
             "started_at",
             SOURCE_EVENT_AT_KEY,
         ],
         AuditAction::SchedulerJobCompleted => &[
+            "archive_audit_event_id",
+            "archive_destination_binding",
+            "archive_key",
+            "archive_ledger_entry_hash",
+            "archive_ledger_entry_id",
+            "archive_ledger_sequence_no",
+            "archive_package_binding",
+            "archive_request_id",
+            "archive_retain_until",
+            "archive_version_binding",
+            "completion_ack_binding",
+            "digest_audit_event_id",
+            "digest_hash",
+            "digest_ledger_entry_hash",
+            "digest_ledger_entry_id",
+            "digest_ledger_sequence_no",
+            "digest_request_id",
+            "target_year_month",
             "completed_at",
             "duration_ms",
             "job_name",
             "result_summary",
+            "migration_batch_count",
+            "migration_batch_manifest",
+            "migration_failure_count",
+            "migration_manifest_sha3",
+            "migration_selected_count",
+            "migration_success_count",
+            "restore_audit_event_id",
+            "restore_ledger_entry_hash",
+            "restore_ledger_entry_id",
+            "restore_ledger_sequence_no",
+            "restore_request_id",
+            "restore_sample_count",
+            "scheduled_at",
+            "scheduler_generation",
+            "scheduler_owner_id",
             "started_at",
+            "timestamp_audit_event_id",
+            "timestamp_destination_binding",
+            "timestamp_key",
+            "timestamp_ledger_entry_hash",
+            "timestamp_ledger_entry_id",
+            "timestamp_ledger_sequence_no",
+            "timestamp_package_binding",
+            "timestamp_request_id",
+            "timestamp_retain_until",
+            "timestamp_token_hash",
+            "timestamp_trust_binding",
+            "timestamp_version_binding",
+            SOURCE_EVENT_AT_KEY,
+        ],
+        AuditAction::SchedulerJobReconciled => &[
+            "archive_audit_event_id",
+            "archive_destination_binding",
+            "archive_key",
+            "archive_ledger_entry_hash",
+            "archive_ledger_entry_id",
+            "archive_ledger_sequence_no",
+            "archive_package_binding",
+            "archive_request_id",
+            "archive_retain_until",
+            "archive_version_binding",
+            "completion_ack_binding",
+            "digest_audit_event_id",
+            "digest_hash",
+            "digest_ledger_entry_hash",
+            "digest_ledger_entry_id",
+            "digest_ledger_sequence_no",
+            "digest_request_id",
+            "target_year_month",
+            "job_name",
+            "migration_batch_count",
+            "migration_batch_manifest",
+            "migration_failure_count",
+            "migration_manifest_sha3",
+            "migration_selected_count",
+            "migration_success_count",
+            "restore_audit_event_id",
+            "restore_ledger_entry_hash",
+            "restore_ledger_entry_id",
+            "restore_ledger_sequence_no",
+            "restore_request_id",
+            "restore_sample_count",
+            "scheduled_at",
+            "scheduler_generation",
+            "scheduler_owner_id",
+            "start_audit_event_id",
+            "target_sequence_no",
+            "reconciled_entry_hash",
+            "timestamp_audit_event_id",
+            "timestamp_destination_binding",
+            "timestamp_key",
+            "timestamp_ledger_entry_hash",
+            "timestamp_ledger_entry_id",
+            "timestamp_ledger_sequence_no",
+            "timestamp_package_binding",
+            "timestamp_request_id",
+            "timestamp_retain_until",
+            "timestamp_token_hash",
+            "timestamp_trust_binding",
+            "timestamp_version_binding",
             SOURCE_EVENT_AT_KEY,
         ],
         AuditAction::SchedulerJobFailed => &[
@@ -199,6 +374,9 @@ pub(super) fn allowed_metadata_keys(
             "failed_at",
             "job_name",
             "retry_count",
+            "scheduled_at",
+            "scheduler_generation",
+            "scheduler_owner_id",
             "started_at",
             SOURCE_EVENT_AT_KEY,
         ],
@@ -267,7 +445,8 @@ pub(super) fn allowed_metadata_keys(
     }
 }
 
-/// action / result に対して必須となるトップレベルメタデータキーを返す。
+/// phase-less action / result に対して必須となるトップレベルメタデータキーを返す。
+/// 明示された `pre_prepare` の書き込み失敗は [`WRITE_PRE_PREPARE_REQUIRED_KEYS`] を使う。
 ///
 /// `source_event_at` はここには含めない（呼び出し側が必要に応じて付与する）。
 /// 返り値の順序は「最初に欠落したキーを報告する」既存挙動を保つため意味を持つ。
@@ -364,6 +543,14 @@ pub fn required_metadata_keys(action: AuditAction, result: AuditResult) -> &'sta
             "completed_at",
             "duration_ms",
             "result_summary",
+        ],
+        AuditAction::SchedulerJobReconciled => &[
+            "job_name",
+            "scheduled_at",
+            "scheduler_generation",
+            "scheduler_owner_id",
+            "target_sequence_no",
+            "reconciled_entry_hash",
         ],
         AuditAction::SchedulerJobFailed => &[
             "job_name",

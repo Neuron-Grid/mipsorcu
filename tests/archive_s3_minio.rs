@@ -18,16 +18,15 @@
 //!
 //! 検証内容:
 //! - 実 minio bucket に Object Lock 付き PUT が成功する
-//! - 同一キーへの再 PUT が `archive_export_overwrite_rejected` で拒否される
+//! - 同一キー・同一 bytes の再送は既存オブジェクトを再利用し、異なる bytes は拒否（読戻し不変）
 //! - 不正な認証情報で `archive_export_unauthenticated` を返す
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use mipsorcu::{
-    ArchiveBackend, ArchiveBackendError, ArchiveExportPackage, ArchiveObjectKey, DigestHash,
-    LedgerHash, LedgerSequenceNo, LedgerSignature, LedgerSignatureKeyVersion, MonthlyDigestPeriod,
-    S3ArchiveBackendConfig, S3ImmutableArchiveBackend, S3ObjectLockMode, SignedMonthlyDigest,
-    SourceEventAt, build_monthly_digest_canonical_form,
+    ArchiveBackend, ArchiveBackendError, ArchiveExportPackage, ArchiveObjectKey,
+    ArchiveVerifyOutcome, DigestHash, LedgerEntryId, LedgerHash, LedgerSequenceNo, LedgerSignature,
+    LedgerSignatureKeyVersion, MonthlyDigestPeriod, S3ArchiveBackendConfig,
+    S3ImmutableArchiveBackend, S3ObjectLockMode, SignedMonthlyDigest, SourceEventAt,
+    build_monthly_digest_canonical_form,
 };
 
 const ENV_ENDPOINT: &str = "MIPSORCU_TEST_MINIO_ENDPOINT";
@@ -59,20 +58,19 @@ fn require_minio_env() -> Option<MinioEnv> {
     })
 }
 
-fn unique_period_for_test() -> MonthlyDigestPeriod {
-    // 過去日付の YYYY-MM をテスト実行ごとに別個にする（minio bucket に
-    // Object Lock 付きで PUT したオブジェクトは retention 経過まで削除不可。
-    // 共有名で衝突しないよう epoch ベースでローテートする）。
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0);
-    // months since unix epoch（粗く mod で循環）
-    let month_index = (secs / (30 * 24 * 60 * 60)) as u32;
-    let year = 2000 + (month_index / 12) % 100;
-    let month = (month_index % 12) + 1;
-    let period_str = format!("{year:04}-{month:02}");
-    MonthlyDigestPeriod::parse(&period_str).expect("period parse must succeed")
+/// 固定の合成 digest 月と、テスト専用の衝突しない prefix を使う。
+/// 既存 Object Lock オブジェクトを削除せず再試験できる。
+fn fixture_period_and_key() -> (MonthlyDigestPeriod, ArchiveObjectKey) {
+    let period = MonthlyDigestPeriod::parse("2026-05").expect("valid fixture period");
+    let id = LedgerEntryId::generate().expect("generate unique fixture identity");
+    let suffix = ArchiveObjectKey::for_monthly_digest(&period).expect("valid fixture key");
+    let key = ArchiveObjectKey::new(format!(
+        "qualification/minio/{}/{}",
+        id.as_canonical_string(),
+        suffix.as_str()
+    ))
+    .expect("valid independent fixture key");
+    (period, key)
 }
 
 fn make_test_digest(period: MonthlyDigestPeriod) -> SignedMonthlyDigest {
@@ -137,30 +135,35 @@ async fn minio_put_object_succeeds_with_object_lock() {
             "set {ENV_ENDPOINT}, {ENV_BUCKET}, {ENV_ACCESS_KEY_ID}, {ENV_SECRET_ACCESS_KEY} to run"
         );
     };
-    let period = unique_period_for_test();
-    let digest = make_test_digest(period.clone());
+    let (period, key) = fixture_period_and_key();
+    let digest = make_test_digest(period);
     let package = ArchiveExportPackage::from_digest(&digest).expect("package must build");
-    let key = ArchiveObjectKey::for_monthly_digest(&period).expect("key must build");
 
     let backend = S3ImmutableArchiveBackend::new(make_config(&env), reqwest::Client::new());
     backend
         .put_object(&key, &package)
         .await
         .expect("first PUT must succeed against minio");
+    assert_eq!(
+        backend
+            .verify_object(&key, &package)
+            .await
+            .expect("read back"),
+        ArchiveVerifyOutcome::Valid
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires a running minio instance with object lock enabled"]
-async fn minio_overwrite_rejected_when_forbid_overwrite() {
+async fn minio_reuses_identical_object_and_rejects_different_bytes() {
     let Some(env) = require_minio_env() else {
         panic!(
             "set {ENV_ENDPOINT}, {ENV_BUCKET}, {ENV_ACCESS_KEY_ID}, {ENV_SECRET_ACCESS_KEY} to run"
         );
     };
-    let period = unique_period_for_test();
-    let digest = make_test_digest(period.clone());
+    let (period, key) = fixture_period_and_key();
+    let digest = make_test_digest(period);
     let package = ArchiveExportPackage::from_digest(&digest).expect("package must build");
-    let key = ArchiveObjectKey::for_monthly_digest(&period).expect("key must build");
 
     let backend = S3ImmutableArchiveBackend::new(make_config(&env), reqwest::Client::new());
     // 1st PUT must succeed
@@ -169,14 +172,38 @@ async fn minio_overwrite_rejected_when_forbid_overwrite() {
         .await
         .expect("first PUT must succeed");
 
-    // 2nd PUT must be rejected by If-None-Match: *
-    let result = backend.put_object(&key, &package).await;
-    match result {
+    // A conditional-PUT collision must be reconciled against exact bytes.
+    backend
+        .put_object(&key, &package)
+        .await
+        .expect("identical bytes must reuse the existing object");
+    let mut different = digest;
+    different.sbc_signature = LedgerSignature::from_bytes(&[1; 64]).expect("fixture signature");
+    let different = ArchiveExportPackage::from_digest(&different).expect("different package");
+    assert_ne!(
+        package.to_json_bytes().unwrap(),
+        different.to_json_bytes().unwrap()
+    );
+    match backend.put_object(&key, &different).await {
         Err(ArchiveBackendError::BackendFailed { code }) => {
-            assert_eq!(code, "archive_export_overwrite_rejected");
+            assert_eq!(code, "archive_export_content_mismatch");
         }
-        other => panic!("expected overwrite rejection, got {other:?}"),
+        other => panic!("expected content mismatch, got {other:?}"),
     }
+    assert_eq!(
+        backend
+            .verify_object(&key, &package)
+            .await
+            .expect("read original"),
+        ArchiveVerifyOutcome::Valid
+    );
+    assert_eq!(
+        backend
+            .verify_object(&key, &different)
+            .await
+            .expect("read mismatch"),
+        ArchiveVerifyOutcome::ContentMismatch
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -187,10 +214,9 @@ async fn minio_invalid_credentials_classified_as_unauthenticated() {
             "set {ENV_ENDPOINT}, {ENV_BUCKET}, {ENV_ACCESS_KEY_ID}, {ENV_SECRET_ACCESS_KEY} to run"
         );
     };
-    let period = unique_period_for_test();
-    let digest = make_test_digest(period.clone());
+    let (period, key) = fixture_period_and_key();
+    let digest = make_test_digest(period);
     let package = ArchiveExportPackage::from_digest(&digest).expect("package must build");
-    let key = ArchiveObjectKey::for_monthly_digest(&period).expect("key must build");
 
     let config = S3ArchiveBackendConfig::new(
         env.endpoint.clone(),

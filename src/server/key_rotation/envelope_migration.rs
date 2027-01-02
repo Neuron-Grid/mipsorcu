@@ -127,7 +127,14 @@ pub(super) async fn run(
             KeyRotationCliError::Config("envelope migration batch size is invalid".to_owned())
         })?;
         let prepared = prepare_batch(&config.master_key_ring, batch_rows)?;
-        apply_prepared_batch(&supabase_client, &ledger_appender, &prepared, &mut totals).await?;
+        apply_prepared_batch(
+            &supabase_client,
+            &ledger_appender,
+            &prepared,
+            &mut totals,
+            None,
+        )
+        .await?;
     }
 
     let status = supabase_client
@@ -306,7 +313,8 @@ async fn apply_prepared_batch(
     ledger_appender: &LedgerAppender,
     prepared: &PreparedBatch,
     totals: &mut RunTotals,
-) -> Result<(), KeyRotationCliError> {
+    link: Option<(&crate::types::MigrationRunIdentity, u32)>,
+) -> Result<Option<crate::types::MigrationBatchReceipt>, KeyRotationCliError> {
     let batch_size = u64::try_from(prepared.success_rows.len() + prepared.failure_rows.len())
         .map_err(|_| {
             KeyRotationCliError::Config("envelope migration batch size is invalid".to_owned())
@@ -325,15 +333,16 @@ async fn apply_prepared_batch(
         batch_size,
         success_count,
         failure_count,
+        link,
     )?;
+    let mut payload = json!({"batch_size":batch_size,"success_count":success_count,"failure_count":failure_count});
+    if let Some((identity, ordinal)) = link {
+        identity.insert_batch_link(&mut payload, ordinal);
+    }
     let ledger_draft = build_key_rotation_ledger_draft(
         &event,
         LedgerEntryType::EnvelopeMigrationBatchCompleted,
-        json!({
-            "batch_size": batch_size,
-            "success_count": success_count,
-            "failure_count": failure_count,
-        }),
+        payload,
     )?;
     let signed_entry = sign_single_ledger_entry(ledger_appender, &ledger_draft).await?;
     let outcome = supabase_client
@@ -356,7 +365,23 @@ async fn apply_prepared_batch(
         })?;
 
     merge_outcome(totals, &request_id, &outcome)?;
-    Ok(())
+    // Optional evidence capture occurs after the validated business RPC
+    // receipt. A proof that cannot be represented never changes its result.
+    let receipt = link.and_then(|(_, ordinal)| {
+        let entry = signed_entry.entry();
+        Some(crate::types::MigrationBatchReceipt {
+            ordinal,
+            sequence_no: entry.sequence_no().as_i64().ok()?,
+            ledger_entry_id: entry.ledger_entry_id().as_canonical_string(),
+            entry_hash: entry.entry_hash().to_hex(),
+            audit_event_id: event.audit_event_id().as_canonical_string(),
+            request_id: request_id.as_canonical_string(),
+            batch_size: u32::try_from(batch_size).ok()?,
+            success_count: u32::try_from(success_count).ok()?,
+            failure_count: u32::try_from(failure_count).ok()?,
+        })
+    });
+    Ok(receipt)
 }
 
 impl RowFailure {
@@ -603,6 +628,7 @@ pub(crate) struct RunScheduledEnvelopeMigrationOutcome {
     pub(crate) migratable_legacy_rows: i64,
     pub(crate) blocked_failure_rows: i64,
     pub(crate) batches_executed: u32,
+    pub(crate) recovery_receipts: Option<Vec<crate::types::MigrationBatchReceipt>>,
 }
 
 /// scheduler 経路から起動する envelope lazy migration。
@@ -617,6 +643,7 @@ pub(crate) async fn run_scheduled_envelope_migration(
     master_key_ring: Arc<MasterKeyRing>,
     batch_size: u32,
     max_batches: u32,
+    run_identity: Option<&crate::types::MigrationRunIdentity>,
 ) -> Result<RunScheduledEnvelopeMigrationOutcome, KeyRotationCliError> {
     if batch_size == 0 || batch_size > MAX_BATCH_SIZE {
         return Err(KeyRotationCliError::Config(
@@ -638,6 +665,7 @@ pub(crate) async fn run_scheduled_envelope_migration(
         last_request_id: None,
     };
     let mut batches_executed: u32 = 0;
+    let mut recovery_receipts = run_identity.map(|_| Vec::new());
 
     for _ in 0..max_batches {
         let batch_rows = supabase_client
@@ -651,8 +679,24 @@ pub(crate) async fn run_scheduled_envelope_migration(
             KeyRotationCliError::Config("envelope migration batch size is invalid".to_owned())
         })?;
         let prepared = prepare_batch(&master_key_ring, batch_rows)?;
-        apply_prepared_batch(&supabase_client, &ledger_appender, &prepared, &mut totals).await?;
-        batches_executed = batches_executed.saturating_add(1);
+        let ordinal = batches_executed.saturating_add(1);
+        let receipt = apply_prepared_batch(
+            &supabase_client,
+            &ledger_appender,
+            &prepared,
+            &mut totals,
+            run_identity.map(|id| (id, ordinal)),
+        )
+        .await?;
+        if let Some(receipts) = recovery_receipts.as_mut() {
+            match receipt {
+                Some(receipt) if receipts.len() < crate::types::MAX_RECOVERY_BATCHES => {
+                    receipts.push(receipt)
+                }
+                _ => recovery_receipts = None,
+            }
+        }
+        batches_executed = ordinal;
     }
 
     let status = supabase_client.call_envelope_migration_status(None).await?;
@@ -666,5 +710,6 @@ pub(crate) async fn run_scheduled_envelope_migration(
         migratable_legacy_rows: status.migratable_legacy_rows,
         blocked_failure_rows: status.blocked_failure_rows,
         batches_executed,
+        recovery_receipts,
     })
 }

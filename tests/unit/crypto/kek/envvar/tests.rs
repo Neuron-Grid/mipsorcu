@@ -167,3 +167,53 @@ fn key_fingerprint_is_sha3_256_prefix_hex() {
         hex::encode(expected_prefix)
     );
 }
+
+#[test]
+fn rewrap_rejects_wrong_source_destination_or_same_version() {
+    let old_kek = EnvVarKek::single(version(1), MasterKey::from_bytes([11u8; MASTER_KEY_LENGTH]))
+        .expect("old kek should be valid");
+    let rotated_kek = sample_kek();
+    let old_wrapped = old_kek.wrap_dek(&sample_dek()).expect("old wrapped DEK");
+    let new_wrapped = rotated_kek
+        .wrap_dek(&sample_dek())
+        .expect("new wrapped DEK");
+
+    assert!(matches!(
+        rotated_kek.rewrap_dek(&old_wrapped, version(2), version(2)),
+        Err(KekError::VersionMismatch {
+            expected: 2,
+            actual: 1
+        })
+    ));
+    assert!(matches!(
+        rotated_kek.rewrap_dek(&old_wrapped, version(1), version(3)),
+        Err(KekError::VersionMismatch {
+            expected: 3,
+            actual: 2
+        })
+    ));
+    assert!(matches!(
+        rotated_kek.rewrap_dek(&new_wrapped, version(2), version(2)),
+        Err(KekError::WrapFailed)
+    ));
+}
+
+#[test]
+fn rewrap_rejects_unavailable_or_invalid_original_dek() {
+    let old_kek = EnvVarKek::single(version(1), MasterKey::from_bytes([11u8; MASTER_KEY_LENGTH]))
+        .expect("old kek should be valid");
+    let new_only = EnvVarKek::single(version(2), MasterKey::from_bytes([22u8; MASTER_KEY_LENGTH]))
+        .expect("new kek should be valid");
+    let wrapped = old_kek.wrap_dek(&sample_dek()).expect("old wrapped DEK");
+    assert!(matches!(
+        new_only.rewrap_dek(&wrapped, version(1), version(2)),
+        Err(KekError::KekNotAvailable { kek_version: 1 })
+    ));
+    let mut tampered = wrapped.as_bytes().to_vec();
+    *tampered.last_mut().expect("nonempty envelope") ^= 1;
+    let tampered = WrappedDek::new(version(1), tampered).expect("unchanged length");
+    assert!(matches!(
+        sample_kek().rewrap_dek(&tampered, version(1), version(2)),
+        Err(KekError::UnwrapFailed)
+    ));
+}

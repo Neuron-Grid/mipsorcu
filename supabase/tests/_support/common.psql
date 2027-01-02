@@ -82,7 +82,7 @@ returns table (
 )
 language sql
 as $$
-    select *
+    select r.secret_id, r.secret_version_id, r.version, r.purged_version_ids
     from public.rpc_write_secret_version(
         p_request_id,
         p_action,
@@ -107,7 +107,7 @@ as $$
                 'YYYY-MM-DD"T"HH24:MI:SS"Z"'
             )
         )
-    );
+    ) as r;
 $$;
 
 create function test_helpers.write_secret_version_v02_fixture(
@@ -132,7 +132,7 @@ returns table (
 )
 language sql
 as $$
-    select *
+    select r.secret_id, r.secret_version_id, r.version, r.purged_version_ids
     from public.rpc_write_secret_version(
         p_request_id => p_request_id,
         p_action => p_action,
@@ -160,7 +160,7 @@ as $$
         p_wrapped_dek => decode(repeat(p_wrapped_dek_byte, 72), 'hex'),
         p_dek_wrap_algorithm => 'envvar-xchacha-v2',
         p_kek_version => p_kek_version
-    );
+    ) as r;
 $$;
 
 create function test_helpers.try_write_secret_version(
@@ -390,29 +390,6 @@ begin
     from public.rpc_list_key_rotation_batch(
         p_old_key_version,
         p_limit
-    );
-
-    return 'ok';
-exception
-    when others then
-        return sqlerrm;
-end;
-$$;
-
-create function test_helpers.try_complete_key_rotation(
-    p_request_id uuid,
-    p_old_key_version integer,
-    p_new_key_version integer
-)
-returns text
-language plpgsql
-as $$
-begin
-    perform *
-    from public.rpc_complete_key_rotation(
-        p_request_id,
-        p_old_key_version,
-        p_new_key_version
     );
 
     return 'ok';
@@ -765,6 +742,29 @@ as $$
         'p_signature_algorithm', 'ed25519',
         'p_signature_key_version', 1
     );
+$$;
+
+create function test_helpers.key_rotation_completion_entry(
+    p_ledger_entry_id uuid,
+    p_sequence_no bigint,
+    p_request_id uuid,
+    p_audit_event_id uuid,
+    p_old_key_version integer,
+    p_new_key_version integer,
+    p_previous_hash text,
+    p_entry_hash text
+)
+returns jsonb
+language sql
+immutable
+as $$
+    select test_helpers.ledger_entry_json(
+        p_ledger_entry_id, p_sequence_no, 'key_rotation_completed',
+        '2026-04-08T12:02:00Z', p_request_id::text, p_audit_event_id::text,
+        null, null, null, null, 'success', null,
+        jsonb_build_object('old_key_version', p_old_key_version,
+            'new_key_version', p_new_key_version, 'remaining_count', 0),
+        p_previous_hash, p_entry_hash);
 $$;
 
 create function test_helpers.try_append_ledger_entry(

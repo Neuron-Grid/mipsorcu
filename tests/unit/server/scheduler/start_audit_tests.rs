@@ -198,6 +198,7 @@ impl Job {
     async fn calls(&self, name: ScheduledJobName) -> Vec<Call> {
         // Compare only safe operation names. Never dump a request on assertion failure.
         let mut owner = None;
+        let mut scheduled_at = None;
         let mut calls = Vec::new();
         for request in self
             .server
@@ -214,6 +215,7 @@ impl Job {
                 Some("rpc_acquire_scheduler_lock") => {
                     assert!(body["p_job_name"] == name.as_str());
                     owner = Some(body["p_owner_id"].as_str().expect("owner").to_owned());
+                    scheduled_at = Some(body["p_scheduled_at"].as_str().expect("slot").to_owned());
                     Acquire
                 }
                 Some("rpc_renew_scheduler_lock") => Renew,
@@ -242,6 +244,40 @@ impl Job {
                 assert!(body["p_job_name"] == name.as_str());
                 assert!(owner.is_some() && body["p_owner_id"].as_str() == owner.as_deref());
                 assert!(body["p_fencing_token"] == FENCE);
+            }
+            if matches!(call, Start | Completion | Failure) {
+                let meta = &body["p_metadata_json"];
+                let unclaimed =
+                    call == Failure && meta["error_code"] == "scheduler_lock_acquire_failed";
+                if unclaimed {
+                    assert!(meta.get("scheduler_generation").is_none());
+                    assert!(meta.get("scheduled_at").is_none());
+                    assert!(meta.get("scheduler_owner_id").is_none());
+                } else {
+                    assert!(meta["job_name"] == name.as_str());
+                    assert_eq!(meta["scheduled_at"].as_str(), scheduled_at.as_deref());
+                    assert_eq!(meta["scheduler_owner_id"].as_str(), owner.as_deref());
+                    assert_eq!(meta["scheduler_generation"], FENCE);
+                    if call == Completion {
+                        if matches!(
+                            name,
+                            QuarterlySigningKeyReviewReminder
+                                | QuarterlyAuditorPrivilegeReviewReminder
+                        ) {
+                            assert_eq!(meta["result_summary"], json!({"reminder":name.as_str()}));
+                            assert!(body["p_payload"].get("target_year_month").is_none());
+                        }
+                        for key in [
+                            "job_name",
+                            "scheduled_at",
+                            "scheduler_owner_id",
+                            "scheduler_generation",
+                            "duration_ms",
+                        ] {
+                            assert_eq!(body["p_payload"][key], meta[key]);
+                        }
+                    }
+                }
             }
             calls.push(call);
         }
@@ -382,6 +418,30 @@ async fn failed_cleanup_does_not_retry_or_resume_the_job() {
             .mount(&job.server)
             .await;
         job.assert_start_blocked(name).await;
+    }
+}
+
+#[tokio::test]
+async fn quarterly_review_reminders_only_use_scheduler_audit_and_lease_rpcs() {
+    for name in [
+        QuarterlySigningKeyReviewReminder,
+        QuarterlyAuditorPrivilegeReviewReminder,
+    ] {
+        let job = Job::new().await;
+        assert!(!spec(name).catch_up);
+        assert_eq!(
+            job.run(name).await,
+            [
+                Acquire,
+                Start,
+                Renew,
+                Renew,
+                Head,
+                Completion,
+                SettleCompleted,
+                Release
+            ]
+        );
     }
 }
 
@@ -642,4 +702,239 @@ async fn verification_timeout_cannot_settle_even_with_a_recorded_failure() {
     assert!(!calls.contains(&SettleFailed));
     assert!(!calls.contains(&SettleCompleted));
     job.assert_failed_once("scheduler_job_timeout").await;
+}
+
+#[tokio::test]
+async fn optional_digest_proof_timeout_or_absence_does_not_change_successful_completion() {
+    for delayed in [false, true] {
+        let job = Job::new().await;
+        let response = if delayed {
+            ok(json!([])).set_delay(Duration::from_secs(3))
+        } else {
+            ok(json!([]))
+        };
+        rpc("rpc_scheduler_monthly_digest_reference")
+            .respond_with(response)
+            .expect(1)
+            .mount(&job.server)
+            .await;
+        let source = SourceEventAt::parse("2026-06-01T03:00:01Z").unwrap();
+        let lease = crate::server::supabase::SchedulerLease {
+            owner_id: uuid::Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap(),
+            fencing_token: 1,
+            scheduled_at: datetime!(2026-06-01 03:00 UTC),
+        };
+        let summary = super::super::jobs::JobExecutionSummary {
+            result_summary: json!({"target_year_month":"2026-05","digest_hash":"ab".repeat(32)}),
+            target_year_month: Some(crate::ledger::MonthlyDigestPeriod::parse("2026-05").unwrap()),
+            duration_ms: 1000,
+            archive_context: None,
+            timestamp_context: None,
+            restore_context: None,
+            migration_context: None,
+        };
+        super::super::audit::record_scheduler_completed(
+            &job.state,
+            spec(MonthlyDigestGenerate),
+            Some(lease),
+            &source,
+            &source,
+            &summary,
+        )
+        .await
+        .unwrap();
+        let requests = job.server.received_requests().await.unwrap();
+        let mut append = requests
+            .iter()
+            .filter(|r| r.url.path().ends_with("rpc_append_audit_event_with_ledger"));
+        let body: Value = append.next().unwrap().body_json().unwrap();
+        assert!(append.next().is_none());
+        assert_eq!(body["p_result"], "success");
+        assert_eq!(body["p_payload"]["target_year_month"], "2026-05");
+        assert!(body["p_payload"].get("completion_ack_binding").is_none());
+        assert!(body["p_payload"].get("digest_ledger_entry_id").is_none());
+        assert!(
+            body["p_metadata_json"]
+                .get("completion_ack_binding")
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
+async fn archive_without_recovery_proof_remains_normal_success_but_has_no_ack() {
+    let job = Job::new().await;
+    let source = SourceEventAt::parse("2026-06-01T03:30:01Z").unwrap();
+    let lease = crate::server::supabase::SchedulerLease {
+        owner_id: uuid::Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap(),
+        fencing_token: 1,
+        scheduled_at: datetime!(2026-06-01 03:30 UTC),
+    };
+    let summary = super::super::jobs::JobExecutionSummary {
+        result_summary: json!({"target_year_month":"2026-05"}),
+        target_year_month: Some(crate::ledger::MonthlyDigestPeriod::parse("2026-05").unwrap()),
+        duration_ms: 1000,
+        archive_context: None,
+        timestamp_context: None,
+        restore_context: None,
+        migration_context: None,
+    };
+    super::super::audit::record_scheduler_completed(
+        &job.state,
+        spec(MonthlyArchiveUpload),
+        Some(lease),
+        &source,
+        &source,
+        &summary,
+    )
+    .await
+    .unwrap();
+    let requests = job.server.received_requests().await.unwrap();
+    let mut append = requests
+        .iter()
+        .filter(|r| r.url.path().ends_with("rpc_append_audit_event_with_ledger"));
+    let body: Value = append.next().unwrap().body_json().unwrap();
+    assert!(append.next().is_none());
+    assert_eq!(body["p_result"], "success");
+    assert_eq!(body["p_payload"]["target_year_month"], "2026-05");
+    assert!(body["p_payload"].get("completion_ack_binding").is_none());
+    assert!(body["p_payload"].get("archive_version_binding").is_none());
+    assert!(
+        !requests
+            .iter()
+            .any(|r| r.url.path().ends_with("rpc_scheduler_archive_reference"))
+    );
+}
+
+#[tokio::test]
+async fn timestamp_without_recovery_proof_remains_normal_success_but_has_no_ack() {
+    let job = Job::new().await;
+    let source = SourceEventAt::parse("2026-06-01T04:00:01Z").unwrap();
+    let lease = crate::server::supabase::SchedulerLease {
+        owner_id: uuid::Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap(),
+        fencing_token: 1,
+        scheduled_at: datetime!(2026-06-01 04:00 UTC),
+    };
+    let summary = super::super::jobs::JobExecutionSummary {
+        result_summary: json!({"target_year_month":"2026-05","timestamp_token_hash":"ab".repeat(32)}),
+        target_year_month: Some(crate::ledger::MonthlyDigestPeriod::parse("2026-05").unwrap()),
+        duration_ms: 1000,
+        archive_context: None,
+        timestamp_context: None,
+        restore_context: None,
+        migration_context: None,
+    };
+    super::super::audit::record_scheduler_completed(
+        &job.state,
+        spec(MonthlyTimestampingObtain),
+        Some(lease),
+        &source,
+        &source,
+        &summary,
+    )
+    .await
+    .unwrap();
+    let requests = job.server.received_requests().await.unwrap();
+    let mut append = requests
+        .iter()
+        .filter(|r| r.url.path().ends_with("rpc_append_audit_event_with_ledger"));
+    let body: Value = append.next().unwrap().body_json().unwrap();
+    assert!(append.next().is_none());
+    assert_eq!(body["p_result"], "success");
+    assert_eq!(body["p_payload"]["target_year_month"], "2026-05");
+    assert!(body["p_payload"].get("completion_ack_binding").is_none());
+    assert!(body["p_payload"].get("timestamp_version_binding").is_none());
+    assert!(
+        !requests
+            .iter()
+            .any(|r| r.url.path().ends_with("rpc_scheduler_timestamp_reference"))
+    );
+}
+
+#[tokio::test]
+async fn restore_without_business_proof_remains_normal_success_but_has_no_ack() {
+    let job = Job::new().await;
+    let source = SourceEventAt::parse("2026-04-01T05:00:01Z").unwrap();
+    let lease = crate::server::supabase::SchedulerLease {
+        owner_id: uuid::Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap(),
+        fencing_token: 1,
+        scheduled_at: datetime!(2026-04-01 05:00 UTC),
+    };
+    let summary = super::super::jobs::JobExecutionSummary {
+        result_summary: json!({"reminder":"quarterly_restore_drill_reminder"}),
+        target_year_month: None,
+        duration_ms: 1000,
+        archive_context: None,
+        timestamp_context: None,
+        restore_context: None,
+        migration_context: None,
+    };
+    super::super::audit::record_scheduler_completed(
+        &job.state,
+        spec(QuarterlyRestoreDrillReminder),
+        Some(lease),
+        &source,
+        &source,
+        &summary,
+    )
+    .await
+    .unwrap();
+    let requests = job.server.received_requests().await.unwrap();
+    let mut append = requests
+        .iter()
+        .filter(|r| r.url.path().ends_with("rpc_append_audit_event_with_ledger"));
+    let body: Value = append.next().unwrap().body_json().unwrap();
+    assert!(append.next().is_none());
+    assert_eq!(body["p_result"], "success");
+    assert!(body["p_payload"].get("completion_ack_binding").is_none());
+    assert!(body["p_payload"].get("restore_ledger_entry_id").is_none());
+    assert!(
+        !requests
+            .iter()
+            .any(|r| r.url.path().ends_with("rpc_scheduler_restore_reference"))
+    );
+}
+
+#[tokio::test]
+async fn migration_without_complete_workset_proof_remains_normal_success_but_has_no_ack() {
+    let job = Job::new().await;
+    let source = SourceEventAt::parse("2026-06-01T04:00:01Z").unwrap();
+    let lease = crate::server::supabase::SchedulerLease {
+        owner_id: uuid::Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap(),
+        fencing_token: 1,
+        scheduled_at: datetime!(2026-06-01 04:00 UTC),
+    };
+    let summary = super::super::jobs::JobExecutionSummary {
+        result_summary: json!({"batch_size":10,"max_batches":100}),
+        target_year_month: None,
+        duration_ms: 1000,
+        archive_context: None,
+        timestamp_context: None,
+        restore_context: None,
+        migration_context: None,
+    };
+    super::super::audit::record_scheduler_completed(
+        &job.state,
+        spec(DailyEnvelopeLazyMigration),
+        Some(lease),
+        &source,
+        &source,
+        &summary,
+    )
+    .await
+    .unwrap();
+    let requests = job.server.received_requests().await.unwrap();
+    let mut append = requests
+        .iter()
+        .filter(|r| r.url.path().ends_with("rpc_append_audit_event_with_ledger"));
+    let body: Value = append.next().unwrap().body_json().unwrap();
+    assert!(append.next().is_none());
+    assert_eq!(body["p_result"], "success");
+    assert!(body["p_payload"].get("completion_ack_binding").is_none());
+    assert!(body["p_payload"].get("migration_batch_manifest").is_none());
+    assert!(
+        !requests
+            .iter()
+            .any(|r| r.url.path().ends_with("rpc_scheduler_migration_receipts"))
+    );
 }

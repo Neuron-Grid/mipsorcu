@@ -617,10 +617,15 @@ async fn record_scheduler_job_result(
             result_summary: serde_json::json!({}),
             duration_ms,
             target_year_month: period,
+            archive_context: None,
+            timestamp_context: None,
+            restore_context: None,
+            migration_context: None,
         };
         return super::audit::record_scheduler_completed(
             state,
             *spec,
+            None,
             &source_event_at,
             &source_event_at,
             &summary,

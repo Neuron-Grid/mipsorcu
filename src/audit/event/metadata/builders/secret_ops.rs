@@ -88,6 +88,46 @@ impl EncryptRotateMetadata {
     }
 }
 
+/// Non-secret audit metadata for a write that failed before a new version exists.
+#[derive(Debug, Clone)]
+pub struct PrePrepareWriteFailureMetadata {
+    code: super::super::PrePrepareWriteFailureCode,
+    attempted_secret_id: Option<SecretId>,
+}
+
+impl PrePrepareWriteFailureMetadata {
+    pub fn new(code: super::super::PrePrepareWriteFailureCode) -> Self {
+        Self {
+            code,
+            attempted_secret_id: None,
+        }
+    }
+
+    pub fn with_attempted_secret_id(mut self, id: SecretId) -> Self {
+        self.attempted_secret_id = Some(id);
+        self
+    }
+
+    pub fn build(self) -> Result<AuditMetadata, AuditEventError> {
+        let mut object = Map::new();
+        object.insert(
+            "phase".to_owned(),
+            Value::String(super::super::WRITE_PRE_PREPARE_PHASE.to_owned()),
+        );
+        object.insert(
+            "error_code".to_owned(),
+            Value::String(self.code.as_str().to_owned()),
+        );
+        if let Some(id) = self.attempted_secret_id {
+            object.insert(
+                "attempted_secret_id".to_owned(),
+                Value::String(id.as_canonical_string()),
+            );
+        }
+        AuditMetadata::new(Value::Object(object))
+    }
+}
+
 /// `version_purge` action metadata builder.
 #[derive(Debug, Clone)]
 pub struct VersionPurgeMetadata {

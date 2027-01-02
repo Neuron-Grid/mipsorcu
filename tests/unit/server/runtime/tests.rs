@@ -106,6 +106,22 @@ fn parse_entrypoint_preserves_cli_subcommand_args() {
     );
 }
 
+#[test]
+fn parse_entrypoint_routes_scheduler_recovery_to_admin_cli() {
+    let args = args(&[
+        "scheduler",
+        "recovery-status",
+        "--job",
+        "monthly_archive_upload",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(
+        parse_entrypoint_command(&args),
+        EntrypointCommand::Scheduler(&args[1..])
+    );
+}
+
 #[tokio::test]
 async fn incident_aggregate_flush_loop_handle_is_created_when_dispatcher_configured() {
     let dispatcher =

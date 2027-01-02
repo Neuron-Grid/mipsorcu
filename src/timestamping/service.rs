@@ -16,7 +16,7 @@ const TIMESTAMPING_TOKEN_MIN_LENGTH: usize = 1;
 /// timestamping token のバイト長上限（4 MiB）。
 /// RFC 3161 の TimeStampResp は通常数 KiB に収まるが、将来的な大きな token
 /// （複数の中間証明書を含む）にも対応する余裕を持たせる。
-const TIMESTAMPING_TOKEN_MAX_LENGTH: usize = 4 * 1024 * 1024;
+pub(crate) const TIMESTAMPING_TOKEN_MAX_LENGTH: usize = 4 * 1024 * 1024;
 
 /// timestamping token hash のバイト長（SHA3-256）。
 const TIMESTAMPING_TOKEN_HASH_LENGTH: usize = 32;
@@ -216,8 +216,8 @@ pub trait TimestampingService: Send + Sync + 'static {
     /// timestamp かを検証する。
     ///
     /// ネットワーク不要のオフライン検証。RFC 3161 backend では token 内の
-    /// TSA 証明書チェーンに対して署名を検証し、TST の MessageImprint が
-    /// `expected_hash` と一致することを確認する。引数は token と hash のみで、
+    /// 独立設定の TSA 信頼アンカーへの証明書チェーンと署名を検証し、TST の MessageImprint が
+    /// `expected_hash` と一致することを確認する。失効状態は対象外。引数は token と hash のみで、
     /// 秘密情報・credential を必要としない。
     async fn verify_timestamp(
         &self,

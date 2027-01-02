@@ -153,7 +153,7 @@ impl IncidentRecorder {
         for retry_index in 0..=MAX_RECORD_RETRIES {
             let signed_entries = self
                 .ledger_appender
-                .sign_entries(std::slice::from_ref(draft))
+                .prepare_entries_for_write(std::slice::from_ref(draft))
                 .await
                 .map_err(IncidentRecordError::LedgerSignFailed)?;
             let Some(signed_entry) = signed_entries.into_iter().next() else {

@@ -3,6 +3,7 @@ use serde_json::Value;
 
 use crate::audit::AuditEvent;
 use crate::ledger::{LedgerSignatureKeyVersion, LedgerVerifyingKey, SignedLedgerEntry};
+use crate::server::ledger_appender::LedgerWriteEntry;
 use crate::types::supabase::{AppendLedgerEntryOutcome, LedgerEntryRpcParams};
 
 use super::response::{ensure_success, response_contains_marker};
@@ -49,10 +50,20 @@ impl SupabaseClient {
             .await
             .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?;
 
-        rows.into_iter()
-            .next()
-            .ok_or(SupabaseRpcError::EmptyResult)
-            .and_then(LedgerSigningPublicKeyStatus::try_from)
+        let mut rows = rows.into_iter();
+        let row = rows.next().ok_or(SupabaseRpcError::EmptyResult)?;
+        let status = LedgerSigningPublicKeyStatus::try_from(row)?;
+        // SQL 1000 returns one row for the requested version and computes the
+        // lowercase SHA-256 fingerprint from the returned public key bytes.
+        if rows.next().is_some()
+            || status.key_version != key_version
+            || status.public_key_fingerprint != status.public_key.fingerprint_hex()
+        {
+            return Err(SupabaseRpcError::InvalidResponse(
+                "ledger signing public key status returned inconsistent summary".to_owned(),
+            ));
+        }
+        Ok(status)
     }
 
     pub async fn ensure_active_ledger_signing_public_key(
@@ -78,25 +89,92 @@ impl SupabaseClient {
         Ok(())
     }
 
-    pub async fn create_ledger_signing_public_key_with_ledger(
+    /// Initial-only self-signed pair. This method intentionally has no retry
+    /// loop, and validates both actual receipts rather than a success flag.
+    pub(crate) async fn bootstrap_ledger_signing_public_key_with_ledger(
+        &self,
+        verification_key: &LedgerVerifyingKey,
+        created: &AuditEvent,
+        first: &SignedLedgerEntry,
+        activated: &AuditEvent,
+        second: &SignedLedgerEntry,
+    ) -> Result<(), SupabaseRpcError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct BootstrapResponse {
+            out_key_version: u32,
+            out_public_key: String,
+            created_entry: super::ledger_rpc::AppendLedgerEntryResponse,
+            activated_entry: super::ledger_rpc::AppendLedgerEntryResponse,
+            replayed: bool,
+        }
+        let params = serde_json::json!({
+            "p_key_version": verification_key.key_version().get(),
+            "p_public_key": encode_public_key_as_bytea(verification_key.as_bytes()),
+            "p_created": SignatureKeyLifecycleParams::from_event_and_entry(None, created, LedgerWriteEntry::Legacy(first)),
+            "p_activated": SignatureKeyLifecycleParams::from_event_and_entry(None, activated, LedgerWriteEntry::Legacy(second)),
+        });
+        let response = self
+            .post_rpc(
+                "rpc_bootstrap_ledger_signing_public_key_with_ledger",
+                &params,
+            )
+            .await?;
+        let rows: Vec<BootstrapResponse> = ensure_success(response)
+            .await?
+            .json()
+            .await
+            .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?;
+        let mut rows = rows.into_iter();
+        let row = rows.next().ok_or(SupabaseRpcError::EmptyResult)?;
+        let inconsistent =
+            || SupabaseRpcError::InvalidResponse("inconsistent bootstrap receipts".to_owned());
+        if rows.next().is_some()
+            || row.out_key_version != verification_key.key_version().get()
+            || row.out_public_key != encode_public_key_as_bytea(verification_key.as_bytes())
+        {
+            return Err(inconsistent());
+        }
+        let first_outcome = super::ledger_rpc::validate_write_entry_receipt(
+            LedgerWriteEntry::Legacy(first),
+            row.created_entry,
+        )?;
+        let second_outcome = super::ledger_rpc::validate_write_entry_receipt(
+            LedgerWriteEntry::Legacy(second),
+            row.activated_entry,
+        )?;
+        if first_outcome.sequence_no().get() != 1
+            || second_outcome.sequence_no().get() != 2
+            || first_outcome.replayed() != row.replayed
+            || second_outcome.replayed() != row.replayed
+            || (row.replayed && first_outcome.chain_head() != second_outcome.chain_head())
+        {
+            return Err(inconsistent());
+        }
+        Ok(())
+    }
+
+    pub async fn create_ledger_signing_public_key_with_ledger<'a>(
         &self,
         verification_key: &LedgerVerifyingKey,
         event: &AuditEvent,
-        entry: &SignedLedgerEntry,
+        entry: impl Into<LedgerWriteEntry<'a>>,
     ) -> Result<AppendLedgerEntryOutcome, SupabaseRpcError> {
+        let entry = entry.into();
         let params =
             SignatureKeyLifecycleParams::from_event_and_entry(Some(verification_key), event, entry);
         let response = self
             .post_rpc("rpc_create_ledger_signing_public_key_with_ledger", &params)
             .await?;
-        parse_lifecycle_outcome(response).await
+        parse_lifecycle_outcome(response, entry).await
     }
 
-    pub async fn activate_ledger_signing_public_key_with_ledger(
+    pub async fn activate_ledger_signing_public_key_with_ledger<'a>(
         &self,
         event: &AuditEvent,
-        entry: &SignedLedgerEntry,
+        entry: impl Into<LedgerWriteEntry<'a>>,
     ) -> Result<AppendLedgerEntryOutcome, SupabaseRpcError> {
+        let entry = entry.into();
         let params = SignatureKeyLifecycleParams::from_event_and_entry(None, event, entry);
         let response = self
             .post_rpc(
@@ -104,19 +182,20 @@ impl SupabaseClient {
                 &params,
             )
             .await?;
-        parse_lifecycle_outcome(response).await
+        parse_lifecycle_outcome(response, entry).await
     }
 
-    pub async fn retire_ledger_signing_public_key_with_ledger(
+    pub async fn retire_ledger_signing_public_key_with_ledger<'a>(
         &self,
         event: &AuditEvent,
-        entry: &SignedLedgerEntry,
+        entry: impl Into<LedgerWriteEntry<'a>>,
     ) -> Result<AppendLedgerEntryOutcome, SupabaseRpcError> {
+        let entry = entry.into();
         let params = SignatureKeyLifecycleParams::from_event_and_entry(None, event, entry);
         let response = self
             .post_rpc("rpc_retire_ledger_signing_public_key_with_ledger", &params)
             .await?;
-        parse_lifecycle_outcome(response).await
+        parse_lifecycle_outcome(response, entry).await
     }
 }
 
@@ -252,15 +331,17 @@ struct SignatureKeyLifecycleParams {
     p_signature: String,
     p_signature_algorithm: String,
     p_signature_key_version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    p_auxiliary_bundle: Option<Value>,
 }
 
 impl SignatureKeyLifecycleParams {
     fn from_event_and_entry(
         verification_key: Option<&LedgerVerifyingKey>,
         event: &AuditEvent,
-        entry: &SignedLedgerEntry,
+        entry: LedgerWriteEntry<'_>,
     ) -> Self {
-        let ledger_entry = LedgerEntryRpcParams::from_signed_entry(entry);
+        let ledger_entry = LedgerEntryRpcParams::from_write_entry(entry);
 
         Self {
             p_key_version: verification_key.map(|key| key.key_version().get()),
@@ -289,12 +370,14 @@ impl SignatureKeyLifecycleParams {
             p_signature: ledger_entry.p_signature,
             p_signature_algorithm: ledger_entry.p_signature_algorithm,
             p_signature_key_version: ledger_entry.p_signature_key_version,
+            p_auxiliary_bundle: ledger_entry.p_auxiliary_bundle,
         }
     }
 }
 
 async fn parse_lifecycle_outcome(
     response: reqwest::Response,
+    entry: LedgerWriteEntry<'_>,
 ) -> Result<AppendLedgerEntryOutcome, SupabaseRpcError> {
     let rows: Vec<super::ledger_rpc::AppendLedgerEntryResponse> = ensure_success(response)
         .await?
@@ -302,10 +385,15 @@ async fn parse_lifecycle_outcome(
         .await
         .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?;
 
-    rows.into_iter()
-        .next()
-        .ok_or(SupabaseRpcError::EmptyResult)
-        .and_then(AppendLedgerEntryOutcome::try_from)
+    let mut rows = rows.into_iter();
+    let row = rows.next().ok_or(SupabaseRpcError::EmptyResult)?;
+    if rows.next().is_some() {
+        return Err(SupabaseRpcError::InvalidResponse(
+            "signature key lifecycle receipt returned multiple rows".to_owned(),
+        ));
+    }
+    // SQL 1000 delegates each lifecycle receipt to rpc_append_ledger_entry.
+    super::ledger_rpc::validate_write_entry_receipt(entry, row)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

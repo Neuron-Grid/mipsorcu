@@ -2502,6 +2502,64 @@ values
         ]
     ),
     (
+        'scheduler_job_reconciled hash chain success',
+        'scheduler_job_reconciled',
+        'success',
+        jsonb_build_object(
+            'job_name', 'monthly_hash_chain_verify',
+            'scheduled_at', '2026-06-01T02:00:00Z',
+            'scheduler_owner_id', '11111111-1111-4111-8111-111111111111',
+            'scheduler_generation', 1,
+            'target_sequence_no', 10,
+            'reconciled_entry_hash', repeat('ab', 32),
+            'source_event_at', '2026-06-01T02:00:02Z'
+        ),
+        array[
+            'job_name', 'scheduled_at', 'scheduler_owner_id', 'scheduler_generation',
+            'target_sequence_no', 'reconciled_entry_hash', 'source_event_at'
+        ]
+    ),
+    (
+        'scheduler_job_reconciled signature success',
+        'scheduler_job_reconciled',
+        'success',
+        jsonb_build_object(
+            'job_name', 'monthly_signature_verify',
+            'scheduled_at', '2026-06-01T02:30:00Z',
+            'scheduler_owner_id', '22222222-2222-4222-8222-222222222222',
+            'scheduler_generation', 2,
+            'target_sequence_no', 11,
+            'reconciled_entry_hash', repeat('cd', 32),
+            'source_event_at', '2026-06-01T02:30:02Z'
+        ),
+        array[
+            'job_name', 'scheduled_at', 'scheduler_owner_id', 'scheduler_generation',
+            'target_sequence_no', 'reconciled_entry_hash', 'source_event_at'
+        ]
+    ),
+    (
+        'scheduler_job_reconciled quarterly canonical start binding',
+        'scheduler_job_reconciled',
+        'success',
+        jsonb_build_object(
+            'job_name', 'quarterly_signing_key_review_reminder',
+            'scheduled_at', '2026-07-01T05:10:00Z',
+            'scheduler_owner_id', '33333333-3333-4333-8333-333333333333',
+            'scheduler_generation', 1,
+            'start_audit_event_id', '44444444-4444-4444-8444-444444444444',
+            'completion_ack_binding', repeat('96',32),
+            'target_sequence_no', 12,
+            'reconciled_entry_hash', repeat('ef', 32),
+            'source_event_at', '2026-07-01T05:10:02Z'
+        ),
+        -- New RPC requires start_audit_event_id; historical records remain valid
+        -- according to the shared metadata schema without this optional key.
+        array[
+            'job_name', 'scheduled_at', 'scheduler_owner_id', 'scheduler_generation',
+            'target_sequence_no', 'reconciled_entry_hash', 'source_event_at'
+        ]
+    ),
+    (
         'scheduler_job_failed failure',
         'scheduler_job_failed',
         'failure',

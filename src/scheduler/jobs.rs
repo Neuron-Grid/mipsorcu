@@ -48,10 +48,37 @@ use crate::types::SourceEventAt;
 use super::SchedulerConfig;
 use super::catalog::{ScheduledJobName, ScheduledJobSpec};
 
+/// The already successful business operation's exact request and selected
+/// backend, carried forward without any additional I/O inside the job body.
+pub(crate) struct ArchiveRecoveryContext {
+    pub(crate) backend: crate::archive::s3::S3ImmutableArchiveBackend,
+    pub(crate) digest: SignedMonthlyDigest,
+    pub(crate) request_id: RequestId,
+    pub(crate) key: ArchiveObjectKey,
+    pub(crate) observation: crate::archive::s3::recovery::AwsArchiveRecoveryEvidence,
+}
+
+pub(crate) struct TimestampRecoveryContext {
+    pub(crate) backend: crate::archive::s3::S3ImmutableArchiveBackend,
+    pub(crate) digest: SignedMonthlyDigest,
+    pub(crate) request_id: RequestId,
+    pub(crate) token: TimestampingToken,
+    pub(crate) verifier: crate::timestamping::rfc3161::TsaRecoveryVerifier,
+}
+
+pub(crate) struct MigrationRecoveryContext {
+    pub(crate) identity: crate::types::MigrationRunIdentity,
+    pub(crate) reference: crate::types::SchedulerMigrationReference,
+}
+
 pub(crate) struct JobExecutionSummary {
     pub(crate) result_summary: Value,
     pub(crate) target_year_month: Option<MonthlyDigestPeriod>,
     pub(crate) duration_ms: u64,
+    pub(crate) archive_context: Option<ArchiveRecoveryContext>,
+    pub(crate) timestamp_context: Option<TimestampRecoveryContext>,
+    pub(crate) restore_context: Option<restore_test::RestoreTestCompletion>,
+    pub(crate) migration_context: Option<MigrationRecoveryContext>,
 }
 
 impl JobExecutionSummary {
@@ -64,24 +91,30 @@ impl JobExecutionSummary {
             result_summary,
             target_year_month,
             duration_ms: elapsed_ms(started),
+            archive_context: None,
+            timestamp_context: None,
+            restore_context: None,
+            migration_context: None,
         }
     }
 }
 
 #[cfg(test)]
-pub(crate) async fn run_job_body(
-    state: &AppState,
-    config: &SchedulerConfig,
-    spec: ScheduledJobSpec,
-) -> Result<JobExecutionSummary, &'static str> {
-    run_job_body_for_slot(state, config, spec, OffsetDateTime::now_utc()).await
-}
-
 pub(crate) async fn run_job_body_for_slot(
     state: &AppState,
     config: &SchedulerConfig,
     spec: ScheduledJobSpec,
     scheduled_at: OffsetDateTime,
+) -> Result<JobExecutionSummary, &'static str> {
+    run_job_body_for_lease(state, config, spec, scheduled_at, None).await
+}
+
+pub(crate) async fn run_job_body_for_lease(
+    state: &AppState,
+    config: &SchedulerConfig,
+    spec: ScheduledJobSpec,
+    scheduled_at: OffsetDateTime,
+    lease: Option<crate::server::supabase::SchedulerLease>,
 ) -> Result<JobExecutionSummary, &'static str> {
     let started = Instant::now();
     match spec.name {
@@ -91,13 +124,13 @@ pub(crate) async fn run_job_body_for_slot(
             run_monthly_digest_scheduler_job(state, scheduled_at, started).await
         }
         ScheduledJobName::MonthlyArchiveUpload => {
-            run_monthly_archive_scheduler_job(state, config, scheduled_at, started).await
+            run_monthly_archive_scheduler_job(state, config, scheduled_at, started, lease).await
         }
         ScheduledJobName::MonthlyTimestampingObtain => {
             run_monthly_timestamping_scheduler_job(state, config, scheduled_at, started).await
         }
         ScheduledJobName::DailyEnvelopeLazyMigration => {
-            run_daily_envelope_scheduler_job(state, config, started).await
+            run_daily_envelope_scheduler_job(state, config, started, lease).await
         }
         ScheduledJobName::QuarterlyRestoreDrillReminder
         | ScheduledJobName::QuarterlySigningKeyReviewReminder
@@ -158,6 +191,7 @@ async fn run_monthly_archive_scheduler_job(
     config: &SchedulerConfig,
     scheduled_at: OffsetDateTime,
     started: Instant,
+    lease: Option<crate::server::supabase::SchedulerLease>,
 ) -> Result<JobExecutionSummary, &'static str> {
     let period = previous_month_period_from_slot(scheduled_at)?;
     let digest = fetch_required_verified_signed_digest(
@@ -166,8 +200,60 @@ async fn run_monthly_archive_scheduler_job(
         ScheduledJobName::MonthlyArchiveUpload.as_str(),
     )
     .await?;
-    run_archive_export_job(state, config, digest).await?;
-    Ok(monthly_archive_summary(period, started))
+    let (request_id, key, storage_proof) = if let Some(crate::archive::AnyArchiveBackend::S3(
+        backend,
+    )) = config.archive_backend.as_deref()
+    {
+        #[cfg(unix)]
+        {
+            let request_id = RequestId::generate().map_err(|_| "scheduler_request_id_failed")?;
+            let archived_at =
+                SourceEventAt::now_utc().map_err(|_| "scheduler_source_event_at_failed")?;
+            let saved = super::archive_queue::run(
+                state,
+                backend,
+                &digest,
+                scheduled_at,
+                lease,
+                &request_id,
+            )
+            .await;
+            let proof = saved.as_ref().ok().cloned();
+            let result = crate::server::use_cases::export_digest_to_archive::finish_queued_archive_export_with_incident(&state.audit_recorder, &state.ledger_appender, state.incident_recorder.as_ref(), &digest, request_id.clone(), archived_at, saved).await;
+            match result {
+                Ok(key) => {
+                    state.incident_detector.clear_archive_failure();
+                    (request_id, key, proof)
+                }
+                Err(error) => {
+                    record_archive_persistent_incident(state, error.as_error_code()).await;
+                    return Err("archive_export_failed");
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (backend, lease);
+            return Err("archive_export_queue_unsupported");
+        }
+    } else {
+        let (request_id, key) =
+            run_archive_export_job_with_reference(state, config, &digest).await?;
+        (request_id, key, None)
+    };
+    let mut summary = monthly_archive_summary(period, started);
+    if let (Some(crate::archive::AnyArchiveBackend::S3(backend)), Some(observation)) =
+        (config.archive_backend.as_deref(), storage_proof)
+    {
+        summary.archive_context = Some(ArchiveRecoveryContext {
+            backend: backend.as_ref().clone(),
+            digest,
+            request_id,
+            key,
+            observation,
+        });
+    }
+    Ok(summary)
 }
 
 async fn run_monthly_timestamping_scheduler_job(
@@ -183,17 +269,73 @@ async fn run_monthly_timestamping_scheduler_job(
         ScheduledJobName::MonthlyTimestampingObtain.as_str(),
     )
     .await?;
-    let token = run_monthly_timestamping_obtain_job(state, config, digest).await?;
-    Ok(monthly_timestamping_summary(period, &token, started))
+    let (token, request_id) =
+        run_monthly_timestamping_obtain_job_with_reference(state, config, &digest).await?;
+    let mut summary = monthly_timestamping_summary(period, &token, started);
+    if let (Some(crate::archive::AnyArchiveBackend::S3(backend)), Some(verifier)) = (
+        config.archive_backend.as_deref(),
+        config
+            .timestamping_provider
+            .as_deref()
+            .and_then(AnyTimestampingProvider::recovery_verifier),
+    ) {
+        summary.timestamp_context = Some(TimestampRecoveryContext {
+            backend: backend.as_ref().clone(),
+            digest,
+            request_id,
+            token,
+            verifier,
+        });
+    }
+    Ok(summary)
 }
 
 async fn run_daily_envelope_scheduler_job(
     state: &AppState,
     config: &SchedulerConfig,
     started: Instant,
+    lease: Option<crate::server::supabase::SchedulerLease>,
 ) -> Result<JobExecutionSummary, &'static str> {
-    run_daily_envelope_lazy_migration_job(state, config).await?;
-    Ok(daily_envelope_summary(config, started))
+    let identity = lease.and_then(|lease| {
+        if super::recovery_scope::server_owner(
+            ScheduledJobName::DailyEnvelopeLazyMigration.as_str(),
+            lease.scheduled_at,
+        )
+        .ok()
+        .flatten()
+            != Some(lease.owner_id)
+        {
+            return None;
+        }
+        crate::types::MigrationRunIdentity::new(
+            lease
+                .scheduled_at
+                .format(&time::format_description::well_known::Rfc3339)
+                .ok()?,
+            lease.owner_id.hyphenated().to_string(),
+            lease.fencing_token,
+        )
+    });
+    let outcome =
+        run_daily_envelope_lazy_migration_job_with_outcome(state, config, identity.as_ref())
+            .await?;
+    let mut summary = daily_envelope_summary(config, started);
+    if let (Some(identity), Some(rows)) = (identity, outcome.recovery_receipts)
+        && let Some(reference) = crate::types::SchedulerMigrationReference::from_rows(
+            &identity,
+            rows,
+            outcome.batches_executed,
+            outcome.selected_count,
+            outcome.success_count,
+            outcome.failure_count,
+        )
+    {
+        summary.migration_context = Some(MigrationRecoveryContext {
+            identity,
+            reference,
+        });
+    }
+    Ok(summary)
 }
 
 async fn run_quarterly_scheduler_job(
@@ -202,8 +344,31 @@ async fn run_quarterly_scheduler_job(
     job_name: ScheduledJobName,
     started: Instant,
 ) -> Result<JobExecutionSummary, &'static str> {
-    run_quarterly_job(state, config, job_name).await?;
-    Ok(quarterly_reminder_summary(job_name, started))
+    if job_name == ScheduledJobName::QuarterlyRestoreDrillReminder {
+        let completion = match restore_test::run_restore_test_once_with_completion(
+            state,
+            config.restore_test_sample_limit,
+            AuditTrigger::Background,
+        )
+        .await
+        {
+            Ok(completion) => completion,
+            Err(restore_test::RestoreTestOutcome::Failure { error_code }) => {
+                return Err(error_code);
+            }
+            Err(restore_test::RestoreTestOutcome::Success) => {
+                return Err("restore_test_completion_unavailable");
+            }
+        };
+        let mut summary = quarterly_reminder_summary(job_name, started);
+        // Keep the existing reminder result; only add a non-secret count when
+        // the exact successful business result can be bound for recovery.
+        summary.restore_context = Some(completion);
+        Ok(summary)
+    } else {
+        run_quarterly_job(state, config, job_name).await?;
+        Ok(quarterly_reminder_summary(job_name, started))
+    }
 }
 
 async fn run_siem_buffer_flush_job(
@@ -447,11 +612,22 @@ pub(crate) async fn run_monthly_digest_generate_job(
     Ok(signed_digest)
 }
 
+#[cfg(test)]
 pub(crate) async fn run_archive_export_job(
     state: &AppState,
     config: &SchedulerConfig,
     signed_digest: SignedMonthlyDigest,
 ) -> Result<(), &'static str> {
+    run_archive_export_job_with_reference(state, config, &signed_digest)
+        .await
+        .map(|_| ())
+}
+
+async fn run_archive_export_job_with_reference(
+    state: &AppState,
+    config: &SchedulerConfig,
+    signed_digest: &SignedMonthlyDigest,
+) -> Result<(RequestId, ArchiveObjectKey), &'static str> {
     let archive_request_id = RequestId::generate().map_err(|_| "scheduler_request_id_failed")?;
     let archived_at = SourceEventAt::now_utc().map_err(|_| "scheduler_source_event_at_failed")?;
     let export_result = if let Some(archive_backend) = config.archive_backend.as_deref() {
@@ -460,8 +636,8 @@ pub(crate) async fn run_archive_export_job(
             &state.audit_recorder,
             &state.ledger_appender,
             state.incident_recorder.as_ref(),
-            &signed_digest,
-            archive_request_id,
+            signed_digest,
+            archive_request_id.clone(),
             archived_at,
         )
         .await
@@ -472,17 +648,17 @@ pub(crate) async fn run_archive_export_job(
             &state.audit_recorder,
             &state.ledger_appender,
             state.incident_recorder.as_ref(),
-            &signed_digest,
-            archive_request_id,
+            signed_digest,
+            archive_request_id.clone(),
             archived_at,
         )
         .await
     };
 
     match export_result {
-        Ok(_) => {
+        Ok(key) => {
             state.incident_detector.clear_archive_failure();
-            Ok(())
+            Ok((archive_request_id, key))
         }
         Err(error) => {
             record_archive_persistent_incident(state, error.as_error_code()).await;
@@ -491,11 +667,22 @@ pub(crate) async fn run_archive_export_job(
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn run_monthly_timestamping_obtain_job(
     state: &AppState,
     config: &SchedulerConfig,
     signed_digest: SignedMonthlyDigest,
 ) -> Result<TimestampingToken, &'static str> {
+    run_monthly_timestamping_obtain_job_with_reference(state, config, &signed_digest)
+        .await
+        .map(|(token, _)| token)
+}
+
+async fn run_monthly_timestamping_obtain_job_with_reference(
+    state: &AppState,
+    config: &SchedulerConfig,
+    signed_digest: &SignedMonthlyDigest,
+) -> Result<(TimestampingToken, RequestId), &'static str> {
     let period = signed_digest.period.clone();
     let request_id = RequestId::generate().map_err(|_| "scheduler_request_id_failed")?;
     let requested_at = SourceEventAt::now_utc().map_err(|_| "scheduler_source_event_at_failed")?;
@@ -516,7 +703,7 @@ pub(crate) async fn run_monthly_timestamping_obtain_job(
             None => match acquire_token(
                 service,
                 &state.audit_recorder,
-                &signed_digest,
+                signed_digest,
                 request_id.clone(),
                 requested_at.clone(),
             )
@@ -526,7 +713,7 @@ pub(crate) async fn run_monthly_timestamping_obtain_job(
                 Err(error) => {
                     record_timestamping_incident(
                         &state.incident_recorder,
-                        &signed_digest,
+                        signed_digest,
                         error.as_error_code(),
                     )
                     .await;
@@ -575,7 +762,7 @@ pub(crate) async fn run_monthly_timestamping_obtain_job(
     record_digest_timestamping_success(
         &state.audit_recorder,
         &state.ledger_appender,
-        &signed_digest,
+        signed_digest,
         &token,
         &request_id,
         &requested_at,
@@ -583,7 +770,7 @@ pub(crate) async fn run_monthly_timestamping_obtain_job(
     .await
     .map_err(|_| "monthly_timestamping_success_audit_failed")?;
     state.incident_detector.clear_timestamping_failure();
-    Ok(token)
+    Ok((token, request_id))
 }
 
 async fn stored_timestamping_token(
@@ -626,20 +813,34 @@ pub(crate) async fn persist_timestamping_token_to_archive(
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn run_daily_envelope_lazy_migration_job(
     state: &AppState,
     config: &SchedulerConfig,
 ) -> Result<(), &'static str> {
+    run_daily_envelope_lazy_migration_job_with_outcome(state, config, None)
+        .await
+        .map(|_| ())
+}
+async fn run_daily_envelope_lazy_migration_job_with_outcome(
+    state: &AppState,
+    config: &SchedulerConfig,
+    identity: Option<&crate::types::MigrationRunIdentity>,
+) -> Result<
+    crate::server::key_rotation::envelope_migration::RunScheduledEnvelopeMigrationOutcome,
+    &'static str,
+> {
     let outcome = run_scheduled_envelope_migration(
         state.supabase_client.clone(),
         state.ledger_appender.clone(),
         state.master_key_ring.clone(),
         config.envelope_migration_batch_size,
         config.envelope_migration_max_batches,
+        identity,
     )
     .await;
 
-    match &outcome {
+    match outcome {
         Ok(summary) => {
             tracing::info!(
                 job_name = ScheduledJobName::DailyEnvelopeLazyMigration.as_str(),
@@ -653,7 +854,7 @@ pub(crate) async fn run_daily_envelope_lazy_migration_job(
                 "daily envelope lazy migration completed"
             );
             if summary.failure_count == 0 {
-                Ok(())
+                Ok(summary)
             } else {
                 record_envelope_migration_failure_incident(
                     state,
@@ -669,7 +870,7 @@ pub(crate) async fn run_daily_envelope_lazy_migration_job(
                 error = %error,
                 "daily envelope lazy migration failed"
             );
-            let error_code = map_envelope_migration_error(error);
+            let error_code = map_envelope_migration_error(&error);
             record_envelope_migration_failure_incident(state, error_code).await;
             Err(error_code)
         }

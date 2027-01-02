@@ -34,6 +34,10 @@ url = "https://raw.githubusercontent.com/zcash/rust-ecosystem/main/supply-chain/
 criteria = "safe-to-run"
 dev-criteria = "safe-to-run"
 
+[policy.mipsorcu-cli]
+criteria = "safe-to-run"
+dev-criteria = "safe-to-run"
+
 [policy.mipsorcu-orchestrator]
 criteria = "safe-to-run"
 dev-criteria = "safe-to-run"

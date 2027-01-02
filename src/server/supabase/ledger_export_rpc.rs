@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, btree_map::Entry};
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -33,9 +35,82 @@ impl SupabaseClient {
             .await
             .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?;
 
-        rows.into_iter()
-            .map(LedgerVerificationMaterialRow::try_from)
-            .collect()
+        restore_export_rows(rows)
+    }
+
+    pub(crate) async fn export_bounded_ledger_verification_materials(
+        &self,
+        start: LedgerSequenceNo,
+        end: LedgerSequenceNo,
+    ) -> Result<Vec<LedgerVerificationMaterialRow>, SupabaseRpcError> {
+        let params = ExportLedgerVerificationMaterialsParams::from_range(start, end)?;
+        let response = self
+            .post_rpc("rpc_export_ledger_verification_materials", &params)
+            .await?;
+        let rows: Vec<LedgerVerificationMaterialResponse> =
+            super::auxiliary_verification_rpc::bounded_verification_json(response, 4 * 1024 * 1024)
+                .await?;
+        restore_export_rows(rows)
+    }
+}
+
+fn restore_export_rows(
+    rows: Vec<LedgerVerificationMaterialResponse>,
+) -> Result<Vec<LedgerVerificationMaterialRow>, SupabaseRpcError> {
+    let rows: Vec<_> = rows
+        .into_iter()
+        .map(LedgerVerificationMaterialRow::try_from)
+        .collect::<Result<_, _>>()?;
+    validate_repeated_key_material(&rows)?;
+    Ok(rows)
+}
+
+/// The export RPC joins one immutable key registry row by signature key version.
+/// Every occurrence of a version in one response must therefore agree on its
+/// key material, including absence. Do not let downstream deduplication hide
+/// contradictions in another row.
+fn validate_repeated_key_material(
+    rows: &[LedgerVerificationMaterialRow],
+) -> Result<(), SupabaseRpcError> {
+    let mut by_version = BTreeMap::new();
+    for row in rows {
+        match by_version.entry(row.signature_key_version) {
+            Entry::Vacant(entry) => {
+                entry.insert(row);
+            }
+            Entry::Occupied(entry) => {
+                let previous = entry.get();
+                if previous.pk_key_version != row.pk_key_version
+                    || previous.pk_algorithm != row.pk_algorithm
+                    || previous.pk_status != row.pk_status
+                    || !same_public_key_material(
+                        previous.pk_public_key.as_deref(),
+                        row.pk_public_key.as_deref(),
+                    )
+                {
+                    return Err(SupabaseRpcError::InvalidResponse(
+                        "export ledger verification materials RPC returned conflicting key material for signature_key_version"
+                            .to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn same_public_key_material(left: Option<&str>, right: Option<&str>) -> bool {
+    if left == right {
+        return true;
+    }
+    // Equivalent bytea hex spellings denote the same key bytes. Keep existing
+    // per-row restoration/error handling for identical projections.
+    match (left, right) {
+        (Some(left), Some(right)) => match (decode_bytea_hex(left), decode_bytea_hex(right)) {
+            (Ok(left), Ok(right)) => left == right,
+            _ => false,
+        },
+        _ => false,
     }
 }
 

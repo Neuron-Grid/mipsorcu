@@ -37,3 +37,6 @@ target/
 supabase/.temp/
 supabase/.branches
 supabase/supabase/
+
+# Local runtime data may contain secret material.
+/mipsorcu-data/

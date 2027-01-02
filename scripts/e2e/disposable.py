@@ -1,6 +1,7 @@
 """Run product checks inside a disposable, loopback-only Docker network namespace."""
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -15,6 +16,7 @@ import tempfile
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, suppress
 from functools import partial
 from http.client import HTTPConnection
@@ -264,6 +266,368 @@ def runner_command(docker, runner, *args):
     ]
 
 
+def bootstrap_disposable_signing_key(docker, runner, psql, config, public_key):
+    """Exercise the actual initial-key command only against the owned empty DB."""
+    def state():
+        return checked(
+            "read disposable ledger bootstrap state", psql,
+            data=b"""SELECT count(*) FROM public.ledger_entries;
+SELECT count(*) FROM public.ledger_chain_state;
+SELECT count(*) FROM public.ledger_chain_state WHERE chain_id='global'
+ AND last_sequence_no=0 AND last_entry_hash=decode(repeat('00',32),'hex');
+SELECT count(*) FROM public.ledger_signing_public_keys;
+SELECT key_version, encode(public_key,'hex'), algorithm, status,
+ created_at IS NOT NULL, activated_at IS NOT NULL, retired_at IS NULL
+ FROM public.ledger_signing_public_keys ORDER BY key_version;
+SELECT count(*) FROM public.audit_events WHERE action IN ('signature_key_created','signature_key_activated');
+SELECT count(*) FROM public.ledger_entries l JOIN public.audit_events a
+ ON l.source_event_id=a.id AND l.request_id=a.request_id AND l.entry_type=a.action
+ WHERE l.signature_key_version=1 AND l.result='success' AND a.result='success'
+ AND ((l.sequence_no=1 AND l.entry_type='signature_key_created'
+       AND l.previous_entry_hash=decode(repeat('00',32),'hex'))
+      OR (l.sequence_no=2 AND l.entry_type='signature_key_activated'
+          AND l.previous_entry_hash=(SELECT entry_hash FROM public.ledger_entries WHERE sequence_no=1)));
+SELECT count(*) FROM public.ledger_chain_state g JOIN public.ledger_entries l
+ ON l.sequence_no=2 AND g.last_sequence_no=l.sequence_no AND g.last_entry_hash=l.entry_hash
+ WHERE g.chain_id='global';
+""",
+        ).strip()
+
+    def command(stage):
+        return checked("disposable signature-key bootstrap " + stage,
+            runner_command(docker, runner, stage), data=json.dumps(config).encode())
+
+    if state() != b"0\n1\n1\n0\n0\n0\n0":
+        raise RuntimeError("disposable signing-key bootstrap did not start at genesis")
+    fingerprint = hashlib.sha256(bytes.fromhex(public_key)).hexdigest()
+    if command("_bootstrap") != ("signature_key_bootstrapped key_version=1 public_key_fingerprint="
+                                  + fingerprint + "\n").encode():
+        raise RuntimeError("unexpected bootstrap receipt")
+    active = b"2\n1\n0\n1\n1|" + public_key.encode() + b"|ed25519|active|t|t|t\n2\n2\n1"
+    if state() != active:
+        raise RuntimeError("disposable bootstrap did not persist the exact audit and ledger pair")
+    report = json.loads(command("_bootstrap_verify"))
+    if (report.get("valid") is not True or report.get("checked_count") != 2
+        or report.get("first_sequence_no") != 1 or report.get("last_sequence_no") != 2):
+        raise RuntimeError("bootstrap self-signed ledger verification failed")
+    def snapshot():
+        # All values are public registry, audit metadata and signed ledger
+        # records from the owned fixture. Compare in memory, never log them.
+        return json.loads(checked("read exact disposable bootstrap history", psql,
+            data=b"""SELECT jsonb_build_object(
+ 'registry',(SELECT jsonb_agg(to_jsonb(k) ORDER BY key_version) FROM public.ledger_signing_public_keys k),
+ 'audit',(SELECT jsonb_agg(to_jsonb(a) ORDER BY id) FROM public.audit_events a),
+ 'ledger',(SELECT jsonb_agg(to_jsonb(l) ORDER BY sequence_no) FROM public.ledger_entries l),
+ 'head',(SELECT jsonb_agg(to_jsonb(g) ORDER BY chain_id) FROM public.ledger_chain_state g));"""))
+    initial = snapshot()
+    if (set(initial) != {"registry", "audit", "ledger", "head"}
+        or not all(isinstance(initial[k], list) for k in initial)
+        or len(initial["registry"]) != 1 or len(initial["audit"]) != 2
+        or len(initial["ledger"]) != 2 or len(initial["head"]) != 1):
+        raise RuntimeError("disposable signing-key history snapshot was invalid")
+    if (command("_bootstrap_reject") != b"rejected\n" or state() != active
+        or snapshot() != initial):
+        raise RuntimeError("repeated bootstrap changed the ledger")
+    print("Passed disposable signing-key bootstrap, signed ledger and repeat rejection", flush=True)
+
+
+def rotation_snapshot(psql):
+    # Only query the freshly created, owned disposable database. The ciphertext
+    # and wrapped envelopes remain in memory for comparison, never in logs.
+    raw = checked(
+        "snapshot disposable encrypted rows",
+        [*psql, "-c", "SELECT coalesce(jsonb_agg(to_jsonb(sv) ORDER BY id), '[]') "
+         "FROM public.secret_versions sv"],
+    )
+    rows = json.loads(raw)
+    if not isinstance(rows, list) or not 2 <= len(rows) <= 100:
+        raise RuntimeError("unexpected disposable rotation fixture size")
+    return rows
+
+
+def check_rotation_rows(before, after):
+    if not 2 <= len(before) <= 100 or len(before) != len(after):
+        raise RuntimeError("disposable rotation row count changed")
+    mutable = {"wrapped_dek", "key_version", "kek_version"}
+    for old, new in zip(before, after):
+        if (
+            old.get("dek_wrap_algorithm") != "envvar-xchacha-v2"
+            or old.get("encrypted_data_key") is not None
+            or old.get("key_version") != 1 or old.get("kek_version") != 1
+            or new.get("key_version") != 2 or new.get("kek_version") != 2
+            or not isinstance(old.get("wrapped_dek"), str)
+            or not isinstance(new.get("wrapped_dek"), str)
+            or not re.fullmatch(r"\\x[0-9a-f]{144}", old["wrapped_dek"])
+            or not re.fullmatch(r"\\x[0-9a-f]{144}", new["wrapped_dek"])
+            or old["wrapped_dek"] == new["wrapped_dek"]
+            or {k: v for k, v in old.items() if k not in mutable}
+                != {k: v for k, v in new.items() if k not in mutable}
+        ):
+            raise RuntimeError("disposable KEK rotation changed an unexpected field")
+
+
+def run_disposable_kek_rotation(docker, runner, psql, config):
+    before = rotation_snapshot(psql)
+    candidates = [row for row in before
+                  if row.get("created_by_device_id") == "e2e-cli"
+                  and row.get("version") == 2]
+    if len(candidates) != 1 or any(
+        row.get("dek_wrap_algorithm") != "envvar-xchacha-v2"
+        or row.get("key_version") != 1 or row.get("kek_version") != 1
+        for row in before
+    ):
+        raise RuntimeError("unexpected disposable old-key fixture")
+    ident = str(uuid.UUID(candidates[0]["secret_id"]))
+    last = int(checked("read disposable ledger boundary", [*psql, "-c",
+        "SELECT coalesce(max(sequence_no), 0) FROM public.ledger_entries"]).strip())
+    if last <= 0:
+        raise RuntimeError("missing disposable ledger history")
+    size = len(before)
+    batch_count = (size + 1) // 2
+    rotation = {"original_count": size, "secret_id": ident,
+                "ledger_end": last + batch_count + 2}
+    checked(
+        "execute disposable administrative KEK lifecycle",
+        runner_command(docker, runner, "_kek_rotation"),
+        data=json.dumps(config | {"rotation": rotation}).encode(),
+        timeout=120,
+        visible=True,
+    )
+    after = rotation_snapshot(psql)
+    check_rotation_rows(before, after)
+    # Each rotation audit event must bind to its own successful signed ledger
+    # event, with the same request ID and the expected version/count payload.
+    evidence = json.loads(checked(
+        "verify disposable rotation audit and ledger bindings",
+        [*psql, "-c", """
+SELECT coalesce(jsonb_agg(jsonb_build_object(
+  'action', a.action, 'type', l.entry_type,
+  'metadata', a.metadata_json - 'source_event_at', 'payload', l.payload
+) ORDER BY l.sequence_no), '[]')
+FROM public.audit_events a
+JOIN public.ledger_entries l ON l.source_event_id = a.id
+  AND l.request_id = a.request_id
+WHERE a.action IN ('key_rotation_start', 'key_rotation_reencrypt', 'key_rotation_complete')
+  AND a.result = 'success' AND l.result = 'success'
+  AND a.key_version = 2 AND l.signature_algorithm = 'ed25519'
+  AND octet_length(l.signature) = 64 AND l.signature_key_version = 1
+"""],
+    ))
+    expected = []
+    versions = {"old_key_version": 1, "new_key_version": 2}
+    expected.append(("key_rotation_start", "key_rotation_started", versions))
+    remaining = size
+    while remaining:
+        processed = min(2, remaining)
+        remaining -= processed
+        expected.append(("key_rotation_reencrypt", "key_rotation_reencrypted",
+                         versions | {"batch_size": processed,
+                                     "processed_count": processed,
+                                     "remaining_count": remaining}))
+    expected.append(("key_rotation_complete", "key_rotation_completed",
+                     versions | {"remaining_count": 0}))
+    if evidence != [{"action": action, "type": kind, "metadata": data, "payload": data}
+                    for action, kind, data in expected]:
+        raise RuntimeError("disposable KEK audit/ledger evidence mismatch")
+    counts = checked("verify global old-key retirement and event counts", [*psql, "-c", """
+SELECT (SELECT count(*) FROM public.secret_versions WHERE key_version = 1 OR kek_version = 1)
+ || ':' || (SELECT count(*) FROM public.audit_events
+    WHERE action IN ('key_rotation_start', 'key_rotation_reencrypt', 'key_rotation_complete'))
+ || ':' || (SELECT count(*) FROM public.ledger_entries
+    WHERE entry_type IN ('key_rotation_started', 'key_rotation_reencrypted', 'key_rotation_completed'))
+"""])
+    if counts.strip() != f"0:{len(expected)}:{len(expected)}".encode():
+        raise RuntimeError("disposable key retirement or event count mismatch")
+    print("Passed disposable KEK rotation, immutable rows and bound audit/ledger evidence", flush=True)
+
+
+def run_disposable_scheduler_recovery(docker, runner, psql, config):
+    # The product runner has stopped. Only these disposable fixtures claim/release
+    # a slot; the recovery CLI must never write to any of these tables.
+    job = "monthly_archive_upload"
+    owner = "00000000-0000-4000-8000-000000000001"
+    lease_sql = f"'{job}', '{owner}'"
+
+    def snapshot():
+        raw = checked("read disposable recovery fixture", [*psql, "-c", f"""
+SELECT jsonb_build_object(
+  'run', (SELECT to_jsonb(r) FROM public.scheduler_job_runs r WHERE job_name = '{job}'),
+  'lease', (SELECT to_jsonb(l) FROM public.scheduler_locks l WHERE job_name = '{job}'),
+  'audit_count', (SELECT count(*) FROM public.audit_events),
+  'ledger_count', (SELECT count(*) FROM public.ledger_entries)
+)
+"""])
+        return json.loads(raw)
+
+    def observe(expected):
+        before = snapshot()
+        result = json.loads(checked(
+            "observe disposable scheduler recovery status",
+            runner_command(docker, runner, "_scheduler_recovery_status"),
+            data=json.dumps(config | {"recovery_job": job}).encode(),
+            timeout=60,
+        ))
+        if result.get("outcome") != expected or result.get("release_authorized") is not False or result.get("retry_authorized") is not False:
+            raise RuntimeError("unexpected recovery authorization or outcome")
+        observed = result.get("snapshot", {})
+        if observed.get("job_name") != job:
+            raise RuntimeError("recovery snapshot job mismatch")
+        for kind in ("run", "lease"):
+            row = before[kind]
+            actual = observed.get(kind)
+            if row is None:
+                if actual is not None or kind not in observed:
+                    raise RuntimeError("unexpected recovery row")
+                continue
+            if not isinstance(actual, dict) or any(
+                actual.get(key) != row[key] for key in ("owner_id", "fencing_token")
+            ):
+                raise RuntimeError("recovery snapshot generation mismatch")
+            # JSON timestamp spelling may differ; compare the actual UTC instant.
+            from datetime import datetime
+            source_slot = row["last_scheduled_at" if kind == "run" else "scheduled_at"]
+            if datetime.fromisoformat(actual["scheduled_at"]) != datetime.fromisoformat(source_slot):
+                raise RuntimeError("recovery snapshot slot mismatch")
+            if kind == "run" and actual.get("status") != row["status"]:
+                raise RuntimeError("recovery snapshot status mismatch")
+        if snapshot() != before:
+            raise RuntimeError("read-only recovery CLI changed persistent state")
+
+    observe("no_persisted_run_observed")
+    claim = json.loads(checked("claim disposable scheduler slot", [*psql, "-c",
+        f"select public.rpc_acquire_scheduler_lock({lease_sql}, statement_timestamp() - interval '1 second', 3600)"]))
+    if claim != {"acquired": True, "fencing_token": 1}:
+        raise RuntimeError("unexpected disposable scheduler claim")
+    observe("lease_observed_active")
+    if checked("release disposable scheduler lease", [*psql, "-c",
+        f"select public.rpc_release_scheduler_lock({lease_sql}, 1)"]).strip() != b"t":
+        raise RuntimeError("disposable scheduler fixture release failed")
+    observe("reconciliation_required")
+    print("Passed disposable operator scheduler recovery status, role boundary and no state mutation", flush=True)
+
+
+
+def run_disposable_scheduler_settlement(docker, runner, psql, config):
+    """Verify runner receipt against independent SQL in the owned database."""
+    from datetime import datetime
+
+    initial = checked("check fresh scheduler settlement fixtures", [*psql, "-c", """
+SELECT count(*) FROM public.scheduler_job_runs
+WHERE job_name IN ('monthly_hash_chain_verify','monthly_signature_verify')
+"""]).strip()
+    if initial != b"0":
+        raise RuntimeError("scheduler settlement fixture was not fresh")
+    result = json.loads(checked(
+        "execute real scheduler and operator settlement CLI",
+        runner_command(docker, runner, "_scheduler_settlement"),
+        data=json.dumps(config).encode(), timeout=240,
+    ))
+    observed = json.loads(checked(
+        "independent disposable scheduler settlement state", [*psql, "-c", """
+SELECT jsonb_build_object(
+  'runs', (SELECT jsonb_object_agg(r.job_name,to_jsonb(r))
+    FROM public.scheduler_job_runs r
+    WHERE r.job_name IN ('monthly_hash_chain_verify','monthly_signature_verify')),
+  'entries', (SELECT jsonb_agg(jsonb_build_object(
+    'id',l.id,'sequence_no',l.sequence_no,'entry_hash',l.entry_hash,
+    'entry_type',l.entry_type,'payload',l.payload,'request_id',l.request_id,
+    'source_event_id',l.source_event_id,'audit_id',a.id,'audit_request_id',a.request_id,
+    'audit_action',a.action,'audit_result',a.result,'audit_metadata',a.metadata_json
+  ) ORDER BY l.sequence_no)
+    FROM public.ledger_entries l LEFT JOIN public.audit_events a ON a.id=l.source_event_id
+    WHERE l.entry_type IN ('scheduler_job_completed','scheduler_job_reconciled')
+      AND l.payload ->> 'job_name' IN ('monthly_hash_chain_verify','monthly_signature_verify')),
+  'starts', (SELECT jsonb_agg(jsonb_build_object('id',a.id,'request_id',a.request_id,'metadata',a.metadata_json))
+    FROM public.audit_events a WHERE a.action='scheduler_job_started' AND a.result='success'
+      AND a.metadata_json->>'job_name'='monthly_hash_chain_verify'),
+  'reconciliation_audits', (SELECT count(*) FROM public.audit_events
+    WHERE action='scheduler_job_reconciled')
+)
+"""],
+    ))
+    positive = "monthly_hash_chain_verify"
+    negative = "monthly_signature_verify"
+    runs = observed["runs"]
+    if set(runs) != {positive, negative}:
+        raise RuntimeError("unexpected disposable scheduler run set")
+    for job, key, status in (
+        (positive, "positive", "completed"), (negative, "negative", "started"),
+    ):
+        held = result[key]
+        row = runs[job]
+        if (
+            row["status"] != status
+            or row["owner_id"] != held["owner_id"]
+            or row["fencing_token"] != held["fencing_token"]
+            or datetime.fromisoformat(row["last_scheduled_at"])
+                != datetime.fromisoformat(held["scheduled_at"])
+        ):
+            raise RuntimeError("independent scheduler run identity/status mismatch")
+    entries = observed["entries"]
+    if not isinstance(entries, list) or len(entries) != 2 or observed["reconciliation_audits"] != 1:
+        raise RuntimeError("expected one original completion and one reconciliation audit/ledger")
+    original, reconciled = entries
+    starts = observed["starts"]
+    if not isinstance(starts, list) or len(starts) != 1:
+        raise RuntimeError("missing or ambiguous independent start audit")
+    start = starts[0]
+    completion = result["completion"]
+    settled = result["settled"]
+    if (
+        original["entry_type"] != "scheduler_job_completed"
+        or original["id"] != completion["ledger_entry_id"]
+        or original["entry_hash"] != completion["entry_hash"]
+        or original["sequence_no"] != completion["sequence_no"]
+        or original["audit_id"] != completion["audit_event_id"]
+        or original["request_id"] != completion["request_id"]
+        or reconciled["entry_type"] != "scheduler_job_reconciled"
+        or reconciled["id"] != settled["ledger_entry_id"]
+        or reconciled["sequence_no"] != settled["sequence_no"]
+        or reconciled["entry_hash"] != "\\x" + settled["entry_hash"]
+        or reconciled["payload"]["start_audit_event_id"] != start["id"]
+        or completion["start_audit_event_id"] != start["id"]
+        or not isinstance(completion.get("completion_ack_binding"), str)
+        or len(completion["completion_ack_binding"]) != 64
+        or any(c not in "0123456789abcdef" for c in completion["completion_ack_binding"])
+        or any(record["completion_ack_binding"] != completion["completion_ack_binding"] for record in (
+            original["payload"], original["audit_metadata"], reconciled["payload"], reconciled["audit_metadata"]
+        ))
+        or start["request_id"] == original["request_id"]
+        or start["metadata"]["source_event_at"] != start["metadata"]["started_at"]
+        or start["metadata"]["started_at"] != original["audit_metadata"]["started_at"]
+        or any(start["metadata"][key] != original["payload"][key] for key in (
+            "job_name", "scheduled_at", "scheduler_owner_id", "scheduler_generation"
+        ))
+        or reconciled["payload"]["target_sequence_no"] != original["sequence_no"]
+        or reconciled["payload"]["reconciled_entry_hash"] != original["entry_hash"][2:]
+    ):
+        raise RuntimeError("independent completion/reconciliation receipt mismatch")
+    for entry in entries:
+        payload = entry["payload"]
+        audit = entry["audit_metadata"]
+        if (
+            payload["job_name"] != positive
+            or entry["source_event_id"] != entry["audit_id"]
+            or entry["request_id"] != entry["audit_request_id"]
+            or entry["audit_result"] != "success"
+            or entry["audit_action"] != entry["entry_type"]
+            or payload["scheduler_owner_id"] != runs[positive]["owner_id"]
+            or payload["scheduler_generation"] != runs[positive]["fencing_token"]
+            or datetime.fromisoformat(payload["scheduled_at"])
+                != datetime.fromisoformat(runs[positive]["last_scheduled_at"])
+            or any(audit[name] != payload[name] for name in (
+                "job_name", "scheduled_at", "scheduler_owner_id", "scheduler_generation"
+            ))
+        ):
+            raise RuntimeError("independent signed scheduler/audit tuple mismatch")
+    print(
+        "Passed disposable scheduler settlement: real scope-bound completion, "
+        "missing proof and live-process refusal, atomic reconciliation, role boundary, "
+        "no replay and independent signed ledger verification",
+        flush=True,
+    )
+
+
 def run_outage_scenario(docker, runner, postgres, postgrest, run_id, config):
     expected_identity = [
         postgrest,
@@ -390,15 +754,42 @@ def prepare_test_images(docker, pull):
             raise RuntimeError(f"pinned test image {image} identity is invalid")
 
 
-def run(binary, pull, stage_command):
-    docker = local_docker()
-    source = Path(__file__).resolve().parent
+def linux_elf(binary, label):
     binary = binary.resolve(strict=True)
     if not binary.is_file():
-        raise RuntimeError("a Linux mipsorcu ELF binary is required")
+        raise RuntimeError(f"a Linux {label} ELF binary is required")
     with binary.open("rb") as executable:
         if executable.read(4) != b"\x7fELF":
-            raise RuntimeError("a Linux mipsorcu ELF binary is required")
+            raise RuntimeError(f"a Linux {label} ELF binary is required")
+    return binary
+
+
+def run(binary, pull, stage_command, cli_binary=None, mixed_fixture_binary=None, scheduler_fixture_binary=None):
+    source = Path(__file__).resolve().parent
+    binary = linux_elf(binary, "mipsorcu")
+    if cli_binary is not None:
+        if stage_command != "_suite":
+            raise RuntimeError("the client test belongs only to the product E2E suite")
+        cli_binary = linux_elf(cli_binary, "mipsorcu-cli")
+        if cli_binary.samefile(binary):
+            raise RuntimeError("the client and server test binaries must be distinct")
+    if stage_command in ("_mixed_rotation", "_scheduler_business_recovery"):
+        if mixed_fixture_binary is None:
+            raise RuntimeError("mixed rotation requires its separately built Linux fixture example")
+        mixed_fixture_binary = linux_elf(mixed_fixture_binary, "disposable legacy fixture")
+        if mixed_fixture_binary.samefile(binary):
+            raise RuntimeError("the disposable fixture and product binaries must be distinct")
+    elif mixed_fixture_binary is not None:
+        raise RuntimeError("legacy fixture binary is valid only in mixed rotation or business recovery mode")
+    if stage_command == "_scheduler_business_recovery":
+        if scheduler_fixture_binary is None:
+            raise RuntimeError("business recovery requires its separate Linux libtest executable")
+        scheduler_fixture_binary = linux_elf(scheduler_fixture_binary, "disposable scheduler libtest")
+        if scheduler_fixture_binary.samefile(binary) or scheduler_fixture_binary.samefile(mixed_fixture_binary):
+            raise RuntimeError("business fixture executables must be distinct")
+    elif scheduler_fixture_binary is not None:
+        raise RuntimeError("scheduler fixture binary is valid only in business recovery mode")
+    docker = local_docker()
     prepare_test_images(docker, pull)
     if stage_command == "_prepare_images_only":
         print("Pinned disposable test images are locally available")
@@ -410,7 +801,7 @@ def run(binary, pull, stage_command):
     image = f"mipsorcu-disposable-e2e:{run_id}"
     password = secrets.token_hex(24)
     jwks, tokens, users = create_auth(
-        include_other_user=stage_command == "_failure_injection_auth",
+        include_other_user=stage_command in ("_failure_injection_auth", "_mixed_rotation"),
     )
     config = {
         "jwks": jwks,
@@ -433,9 +824,18 @@ def run(binary, pull, stage_command):
         },
         "owner": tokens["owner"],
         "auditor": tokens["auditor"],
+        "test_cli": cli_binary is not None,
     }
-    if stage_command == "_failure_injection_auth":
+    if stage_command in ("_failure_injection_auth", "_mixed_rotation"):
         config["other_user"] = tokens["other_user"]
+    if stage_command in ("_mixed_rotation", "_scheduler_business_recovery"):
+        config["mixed_owner_id"] = users["owner"]
+        config["mixed_new_key"] = secrets.token_hex(32)
+        config["environment"].update({
+            "MIPSORCU_SCHEDULER_ENABLED": "false",
+            "MIPSORCU_RESTORE_TEST_STARTUP_DELAY_SECONDS": "3600",
+            "MIPSORCU_INTEGRITY_CHECK_STARTUP_DELAY_SECONDS": "3600",
+        })
     if stage_command == "_outage_server":
         config["environment"]["MIPSORCU_HEALTH_READINESS_POLL_INTERVAL_SECONDS"] = "1"
     if stage_command == "_failure_injection_audit":
@@ -448,6 +848,12 @@ def run(binary, pull, stage_command):
     ):
         shutil.copy2(binary, Path(stage) / "mipsorcu")
         shutil.copy2(source / "disposable.py", stage)
+        if mixed_fixture_binary is not None:
+            shutil.copy2(mixed_fixture_binary, Path(stage) / "disposable_legacy_fixture")
+        if scheduler_fixture_binary is not None:
+            shutil.copy2(scheduler_fixture_binary, Path(stage) / "disposable_scheduler_fixture")
+        if cli_binary is not None:
+            shutil.copy2(cli_binary, Path(stage) / "mipsorcu-cli")
         if stage_command == "_failure_injection_auth":
             test_source = source.parent / "failure-injection"
             test_stage = Path(stage) / "failure-injection"
@@ -457,6 +863,11 @@ def run(binary, pull, stage_command):
             test_stage = Path(stage)
             paths = {
                 "_outage_server": (),
+                "_scheduler_settlement": ("disposable_scheduler_settlement.py",),
+                "_auxiliary_activation": ("disposable_auxiliary_activation.py",),
+                "_scheduler_business_recovery": ("disposable_auxiliary_activation.py",
+                    "disposable_scheduler_business_recovery.py", "disposable_scheduler_settlement.py"),
+                "_mixed_rotation": ("disposable_mixed_rotation.py",),
                 "_failure_injection_auditor_boundary": (),
                 "_failure_injection_audit": ("disposable_audit.py",),
                 "_failure_injection_readonly_fallback": (
@@ -469,6 +880,7 @@ def run(binary, pull, stage_command):
                     *(file.name for file in source.glob("0[0-7]-*.sh")),
                     "lib.sh",
                     "run-all.sh",
+                    *(("disposable_cli.py", "disposable_scheduler_settlement.py") if cli_binary is not None else ()),
                 ),
             }[stage_command]
         for path in paths:
@@ -637,10 +1049,8 @@ BEGIN
   END IF;
 END
 $fixture$;
-SELECT status || ':' || replayed
-FROM public.rpc_register_ledger_signing_public_key(1, decode(:'public_key', 'hex'));
-COMMIT;
 """
+        fixture += "COMMIT;\n"
         result = checked(
             "seed disposable identities and initial public key",
             [
@@ -652,8 +1062,8 @@ COMMIT;
             ],
             data=fixture.encode(),
         )
-        if result.strip() != b"active:false":
-            raise RuntimeError("initial test signing key was not newly activated")
+        if result.strip():
+            raise RuntimeError("unexpected disposable identity fixture output")
         postgrest = create_container(
             docker,
             cleanup,
@@ -672,7 +1082,21 @@ COMMIT;
             },
             [],
         )
-        if stage_command == "_outage_server":
+        bootstrap_disposable_signing_key(docker, runner, psql, config, key)
+        if stage_command == "_mixed_rotation":
+            from disposable_mixed_rotation import run_mixed_e2e
+
+            run_mixed_e2e(docker, runner, postgres, run_id, psql, config, key, checked, runner_command)
+        elif stage_command == "_scheduler_business_recovery":
+            from disposable_scheduler_business_recovery import run_business_recovery_e2e
+            run_business_recovery_e2e(docker, runner, postgres, run_id, psql, config, key, checked, runner_command)
+        elif stage_command == "_auxiliary_activation":
+            from disposable_auxiliary_activation import run_activation_e2e
+
+            run_activation_e2e(docker, runner, postgres, run_id, psql, config, key, checked, runner_command)
+        elif stage_command == "_scheduler_settlement":
+            run_disposable_scheduler_settlement(docker, runner, psql, config)
+        elif stage_command == "_outage_server":
             run_outage_scenario(docker, runner, postgres, postgrest, run_id, config)
         else:
             label = {
@@ -691,6 +1115,11 @@ COMMIT;
                 timeout=420,
                 visible=True,
             )
+            if cli_binary is not None:
+                # The original suite has returned only after stopping its writer.
+                run_disposable_scheduler_settlement(docker, runner, psql, config)
+                run_disposable_kek_rotation(docker, runner, psql, config)
+                run_disposable_scheduler_recovery(docker, runner, psql, config)
     print("Disposable E2E resources removed.")
 
 
@@ -706,6 +1135,7 @@ class Gateway(BaseHTTPRequestHandler):
         audit_boundary_capture,
         audit_boundary_events,
         audit_boundary_lock,
+        scheduler_settlement_fault=None,
         **kwargs,
     ):
         self.jwks = jwks
@@ -716,6 +1146,7 @@ class Gateway(BaseHTTPRequestHandler):
         self.audit_boundary_capture = audit_boundary_capture
         self.audit_boundary_events = audit_boundary_events
         self.audit_boundary_lock = audit_boundary_lock
+        self.scheduler_settlement_fault = scheduler_settlement_fault
         super().__init__(*args, **kwargs)
 
     def log_message(self, *_args):
@@ -739,6 +1170,17 @@ class Gateway(BaseHTTPRequestHandler):
             self.send_error(413)
             return
         request_body = self.rfile.read(length)
+        if self.scheduler_settlement_fault is not None:
+            fault = self.scheduler_settlement_fault.disposition(
+                self.command, self.path, request_body
+            )
+            if fault is not None:
+                status, body = fault
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps(body).encode())
+                return
         event = None
         if self.audit_boundary_capture.is_set():
             event = {"method": self.command, "path": self.path}
@@ -813,6 +1255,10 @@ class Gateway(BaseHTTPRequestHandler):
                     return
             else:
                 body = response.read()
+            if self.scheduler_settlement_fault is not None:
+                self.scheduler_settlement_fault.observed(
+                    self.command, self.path, request_body, response.status, body,
+                )
             if response.status >= 300:
                 try:
                     code = json.loads(body).get("code")
@@ -1147,6 +1593,64 @@ def outage_probe(phase):
         print(uuid.UUID(result["secret_id"]))
 
 
+def prepare_rotated_keyring(app_env, scratch, rotation):
+    # No live key material: version 1 exists only in the test configuration,
+    # and version 2 is generated in this disposable runner.
+    keyring = Path(scratch) / "rotation-keys"
+    keyring.mkdir(mode=0o700)
+    old = app_env.pop("MIPSORCU_MASTER_KEY")
+    app_env.pop("MIPSORCU_KEY_VERSION")
+    new = secrets.token_hex(32)
+    if new == old:
+        raise RuntimeError("disposable KEK fixture collision")
+    (keyring / "1.key").write_text(old)
+    (keyring / "2.key").write_text(new)
+    app_env["MIPSORCU_MASTER_KEY_DIR"] = str(keyring)
+    app_env["MIPSORCU_ACTIVE_KEY_VERSION"] = "2"
+
+    def command(label, *args):
+        return checked(label, ["mipsorcu", "key-rotation", *args], env=app_env)
+
+    def remaining():
+        status = json.loads(command("disposable rotation status", "status",
+                                    "--key-version", "1", "--format", "json"))
+        value = status.get("key_rotation", {})
+        if value.get("key_version") != 1 or type(value.get("remaining_count")) is not int:
+            raise RuntimeError("invalid disposable rotation status")
+        return value["remaining_count"]
+
+    count = rotation["original_count"]
+    if type(count) is not int or not 2 <= count <= 100 or remaining() != count:
+        raise RuntimeError("invalid disposable rotation count")
+    versions = ("--old-key-version", "1", "--new-key-version", "2")
+    command("disposable rotation start", "start", *versions)
+    while count:
+        expected = min(count, 2)
+        result = command("disposable bounded rewrap", "rewrap-v02", *versions,
+                         "--batch-limit", "2")
+        count -= expected
+        if not re.fullmatch(
+            rb"key_rotation_rewrap_v02 request_id=[0-9a-f-]{36} processed_count="
+            + str(expected).encode() + rb" remaining_count=" + str(count).encode()
+            + rb" old_key_version=1 new_key_version=2\n", result
+        ) or remaining() != count:
+            raise RuntimeError("disposable rotation result mismatch")
+    command("disposable rotation complete", "complete", *versions)
+    if remaining() != 0:
+        raise RuntimeError("disposable rotation did not finish")
+    # Exclude the old key before launching any writer again.
+    (keyring / "1.key").unlink()
+    end = rotation["ledger_end"]
+    if type(end) is not int or end <= 0:
+        raise RuntimeError("invalid disposable ledger boundary")
+    evidence = json.loads(checked("verify rotation ledger signatures",
+        ["mipsorcu", "auditor", "verify", "--from-sequence", "1", "--to-sequence",
+         str(end), "--format", "json"], env=app_env))
+    if (evidence.get("valid") is not True or evidence.get("checked_count") != end
+        or evidence.get("first_sequence_no") != 1 or evidence.get("last_sequence_no") != end):
+        raise RuntimeError("disposable rotation ledger verification failed")
+
+
 def suite(stage):
     require_isolated_runner()
     config = (
@@ -1168,6 +1672,30 @@ def suite(stage):
                 "MIPSORCU_SCHEDULER_LOCAL_ARCHIVE_DIR": f"{scratch}/scheduler-archive",
             }
         )
+        if stage == "_mixed_fixture_verify":
+            sys.stdout.buffer.write(checked(
+                "verify four converted synthetic versions",
+                [str(INPUTS / "disposable_legacy_fixture"), "--verify"],
+                data=json.dumps({
+                    "owner": config["mixed_owner_id"],
+                    "legacy_id": config["mixed_legacy_id"],
+                    "v02_id": config["mixed_v02_id"],
+                    "key": app_env["MIPSORCU_MASTER_KEY"],
+                    "rows": config["mixed_verify_rows"],
+                }).encode(), env=env, timeout=30,
+            ))
+            return
+
+        if stage == "_mixed_fixture":
+            # The example receives only ephemeral synthetic values over stdin.
+            sys.stdout.buffer.write(checked(
+                "generate disposable legacy rows", [str(INPUTS / "disposable_legacy_fixture")],
+                data=json.dumps({"owner": config["mixed_owner_id"],
+                                 "old_key": app_env["MIPSORCU_MASTER_KEY"]}).encode(),
+                env=env, timeout=30,
+            ))
+            return
+
         if stage == "_public_key":
             sys.stdout.buffer.write(
                 checked(
@@ -1216,6 +1744,13 @@ def suite(stage):
             from disposable_ledger import LedgerSignatureFault
 
             ledger_fault = LedgerSignatureFault()
+        scheduler_settlement_fault = None
+        if stage == "_scheduler_settlement":
+            from disposable_scheduler_settlement import SchedulerSettlementFault
+            scheduler_settlement_fault = SchedulerSettlementFault()
+        elif stage == "_scheduler_business_fixture":
+            from disposable_scheduler_business_recovery import BusinessRecoveryObservation
+            scheduler_settlement_fault = BusinessRecoveryObservation()
         with ThreadingHTTPServer(
             (LOOPBACK, API_PORT),
             partial(
@@ -1228,11 +1763,118 @@ def suite(stage):
                 audit_boundary_capture=audit_boundary_capture,
                 audit_boundary_events=audit_boundary_events,
                 audit_boundary_lock=audit_boundary_lock,
+                scheduler_settlement_fault=scheduler_settlement_fault,
             ),
         ) as gateway:
             threading.Thread(target=gateway.serve_forever, daemon=True).start()
+            if stage in ("_bootstrap", "_bootstrap_verify", "_bootstrap_reject"):
+                try:
+                    if stage == "_bootstrap_verify":
+                        output = checked("verify initial pair",
+                            ["mipsorcu", "auditor", "verify", "--from-sequence", "1",
+                             "--to-sequence", "2", "--format", "json"], env=app_env)
+                    elif stage == "_bootstrap_reject":
+                        result = subprocess.run(
+                            ["mipsorcu", "signature-key", "bootstrap", "--key-version", "1"],
+                            env=app_env, capture_output=True, timeout=30, check=False)
+                        if (result.returncode == 0 or result.stdout
+                            or b"bootstrap outcome not established" not in result.stderr):
+                            raise RuntimeError("unexpected repeat bootstrap result")
+                        output = b"rejected\n"
+                    else:
+                        # Race two actual fresh-ID invocations. One and only
+                        # one may commit; every losing response must be closed.
+                        def attempt():
+                            return subprocess.run(
+                                ["mipsorcu", "signature-key", "bootstrap", "--key-version", "1"],
+                                env=app_env, capture_output=True, timeout=30, check=False)
+                        with ThreadPoolExecutor(max_workers=2) as workers:
+                            futures = [workers.submit(attempt) for _ in range(2)]
+                            attempts = [future.result() for future in futures]
+                        winners = [result for result in attempts if result.returncode == 0]
+                        losers = [result for result in attempts if result.returncode != 0]
+                        if (len(winners) != 1 or len(losers) != 1 or losers[0].stdout
+                            or b"bootstrap outcome not established" not in losers[0].stderr):
+                            raise RuntimeError("initial bootstrap concurrency contract was not met")
+                        output = winners[0].stdout
+                    sys.stdout.buffer.write(output)
+                finally:
+                    gateway.shutdown()
+                return
+            if stage in ("_mixed_attempt", "_mixed_finish", "_mixed_verify", "_mixed_ledger",
+                         "_mixed_retirement_plan", "_mixed_retired_cli", "_mixed_retirement_migrate"):
+                from disposable_mixed_rotation import run_command_phase
+
+                try:
+                    if stage == "_mixed_retired_cli":
+                        audit_boundary_capture.set()
+                    result = run_command_phase(stage, config, app_env, scratch, checked)
+                    if stage == "_mixed_retired_cli" and audit_boundary_events:
+                        raise RuntimeError("retired CLI unexpectedly sent a request")
+                    sys.stdout.write(json.dumps(result))
+                finally:
+                    gateway.shutdown()
+                return
+            if stage in ("_auxiliary_plan", "_auxiliary_verify"):
+                from disposable_auxiliary_activation import run_read_phase
+
+                try:
+                    sys.stdout.write(json.dumps(run_read_phase(stage, config, app_env, checked)))
+                finally:
+                    gateway.shutdown()
+                return
+            if stage == "_scheduler_business_fixture":
+                from disposable_scheduler_business_recovery import run_fixture_phase
+                try:
+                    result = run_fixture_phase(config, app_env, scratch, scheduler_settlement_fault,
+                                               REST_PORT, INPUTS, checked)
+                    sys.stdout.write(json.dumps(result))
+                finally:
+                    gateway.shutdown()
+                return
+            if stage == "_scheduler_settlement":
+                from disposable_scheduler_settlement import run_suite
+
+                try:
+                    result = run_suite(
+                        config, app_env, scratch, scheduler_settlement_fault, REST_PORT
+                    )
+                    sys.stdout.write(json.dumps(result))
+                finally:
+                    gateway.shutdown()
+                return
+            if stage == "_scheduler_recovery_status":
+                job = config["recovery_job"]
+                if job != "monthly_archive_upload":
+                    raise RuntimeError("unexpected recovery fixture job")
+                try:
+                    # Confirm a real unprivileged request is rejected by PostgREST,
+                    # not merely rejected by client-side argument validation.
+                    with closing(HTTPConnection(LOOPBACK, REST_PORT, timeout=5)) as connection:
+                        connection.request(
+                            "POST", "/rpc/rpc_scheduler_recovery_snapshot",
+                            json.dumps({"p_job_name": job}),
+                            {"Authorization": f"Bearer {config['owner']}",
+                             "Content-Type": "application/json"},
+                        )
+                        response = connection.getresponse()
+                        response.read()
+                        if response.status not in (401, 403):
+                            raise RuntimeError("disposable owner could read operator scheduler state")
+                    sys.stdout.buffer.write(checked(
+                        "product scheduler recovery-status",
+                        ["mipsorcu", "scheduler", "recovery-status", "--job", job, "--format", "json"],
+                        env=app_env,
+                    ))
+                finally:
+                    gateway.shutdown()
+                return
             if stage == "_failure_injection_inactive_key":
                 assert_inactive_key_startup(app_env)
+            if stage == "_kek_rotation":
+                if config.get("test_cli") is not True:
+                    raise RuntimeError("KEK rotation requires the disposable CLI fixture")
+                prepare_rotated_keyring(app_env, scratch, config["rotation"])
             server = subprocess.Popen(
                 ["mipsorcu", "server"],
                 env=app_env,
@@ -1267,7 +1909,26 @@ def suite(stage):
                         == "ready"
                     ),
                 )
-                if stage == "_outage_server":
+                if stage in ("_mixed_before", "_mixed_after"):
+                    from disposable_mixed_rotation import run_server_phase
+
+                    sys.stdout.write(json.dumps(run_server_phase(
+                        stage, config, loopback_request, APP_PORT, eventually)))
+                elif stage in ("_auxiliary_before", "_auxiliary_no_pin", "_auxiliary_after"):
+                    from disposable_auxiliary_activation import run_server_phase
+
+                    sys.stdout.write(json.dumps(run_server_phase(stage, config, loopback_request, APP_PORT)))
+                elif stage == "_kek_rotation":
+                    from disposable_cli import call
+
+                    # New-only server must return the known synthetic latest value.
+                    user = env | {"MIPSORCU_SERVER_URL": url,
+                                  "MIPSORCU_USER_JWT": config["owner"]}
+                    if call(user, "new-only KEK read", "get",
+                            config["rotation"]["secret_id"]) != b"disposable-cli-rotated\n":
+                        raise RuntimeError("disposable new-only KEK read failed")
+                    print("Passed new-key-only client read and rotation ledger verification", flush=True)
+                elif stage == "_outage_server":
                     if sys.stdin.buffer.read(1):
                         raise RuntimeError(
                             "unexpected data on outage test server input"
@@ -1348,20 +2009,32 @@ def suite(stage):
                             flush=True,
                         )
                 else:
+                    scenario_env = app_env | {
+                        "MIPSORCU_BASE_URL": url,
+                        "MIPSORCU_E2E_MODE": "host",
+                        "MIPSORCU_E2E_STATE_DIR": f"{scratch}/state",
+                        "MIPSORCU_JWT": config["owner"],
+                        "MIPSORCU_AUDITOR_JWT": config["auditor"],
+                    }
                     checked(
                         "run existing product E2E scenarios",
                         ["bash", "/inputs/run-all.sh"],
-                        env=app_env
-                        | {
-                            "MIPSORCU_BASE_URL": url,
-                            "MIPSORCU_E2E_MODE": "host",
-                            "MIPSORCU_E2E_STATE_DIR": f"{scratch}/state",
-                            "MIPSORCU_JWT": config["owner"],
-                            "MIPSORCU_AUDITOR_JWT": config["auditor"],
-                        },
+                        env=scenario_env,
                         timeout=300,
                         visible=True,
                     )
+                    if config["test_cli"]:
+                        from disposable_cli import run_cli_suite
+
+                        cli_secret = run_cli_suite(env, config["owner"], config["auditor"])
+                        # Reuse the existing independent checks against the secret
+                        # created by the client, not the earlier API fixture.
+                        (Path(scratch) / "state" / "secret_id").write_text(cli_secret + "\n")
+                        for name in ("05-verify-audit.sh", "06-verify-ledger.sh", "07-auditor-verify.sh"):
+                            checked(f"verify client lifecycle: {name}",
+                                    ["bash", str(INPUTS / name)],
+                                    env=scenario_env, timeout=30)
+                        print("Passed independent audit and ledger verification for the user CLI", flush=True)
             finally:
                 server.terminate()
                 try:
@@ -1381,6 +2054,29 @@ def suite(stage):
 def main():
     if sys.argv[1:] in (
         ["_public_key"],
+        ["_bootstrap"],
+        ["_bootstrap_verify"],
+        ["_bootstrap_reject"],
+        ["_kek_rotation"],
+        ["_scheduler_recovery_status"],
+        ["_scheduler_settlement"],
+        ["_scheduler_business_fixture"],
+        ["_mixed_fixture"],
+        ["_mixed_fixture_verify"],
+        ["_mixed_before"],
+        ["_mixed_attempt"],
+        ["_mixed_finish"],
+        ["_mixed_after"],
+        ["_mixed_verify"],
+        ["_mixed_ledger"],
+        ["_mixed_retirement_plan"],
+        ["_mixed_retired_cli"],
+        ["_mixed_retirement_migrate"],
+        ["_auxiliary_before"],
+        ["_auxiliary_plan"],
+        ["_auxiliary_no_pin"],
+        ["_auxiliary_after"],
+        ["_auxiliary_verify"],
         ["_suite"],
         ["_failure_injection_auth"],
         ["_failure_injection_auditor_boundary"],
@@ -1406,6 +2102,10 @@ def main():
         return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument(
+        "--cli-binary", type=Path,
+        help="also test the separate Linux client against the disposable stack",
+    )
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument(
         "--prepare-images-only",
@@ -1413,6 +2113,38 @@ def main():
         action="store_const",
         const="_prepare_images_only",
         help="verify fixed local test image digests (pull only with --pull-images); no containers or auth setup",
+    )
+    modes.add_argument(
+        "--mixed-rotation",
+        dest="stage_command",
+        action="store_const",
+        const="_mixed_rotation",
+        help="verify mixed legacy/v0.2 migration and old-key retirement eligibility in the owned disposable stack",
+    )
+    parser.add_argument(
+        "--mixed-fixture-binary", type=Path,
+        help="Linux disposable_legacy_fixture example; required only by --mixed-rotation",
+    )
+    modes.add_argument(
+        "--auxiliary-activation",
+        dest="stage_command",
+        action="store_const",
+        const="_auxiliary_activation",
+        help="verify explicit owner activation and independent auditor in the owned isolated disposable stack",
+    )
+    modes.add_argument(
+        "--scheduler-business-recovery",
+        dest="stage_command", action="store_const", const="_scheduler_business_recovery",
+        help="explicit synthetic linked migration/restore bodies and active auxiliary operator settlement",
+    )
+    parser.add_argument("--scheduler-fixture-binary", type=Path,
+        help="Linux libtest executable; required exclusively by --scheduler-business-recovery")
+    modes.add_argument(
+        "--scheduler-settlement",
+        dest="stage_command",
+        action="store_const",
+        const="_scheduler_settlement",
+        help="run only the real scheduler/operator CLI settlement in the isolated database",
     )
     modes.add_argument(
         "--failure-injection-auth",
@@ -1472,7 +2204,13 @@ def main():
     args = parser.parse_args()
     if os.getuid() == 0:
         raise RuntimeError("refusing to run disposable E2E as host root")
-    run(args.binary, args.pull_images, args.stage_command)
+    if args.scheduler_fixture_binary is not None:
+        run(args.binary, args.pull_images, args.stage_command, args.cli_binary,
+            args.mixed_fixture_binary, args.scheduler_fixture_binary)
+    elif args.mixed_fixture_binary is None:
+        run(args.binary, args.pull_images, args.stage_command, args.cli_binary)
+    else:
+        run(args.binary, args.pull_images, args.stage_command, args.cli_binary, args.mixed_fixture_binary)
 
 
 def interrupted(_signum, _frame):

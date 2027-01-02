@@ -230,29 +230,28 @@ async fn run_send_command(
         period: period.clone(),
         request_id: request_id.clone(),
     };
-    if let Err(error) = verify_monthly_digest(&supabase_client, &verify_input).await {
-        record_monthly_digest_verify_failure_audit(
-            &audit_recorder,
-            &request_id,
-            &period,
-            &error,
-            &verified_at,
-        )
-        .await;
-        return Err(ArchiveCliError::VerifyDigestFailed(error));
-    }
+    let signed_digest = match verify_monthly_digest(&supabase_client, &verify_input).await {
+        Ok(signed_digest) => signed_digest,
+        Err(error) => {
+            record_monthly_digest_verify_failure_audit(
+                &audit_recorder,
+                &request_id,
+                &period,
+                &error,
+                &verified_at,
+            )
+            .await;
+            return Err(ArchiveCliError::VerifyDigestFailed(error));
+        }
+    };
     record_monthly_digest_verify_success_audit(&audit_recorder, &request_id, &period, &verified_at)
         .await;
 
-    // 2. 再構成のため検証マテリアルを取得し `SignedMonthlyDigest` を復元する。
-    let materials = fetch_materials(&supabase_client, &period).await?;
-    let signed_digest = reconstruct_signed_digest(&materials)?;
-
-    // 3. backend を構築する（local_dummy / s3_object_lock）。
+    // 2. backend を構築する（local_dummy / s3_object_lock）。
     let backend = build_backend(config)?;
     let backend_kind = backend.kind();
 
-    // 4. export use case（archive_export 監査 + archive_exported ledger + PUT 後 verify）。
+    // 3. export use case（archive_export 監査 + archive_exported ledger + PUT 後 verify）。
     let ledger_appender = build_ledger_appender(config, supabase_client.clone());
     let export_request_id =
         RequestId::generate().map_err(|error| ArchiveCliError::Config(error.to_string()))?;
@@ -448,8 +447,7 @@ async fn record_archive_verify_incident(
         return;
     };
 
-    let signing_key = config.ledger_signing_key.clone();
-    let ledger_appender = Arc::new(LedgerAppender::new(supabase_client.clone(), signing_key));
+    let ledger_appender = config.ledger_appender(supabase_client.clone());
     let incident_recorder = IncidentRecorder::new(supabase_client, ledger_appender, "none");
 
     match incident_recorder.record(input).await {
@@ -503,10 +501,7 @@ pub(crate) fn build_ledger_appender(
     config: &AppConfig,
     supabase_client: Arc<SupabaseClient>,
 ) -> Arc<LedgerAppender> {
-    Arc::new(LedgerAppender::new(
-        supabase_client,
-        config.ledger_signing_key.clone(),
-    ))
+    config.ledger_appender(supabase_client)
 }
 
 #[cfg(test)]

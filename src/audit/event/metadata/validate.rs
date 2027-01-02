@@ -7,7 +7,12 @@
 
 use serde_json::{Map, Value};
 
-use super::allowlists::{allowed_metadata_keys, required_metadata_keys};
+use super::allowlists::{
+    WRITE_PRE_PREPARE_ATTEMPTED_ERROR_CODES, WRITE_PRE_PREPARE_CREATE_ALLOWED_KEYS,
+    WRITE_PRE_PREPARE_CREATE_ERROR_CODES, WRITE_PRE_PREPARE_ERROR_CODES, WRITE_PRE_PREPARE_PHASE,
+    WRITE_PRE_PREPARE_REQUIRED_KEYS, WRITE_PRE_PREPARE_ROTATE_ALLOWED_KEYS, allowed_metadata_keys,
+    is_pre_prepare_write_failure, required_metadata_keys,
+};
 use super::{
     AuditAction, AuditEventError, AuditEventId, AuditResult, SOURCE_EVENT_AT_KEY,
     SchedulerSkipReason, SecretVersionId, SourceEventAt,
@@ -25,7 +30,15 @@ pub(super) fn validate_allowlist_for_action(
     validate_violation_summary_allowlist(action, object)?;
 
     // ── 2. action/result 別 allowlist でトップレベルキーを検証 ──
-    let allowed = allowed_metadata_keys(action, result);
+    let allowed = if is_pre_prepare_write_failure(action, result, object.contains_key("phase")) {
+        if action == AuditAction::EncryptRotate {
+            WRITE_PRE_PREPARE_ROTATE_ALLOWED_KEYS
+        } else {
+            WRITE_PRE_PREPARE_CREATE_ALLOWED_KEYS
+        }
+    } else {
+        allowed_metadata_keys(action, result)
+    };
     for key in object.keys() {
         if !allowed.contains(&key.as_str()) {
             return Err(AuditEventError::UnknownMetadataKey { key: key.clone() });
@@ -73,7 +86,12 @@ fn validate_required_metadata_keys(
     require_source_event_at: bool,
 ) -> Result<(), AuditEventError> {
     // ── 1. action/result 別の必須トップレベルキーを突合 ──
-    for key in required_metadata_keys(action, result) {
+    let required = if is_pre_prepare_write_failure(action, result, object.contains_key("phase")) {
+        WRITE_PRE_PREPARE_REQUIRED_KEYS
+    } else {
+        required_metadata_keys(action, result)
+    };
+    for key in required {
         if !object.contains_key(*key) {
             return Err(AuditEventError::MissingMetadataKey { key });
         }
@@ -120,6 +138,117 @@ fn validate_metadata_values(
     validate_id_metadata_values(action, result, object)?;
     validate_string_metadata_values(action, result, object)?;
     validate_timestamp_metadata_values(object)?;
+    if matches!(
+        action,
+        AuditAction::SchedulerJobStarted
+            | AuditAction::SchedulerJobCompleted
+            | AuditAction::SchedulerJobReconciled
+            | AuditAction::SchedulerJobFailed
+    ) && !crate::types::scheduler_identity_is_valid(
+        object,
+        action == AuditAction::SchedulerJobStarted,
+    ) {
+        return Err(AuditEventError::InvalidMetadataValue {
+            key: "scheduler_generation",
+        });
+    }
+    if action == AuditAction::SchedulerJobReconciled {
+        if !object
+            .get("job_name")
+            .and_then(Value::as_str)
+            .is_some_and(crate::types::scheduler_success_recovery_job_allowed)
+        {
+            return Err(AuditEventError::InvalidMetadataValue { key: "job_name" });
+        }
+        if object
+            .get("start_audit_event_id")
+            .is_some_and(|value| !crate::types::scheduler_owner_is_canonical(value))
+        {
+            return Err(AuditEventError::InvalidMetadataValue {
+                key: "start_audit_event_id",
+            });
+        }
+        if let Some(value) = object.get("reconciled_entry_hash") {
+            validate_hex_string("reconciled_entry_hash", value, 64)?;
+        }
+    }
+    if let Some(binding) = object.get("completion_ack_binding") {
+        if !matches!(
+            action,
+            AuditAction::SchedulerJobCompleted | AuditAction::SchedulerJobReconciled
+        ) || !object
+            .get("job_name")
+            .and_then(Value::as_str)
+            .is_some_and(crate::types::scheduler_success_recovery_job_allowed)
+            || !object.contains_key("scheduler_generation")
+            || !object.contains_key("scheduler_owner_id")
+            || !object.contains_key("scheduled_at")
+        {
+            return Err(AuditEventError::InvalidMetadataValue {
+                key: "completion_ack_binding",
+            });
+        }
+        validate_hex_string("completion_ack_binding", binding, 64)?;
+    }
+    if matches!(
+        action,
+        AuditAction::SchedulerJobCompleted | AuditAction::SchedulerJobReconciled
+    ) && !crate::types::scheduler_digest_reference_is_valid(
+        object,
+        action == AuditAction::SchedulerJobReconciled,
+    ) {
+        return Err(AuditEventError::InvalidMetadataValue { key: "digest_hash" });
+    }
+    if matches!(
+        action,
+        AuditAction::SchedulerJobCompleted | AuditAction::SchedulerJobReconciled
+    ) && !crate::types::scheduler_archive_reference_is_valid(
+        object,
+        action == AuditAction::SchedulerJobReconciled,
+    ) {
+        return Err(AuditEventError::InvalidMetadataValue { key: "archive_key" });
+    }
+    if matches!(
+        action,
+        AuditAction::SchedulerJobCompleted | AuditAction::SchedulerJobReconciled
+    ) && !crate::types::scheduler_timestamp_reference_is_valid(
+        object,
+        action == AuditAction::SchedulerJobReconciled,
+    ) {
+        return Err(AuditEventError::InvalidMetadataValue {
+            key: "timestamp_key",
+        });
+    }
+    if matches!(
+        action,
+        AuditAction::SchedulerJobCompleted | AuditAction::SchedulerJobReconciled
+    ) && !crate::types::scheduler_restore_reference_is_valid(
+        object,
+        action == AuditAction::SchedulerJobReconciled,
+    ) {
+        return Err(AuditEventError::InvalidMetadataValue {
+            key: "restore_sample_count",
+        });
+    }
+    if matches!(
+        action,
+        AuditAction::SchedulerJobCompleted | AuditAction::SchedulerJobReconciled
+    ) && !crate::types::scheduler_migration_reference_is_valid(
+        object,
+        action == AuditAction::SchedulerJobReconciled,
+    ) {
+        return Err(AuditEventError::InvalidMetadataValue {
+            key: "migration_batch_manifest",
+        });
+    }
+
+    if action == AuditAction::KeyRotationEnvelopeMigrated
+        && !crate::types::scheduler_migration_batch_link_is_valid(object)
+    {
+        return Err(AuditEventError::InvalidMetadataValue {
+            key: "migration_batch_ordinal",
+        });
+    }
     validate_object_metadata_values(object)?;
     validate_bool_metadata_values(object)?;
     validate_integrity_violation_summary_values(action, object)?;
@@ -193,14 +322,12 @@ fn validate_id_metadata_values(
     result: AuditResult,
     object: &Map<String, Value>,
 ) -> Result<(), AuditEventError> {
-    for key in ["secret_version_id", "attempted_secret_id"] {
-        if let Some(value) = object.get(key) {
-            let text = value
-                .as_str()
-                .ok_or(AuditEventError::InvalidMetadataValue { key })?;
-            SecretVersionId::parse(text)
-                .map_err(|_| AuditEventError::InvalidMetadataValue { key })?;
-        }
+    if let Some(value) = object.get("secret_version_id") {
+        let key = "secret_version_id";
+        let text = value
+            .as_str()
+            .ok_or(AuditEventError::InvalidMetadataValue { key })?;
+        SecretVersionId::parse(text).map_err(|_| AuditEventError::InvalidMetadataValue { key })?;
     }
 
     if let Some(value) = object.get("source_event_id") {
@@ -228,12 +355,42 @@ fn validate_id_metadata_values(
         });
     }
 
-    if object.contains_key("attempted_secret_id")
-        && !(action == AuditAction::Decrypt && result == AuditResult::Failure)
-    {
-        return Err(AuditEventError::InvalidMetadataValue {
-            key: "attempted_secret_id",
-        });
+    if let Some(value) = object.get("attempted_secret_id") {
+        if action == AuditAction::EncryptRotate
+            && is_pre_prepare_write_failure(action, result, object.contains_key("phase"))
+        {
+            let text = value
+                .as_str()
+                .ok_or(AuditEventError::InvalidMetadataValue {
+                    key: "attempted_secret_id",
+                })?;
+            let id = super::SecretId::parse(text).map_err(|_| {
+                AuditEventError::InvalidMetadataValue {
+                    key: "attempted_secret_id",
+                }
+            })?;
+            if id.as_canonical_string() != text
+                || !matches!(text.as_bytes().get(19), Some(b'8' | b'9' | b'a' | b'b'))
+            {
+                return Err(AuditEventError::InvalidMetadataValue {
+                    key: "attempted_secret_id",
+                });
+            }
+        } else if action == AuditAction::Decrypt && result == AuditResult::Failure {
+            // Preserve the legacy decrypt failure schema and parser.
+            let text = value
+                .as_str()
+                .ok_or(AuditEventError::InvalidMetadataValue {
+                    key: "attempted_secret_id",
+                })?;
+            SecretVersionId::parse(text).map_err(|_| AuditEventError::InvalidMetadataValue {
+                key: "attempted_secret_id",
+            })?;
+        } else {
+            return Err(AuditEventError::InvalidMetadataValue {
+                key: "attempted_secret_id",
+            });
+        }
     }
 
     Ok(())
@@ -249,7 +406,25 @@ fn validate_string_metadata_values(
         if result != AuditResult::Failure {
             return Err(AuditEventError::InvalidMetadataValue { key: "error_code" });
         }
-        validate_non_blank_short_string("error_code", value, 64)?;
+        if is_pre_prepare_write_failure(action, result, object.contains_key("phase")) {
+            let allowed = if action == AuditAction::EncryptCreate {
+                WRITE_PRE_PREPARE_CREATE_ERROR_CODES
+            } else {
+                WRITE_PRE_PREPARE_ERROR_CODES
+            };
+            validate_enum_metadata_value("error_code", value, allowed)?;
+            if object.contains_key("attempted_secret_id")
+                && !value
+                    .as_str()
+                    .is_some_and(|code| WRITE_PRE_PREPARE_ATTEMPTED_ERROR_CODES.contains(&code))
+            {
+                return Err(AuditEventError::InvalidMetadataValue {
+                    key: "attempted_secret_id",
+                });
+            }
+        } else {
+            validate_non_blank_short_string("error_code", value, 64)?;
+        }
     }
 
     if let Some(value) = object.get("job_name") {
@@ -357,7 +532,12 @@ fn validate_string_metadata_values(
     }
 
     if let Some(value) = object.get("phase") {
-        validate_exact_string("phase", value, "verify")?;
+        let phase = if is_pre_prepare_write_failure(action, result, object.contains_key("phase")) {
+            WRITE_PRE_PREPARE_PHASE
+        } else {
+            "verify"
+        };
+        validate_exact_string("phase", value, phase)?;
     }
 
     if let Some(value) = object.get("reason") {

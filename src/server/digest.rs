@@ -210,11 +210,7 @@ async fn run_generate_command(
         .await
         .map_err(|error| DigestCliError::Config(error.to_string()))?;
 
-    let signing_key = config.ledger_signing_key.clone();
-    let ledger_appender = Arc::new(crate::server::ledger_appender::LedgerAppender::new(
-        supabase_client.clone(),
-        signing_key,
-    ));
+    let ledger_appender = config.ledger_appender(supabase_client.clone());
     let audit_recorder = build_audit_recorder(config, supabase_client.clone());
 
     let generated_at =
@@ -447,10 +443,7 @@ async fn record_monthly_digest_verify_incident(
 
     let signing_key = config.ledger_signing_key.clone();
     let signing_key_version: LedgerSignatureKeyVersion = signing_key.key_version();
-    let ledger_appender = Arc::new(crate::server::ledger_appender::LedgerAppender::new(
-        supabase_client.clone(),
-        signing_key,
-    ));
+    let ledger_appender = config.ledger_appender(supabase_client.clone());
     let incident_recorder = IncidentRecorder::new(supabase_client, ledger_appender, "none");
     let detection_source = "monthly_digest_verify";
     let input = IncidentRecordInput::new(

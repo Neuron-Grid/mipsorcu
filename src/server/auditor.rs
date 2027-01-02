@@ -1,3 +1,5 @@
+mod auxiliary;
+
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -46,6 +48,7 @@ pub fn usage() -> String {
     [
         "usage:",
         "  mipsorcu auditor verify --from-sequence <n> --to-sequence <n> --format json",
+        "  mipsorcu auditor verify-auxiliary --chain-type <secret|audit|restore_integrity|key_rotation> --chain-id <id> --format json",
     ]
     .join("\n")
 }
@@ -54,6 +57,13 @@ pub async fn run_cli(config: AppConfig, args: &[String]) -> Result<(), AuditorCl
     if is_help_args(args) {
         println!("{}", usage());
         return Ok(());
+    }
+
+    if args
+        .first()
+        .is_some_and(|command| command == "verify-auxiliary")
+    {
+        return auxiliary::run(&config, args).await;
     }
 
     let AuditorVerifyArgs {
@@ -167,7 +177,7 @@ fn is_help_args(args: &[String]) -> bool {
         [flag] if flag == "--help" || flag == "-h"
     ) || matches!(
         args,
-        [command, flag] if command == "verify" && (flag == "--help" || flag == "-h")
+        [command, flag] if matches!(command.as_str(), "verify" | "verify-auxiliary") && (flag == "--help" || flag == "-h")
     )
 }
 
@@ -342,4 +352,46 @@ fn map_error_to_code_and_sequence(
         }
         _ => ("invalid_exported_material".to_owned(), 0),
     }
+}
+
+/// Common full-history entry boundary for auxiliary verification and operator plans.
+pub(crate) fn verify_trusted_global_row(
+    row: &LedgerVerificationMaterialRow,
+    observed: &mut LedgerChainHead,
+    seen_ids: &mut std::collections::HashSet<crate::ledger::LedgerEntryId>,
+    keys: &[LedgerVerifyingKey],
+) -> Result<crate::ledger::SignedLedgerEntry, AuditorCliError> {
+    let invalid = || {
+        AuditorCliError::Ledger("global verification material is invalid or incomplete".to_owned())
+    };
+    if crate::incident::ledger_payload_contains_forbidden_key(&row.payload) {
+        return Err(invalid());
+    }
+    let entry = row
+        .try_restore_signed_ledger_entry()
+        .map_err(|_| invalid())?;
+    if !seen_ids.insert(entry.ledger_entry_id().clone()) {
+        return Err(invalid());
+    }
+    let key = keys
+        .iter()
+        .find(|key| key.key_version() == entry.signature_key_version())
+        .ok_or_else(invalid)?;
+    let registered = row
+        .try_restore_verifying_key()
+        .map_err(|_| invalid())?
+        .ok_or_else(invalid)?;
+    if registered.as_bytes() != key.as_bytes() {
+        return Err(invalid());
+    }
+    *observed = verify_ledger_chain(std::slice::from_ref(&entry), *observed, keys)
+        .map_err(|_| invalid())?;
+    Ok(entry)
+}
+
+pub(crate) async fn verify_auxiliary_at_head(
+    config: &AppConfig,
+    expected: LedgerChainHead,
+) -> Result<(), AuditorCliError> {
+    auxiliary::verify_at_head(config, expected).await
 }

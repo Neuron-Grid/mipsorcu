@@ -11,7 +11,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::jobs::{
     fetch_signed_digest, map_envelope_migration_error, persist_timestamping_token_to_archive,
-    run_job_body, run_monthly_timestamping_obtain_job,
+    run_job_body_for_slot, run_monthly_timestamping_obtain_job,
 };
 use super::*;
 use crate::archive::{AnyArchiveBackend, LocalFileArchiveBackend};
@@ -368,14 +368,17 @@ async fn mock_scheduler_supabase() -> MockServer {
         .await;
     Mock::given(method("POST"))
         .and(path("/rest/v1/rpc/rpc_append_ledger_entry"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
-            "ledger_entry_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-            "sequence_no": 1,
-            "entry_hash": "\\x1111111111111111111111111111111111111111111111111111111111111111",
-            "chain_last_sequence_no": 1,
-            "chain_last_entry_hash": "\\x1111111111111111111111111111111111111111111111111111111111111111",
-            "replayed": false
-        }])))
+        .respond_with(|request: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&request.body).expect("signed append request");
+            ResponseTemplate::new(200).set_body_json(json!([{
+                "ledger_entry_id": body["p_ledger_entry_id"],
+                "sequence_no": body["p_sequence_no"],
+                "entry_hash": body["p_entry_hash"],
+                "chain_last_sequence_no": body["p_sequence_no"],
+                "chain_last_entry_hash": body["p_entry_hash"],
+                "replayed": false,
+            }]))
+        })
         .mount(&server)
         .await;
     Mock::given(method("POST"))
@@ -385,14 +388,17 @@ async fn mock_scheduler_supabase() -> MockServer {
         .await;
     Mock::given(method("POST"))
         .and(path("/rest/v1/rpc/rpc_append_audit_event_with_ledger"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
-            "ledger_entry_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-            "sequence_no": 1,
-            "entry_hash": "\\x1111111111111111111111111111111111111111111111111111111111111111",
-            "chain_last_sequence_no": 1,
-            "chain_last_entry_hash": "\\x1111111111111111111111111111111111111111111111111111111111111111",
-            "replayed": false
-        }])))
+        .respond_with(|request: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&request.body).expect("signed append request");
+            ResponseTemplate::new(200).set_body_json(json!([{
+                "ledger_entry_id": body["p_ledger_entry_id"],
+                "sequence_no": body["p_sequence_no"],
+                "entry_hash": body["p_entry_hash"],
+                "chain_last_sequence_no": body["p_sequence_no"],
+                "chain_last_entry_hash": body["p_entry_hash"],
+                "replayed": false,
+            }]))
+        })
         .mount(&server)
         .await;
     server
@@ -627,7 +633,7 @@ async fn fetch_signed_digest_invalid_hash_prevents_timestamping_externalization(
         .find(|spec| spec.name == ScheduledJobName::MonthlyTimestampingObtain)
         .expect("timestamping spec exists");
 
-    let result = run_job_body(&state, &config, spec).await;
+    let result = run_job_body_for_slot(&state, &config, spec, dt(2026, Month::June, 1, 3)).await;
 
     assert!(matches!(result, Err("monthly_digest_hash_mismatch")));
     assert!(
@@ -660,7 +666,7 @@ async fn fetch_signed_digest_invalid_hash_prevents_archive_externalization()
         .find(|spec| spec.name == ScheduledJobName::MonthlyArchiveUpload)
         .expect("archive spec exists");
 
-    let result = run_job_body(&state, &config, spec).await;
+    let result = run_job_body_for_slot(&state, &config, spec, dt(2026, Month::June, 1, 3)).await;
 
     assert!(matches!(result, Err("monthly_digest_hash_mismatch")));
     assert!(
@@ -826,6 +832,58 @@ async fn timestamping_restart_reuses_verified_token_and_rejects_changed_bytes()
 }
 
 #[tokio::test]
+async fn timestamping_resumes_after_atomic_db_recording_failure_without_issuing_again()
+-> Result<(), Box<dyn std::error::Error>> {
+    let server = mock_scheduler_supabase().await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_append_audit_event_with_ledger"))
+        .respond_with(
+            ResponseTemplate::new(400).set_body_json(json!({"message": "invalid_rpc_input"})),
+        )
+        .with_priority(1)
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    let state = test_app_state(&server.uri(), unique_temp_path("job-db-retry-audit"))?;
+    let archive = unique_temp_path("job-db-retry");
+    let digest = test_signed_monthly_digest();
+    let period = digest.period.clone();
+    let service = Arc::new(AnyTimestampingProvider::LocalDummy(
+        InMemoryTimestampingService::new(),
+    ));
+    let config = test_scheduler_config(archive.clone(), None, Some(service.clone()));
+    assert_eq!(
+        run_monthly_timestamping_obtain_job(&state, &config, digest.clone()).await,
+        Err("monthly_timestamping_success_audit_failed")
+    );
+    let stored = fs::read(token_path(&archive, &period))?;
+    let recovered = run_monthly_timestamping_obtain_job(&state, &config, digest)
+        .await
+        .map_err(std::io::Error::other)?;
+    assert_eq!(recovered.as_bytes(), stored.as_slice());
+    assert_eq!(fs::read(token_path(&archive, &period))?, stored);
+    let AnyTimestampingProvider::LocalDummy(provider) = service.as_ref() else {
+        unreachable!()
+    };
+    assert_eq!(provider.issued_count(), 1);
+    let requests = server.received_requests().await.expect("captured requests");
+    let commits: Vec<Value> = requests
+        .iter()
+        .filter(|r| r.url.path().ends_with("rpc_append_audit_event_with_ledger"))
+        .map(|r| serde_json::from_slice(&r.body).expect("JSON body"))
+        .collect();
+    assert_eq!(commits.len(), 2);
+    assert_eq!(commits[0]["p_payload"], commits[1]["p_payload"]);
+    assert_eq!(
+        commits[1]["p_payload"]["timestamp_token_hash"],
+        crate::timestamping::TimestampingTokenHash::from_token(&recovered).to_hex()
+    );
+    fs::remove_dir_all(archive)?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn monthly_timestamping_job_archive_persist_error_is_failure()
 -> Result<(), Box<dyn std::error::Error>> {
     let supabase = mock_scheduler_supabase().await;
@@ -938,4 +996,287 @@ async fn run_once_per_period_returns_none_for_completed_job() {
 
     assert_eq!(first, Ok(Some(7)));
     assert_eq!(second, Ok(None));
+}
+
+async fn assert_stored_digest_range_externalization(
+    case: &str,
+    timestamp: bool,
+    valid: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut fixture = digest_fetch_fixture();
+    match case {
+        "reversed" => {
+            fixture.start_sequence_no = LedgerSequenceNo::new(43)?;
+            fixture.entry_count = 2;
+        }
+        "over_span" => fixture.entry_count = 43,
+        "one_distinct" => fixture.entry_count = 1,
+        "singleton_hash_mismatch" => {
+            fixture.end_sequence_no = fixture.start_sequence_no;
+            fixture.entry_count = 1;
+        }
+        "singleton_overcount" => {
+            fixture.end_sequence_no = fixture.start_sequence_no;
+            fixture.end_hash = fixture.start_hash;
+            fixture.entry_count = 2;
+        }
+        "singleton_valid" => {
+            fixture.end_sequence_no = fixture.start_sequence_no;
+            fixture.end_hash = fixture.start_hash;
+            fixture.entry_count = 1;
+        }
+        "gapped_valid" => fixture.entry_count = 3,
+        _ => unreachable!("unknown synthetic case"),
+    }
+    // The synthetic producer really signs these values; do not simulate a
+    // signature bypass. The old consumer verifies this exact canonical digest.
+    let signing_key = LedgerSigningKey::from_secret_key_bytes(
+        fixture.key_version,
+        &[9u8; LEDGER_ED25519_SECRET_KEY_LENGTH],
+    )?;
+    let canonical = build_monthly_digest_canonical_form(
+        &fixture.period,
+        fixture.start_sequence_no,
+        fixture.end_sequence_no,
+        fixture.start_hash,
+        fixture.end_hash,
+        fixture.entry_count,
+        &fixture.generated_at,
+        fixture.key_version,
+    )?;
+    fixture.digest_hash_hex = DigestHash::from_canonical_bytes(&canonical).to_hex();
+    fixture.sbc_signature_hex = signing_key
+        .sign_raw_bytes(fixture.key_version, canonical.as_bytes())?
+        .to_lower_hex();
+
+    let server = mock_scheduler_supabase().await;
+    mount_digest_fetch(&server, digest_fetch_body(&fixture)).await;
+    let root = unique_temp_path("stored-digest-range");
+    let state = test_app_state(&server.uri(), root.join("audit.jsonl"))?;
+    let archive_dir = root.join("archive");
+    let service = Arc::new(AnyTimestampingProvider::LocalDummy(
+        InMemoryTimestampingService::new(),
+    ));
+    let backend = Arc::new(AnyArchiveBackend::LocalFile(LocalFileArchiveBackend::new(
+        archive_dir.clone(),
+    )));
+    let config = test_scheduler_config(
+        root.join("unused-local"),
+        Some(backend),
+        Some(service.clone()),
+    );
+    let job = if timestamp {
+        ScheduledJobName::MonthlyTimestampingObtain
+    } else {
+        ScheduledJobName::MonthlyArchiveUpload
+    };
+    let spec = SCHEDULED_JOB_SPECS
+        .iter()
+        .copied()
+        .find(|spec| spec.name == job)
+        .expect("scheduler job");
+    let result = run_job_body_for_slot(&state, &config, spec, dt(2026, Month::June, 1, 3)).await;
+
+    let token_file = token_path(&archive_dir, &fixture.period);
+    let digest_file = archive_dir
+        .join("digests")
+        .join(fixture.period.as_str())
+        .join("digest.json");
+    let token_exists = token_file.try_exists()?;
+    let archive_exists = digest_file.try_exists()?;
+    let archive_root_exists = archive_dir.try_exists()?;
+    let AnyTimestampingProvider::LocalDummy(provider) = service.as_ref() else {
+        unreachable!()
+    };
+    let issued = provider.issued_count();
+    let requests = server.received_requests().await.expect("captured RPCs");
+    let count = |suffix: &str| {
+        requests
+            .iter()
+            .filter(|r| r.url.path().ends_with(suffix))
+            .count()
+    };
+    let fetch = count("/rpc_fetch_monthly_digest_for_verification");
+    let head = count("/ledger_chain_state");
+    let append = count("/rpc_append_audit_event_with_ledger");
+    let error = result.as_ref().err().copied();
+    eprintln!(
+        "stored range {case} timestamp={timestamp}: accepted={} error={error:?} archive={archive_exists} token={token_exists} issued={issued} fetch={fetch} head={head} append={append}",
+        result.is_ok()
+    );
+    // All directories belong to this synthetic fixture, including on old false success.
+    if root.try_exists()? {
+        fs::remove_dir_all(&root)?;
+    }
+    assert_eq!(fetch, 1);
+    assert_eq!(count("/rpc_fetch_ledger_range_for_month"), 0);
+    if valid {
+        assert!(result.is_ok(), "valid signed summary must externalize");
+        assert_eq!(token_exists, timestamp);
+        assert_eq!(archive_exists, !timestamp);
+        assert_eq!(issued, usize::from(timestamp));
+        assert_eq!((head, append), (1, 1));
+    } else {
+        assert_eq!(error, Some("monthly_digest_fetch_failed"));
+        assert!(!archive_root_exists);
+        assert!(!token_exists && !archive_exists);
+        assert_eq!(issued, 0);
+        assert_eq!((head, append), (0, 0));
+        assert_eq!(requests.len(), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn stored_digest_range_archive_reversed() -> Result<(), Box<dyn std::error::Error>> {
+    assert_stored_digest_range_externalization("reversed", false, false).await
+}
+
+#[tokio::test]
+async fn stored_digest_range_timestamp_over_span() -> Result<(), Box<dyn std::error::Error>> {
+    assert_stored_digest_range_externalization("over_span", true, false).await
+}
+
+#[tokio::test]
+async fn stored_digest_range_archive_over_span() -> Result<(), Box<dyn std::error::Error>> {
+    assert_stored_digest_range_externalization("over_span", false, false).await
+}
+
+#[tokio::test]
+async fn stored_digest_range_archive_one_distinct() -> Result<(), Box<dyn std::error::Error>> {
+    assert_stored_digest_range_externalization("one_distinct", false, false).await
+}
+
+#[tokio::test]
+async fn stored_digest_range_timestamp_singleton_hash_mismatch()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_stored_digest_range_externalization("singleton_hash_mismatch", true, false).await
+}
+
+#[tokio::test]
+async fn stored_digest_range_archive_singleton_overcount() -> Result<(), Box<dyn std::error::Error>>
+{
+    assert_stored_digest_range_externalization("singleton_overcount", false, false).await
+}
+
+#[tokio::test]
+async fn stored_digest_range_timestamp_singleton_valid() -> Result<(), Box<dyn std::error::Error>> {
+    assert_stored_digest_range_externalization("singleton_valid", true, true).await
+}
+
+#[tokio::test]
+async fn stored_digest_range_archive_singleton_valid() -> Result<(), Box<dyn std::error::Error>> {
+    assert_stored_digest_range_externalization("singleton_valid", false, true).await
+}
+
+#[tokio::test]
+async fn stored_digest_range_timestamp_gapped_valid() -> Result<(), Box<dyn std::error::Error>> {
+    assert_stored_digest_range_externalization("gapped_valid", true, true).await
+}
+
+#[tokio::test]
+async fn stored_digest_range_archive_gapped_valid() -> Result<(), Box<dyn std::error::Error>> {
+    assert_stored_digest_range_externalization("gapped_valid", false, true).await
+}
+
+#[tokio::test]
+async fn migration_body_explicit_zero_receipts_is_distinct_from_all_legacy_migrated() {
+    let mock = MockServer::start().await;
+    let state = test_app_state(&mock.uri(), unique_temp_path("migration-empty-proof")).unwrap();
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_list_envelope_migration_batch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST")).and(path("/rest/v1/rpc/rpc_envelope_migration_status"))
+        .respond_with(ResponseTemplate::new(200).set_body_json([json!({"total_legacy_rows":3,"migratable_legacy_rows":0,"blocked_failure_rows":3,
+            "last_run_at":null,"last_batch_size":null,"last_success_count":null,"last_failure_count":null})])).expect(1).mount(&mock).await;
+    let identity = crate::types::MigrationRunIdentity::new(
+        "2027-01-01T04:00:00Z".into(),
+        "11111111-1111-4111-8111-111111111111".into(),
+        1,
+    )
+    .unwrap();
+    let outcome =
+        crate::server::key_rotation::envelope_migration::run_scheduled_envelope_migration(
+            state.supabase_client.clone(),
+            state.ledger_appender.clone(),
+            state.master_key_ring.clone(),
+            100,
+            10,
+            Some(&identity),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.batches_executed, 0);
+    assert_eq!(outcome.selected_count, 0);
+    assert_eq!(outcome.success_count, 0);
+    assert_eq!(outcome.failure_count, 0);
+    assert_eq!(outcome.remaining_legacy_rows, 3);
+    assert_eq!(outcome.recovery_receipts, Some(vec![]));
+    assert_eq!(mock.received_requests().await.unwrap().len(), 2);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn monthly_s3_missing_lease_holds_without_legacy_or_local_fallback()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::archive::s3::{S3ArchiveBackendConfig, S3ImmutableArchiveBackend, S3ObjectLockMode};
+    let server = mock_scheduler_with_digest().await;
+    let storage = MockServer::start().await;
+    let config = S3ArchiveBackendConfig::new(
+        storage.uri(),
+        "us-east-1".into(),
+        "archive-test".into(),
+        "synthetic-id".into(),
+        "synthetic-test-key".into(),
+        None,
+        S3ObjectLockMode::Compliance,
+        30,
+    )?;
+    let root = unique_temp_path("archive-queue-hold");
+    let state = test_app_state(&server.uri(), root.join("audit.jsonl"))?;
+    let runtime = test_scheduler_config(
+        root.join("local-fallback"),
+        Some(Arc::new(AnyArchiveBackend::S3(Box::new(
+            S3ImmutableArchiveBackend::new(config, reqwest::Client::new()),
+        )))),
+        None,
+    );
+    let spec = SCHEDULED_JOB_SPECS
+        .iter()
+        .copied()
+        .find(|spec| spec.name == ScheduledJobName::MonthlyArchiveUpload)
+        .unwrap();
+    assert!(matches!(
+        run_job_body_for_slot(&state, &runtime, spec, dt(2026, Month::June, 1, 3)).await,
+        Err("archive_export_failed")
+    ));
+    let slot = dt(2026, Month::June, 1, 3);
+    // Even a syntactically valid lease without the independent server-held
+    // persistent scope (or with an unrelated owner) cannot send.
+    let lease = crate::server::supabase::SchedulerLease {
+        owner_id: uuid::Uuid::parse_str("00000000-0000-4000-8000-000000000001")?,
+        fencing_token: 1,
+        scheduled_at: slot,
+    };
+    assert!(matches!(
+        super::jobs::run_job_body_for_lease(&state, &runtime, spec, slot, Some(lease)).await,
+        Err("archive_export_failed")
+    ));
+    assert!(!root.join("local-fallback").exists());
+    assert!(storage.received_requests().await.unwrap().is_empty());
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        requests
+            .iter()
+            .all(|r| !r.url.path().ends_with("rpc_append_audit_event_with_ledger"))
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|r| r.url.path().ends_with("rpc_append_audit_event"))
+    );
+    Ok(())
 }

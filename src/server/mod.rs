@@ -2,6 +2,7 @@ pub mod archive;
 pub mod audit_report;
 pub(crate) mod audit_reporter;
 pub mod auditor;
+mod auxiliary_activation;
 mod background;
 pub mod config;
 pub mod digest;

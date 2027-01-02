@@ -124,6 +124,115 @@ fn validate_payload_object(
     }
 
     validate_required_payload_keys(entry_type, object)?;
+    if entry_type == LedgerEntryType::SchedulerJobCompleted
+        && (!crate::types::scheduler_identity_is_valid(object, false)
+            || (object.contains_key("scheduler_generation")
+                && (!object.contains_key("duration_ms")
+                    || object.get("trigger").and_then(Value::as_str) != Some("background"))))
+    {
+        return Err(LedgerError::InvalidPayloadField {
+            key: "scheduler_generation".to_owned(),
+            expected: "complete scheduler identity with background completion metadata",
+        });
+    }
+    if entry_type == LedgerEntryType::SchedulerJobReconciled
+        && (!crate::types::scheduler_identity_is_valid(object, false)
+            || !object
+                .get("job_name")
+                .and_then(Value::as_str)
+                .is_some_and(crate::types::scheduler_success_recovery_job_allowed))
+    {
+        return Err(LedgerError::InvalidPayloadField {
+            key: "scheduler_generation".to_owned(),
+            expected: "exact identity of a recoverable verification job",
+        });
+    }
+    if object.contains_key("completion_ack_binding")
+        && (!matches!(
+            entry_type,
+            LedgerEntryType::SchedulerJobCompleted | LedgerEntryType::SchedulerJobReconciled
+        ) || !object
+            .get("job_name")
+            .and_then(Value::as_str)
+            .is_some_and(crate::types::scheduler_success_recovery_job_allowed)
+            || !object.contains_key("scheduler_generation")
+            || !object.contains_key("scheduler_owner_id")
+            || !object.contains_key("scheduled_at"))
+    {
+        return Err(LedgerError::InvalidPayloadField {
+            key: "completion_ack_binding".into(),
+            expected: "bound recoverable scheduler completion",
+        });
+    }
+    if matches!(
+        entry_type,
+        LedgerEntryType::SchedulerJobCompleted | LedgerEntryType::SchedulerJobReconciled
+    ) && !crate::types::scheduler_digest_reference_is_valid(
+        object,
+        entry_type == LedgerEntryType::SchedulerJobReconciled,
+    ) {
+        return Err(LedgerError::InvalidPayloadField {
+            key: "digest_hash".into(),
+            expected: "complete scheduler digest reference",
+        });
+    }
+    if matches!(
+        entry_type,
+        LedgerEntryType::SchedulerJobCompleted | LedgerEntryType::SchedulerJobReconciled
+    ) && !crate::types::scheduler_archive_reference_is_valid(
+        object,
+        entry_type == LedgerEntryType::SchedulerJobReconciled,
+    ) {
+        return Err(LedgerError::InvalidPayloadField {
+            key: "archive_key".into(),
+            expected: "exact archive business and external reference",
+        });
+    }
+    if matches!(
+        entry_type,
+        LedgerEntryType::SchedulerJobCompleted | LedgerEntryType::SchedulerJobReconciled
+    ) && !crate::types::scheduler_timestamp_reference_is_valid(
+        object,
+        entry_type == LedgerEntryType::SchedulerJobReconciled,
+    ) {
+        return Err(LedgerError::InvalidPayloadField {
+            key: "timestamp_key".into(),
+            expected: "exact timestamp business and external reference",
+        });
+    }
+    if matches!(
+        entry_type,
+        LedgerEntryType::SchedulerJobCompleted | LedgerEntryType::SchedulerJobReconciled
+    ) && !crate::types::scheduler_restore_reference_is_valid(
+        object,
+        entry_type == LedgerEntryType::SchedulerJobReconciled,
+    ) {
+        return Err(LedgerError::InvalidPayloadField {
+            key: "restore_sample_count".into(),
+            expected: "exact restore business reference",
+        });
+    }
+    if matches!(
+        entry_type,
+        LedgerEntryType::SchedulerJobCompleted | LedgerEntryType::SchedulerJobReconciled
+    ) && !crate::types::scheduler_migration_reference_is_valid(
+        object,
+        entry_type == LedgerEntryType::SchedulerJobReconciled,
+    ) {
+        return Err(LedgerError::InvalidPayloadField {
+            key: "migration_batch_manifest".into(),
+            expected: "exact migration workset",
+        });
+    }
+
+    if entry_type == LedgerEntryType::EnvelopeMigrationBatchCompleted
+        && !crate::types::scheduler_migration_batch_link_is_valid(object)
+    {
+        return Err(LedgerError::InvalidPayloadField {
+            key: "migration_batch_ordinal".into(),
+            expected: "complete optional exact scheduler batch identity",
+        });
+    }
     validate_old_new_key_versions(object)
 }
 
@@ -164,13 +273,20 @@ fn validate_payload_field(
         | "remaining_count"
         | "resent_count"
         | "sample_count"
+        | "restore_sample_count"
+        | "migration_batch_count"
+        | "migration_selected_count"
+        | "migration_success_count"
+        | "migration_failure_count"
         | "success_count"
         | "violation_count" => require_non_negative_json_u64(key, value).map(|_| ()),
         "algorithm" => require_string_value(key, value, "xchacha20-poly1305"),
         "classification" => validate_classification_value(key, value),
         "trigger" => validate_trigger_value(key, value),
-        "error_code" | "reason_code" | "archive_key" | "job_name" | "detection_source"
-        | "dedupe_key" | "notification_sink" => validate_non_blank_short_string(key, value),
+        "error_code" | "reason_code" | "archive_key" | "timestamp_key" | "job_name"
+        | "detection_source" | "dedupe_key" | "notification_sink" => {
+            validate_non_blank_short_string(key, value)
+        }
         "incident_type" => validate_string_enum_value(key, value, INCIDENT_TYPE_ALLOWLIST),
         "severity" => validate_string_enum_value(key, value, INCIDENT_SEVERITY_ALLOWLIST),
         "notification_result" => {
@@ -178,11 +294,82 @@ fn validate_payload_field(
         }
         // monthly_digest 専用フィールド
         "target_year_month" => validate_year_month_value(key, value),
-        "digest_hash" | "timestamp_token_hash" | "public_key_fingerprint" => {
-            validate_digest_hash_value(key, value)
+        "digest_hash"
+        | "timestamp_token_hash"
+        | "public_key_fingerprint"
+        | "reconciled_entry_hash"
+        | "digest_ledger_entry_hash"
+        | "archive_ledger_entry_hash"
+        | "archive_destination_binding"
+        | "archive_version_binding"
+        | "archive_package_binding"
+        | "timestamp_ledger_entry_hash"
+        | "restore_ledger_entry_hash"
+        | "migration_manifest_sha3"
+        | "timestamp_destination_binding"
+        | "timestamp_version_binding"
+        | "timestamp_package_binding"
+        | "timestamp_trust_binding"
+        | "completion_ack_binding" => validate_digest_hash_value(key, value),
+        "migration_batch_manifest"
+            if value
+                .as_str()
+                .is_some_and(|s| s.is_ascii() && s.len() <= 6000) =>
+        {
+            Ok(())
         }
+        "migration_batch_manifest" => Err(LedgerError::InvalidPayloadField {
+            key: key.to_owned(),
+            expected: "bounded canonical migration manifest",
+        }),
         "sbc_signature" => validate_signature_hex_value(key, value),
-        "created_at" | "activated_at" | "retired_at" => validate_source_event_at_value(key, value),
+        "created_at"
+        | "activated_at"
+        | "retired_at"
+        | "scheduled_at"
+        | "archive_retain_until"
+        | "timestamp_retain_until" => validate_source_event_at_value(key, value),
+        "scheduler_generation"
+        | "digest_ledger_sequence_no"
+        | "archive_ledger_sequence_no"
+        | "timestamp_ledger_sequence_no"
+        | "restore_ledger_sequence_no"
+        | "migration_batch_ordinal" => require_positive_json_u64(key, value).map(|_| ()),
+        "scheduler_owner_id"
+        | "start_audit_event_id"
+        | "digest_ledger_entry_id"
+        | "digest_audit_event_id"
+        | "digest_request_id"
+        | "archive_ledger_entry_id"
+        | "archive_audit_event_id"
+        | "archive_request_id"
+        | "timestamp_ledger_entry_id"
+        | "timestamp_audit_event_id"
+        | "timestamp_request_id"
+        | "restore_request_id"
+        | "restore_audit_event_id"
+        | "restore_ledger_entry_id"
+            if crate::types::scheduler_owner_is_canonical(value) =>
+        {
+            Ok(())
+        }
+        "scheduler_owner_id"
+        | "start_audit_event_id"
+        | "digest_ledger_entry_id"
+        | "digest_audit_event_id"
+        | "digest_request_id"
+        | "archive_ledger_entry_id"
+        | "archive_audit_event_id"
+        | "archive_request_id"
+        | "timestamp_ledger_entry_id"
+        | "timestamp_audit_event_id"
+        | "timestamp_request_id"
+        | "restore_request_id"
+        | "restore_audit_event_id"
+        | "restore_ledger_entry_id" => Err(LedgerError::InvalidPayloadField {
+            key: key.to_owned(),
+            expected: "a canonical lower-case UUID",
+        }),
         _ => Err(LedgerError::UnknownPayloadKey {
             key: key.to_owned(),
             entry_type,
@@ -202,6 +389,14 @@ fn validate_required_payload_keys(
             "dedupe_key",
             "notification_sink",
             "notification_result",
+        ],
+        LedgerEntryType::SchedulerJobReconciled => &[
+            "job_name",
+            "reconciled_entry_hash",
+            "scheduled_at",
+            "scheduler_generation",
+            "scheduler_owner_id",
+            "target_sequence_no",
         ],
         LedgerEntryType::MonthlyDigest => &[
             "digest_hash",

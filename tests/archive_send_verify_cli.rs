@@ -60,6 +60,7 @@ struct ValidTestMaterials {
     entry_previous_hash_hex: String,
     entry_signature_hex: String,
     digest_hash_hex: String,
+    digest_canonical: Value,
     digest_signature_hex: String,
     public_key_hex: String,
 }
@@ -78,43 +79,93 @@ fn temp_dir(test_name: &str) -> PathBuf {
     ))
 }
 
+const ECHO_LEDGER_RECEIPT: &str = "synthetic-echo-ledger-receipt";
+
 /// Scripted mock server: serves each response in order, one connection per response.
 fn spawn_scripted_server(
     responses: Vec<(u16, String)>,
+) -> Result<TestServerHandle, Box<dyn std::error::Error>> {
+    spawn_scripted_server_with_substitution(responses, None)
+}
+
+/// A repeated digest fetch, if issued, gets a different unverified snapshot without
+/// consuming the next expected response. This permits running the same regression
+/// against both the old and corrected CLI.
+fn spawn_scripted_server_with_substitution(
+    responses: Vec<(u16, String)>,
+    mut substitution: Option<String>,
 ) -> Result<TestServerHandle, Box<dyn std::error::Error>> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?;
     listener.set_nonblocking(true)?;
     let (sender, receiver) = mpsc::channel();
     let thread = thread::spawn(move || {
-        for (status, body) in responses {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let mut stream = loop {
-                match listener.accept() {
-                    Ok((stream, _)) => break stream,
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        if Instant::now() >= deadline {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::TimedOut,
-                                "missing archive RPC",
-                            ));
+        for (index, (status, body)) in responses.into_iter().enumerate() {
+            loop {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            if Instant::now() >= deadline {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "missing archive RPC",
+                                ));
+                            }
+                            thread::sleep(Duration::from_millis(5));
                         }
-                        thread::sleep(Duration::from_millis(5));
+                        Err(err) => return Err(err),
                     }
-                    Err(err) => return Err(err),
+                };
+                stream.set_nonblocking(false)?;
+                stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+                stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+                let request = read_http_request(&mut stream)?;
+                let is_second_digest_fetch = index >= 4
+                    && request
+                        .path
+                        .ends_with("/rest/v1/rpc/rpc_fetch_monthly_digest_for_verification");
+                let echoed = if body == ECHO_LEDGER_RECEIPT {
+                    assert_eq!(status, 200);
+                    assert!(
+                        request
+                            .path
+                            .ends_with("/rpc_append_audit_event_with_ledger")
+                    );
+                    let submitted = request.body.as_ref().expect("signed append request");
+                    Some(
+                        json!([{
+                            "ledger_entry_id": submitted["p_ledger_entry_id"],
+                            "sequence_no": submitted["p_sequence_no"],
+                            "entry_hash": submitted["p_entry_hash"],
+                            "chain_last_sequence_no": submitted["p_sequence_no"],
+                            "chain_last_entry_hash": submitted["p_entry_hash"],
+                            "replayed": false,
+                        }])
+                        .to_string(),
+                    )
+                } else {
+                    None
+                };
+                sender.send(request).map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "captured request receiver was dropped",
+                    )
+                })?;
+                if is_second_digest_fetch && let Some(replacement) = substitution.take() {
+                    write_http_response(&mut stream, 200, "OK", &replacement)?;
+                    continue;
                 }
-            };
-            stream.set_nonblocking(false)?;
-            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-            stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-            let request = read_http_request(&mut stream)?;
-            sender.send(request).map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "captured request receiver was dropped",
-                )
-            })?;
-            write_http_response(&mut stream, status, "OK", &body)?;
+                write_http_response(
+                    &mut stream,
+                    status,
+                    "OK",
+                    echoed.as_deref().unwrap_or(&body),
+                )?;
+                break;
+            }
         }
         Ok(())
     });
@@ -125,6 +176,17 @@ fn spawn_scripted_server(
 /// backend. `backend` of `None` omits `MIPSORCU_ARCHIVE_BACKEND` (to test the
 /// required-backend guard).
 fn run_archive(
+    supabase_url: &str,
+    test_name: &str,
+    local_dir: &Path,
+    backend: Option<&str>,
+    args: &[&str],
+) -> Result<ArchiveCliRun, Box<dyn std::error::Error>> {
+    run_digest_cli("archive", supabase_url, test_name, local_dir, backend, args)
+}
+
+fn run_digest_cli(
+    cli: &str,
     supabase_url: &str,
     test_name: &str,
     local_dir: &Path,
@@ -173,7 +235,10 @@ fn run_archive(
         command.env("MIPSORCU_ARCHIVE_BACKEND", backend);
     }
 
-    let output = command.arg("archive").args(args).output()?;
+    if cli == "timestamping" {
+        command.env("MIPSORCU_TIMESTAMPING_PROVIDER", "local_dummy");
+    }
+    let output = command.arg(cli).args(args).output()?;
 
     Ok(ArchiveCliRun { output, temp_dir })
 }
@@ -236,6 +301,7 @@ fn make_valid_test_materials() -> Result<ValidTestMaterials, Box<dyn std::error:
         entry_previous_hash_hex: previous_hash.to_hex(),
         entry_signature_hex: hex::encode(entry_signature.as_bytes()),
         digest_hash_hex: digest_hash,
+        digest_canonical: serde_json::from_slice(canonical_bytes.as_bytes())?,
         digest_signature_hex: hex::encode(digest_signature.as_bytes()),
         public_key_hex: hex::encode(public_key_bytes),
     })
@@ -314,19 +380,6 @@ fn chain_state_body(m: &ValidTestMaterials) -> String {
     .to_string()
 }
 
-/// `rpc_append_audit_event_with_ledger` 成功応答。
-fn append_body(m: &ValidTestMaterials) -> String {
-    json!([{
-        "ledger_entry_id": "a0000000-0000-4000-8000-000000000099",
-        "sequence_no": 2i64,
-        "entry_hash": format!("\\x{}", m.entry_hash_hex),
-        "chain_last_sequence_no": 2i64,
-        "chain_last_entry_hash": format!("\\x{}", m.entry_hash_hex),
-        "replayed": false,
-    }])
-    .to_string()
-}
-
 /// send が成功するときの完全な RPC 応答列（local_dummy backend）。
 fn send_success_responses(m: &ValidTestMaterials) -> Vec<(u16, String)> {
     vec![
@@ -336,11 +389,9 @@ fn send_success_responses(m: &ValidTestMaterials) -> Vec<(u16, String)> {
         (200, range_body(m)),
         // monthly_digest_verify 成功 audit
         (200, r#""ok""#.to_owned()),
-        // 再構成のための再 fetch
-        (200, digest_materials_body(m)),
         // chain head GET -> atomic archive audit and ledger POST
         (200, chain_state_body(m)),
-        (200, append_body(m)),
+        (200, ECHO_LEDGER_RECEIPT.to_owned()),
     ]
 }
 
@@ -352,7 +403,7 @@ fn send_then_verify_match() -> Result<(), Box<dyn std::error::Error>> {
     let local_dir = temp_dir("shared-local");
     fs::create_dir_all(&local_dir)?;
 
-    // 1. send（7 RPC）
+    // 1. send（6 RPC）
     let (send_url, send_rx, send_server) = spawn_scripted_server(send_success_responses(&m))?;
     let send = run_archive(
         &send_url,
@@ -410,7 +461,7 @@ fn send_then_verify_match() -> Result<(), Box<dyn std::error::Error>> {
         "valid"
     );
 
-    assert_eq!(send_requests.len(), 7);
+    assert_eq!(send_requests.len(), 6);
     let archive_audit = send_requests
         .iter()
         .find(|request| {
@@ -560,7 +611,7 @@ fn verify_not_found_exit_2() -> Result<(), Box<dyn std::error::Error>> {
 
 #[test]
 fn send_requires_backend_selection_exit_2() -> Result<(), Box<dyn std::error::Error>> {
-    // MIPSORCU_ARCHIVE_BACKEND 未設定 → verify と成功監査、再 fetch 後に build_backend で失敗
+    // MIPSORCU_ARCHIVE_BACKEND 未設定 → verify と成功監査の後、build_backend で失敗
     let m = make_valid_test_materials()?;
     let local_dir = temp_dir("no-backend-local");
     fs::create_dir_all(&local_dir)?;
@@ -570,7 +621,6 @@ fn send_requires_backend_selection_exit_2() -> Result<(), Box<dyn std::error::Er
         (200, chain_export_body(&m)),
         (200, range_body(&m)),
         (200, r#""ok""#.to_owned()),
-        (200, digest_materials_body(&m)),
     ])?;
 
     let run = run_archive(
@@ -598,6 +648,159 @@ fn send_requires_backend_selection_exit_2() -> Result<(), Box<dyn std::error::Er
     fs::remove_dir_all(&local_dir)?;
     fs::remove_dir_all(run.temp_dir)?;
     Ok(())
+}
+
+/// The first RPC snapshot is cryptographically valid. A later fetch returns changed
+/// canonical fields and an unrelated signature, neither of which passed verification.
+/// Assert what was actually persisted by the local_dummy backends, not just CLI exit.
+fn assert_send_uses_verified_snapshot(cli: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let m = make_valid_test_materials()?;
+    let mut replacement: Value = serde_json::from_str(&digest_materials_body(&m))?;
+    replacement[0]["digest_generated_at"] = json!("2026-05-01T00:00:00Z");
+    replacement[0]["sbc_signature"] = json!("00".repeat(64));
+    let local_dir = temp_dir("snapshot-local");
+    fs::create_dir_all(&local_dir)?;
+    let (url, rx, server) = spawn_scripted_server_with_substitution(
+        send_success_responses(&m),
+        Some(replacement.to_string()),
+    )?;
+    let run = run_digest_cli(
+        cli,
+        &url,
+        "snapshot",
+        &local_dir,
+        Some("local_dummy"),
+        &["send", "--month", TEST_YEAR_MONTH, "--format", "json"],
+    )?;
+    server
+        .join()
+        .map_err(|_| std::io::Error::other("server thread panicked"))??;
+    let requests: Vec<_> = rx.try_iter().collect();
+    let fetch_count = requests
+        .iter()
+        .filter(|r| {
+            r.path
+                .ends_with("/rest/v1/rpc/rpc_fetch_monthly_digest_for_verification")
+        })
+        .count();
+    assert!(
+        run.output.status.success(),
+        "local dummy send failed, stderr={}",
+        String::from_utf8_lossy(&run.output.stderr)
+    );
+    let output: Value = serde_json::from_slice(&run.output.stdout)?;
+    let persisted_matches = if cli == "archive" {
+        let object: Value =
+            serde_json::from_slice(&fs::read(local_dir.join(EXPECTED_OBJECT_KEY))?)?;
+        object
+            == json!({
+                "archive_schema_version": 1,
+                "digest": m.digest_canonical,
+                "digest_hash": m.digest_hash_hex,
+                "sbc_signature": m.digest_signature_hex,
+                "signature_key_version": 1
+            })
+    } else {
+        let token = fs::read(local_dir.join("timestamping/2026-04/token.tsr"))?;
+        let expected = [
+            b"DUMMY-TST-V1:".as_slice(),
+            &hex::decode(&m.digest_hash_hex)?,
+        ]
+        .concat();
+        token == expected
+    };
+    let output_matches = output["digest_hash"] == m.digest_hash_hex;
+    let append = requests
+        .iter()
+        .find(|r| {
+            r.path
+                .ends_with("/rest/v1/rpc/rpc_append_audit_event_with_ledger")
+        })
+        .and_then(|r| r.body.as_ref())
+        .expect("atomic audit and ledger append");
+    let audit_matches = append["p_payload"]["digest_hash"] == m.digest_hash_hex
+        && append["p_metadata_json"]["digest_hash"] == m.digest_hash_hex;
+    eprintln!(
+        "{cli}: exit={:?}, digest_rpc_count={fetch_count}, output_matches_verified={output_matches}, persisted_matches_verified={persisted_matches}, audit_matches_verified={audit_matches}",
+        run.output.status.code()
+    );
+    fs::remove_dir_all(&local_dir)?;
+    fs::remove_dir_all(run.temp_dir)?;
+    assert!(
+        persisted_matches,
+        "stored bytes must correspond to the verified snapshot"
+    );
+    assert!(
+        output_matches,
+        "reported digest must match the verified snapshot"
+    );
+    assert!(
+        audit_matches,
+        "audit and ledger must describe the verified digest"
+    );
+    assert_eq!(fetch_count, 1, "no unverified second fetch");
+    Ok(())
+}
+
+#[test]
+fn archive_send_uses_verified_snapshot() -> Result<(), Box<dyn std::error::Error>> {
+    assert_send_uses_verified_snapshot("archive")
+}
+
+#[test]
+fn timestamping_send_uses_verified_snapshot() -> Result<(), Box<dyn std::error::Error>> {
+    assert_send_uses_verified_snapshot("timestamping")
+}
+
+fn assert_send_rejects_invalid_digest(cli: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let m = make_valid_test_materials()?;
+    let mut invalid: Value = serde_json::from_str(&digest_materials_body(&m))?;
+    invalid[0]["sbc_signature"] = json!("00".repeat(64));
+    let local_dir = temp_dir("timestamp-invalid");
+    fs::create_dir_all(&local_dir)?;
+    let (url, rx, server) = spawn_scripted_server(vec![
+        (200, invalid.to_string()),
+        (200, chain_export_body(&m)),
+        (200, r#""ok""#.to_owned()),
+    ])?;
+    let run = run_digest_cli(
+        cli,
+        &url,
+        "digest-invalid",
+        &local_dir,
+        Some("local_dummy"),
+        &["send", "--month", TEST_YEAR_MONTH, "--format", "json"],
+    )?;
+    server
+        .join()
+        .map_err(|_| std::io::Error::other("server thread panicked"))??;
+    assert_eq!(run.output.status.code(), Some(2));
+    assert!(run.output.stdout.is_empty());
+    assert!(!local_dir.join("timestamping/2026-04/token.tsr").exists());
+    assert!(!local_dir.join(EXPECTED_OBJECT_KEY).exists());
+    let requests: Vec<_> = rx.try_iter().collect();
+    assert_eq!(requests.len(), 3);
+    let audit = requests[2]
+        .body
+        .as_ref()
+        .expect("verification failure audit");
+    assert_eq!(audit["p_action"], "monthly_digest_verify");
+    assert_eq!(audit["p_result"], "failure");
+    fs::remove_dir_all(local_dir)?;
+    fs::remove_dir_all(run.temp_dir)?;
+    Ok(())
+}
+
+#[test]
+fn archive_send_rejects_invalid_digest_without_persisting_object()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_send_rejects_invalid_digest("archive")
+}
+
+#[test]
+fn timestamping_send_rejects_invalid_digest_without_persisting_token()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_send_rejects_invalid_digest("timestamping")
 }
 
 // ─── HTTP mock server helpers ─────────────────────────────────────────────────

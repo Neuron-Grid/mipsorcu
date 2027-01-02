@@ -26,16 +26,30 @@ impl SupabaseClient {
             .await
             .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?;
 
-        rows.into_iter()
-            .next()
-            .ok_or(SupabaseRpcError::EmptyResult)
-            .and_then(|row| {
-                SecretAliasId::parse(&row.secret_alias_id).map_err(|_| {
-                    SupabaseRpcError::InvalidResponse(
-                        "create alias RPC returned invalid secret_alias_id".to_owned(),
-                    )
-                })
-            })
+        // The SBC supplies the alias ID; SQL inserts and returns that exact ID.
+        let mut rows = rows.into_iter();
+        let row = rows.next().ok_or(SupabaseRpcError::EmptyResult)?;
+        if rows.next().is_some() {
+            return Err(SupabaseRpcError::InvalidResponse(
+                "create alias RPC returned multiple rows".to_owned(),
+            ));
+        }
+        let actual = SecretAliasId::parse(&row.secret_alias_id).map_err(|_| {
+            SupabaseRpcError::InvalidResponse(
+                "create alias RPC returned invalid secret_alias_id".to_owned(),
+            )
+        })?;
+        let expected = SecretAliasId::parse(&params.p_secret_alias_id).map_err(|_| {
+            SupabaseRpcError::InvalidResponse(
+                "create alias RPC request has invalid secret_alias_id".to_owned(),
+            )
+        })?;
+        if actual != expected {
+            return Err(SupabaseRpcError::InvalidResponse(
+                "create alias RPC returned a different secret_alias_id than requested".to_owned(),
+            ));
+        }
+        Ok(actual)
     }
 
     pub async fn call_update_secret_alias(
@@ -49,10 +63,15 @@ impl SupabaseClient {
             .await
             .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?;
 
-        rows.into_iter()
-            .next()
-            .ok_or(SupabaseRpcError::EmptyResult)
-            .and_then(|row| parse_alias_fingerprint_bytea(&row.old_alias_fingerprint))
+        // SQL updates one alias and returns its previous fingerprint in exactly one row.
+        let mut rows = rows.into_iter();
+        let row = rows.next().ok_or(SupabaseRpcError::EmptyResult)?;
+        if rows.next().is_some() {
+            return Err(SupabaseRpcError::InvalidResponse(
+                "update alias RPC returned multiple rows".to_owned(),
+            ));
+        }
+        parse_alias_fingerprint_bytea(&row.old_alias_fingerprint)
     }
 
     pub async fn call_delete_secret_alias(
@@ -66,10 +85,15 @@ impl SupabaseClient {
             .await
             .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?;
 
-        rows.into_iter()
-            .next()
-            .ok_or(SupabaseRpcError::EmptyResult)
-            .and_then(|row| parse_alias_fingerprint_bytea(&row.alias_fingerprint))
+        // SQL deletes one owner-scoped alias and returns its fingerprint in one row.
+        let mut rows = rows.into_iter();
+        let row = rows.next().ok_or(SupabaseRpcError::EmptyResult)?;
+        if rows.next().is_some() {
+            return Err(SupabaseRpcError::InvalidResponse(
+                "delete alias RPC returned multiple rows".to_owned(),
+            ));
+        }
+        parse_alias_fingerprint_bytea(&row.alias_fingerprint)
     }
 
     pub async fn call_list_secret_aliases(
@@ -127,16 +151,20 @@ impl SupabaseClient {
             .await
             .map_err(|error| SupabaseRpcError::InvalidResponse(error.to_string()))?;
 
-        rows.into_iter()
-            .next()
-            .ok_or(SupabaseRpcError::EmptyResult)
-            .and_then(|row| {
-                SecretId::parse(&row.secret_id).map_err(|_| {
-                    SupabaseRpcError::InvalidResponse(
-                        "get alias update context RPC returned invalid secret_id".to_owned(),
-                    )
-                })
-            })
+        // SQL returns exactly one owner-scoped secret ID for the requested alias.
+        // Do not choose a row from an ambiguous context before constructing update AAD.
+        let mut rows = rows.into_iter();
+        let row = rows.next().ok_or(SupabaseRpcError::EmptyResult)?;
+        if rows.next().is_some() {
+            return Err(SupabaseRpcError::InvalidResponse(
+                "get alias update context RPC returned multiple rows".to_owned(),
+            ));
+        }
+        SecretId::parse(&row.secret_id).map_err(|_| {
+            SupabaseRpcError::InvalidResponse(
+                "get alias update context RPC returned invalid secret_id".to_owned(),
+            )
+        })
     }
 }
 

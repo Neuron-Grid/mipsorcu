@@ -56,6 +56,8 @@ fn temp_dir(test_name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("mipsorcu-monthly-digest-cli-{test_name}-{unique}"))
 }
 
+const ECHO_LEDGER_RECEIPT: &str = "synthetic-echo-ledger-receipt";
+
 /// Scripted mock server: serves each response in order, one connection per response.
 fn spawn_scripted_server(
     responses: Vec<(u16, String)>,
@@ -86,6 +88,26 @@ fn spawn_scripted_server(
             stream.set_read_timeout(Some(Duration::from_secs(5)))?;
             stream.set_write_timeout(Some(Duration::from_secs(5)))?;
             let request = read_http_request(&mut stream)?;
+            let body = if body == ECHO_LEDGER_RECEIPT {
+                assert_eq!(status, 200);
+                assert!(
+                    request
+                        .path
+                        .ends_with("/rpc_append_audit_event_with_ledger")
+                );
+                let submitted = request.body.as_ref().expect("signed append request");
+                json!([{
+                    "ledger_entry_id": submitted["p_ledger_entry_id"],
+                    "sequence_no": submitted["p_sequence_no"],
+                    "entry_hash": submitted["p_entry_hash"],
+                    "chain_last_sequence_no": submitted["p_sequence_no"],
+                    "chain_last_entry_hash": submitted["p_entry_hash"],
+                    "replayed": false,
+                }])
+                .to_string()
+            } else {
+                body
+            };
             sender.send(request).map_err(|_| {
                 std::io::Error::new(
                     std::io::ErrorKind::BrokenPipe,
@@ -159,10 +181,14 @@ fn configured_public_key_hex() -> Result<String, Box<dyn std::error::Error>> {
 
 /// JSON body for `rpc_get_ledger_signing_public_key_status` (active, matching key).
 fn active_key_status_body(public_key_hex: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let fingerprint = hex::encode(Sha256::digest(
+        hex::decode(public_key_hex).expect("public key hex"),
+    ));
     json!([{
         "key_version": 1i32,
         "public_key": format!("\\x{public_key_hex}"),
-        "public_key_fingerprint": "test-fingerprint",
+        "public_key_fingerprint": fingerprint,
         "algorithm": "ed25519",
         "status": "active",
         "created_at": "2026-01-01T00:00:00Z",
@@ -436,16 +462,6 @@ fn generate_success_records_success_audit_without_poison() -> Result<(), Box<dyn
         "last_entry_hash": format!("\\x{hash_hex}"),
     }])
     .to_string();
-    let append_body = json!([{
-        "ledger_entry_id": "a0000000-0000-4000-8000-000000000099",
-        "sequence_no": 41i64,
-        "entry_hash": format!("\\x{hash_hex}"),
-        "chain_last_sequence_no": 41i64,
-        "chain_last_entry_hash": format!("\\x{hash_hex}"),
-        "replayed": false,
-    }])
-    .to_string();
-
     // 1. 署名鍵 status（active・一致）→ 2. 重複チェック exists=false →
     // 3. 範囲取得 → 4. chain head 取得 → 5. 成功監査と ledger の同時記録
     let (url, receiver, server) = spawn_scripted_server(vec![
@@ -453,7 +469,7 @@ fn generate_success_records_success_audit_without_poison() -> Result<(), Box<dyn
         (200, r#"[{"exists":false}]"#.to_owned()),
         (200, range_body),
         (200, chain_state_body),
-        (200, append_body),
+        (200, ECHO_LEDGER_RECEIPT.to_owned()),
     ])?;
 
     let run = run_digest(
@@ -591,4 +607,324 @@ fn write_http_response(
         body.len()
     );
     stream.write_all(response.as_bytes())
+}
+
+async fn assert_digest_preflight_cardinality(
+    case: &'static str,
+    expected_error: Option<&'static str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let public_key = configured_public_key_hex()?;
+    Mock::given(method("POST"))
+        .and(path(
+            "/rest/v1/rpc/rpc_get_ledger_signing_public_key_status",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(active_key_status_body(&public_key), "application/json"),
+        )
+        .mount(&server)
+        .await;
+    let exists = match case {
+        "exists_empty" => json!([]),
+        "exists_duplicate" => json!([{"exists":false},{"exists":false}]),
+        "exists_conflict" => json!([{"exists":false},{"exists":true}]),
+        "exists_true_conflict" => json!([{"exists":true},{"exists":false}]),
+        "exists_true" => json!([{"exists":true}]),
+        _ => json!([{"exists":false}]),
+    };
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_check_monthly_digest_exists"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(exists))
+        .mount(&server)
+        .await;
+    let hash = format!("\\x{}", "ab".repeat(32));
+    let mut row = json!({
+        "start_sequence_no": 1, "end_sequence_no":40,
+        "start_entry_hash": hash, "end_entry_hash":hash, "entry_count":40,
+    });
+    match case {
+        "range_reversed" => {
+            row["start_sequence_no"] = json!(41);
+            row["entry_count"] = json!(2);
+        }
+        "range_count_over_span" => row["entry_count"] = json!(41),
+        "range_one_count_distinct" => row["entry_count"] = json!(1),
+        "range_singleton_hash_mismatch" => {
+            row["start_sequence_no"] = json!(40);
+            row["entry_count"] = json!(1);
+            row["start_entry_hash"] = json!(format!("\\x{}", "cd".repeat(32)));
+        }
+        "range_singleton_valid" => {
+            row["start_sequence_no"] = json!(40);
+            row["entry_count"] = json!(1);
+        }
+        "range_singleton_overcount" => {
+            row["start_sequence_no"] = json!(40);
+            row["entry_count"] = json!(2);
+        }
+        "range_interleaved_valid" => {
+            row["entry_count"] = json!(3);
+            row["start_entry_hash"] = json!(format!("\\x{}", "cd".repeat(32)));
+        }
+        "range_max_with_append" => {
+            row["start_sequence_no"] = json!(i64::MAX - 2);
+            row["end_sequence_no"] = json!(i64::MAX - 1);
+            row["entry_count"] = json!(2);
+            row["start_entry_hash"] = json!(format!("\\x{}", "cd".repeat(32)));
+        }
+        _ => {}
+    }
+    let range = match case {
+        "range_empty" => json!([]),
+        "range_duplicate" => json!([row.clone(), row]),
+        "range_conflict" => {
+            let mut second = row.clone();
+            second["entry_count"] = json!(39);
+            json!([row, second])
+        }
+        _ => json!([row]),
+    };
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_fetch_ledger_range_for_month"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(range))
+        .mount(&server)
+        .await;
+    let head_sequence = if case == "range_max_with_append" {
+        i64::MAX - 1
+    } else {
+        40
+    };
+    Mock::given(method("GET"))
+        .and(path("/rest/v1/ledger_chain_state"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!([{"last_sequence_no":head_sequence,"last_entry_hash":hash}])),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_append_audit_event_with_ledger"))
+        .respond_with(|request: &Request| {
+            let submitted: Value = serde_json::from_slice(&request.body).expect("request JSON");
+            ResponseTemplate::new(200).set_body_json(json!([{
+                "ledger_entry_id":submitted["p_ledger_entry_id"],
+                "sequence_no":submitted["p_sequence_no"],
+                "entry_hash":submitted["p_entry_hash"],
+                "chain_last_sequence_no":submitted["p_sequence_no"],
+                "chain_last_entry_hash":submitted["p_entry_hash"],
+                "replayed":false,
+            }]))
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rest/v1/rpc/rpc_append_audit_event"))
+        .respond_with(ResponseTemplate::new(200).set_body_json("ok"))
+        .mount(&server)
+        .await;
+    let url = server.uri();
+    let run = tokio::task::spawn_blocking(move || {
+        run_digest(
+            &url,
+            case,
+            &["generate", "--year-month", "2026-05", "--format", "json"],
+        )
+        .expect("run synthetic CLI")
+    })
+    .await?;
+    let requests = server.received_requests().await.expect("captured RPCs");
+    let count = |suffix: &str| {
+        requests
+            .iter()
+            .filter(|r| r.url.path().ends_with(suffix))
+            .count()
+    };
+    let exists_count = count("/rpc_check_monthly_digest_exists");
+    let range_count = count("/rpc_fetch_ledger_range_for_month");
+    let head_count = count("/ledger_chain_state");
+    let append_count = count("/rpc_append_audit_event_with_ledger");
+    let audits: Vec<_> = requests
+        .iter()
+        .filter(|r| r.url.path().ends_with("/rpc_append_audit_event"))
+        .collect();
+    let audit_error=audits.first().map(|r|serde_json::from_slice::<Value>(&r.body).expect("audit JSON")["p_metadata_json"]["error_code"].clone());
+    let stdout = String::from_utf8_lossy(&run.output.stdout);
+    let result = serde_json::from_str::<Value>(&stdout)
+        .ok()
+        .is_some_and(|v| v["period"] == "2026-05");
+    eprintln!(
+        "digest preflight {case}: exit={:?} result={result} exists={exists_count} range={range_count} head={head_count} append={append_count} failure_audit={} error={audit_error:?}",
+        run.output.status.code(),
+        audits.len()
+    );
+    fs::remove_dir_all(run.temp_dir)?;
+    assert_eq!(exists_count, 1);
+    match expected_error {
+        None => {
+            assert_eq!(run.output.status.code(), Some(0));
+            assert!(result);
+            assert_eq!(
+                (range_count, head_count, append_count, audits.len()),
+                (1, 1, 1, 0)
+            );
+            if case == "range_max_with_append" {
+                let output: Value = serde_json::from_str(&stdout)?;
+                assert_eq!(output["end_sequence_no"], json!(i64::MAX - 1));
+                let append = requests
+                    .iter()
+                    .find(|r| {
+                        r.url
+                            .path()
+                            .ends_with("/rpc_append_audit_event_with_ledger")
+                    })
+                    .unwrap();
+                let request: Value = serde_json::from_slice(&append.body)?;
+                assert_eq!(request["p_sequence_no"], json!(i64::MAX));
+                assert_eq!(output["entry_count"], 2);
+            }
+        }
+        Some(code) => {
+            assert_eq!(run.output.status.code(), Some(2));
+            assert!(!result);
+            let expected_range = usize::from(case.starts_with("range_"));
+            assert_eq!(
+                (range_count, head_count, append_count, audits.len()),
+                (expected_range, 0, 0, 1)
+            );
+            assert_eq!(audit_error, Some(json!(code)));
+            let audit: Value = serde_json::from_slice(&audits[0].body)?;
+            assert_eq!(audit["p_action"], "monthly_digest_generate");
+            assert_eq!(audit["p_result"], "failure");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn digest_preflight_cardinality_normal() -> Result<(), Box<dyn std::error::Error>> {
+    assert_digest_preflight_cardinality("normal", None).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn digest_preflight_cardinality_exists_true() -> Result<(), Box<dyn std::error::Error>> {
+    assert_digest_preflight_cardinality("exists_true", Some("monthly_digest_duplicate")).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn digest_preflight_cardinality_range_empty() -> Result<(), Box<dyn std::error::Error>> {
+    assert_digest_preflight_cardinality("range_empty", Some("monthly_digest_no_entries")).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn digest_preflight_cardinality_exists_empty() -> Result<(), Box<dyn std::error::Error>> {
+    assert_digest_preflight_cardinality(
+        "exists_empty",
+        Some("monthly_digest_duplicate_check_failed"),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn digest_preflight_cardinality_exists_duplicate() -> Result<(), Box<dyn std::error::Error>> {
+    assert_digest_preflight_cardinality(
+        "exists_duplicate",
+        Some("monthly_digest_duplicate_check_failed"),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn digest_preflight_cardinality_exists_conflict() -> Result<(), Box<dyn std::error::Error>> {
+    assert_digest_preflight_cardinality(
+        "exists_conflict",
+        Some("monthly_digest_duplicate_check_failed"),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn digest_preflight_cardinality_exists_true_conflict()
+-> Result<(), Box<dyn std::error::Error>> {
+    assert_digest_preflight_cardinality(
+        "exists_true_conflict",
+        Some("monthly_digest_duplicate_check_failed"),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn digest_preflight_cardinality_range_duplicate() -> Result<(), Box<dyn std::error::Error>> {
+    assert_digest_preflight_cardinality(
+        "range_duplicate",
+        Some("monthly_digest_range_fetch_failed"),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn digest_preflight_cardinality_range_conflict() -> Result<(), Box<dyn std::error::Error>> {
+    assert_digest_preflight_cardinality("range_conflict", Some("monthly_digest_range_fetch_failed"))
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn digest_range_semantics_reversed() -> Result<(), Box<dyn std::error::Error>> {
+    assert_digest_preflight_cardinality("range_reversed", Some("monthly_digest_range_fetch_failed"))
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn digest_range_semantics_count_over_span() -> Result<(), Box<dyn std::error::Error>> {
+    assert_digest_preflight_cardinality(
+        "range_count_over_span",
+        Some("monthly_digest_range_fetch_failed"),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn digest_range_semantics_one_count_distinct() -> Result<(), Box<dyn std::error::Error>> {
+    assert_digest_preflight_cardinality(
+        "range_one_count_distinct",
+        Some("monthly_digest_range_fetch_failed"),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn digest_range_semantics_singleton_hash_mismatch() -> Result<(), Box<dyn std::error::Error>>
+{
+    assert_digest_preflight_cardinality(
+        "range_singleton_hash_mismatch",
+        Some("monthly_digest_range_fetch_failed"),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn digest_range_semantics_singleton_overcount() -> Result<(), Box<dyn std::error::Error>> {
+    assert_digest_preflight_cardinality(
+        "range_singleton_overcount",
+        Some("monthly_digest_range_fetch_failed"),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn digest_range_semantics_singleton_valid() -> Result<(), Box<dyn std::error::Error>> {
+    assert_digest_preflight_cardinality("range_singleton_valid", None).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn digest_range_semantics_interleaved_valid() -> Result<(), Box<dyn std::error::Error>> {
+    assert_digest_preflight_cardinality("range_interleaved_valid", None).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn digest_range_semantics_max_with_append() -> Result<(), Box<dyn std::error::Error>> {
+    assert_digest_preflight_cardinality("range_max_with_append", None).await
 }

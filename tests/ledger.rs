@@ -55,6 +55,118 @@ fn verifies_rfc8032_section_7_1_vector_2_and_rejects_changed_message() -> TestRe
 }
 
 #[test]
+fn ledger_verifying_key_rejects_small_order_points() -> TestResult {
+    let mut identity = [0u8; 32];
+    identity[0] = 1;
+    let version = LedgerSignatureKeyVersion::new(1)?;
+    for point in [identity, [0u8; 32]] {
+        let result = LedgerVerifyingKey::from_public_key_bytes(version, &point);
+        assert!(
+            matches!(&result, Err(LedgerError::InvalidVerificationKey)),
+            "small-order point must be rejected, got {result:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn ledger_identity_key_cannot_validate_a_synthetic_digest() -> TestResult {
+    let mut identity = [0u8; 32];
+    identity[0] = 1;
+    let mut signature_bytes = [0u8; 64];
+    signature_bytes[0] = 1;
+    let signature = mipsorcu::LedgerSignature::from_bytes(&signature_bytes)?;
+    // A low-order identity public key and identity R/zero scalar are not a
+    // signature made by a legitimate signing key. Ordinary verification used
+    // to accept this synthetic combination for arbitrary messages.
+    match LedgerVerifyingKey::from_public_key_bytes(LedgerSignatureKeyVersion::new(1)?, &identity) {
+        Err(LedgerError::InvalidVerificationKey) => Ok(()),
+        Ok(key) => {
+            let result = key.verify_digest_bytes(b"synthetic digest", &signature);
+            assert!(
+                matches!(&result, Err(LedgerError::DigestSignatureInvalid)),
+                "identity key must not authenticate a digest, got {result:?}"
+            );
+            panic!("small-order key was imported instead of rejected");
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn strict_test_verifying_key() -> Result<LedgerVerifyingKey, Box<dyn std::error::Error>> {
+    // RFC8032 section 7.1 vector 2: public test key, not deployed material.
+    let public_key =
+        hex::decode("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")?;
+    Ok(LedgerVerifyingKey::from_public_key_bytes(
+        LedgerSignatureKeyVersion::new(1)?,
+        &public_key,
+    )?)
+}
+
+#[test]
+fn ledger_digest_verification_rejects_small_order_signature_r_for_valid_key() -> TestResult {
+    // Synthetic negative vector for message 0x72 and the public RFC8032 test
+    // key above: a small-order R, with an otherwise valid scalar equation.
+    let signature = mipsorcu::LedgerSignature::from_lower_hex(concat!(
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "675d054595fa17cb6a44e3ada6ca385e55667e41a63fdab0ac22d10000354002"
+    ))?;
+    let result = strict_test_verifying_key()?.verify_digest_bytes(&[0x72], &signature);
+    assert!(
+        matches!(&result, Err(LedgerError::DigestSignatureInvalid)),
+        "small-order R must not authenticate the digest, got {result:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn ledger_chain_verification_rejects_small_order_signature_r_for_valid_key() -> TestResult {
+    let entry = sample_signed_entry(sample_payload_ordered()?, LedgerSequenceNo::new(1)?)?;
+    assert_eq!(
+        entry.canonical_payload().as_bytes(),
+        CANONICAL_VECTOR.as_bytes()
+    );
+    // Synthetic negative vector over the unchanged canonical payload and the
+    // public RFC8032 test key. The entry hash and all other fields stay valid.
+    let signature = mipsorcu::LedgerSignature::from_lower_hex(concat!(
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "53927804fcab9af5a57136c89d45711566fd6345f26d80532ceee5c628b61f06"
+    ))?;
+    let stored = SignedLedgerEntry::from_stored_parts(SignedLedgerEntryParts {
+        ledger_entry_id: entry.ledger_entry_id().clone(),
+        sequence_no: entry.sequence_no(),
+        entry_type: entry.entry_type(),
+        source_event_at: entry.source_event_at().clone(),
+        request_id: entry.request_id().clone(),
+        source_event_id: entry.source_event_id().cloned(),
+        target_secret_id: entry.target_secret_id().cloned(),
+        target_secret_version_id: entry.target_secret_version_id().cloned(),
+        actor_user_id: entry.actor_user_id().cloned(),
+        actor_device_id: entry.actor_device_id().cloned(),
+        result: entry.result(),
+        error_code: entry.error_code().map(str::to_owned),
+        payload: entry.payload().clone(),
+        previous_entry_hash: entry.previous_entry_hash(),
+        entry_hash: entry.entry_hash(),
+        signature,
+        signature_key_version: entry.signature_key_version(),
+    })?;
+    let result = verify_ledger_chain(
+        &[stored],
+        LedgerChainHead::genesis(),
+        &[strict_test_verifying_key()?],
+    );
+    assert!(
+        matches!(
+            &result,
+            Err(LedgerError::SignatureInvalid { sequence_no: 1 })
+        ),
+        "small-order R must not authenticate the chain, got {result:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn ledger_canonical_payload_excludes_noncanonical_storage_fields() -> TestResult {
     let entry = sample_signed_entry(sample_payload_ordered()?, LedgerSequenceNo::new(1)?)?;
     let document: Value = serde_json::from_slice(entry.canonical_payload().as_bytes())?;
@@ -401,6 +513,133 @@ fn scheduler_job_completed_payload_accepts_valid_job_name() -> TestResult {
 }
 
 #[test]
+fn scheduler_completion_identity_participates_in_canonical_hash() -> TestResult {
+    let original = json!({
+        "duration_ms": 12,
+        "job_name": "monthly_digest_generate",
+        "scheduled_at": "2026-06-01T00:00:00Z",
+        "scheduler_generation": 71,
+        "scheduler_owner_id": "11111111-1111-4111-8111-111111111111",
+        "trigger": "background"
+    });
+    let digest = |payload| -> Result<LedgerHash, Box<dyn std::error::Error>> {
+        let draft = LedgerEntryDraft::new(LedgerEntryDraftParts {
+            ledger_entry_id: LedgerEntryId::parse("22222222-2222-4222-8222-222222222222")?,
+            sequence_no: LedgerSequenceNo::new(1)?,
+            entry_type: LedgerEntryType::SchedulerJobCompleted,
+            source_event_at: SourceEventAt::parse("2026-06-01T00:01:00Z")?,
+            request_id: RequestId::parse("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")?,
+            source_event_id: None,
+            target_secret_id: None,
+            target_secret_version_id: None,
+            actor_user_id: None,
+            actor_device_id: None,
+            result: LedgerResult::Success,
+            error_code: None,
+            payload: LedgerPayload::new(LedgerEntryType::SchedulerJobCompleted, payload)?,
+            previous_entry_hash: LedgerHash::genesis(),
+            signature_key_version: LedgerSignatureKeyVersion::new(1)?,
+        })?;
+        Ok(LedgerHash::from_canonical_payload(
+            &draft.canonical_payload()?,
+        ))
+    };
+    let baseline = digest(original.clone())?;
+    for (key, alternative) in [
+        ("scheduled_at", json!("2026-06-01T00:02:00Z")),
+        ("scheduler_generation", json!(72)),
+        (
+            "scheduler_owner_id",
+            json!("22222222-2222-4222-8222-222222222222"),
+        ),
+    ] {
+        let mut modified = original.clone();
+        modified[key] = alternative;
+        assert_ne!(digest(modified)?, baseline);
+        let mut partial = original.clone();
+        partial.as_object_mut().expect("object").remove(key);
+        assert!(digest(partial).is_err());
+    }
+    Ok(())
+}
+
+/// The pre-lifecycle canonical payload remains unchanged and old signed
+/// reconciliations remain verifiable. Every new start ID changes the hash.
+#[test]
+fn scheduler_reconciliation_legacy_canonical_and_new_start_binding() -> TestResult {
+    let legacy = json!({
+        "job_name":"monthly_hash_chain_verify","reconciled_entry_hash":"ab".repeat(32),
+        "scheduled_at":"2026-06-01T02:00:00Z","scheduler_generation":1,
+        "scheduler_owner_id":"11111111-1111-4111-8111-111111111111","target_sequence_no":10,
+    });
+    let draft = |payload| -> Result<LedgerEntryDraft, Box<dyn std::error::Error>> {
+        Ok(LedgerEntryDraft::new(LedgerEntryDraftParts {
+            ledger_entry_id: LedgerEntryId::parse("33333333-3333-4333-8333-333333333333")?,
+            sequence_no: LedgerSequenceNo::new(11)?,
+            entry_type: LedgerEntryType::SchedulerJobReconciled,
+            source_event_at: SourceEventAt::parse("2026-06-01T02:01:00Z")?,
+            request_id: RequestId::parse("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")?,
+            source_event_id: Some(mipsorcu::AuditEventId::parse(
+                "22222222-2222-4222-8222-222222222222",
+            )?),
+            target_secret_id: None,
+            target_secret_version_id: None,
+            actor_user_id: None,
+            actor_device_id: None,
+            result: LedgerResult::Success,
+            error_code: None,
+            payload: LedgerPayload::new(LedgerEntryType::SchedulerJobReconciled, payload)?,
+            previous_entry_hash: LedgerHash::from_hex(&"ab".repeat(32))?,
+            signature_key_version: LedgerSignatureKeyVersion::new(1)?,
+        })?)
+    };
+    // Independent Python SHA3 calculation over the frozen v1 canonical
+    // serialization and pre-1580 payload key sequence.
+    let expected = "7f77915f325ffeec9f4cba1622b41fd499b2e3daab0274007877ce5ade5cab64";
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed)?;
+    let key = LedgerSigningKey::from_secret_key_bytes(LedgerSignatureKeyVersion::new(1)?, &seed)?;
+    let old = draft(legacy.clone())?.sign(&key)?;
+    assert_eq!(old.entry_hash().to_hex(), expected);
+    let restored = SignedLedgerEntry::from_stored_parts(SignedLedgerEntryParts {
+        ledger_entry_id: old.ledger_entry_id().clone(),
+        sequence_no: old.sequence_no(),
+        entry_type: old.entry_type(),
+        source_event_at: old.source_event_at().clone(),
+        request_id: old.request_id().clone(),
+        source_event_id: old.source_event_id().cloned(),
+        target_secret_id: None,
+        target_secret_version_id: None,
+        actor_user_id: None,
+        actor_device_id: None,
+        result: old.result(),
+        error_code: None,
+        payload: LedgerPayload::new(old.entry_type(), legacy.clone())?,
+        previous_entry_hash: old.previous_entry_hash(),
+        entry_hash: old.entry_hash(),
+        signature: old.signature(),
+        signature_key_version: old.signature_key_version(),
+    })?;
+    assert_eq!(restored.recompute_entry_hash(), old.entry_hash());
+    restored.verify_signature(&key.verification_key())?;
+    let mut new = legacy.clone();
+    new["start_audit_event_id"] = json!("44444444-4444-4444-8444-444444444444");
+    let new_hash = LedgerHash::from_canonical_payload(&draft(new.clone())?.canonical_payload()?);
+    assert_ne!(old.entry_hash(), new_hash);
+    new["start_audit_event_id"] = json!("55555555-5555-4555-8555-555555555555");
+    assert_ne!(
+        LedgerHash::from_canonical_payload(&draft(new.clone())?.canonical_payload()?),
+        new_hash
+    );
+    new["start_audit_event_id"] = json!("not-a-uuid");
+    assert!(draft(new).is_err());
+    let mut invalid = legacy;
+    invalid["job_name"] = json!("quarterly_restore_drill_reminder");
+    assert!(draft(invalid).is_err());
+    Ok(())
+}
+
+#[test]
 fn scheduler_job_completed_payload_accepts_supported_triggers() -> TestResult {
     for trigger in ["startup", "background", "cli"] {
         let payload = LedgerPayload::new(
@@ -674,6 +913,40 @@ fn ledger_signature_verification_fails_with_different_public_key() -> TestResult
         Err(LedgerError::SignatureInvalid { .. })
     ));
 
+    Ok(())
+}
+
+#[test]
+fn ledger_chain_rejects_conflicting_public_keys_for_same_version() -> TestResult {
+    let signing_key = sample_signing_key(1)?;
+    let other_signing_key = sample_signing_key_with_seed(1, &[7u8; 32])?;
+    let first = signing_key.verification_key();
+    let other = other_signing_key.verification_key();
+    assert_ne!(first.as_bytes(), other.as_bytes());
+    let entry = sample_signed_entry(sample_payload_ordered()?, LedgerSequenceNo::new(1)?)?;
+    for keys in [[first.clone(), other.clone()], [other, first]] {
+        let result = verify_ledger_chain(
+            std::slice::from_ref(&entry),
+            LedgerChainHead::genesis(),
+            &keys,
+        );
+        assert!(
+            matches!(&result, Err(LedgerError::InvalidVerificationKey)),
+            "same key version with different public keys must fail, got {result:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn ledger_chain_accepts_repeated_identical_public_key() -> TestResult {
+    let signing_key = sample_signing_key(1)?;
+    let key = signing_key.verification_key();
+    let entry = sample_signed_entry(sample_payload_ordered()?, LedgerSequenceNo::new(1)?)?;
+    let expected_hash = entry.entry_hash();
+    let head = verify_ledger_chain(&[entry], LedgerChainHead::genesis(), &[key.clone(), key])?;
+    assert_eq!(head.last_sequence_no(), 1);
+    assert_eq!(head.last_entry_hash(), expected_hash);
     Ok(())
 }
 
